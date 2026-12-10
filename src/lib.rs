@@ -10,6 +10,9 @@
 
 use std::collections::BTreeMap;
 
+/// Maximum instrument ID stored in the O(1) dense lookup table.
+const DENSE_LIMIT: usize = 4_096;
+
 /// Trade direction of an order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Side {
@@ -33,6 +36,7 @@ pub enum KillSwitchMode {
 
 impl KillSwitchMode {
     /// Returns the stricter of two kill-switch modes (`Halted > ReduceOnly > Active`).
+    #[inline]
     #[must_use]
     pub const fn stricter(self, other: Self) -> Self {
         match (self, other) {
@@ -99,18 +103,30 @@ pub enum RiskVerdict {
 
 impl RiskVerdict {
     /// Returns `true` if the verdict is [`RiskVerdict::Approved`].
+    #[inline]
     #[must_use]
     pub const fn is_approved(self) -> bool {
         matches!(self, Self::Approved)
     }
 }
 
+/// Combined per-instrument kill switch and limits for single-lookup hot-path evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct InstrumentState {
+    mode: KillSwitchMode,
+    limits: OrderLimits,
+}
+
 /// Deterministic, sans-I/O pre-trade risk gate.
+///
+/// Instrument configurations for IDs `< 4_096` are stored in a dense contiguous
+/// table for `O(1)` single-lookup evaluation without heap allocation on
+/// [`Self::evaluate`], while larger sparse IDs fall back to an ordered `BTreeMap`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PreTradeGate {
     global_mode: KillSwitchMode,
-    instrument_modes: BTreeMap<u64, KillSwitchMode>,
-    limits: BTreeMap<u64, OrderLimits>,
+    dense: Vec<InstrumentState>,
+    sparse: BTreeMap<u64, InstrumentState>,
 }
 
 impl PreTradeGate {
@@ -119,8 +135,8 @@ impl PreTradeGate {
     pub const fn new() -> Self {
         Self {
             global_mode: KillSwitchMode::Active,
-            instrument_modes: BTreeMap::new(),
-            limits: BTreeMap::new(),
+            dense: Vec::new(),
+            sparse: BTreeMap::new(),
         }
     }
 
@@ -137,26 +153,50 @@ impl PreTradeGate {
 
     /// Sets the kill-switch mode for a specific instrument.
     pub fn set_instrument_mode(&mut self, instrument_id: u64, mode: KillSwitchMode) {
-        self.instrument_modes.insert(instrument_id, mode);
+        self.state_mut(instrument_id).mode = mode;
     }
 
     /// Sets the pre-trade limits for a specific instrument.
     pub fn set_limits(&mut self, instrument_id: u64, limits: OrderLimits) {
-        self.limits.insert(instrument_id, limits);
+        self.state_mut(instrument_id).limits = limits;
+    }
+
+    fn state_mut(&mut self, instrument_id: u64) -> &mut InstrumentState {
+        if let Ok(idx) = usize::try_from(instrument_id) {
+            if idx < DENSE_LIMIT {
+                if idx >= self.dense.len() {
+                    self.dense.resize(idx + 1, InstrumentState::default());
+                }
+                return &mut self.dense[idx];
+            }
+        }
+        self.sparse.entry(instrument_id).or_default()
+    }
+
+    #[inline]
+    fn state(&self, instrument_id: u64) -> Option<&InstrumentState> {
+        if let Ok(idx) = usize::try_from(instrument_id) {
+            if idx < DENSE_LIMIT {
+                return self.dense.get(idx);
+            }
+        }
+        self.sparse.get(&instrument_id)
     }
 
     /// Evaluates an incoming order against kill switches and instrument limits.
+    #[inline]
     #[must_use]
     pub fn evaluate(&self, input: &OrderCheckInput) -> RiskVerdict {
         if input.qty == 0 {
             return RiskVerdict::Rejected(RejectReason::ZeroQuantity);
         }
 
-        let instrument_mode = self
-            .instrument_modes
-            .get(&input.instrument_id)
-            .copied()
-            .unwrap_or(KillSwitchMode::Active);
+        if self.global_mode == KillSwitchMode::Halted {
+            return RiskVerdict::Rejected(RejectReason::KillSwitchHalted);
+        }
+
+        let inst_state = self.state(input.instrument_id);
+        let instrument_mode = inst_state.map_or(KillSwitchMode::Active, |s| s.mode);
         let effective_mode = self.global_mode.stricter(instrument_mode);
 
         if effective_mode == KillSwitchMode::Halted {
@@ -180,7 +220,8 @@ impl PreTradeGate {
             return RiskVerdict::Rejected(RejectReason::ReduceOnlyRequired);
         }
 
-        if let Some(limits) = self.limits.get(&input.instrument_id) {
+        if let Some(state) = inst_state {
+            let limits = &state.limits;
             if limits.max_order_qty.is_some_and(|max| input.qty > max) {
                 return RiskVerdict::Rejected(RejectReason::OrderQtyExceeded);
             }
@@ -202,6 +243,7 @@ impl PreTradeGate {
     }
 }
 
+#[inline]
 fn is_risk_reducing(input: &OrderCheckInput) -> bool {
     match input.side {
         Side::Sell => input.current_position > 0 && i128::from(input.qty) <= input.current_position,
@@ -358,6 +400,53 @@ mod tests {
             ..sample_input()
         };
         assert_eq!(gate.evaluate(&within_limits), RiskVerdict::Approved);
+    }
+
+    #[test]
+    fn dense_and_sparse_instrument_ids_behave_identically() {
+        let mut gate = PreTradeGate::new();
+        let dense_id = 42_u64;
+        let sparse_id = 1_000_000_u64;
+        let limits = OrderLimits {
+            max_order_qty: Some(15),
+            max_position_abs: Some(30),
+            max_open_orders: Some(2),
+        };
+
+        for id in [dense_id, sparse_id] {
+            gate.set_limits(id, limits);
+            assert_eq!(
+                gate.evaluate(&OrderCheckInput {
+                    instrument_id: id,
+                    side: Side::Buy,
+                    qty: 10,
+                    current_position: 10,
+                    open_orders: 1,
+                }),
+                RiskVerdict::Approved
+            );
+            assert_eq!(
+                gate.evaluate(&OrderCheckInput {
+                    instrument_id: id,
+                    side: Side::Buy,
+                    qty: 16,
+                    current_position: 0,
+                    open_orders: 0,
+                }),
+                RiskVerdict::Rejected(RejectReason::OrderQtyExceeded)
+            );
+            gate.set_instrument_mode(id, KillSwitchMode::ReduceOnly);
+            assert_eq!(
+                gate.evaluate(&OrderCheckInput {
+                    instrument_id: id,
+                    side: Side::Buy,
+                    qty: 5,
+                    current_position: 10,
+                    open_orders: 0,
+                }),
+                RiskVerdict::Rejected(RejectReason::ReduceOnlyRequired)
+            );
+        }
     }
 
     #[test]
