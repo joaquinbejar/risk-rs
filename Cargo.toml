@@ -1,0 +1,21 @@
+[package]
+name = "risk-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Joaquin Bejar <jb@taunais.com>"]
+description = "Deterministic, sans-I/O pre-trade and portfolio risk engine for exchanges and trading systems"
+repository = "https://github.com/joaquinbejar/risk-rs"
+readme = "README.md"
+keywords = ["finance", "risk", "trading", "exchange", "pre-trade"]
+categories = ["finance"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"
