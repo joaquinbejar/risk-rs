@@ -25,3 +25,4 @@ target/
 
 # Local planning state (not GitHub state)
 .issues/
+.docs/
