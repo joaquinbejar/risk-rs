@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::limits::{
     CompiledScopeRule, EffectiveOrderRule, ScopeAggregateThresholds, ScopeLimits, ScopeOrderLedger,
-    check_price_band_and_freshness, compute_order_notional_with_ref,
+    SlotMap, check_price_band_and_freshness, compute_order_notional_with_ref,
 };
 use crate::rate_limit::OtrConfig;
 use crate::traits::ScopeExposureView;
@@ -203,9 +203,9 @@ pub fn is_per_instrument_reducing(
 /// Six-level hierarchical pre-trade gate (`Global -> Venue -> Account -> Strategy -> Underlying -> Instrument`).
 ///
 /// Enforces **I6** (strict hierarchy monotonicity), uses `O(1)` dense lookup tables for
-/// IDs `< 4_096` across all scope tiers with `BTreeMap` fallback for sparse IDs, and
-/// evaluates each scope's aggregate limits independently against that scope's own exposure
-/// (`ScopeExposureView` + `ScopeOrderLedger`).
+/// IDs `< 4_096` across all scope tiers with SplitMix64 open-addressing hash tables for
+/// sparse IDs, and evaluates each scope's aggregate limits independently against that
+/// scope's own exposure (`ScopeExposureView` + `ScopeOrderLedger`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HierarchicalGate {
@@ -215,8 +215,11 @@ pub struct HierarchicalGate {
     dense_strategies: Vec<Option<ScopeLimits>>,
     dense_underlyings: Vec<Option<ScopeLimits>>,
     dense_instruments: Vec<Option<ScopeLimits>>,
-    #[cfg_attr(feature = "serde", serde(with = "crate::limits::map_as_vec"))]
-    scopes: BTreeMap<ScopeKey, ScopeLimits>,
+    sparse_venues: SlotMap<u64, ScopeLimits>,
+    sparse_accounts: SlotMap<u64, ScopeLimits>,
+    sparse_strategies: SlotMap<u64, ScopeLimits>,
+    sparse_underlyings: SlotMap<u64, ScopeLimits>,
+    sparse_instruments: SlotMap<u64, ScopeLimits>,
     config_epoch: u64,
     configured_tiers: u8,
     aggregate_tiers: u8,
@@ -248,11 +251,56 @@ impl HierarchicalGate {
             dense_strategies: Vec::new(),
             dense_underlyings: Vec::new(),
             dense_instruments: Vec::new(),
-            scopes: BTreeMap::new(),
+            sparse_venues: SlotMap::new(),
+            sparse_accounts: SlotMap::new(),
+            sparse_strategies: SlotMap::new(),
+            sparse_underlyings: SlotMap::new(),
+            sparse_instruments: SlotMap::new(),
             config_epoch: 1,
             configured_tiers: 0,
             aggregate_tiers: 0,
         }
+    }
+
+    /// Creates a [`HierarchicalGate`] with pre-allocated sparse scope capacities per tier.
+    #[must_use]
+    pub fn with_sparse_capacities(
+        venues: usize,
+        accounts: usize,
+        strategies: usize,
+        underlyings: usize,
+        instruments: usize,
+    ) -> Self {
+        let mut gate = Self::new();
+        gate.reserve_sparse_scopes(venues, accounts, strategies, underlyings, instruments);
+        gate
+    }
+
+    /// Pre-sizes sparse scope hash tables per tier so subsequent `set_scope_limits` calls
+    /// avoid incremental rehashing.
+    pub fn reserve_sparse_scopes(
+        &mut self,
+        venues: usize,
+        accounts: usize,
+        strategies: usize,
+        underlyings: usize,
+        instruments: usize,
+    ) {
+        self.sparse_venues.reserve(venues);
+        self.sparse_accounts.reserve(accounts);
+        self.sparse_strategies.reserve(strategies);
+        self.sparse_underlyings.reserve(underlyings);
+        self.sparse_instruments.reserve(instruments);
+    }
+
+    /// Returns total number of sparse scope limit entries configured across all tiers.
+    #[must_use]
+    pub const fn sparse_scope_count(&self) -> usize {
+        self.sparse_venues.len()
+            + self.sparse_accounts.len()
+            + self.sparse_strategies.len()
+            + self.sparse_underlyings.len()
+            + self.sparse_instruments.len()
     }
 
     /// Returns the monotonic configuration epoch incremented on every rule change.
@@ -264,8 +312,7 @@ impl HierarchicalGate {
     #[inline]
     fn set_dense_or_sparse(
         dense: &mut Vec<Option<ScopeLimits>>,
-        sparse: &mut BTreeMap<ScopeKey, ScopeLimits>,
-        scope: ScopeKey,
+        sparse: &mut SlotMap<u64, ScopeLimits>,
         raw_id: u64,
         limits: ScopeLimits,
     ) {
@@ -278,14 +325,13 @@ impl HierarchicalGate {
                 return;
             }
         }
-        sparse.insert(scope, limits);
+        sparse.insert(raw_id, limits);
     }
 
     #[inline]
     fn get_dense_or_sparse<'a>(
         dense: &'a [Option<ScopeLimits>],
-        sparse: &'a BTreeMap<ScopeKey, ScopeLimits>,
-        scope: ScopeKey,
+        sparse: &'a SlotMap<u64, ScopeLimits>,
         raw_id: u64,
     ) -> Option<&'a ScopeLimits> {
         if let Ok(idx) = usize::try_from(raw_id) {
@@ -293,7 +339,7 @@ impl HierarchicalGate {
                 return dense.get(idx).and_then(|o| o.as_ref());
             }
         }
-        sparse.get(&scope)
+        sparse.get(raw_id)
     }
 
     /// Configures limits for any [`ScopeKey`] (`Global`, `Venue`, `Account`, `Strategy`,
@@ -324,36 +370,31 @@ impl HierarchicalGate {
             ScopeKey::Global => self.global = limits,
             ScopeKey::Venue(id) => Self::set_dense_or_sparse(
                 &mut self.dense_venues,
-                &mut self.scopes,
-                scope,
+                &mut self.sparse_venues,
                 id.0,
                 limits,
             ),
             ScopeKey::Account(id) => Self::set_dense_or_sparse(
                 &mut self.dense_accounts,
-                &mut self.scopes,
-                scope,
+                &mut self.sparse_accounts,
                 id.0,
                 limits,
             ),
             ScopeKey::Strategy(id) => Self::set_dense_or_sparse(
                 &mut self.dense_strategies,
-                &mut self.scopes,
-                scope,
+                &mut self.sparse_strategies,
                 id.0,
                 limits,
             ),
             ScopeKey::Underlying(id) => Self::set_dense_or_sparse(
                 &mut self.dense_underlyings,
-                &mut self.scopes,
-                scope,
+                &mut self.sparse_underlyings,
                 id.0,
                 limits,
             ),
             ScopeKey::Instrument(id) => Self::set_dense_or_sparse(
                 &mut self.dense_instruments,
-                &mut self.scopes,
-                scope,
+                &mut self.sparse_instruments,
                 id.0,
                 limits,
             ),
@@ -362,23 +403,59 @@ impl HierarchicalGate {
     }
 
     #[inline]
-    fn get_scope(&self, scope: ScopeKey) -> Option<&ScopeLimits> {
-        match scope {
-            ScopeKey::Global => Some(&self.global),
-            ScopeKey::Venue(id) => {
-                Self::get_dense_or_sparse(&self.dense_venues, &self.scopes, scope, id.0)
+    fn for_each_configured_scope<'a>(
+        &'a self,
+        ctx: &RiskContext,
+        mut f: impl FnMut(ScopeKey, &'a ScopeLimits),
+    ) {
+        let tiers = self.configured_tiers;
+        if tiers == 0 {
+            return;
+        }
+        if (tiers & (1_u8 << 0)) != 0 {
+            f(ScopeKey::Global, &self.global);
+        }
+        if (tiers & (1_u8 << 1)) != 0 {
+            if let Some(lim) =
+                Self::get_dense_or_sparse(&self.dense_venues, &self.sparse_venues, ctx.venue.0)
+            {
+                f(ScopeKey::Venue(ctx.venue), lim);
             }
-            ScopeKey::Account(id) => {
-                Self::get_dense_or_sparse(&self.dense_accounts, &self.scopes, scope, id.0)
+        }
+        if (tiers & (1_u8 << 2)) != 0 {
+            if let Some(lim) = Self::get_dense_or_sparse(
+                &self.dense_accounts,
+                &self.sparse_accounts,
+                ctx.account.0,
+            ) {
+                f(ScopeKey::Account(ctx.account), lim);
             }
-            ScopeKey::Strategy(id) => {
-                Self::get_dense_or_sparse(&self.dense_strategies, &self.scopes, scope, id.0)
+        }
+        if (tiers & (1_u8 << 3)) != 0 {
+            if let Some(lim) = Self::get_dense_or_sparse(
+                &self.dense_strategies,
+                &self.sparse_strategies,
+                ctx.strategy.0,
+            ) {
+                f(ScopeKey::Strategy(ctx.strategy), lim);
             }
-            ScopeKey::Underlying(id) => {
-                Self::get_dense_or_sparse(&self.dense_underlyings, &self.scopes, scope, id.0)
+        }
+        if (tiers & (1_u8 << 4)) != 0 {
+            if let Some(lim) = Self::get_dense_or_sparse(
+                &self.dense_underlyings,
+                &self.sparse_underlyings,
+                ctx.underlying.0,
+            ) {
+                f(ScopeKey::Underlying(ctx.underlying), lim);
             }
-            ScopeKey::Instrument(id) => {
-                Self::get_dense_or_sparse(&self.dense_instruments, &self.scopes, scope, id.0)
+        }
+        if (tiers & (1_u8 << 5)) != 0 {
+            if let Some(lim) = Self::get_dense_or_sparse(
+                &self.dense_instruments,
+                &self.sparse_instruments,
+                ctx.instrument.0,
+            ) {
+                f(ScopeKey::Instrument(ctx.instrument), lim);
             }
         }
     }
@@ -390,19 +467,12 @@ impl HierarchicalGate {
             epoch: self.config_epoch,
             ..CompiledScopeRule::default()
         };
-        if self.configured_tiers == 0 {
-            return compiled;
-        }
-        for (idx, scope_key) in ctx.scope_chain().into_iter().enumerate() {
-            if (self.configured_tiers & (1_u8 << idx)) != 0 {
-                if let Some(lim) = self.get_scope(scope_key) {
-                    compiled.scalar.merge_scope(lim);
-                    if lim.has_aggregates() {
-                        compiled.aggregates.push(scope_key, lim.aggregates, lim.otr);
-                    }
-                }
+        self.for_each_configured_scope(ctx, |scope_key, lim| {
+            compiled.scalar.merge_scope(lim);
+            if lim.has_aggregates() {
+                compiled.aggregates.push(scope_key, lim.aggregates, lim.otr);
             }
-        }
+        });
         compiled
     }
 
@@ -473,14 +543,20 @@ impl HierarchicalGate {
         scope_exposure: &dyn ScopeExposureView,
         scope_orders: &ScopeOrderLedger,
         replaces_existing: bool,
+        replaced: Option<(Side, u64, u128)>,
     ) -> Result<(), RejectReason> {
-        scope_orders.check_scope_with_replace(
-            scope_key,
+        let (open_orders, order_messages, fills, mut rest_buy, mut rest_sell) =
+            scope_orders.scope_stats_snapshot(scope_key);
+
+        ScopeOrderLedger::check_counts_with_replace(
+            open_orders,
+            order_messages,
+            fills,
             thr.max_open_orders,
             otr,
             order.is_cancel,
             is_reducing,
-            replaces_existing,
+            replaces_existing || replaced.is_some(),
         )?;
 
         if thr.max_position_abs.is_none()
@@ -491,13 +567,26 @@ impl HierarchicalGate {
             return Ok(());
         }
 
+        if let Some((old_side, _, old_notional)) = replaced {
+            match old_side {
+                Side::Buy => rest_buy = rest_buy.saturating_sub(old_notional),
+                Side::Sell => rest_sell = rest_sell.saturating_sub(old_notional),
+            }
+        }
+
         let mut cached_scope_red: Option<bool> = None;
         let query_scope_pos = || -> Result<(i64, u64, u64, bool), RejectReason> {
             let cur_pos = scope_exposure
                 .scope_position_lots(scope_key, order.instrument_id)
                 .map_err(|_| RejectReason::InvalidState)?;
-            let (resting_buys, resting_sells) =
-                scope_orders.resting_lots(scope_key, order.instrument_id);
+            let (mut resting_buys, mut resting_sells) =
+                scope_orders.resting_lots_if_open(scope_key, order.instrument_id, open_orders);
+            if let Some((old_side, old_lots, _)) = replaced {
+                match old_side {
+                    Side::Buy => resting_buys = resting_buys.saturating_sub(old_lots),
+                    Side::Sell => resting_sells = resting_sells.saturating_sub(old_lots),
+                }
+            }
             let same_side_resting = match order.side {
                 Side::Buy => resting_buys,
                 Side::Sell => resting_sells,
@@ -539,7 +628,6 @@ impl HierarchicalGate {
             let cur_gross = scope_exposure
                 .scope_gross_notional(scope_key)
                 .map_err(|_| RejectReason::InvalidState)?;
-            let (rest_buy, rest_sell) = scope_orders.scope_resting_notionals(scope_key);
             let proj_gross = cur_gross
                 .unsigned_abs()
                 .checked_add(rest_buy)
@@ -599,7 +687,6 @@ impl HierarchicalGate {
             let cur_net = scope_exposure
                 .scope_net_notional(scope_key)
                 .map_err(|_| RejectReason::InvalidState)?;
-            let (rest_buy, rest_sell) = scope_orders.scope_resting_notionals(scope_key);
             let rest_buy_i128 =
                 i128::try_from(rest_buy).map_err(|_| RejectReason::ArithmeticOverflow)?;
             let rest_sell_i128 =
@@ -645,6 +732,7 @@ impl HierarchicalGate {
         quote: Option<&ReferenceQuote>,
         now: TimestampNs,
         replaces_existing: bool,
+        replaced: Option<(Side, u64, u128)>,
     ) -> RiskVerdict {
         if ctx.instrument != order.instrument_id {
             return RiskVerdict::Rejected(RejectReason::InvalidState);
@@ -656,21 +744,16 @@ impl HierarchicalGate {
             return RiskVerdict::Approved;
         }
 
-        let chain = ctx.scope_chain();
         let mut scalar = EffectiveOrderRule::default();
-        let mut scope_lims: [Option<&ScopeLimits>; 6] = [None; 6];
-        if self.configured_tiers != 0 {
-            for (idx, &scope_key) in chain.iter().enumerate() {
-                if (self.configured_tiers & (1_u8 << idx)) != 0 {
-                    if let Some(lim) = self.get_scope(scope_key) {
-                        scalar.merge_scope(lim);
-                        if lim.has_aggregates() {
-                            scope_lims[idx] = Some(lim);
-                        }
-                    }
-                }
+        let mut scope_lims: [(ScopeKey, Option<&ScopeLimits>); 6] = [(ScopeKey::Global, None); 6];
+        let mut agg_len = 0_usize;
+        self.for_each_configured_scope(ctx, |scope_key, lim| {
+            scalar.merge_scope(lim);
+            if lim.has_aggregates() && agg_len < 6 {
+                scope_lims[agg_len] = (scope_key, Some(lim));
+                agg_len += 1;
             }
-        }
+        });
 
         let (is_reducing, order_notional) = match Self::evaluate_scalar(
             &scalar,
@@ -685,10 +768,10 @@ impl HierarchicalGate {
         };
 
         if self.aggregate_tiers != 0 {
-            for (idx, lim_opt) in scope_lims.into_iter().enumerate() {
+            for &(scope_key, lim_opt) in &scope_lims[..agg_len] {
                 if let Some(lim) = lim_opt {
                     if let Err(reason) = Self::check_scope_aggregate(
-                        chain[idx],
+                        scope_key,
                         &lim.aggregates,
                         lim.otr.as_ref(),
                         order,
@@ -697,10 +780,82 @@ impl HierarchicalGate {
                         scope_exposure,
                         scope_orders,
                         replaces_existing,
+                        replaced,
                     ) {
                         return RiskVerdict::Rejected(reason);
                     }
                 }
+            }
+        }
+
+        RiskVerdict::Approved
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_compiled_inner(
+        &self,
+        ctx: &RiskContext,
+        rule: &CompiledScopeRule,
+        order: &NewOrderInput,
+        current_instrument_position: i128,
+        resting_reducing: u64,
+        scope_exposure: &dyn ScopeExposureView,
+        scope_orders: &ScopeOrderLedger,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        replaces_existing: bool,
+        replaced: Option<(Side, u64, u128)>,
+    ) -> RiskVerdict {
+        if ctx.instrument != order.instrument_id {
+            return RiskVerdict::Rejected(RejectReason::InvalidState);
+        }
+        if order.qty_lots == 0 && !order.is_cancel {
+            return RiskVerdict::Rejected(RejectReason::ZeroQuantity);
+        }
+        if order.is_cancel {
+            return RiskVerdict::Approved;
+        }
+        if rule.epoch != self.config_epoch {
+            return self.evaluate_with_replaces(
+                ctx,
+                order,
+                current_instrument_position,
+                resting_reducing,
+                scope_exposure,
+                scope_orders,
+                quote,
+                now,
+                replaces_existing,
+                replaced,
+            );
+        }
+
+        let (is_reducing, order_notional) = match Self::evaluate_scalar(
+            &rule.scalar,
+            order,
+            current_instrument_position,
+            resting_reducing,
+            quote,
+            now,
+        ) {
+            Ok(v) => v,
+            Err(reason) => return RiskVerdict::Rejected(reason),
+        };
+
+        for &(scope_key, ref thr, ref otr) in rule.aggregates.as_slice() {
+            if let Err(reason) = Self::check_scope_aggregate(
+                scope_key,
+                thr,
+                otr.as_ref(),
+                order,
+                order_notional,
+                is_reducing,
+                scope_exposure,
+                scope_orders,
+                replaces_existing,
+                replaced,
+            ) {
+                return RiskVerdict::Rejected(reason);
             }
         }
 
@@ -728,58 +883,53 @@ impl HierarchicalGate {
         now: TimestampNs,
         replaces_existing: bool,
     ) -> RiskVerdict {
-        if ctx.instrument != order.instrument_id {
-            return RiskVerdict::Rejected(RejectReason::InvalidState);
-        }
-        if order.qty_lots == 0 && !order.is_cancel {
-            return RiskVerdict::Rejected(RejectReason::ZeroQuantity);
-        }
-        if order.is_cancel {
-            return RiskVerdict::Approved;
-        }
-        if rule.epoch != self.config_epoch {
-            return self.evaluate_with_replaces(
-                ctx,
-                order,
-                current_instrument_position,
-                resting_reducing,
-                scope_exposure,
-                scope_orders,
-                quote,
-                now,
-                replaces_existing,
-            );
-        }
-
-        let (is_reducing, order_notional) = match Self::evaluate_scalar(
-            &rule.scalar,
+        self.evaluate_compiled_inner(
+            ctx,
+            rule,
             order,
             current_instrument_position,
             resting_reducing,
+            scope_exposure,
+            scope_orders,
             quote,
             now,
-        ) {
-            Ok(v) => v,
-            Err(reason) => return RiskVerdict::Rejected(reason),
-        };
+            replaces_existing,
+            None,
+        )
+    }
 
-        for &(scope_key, ref thr, ref otr) in rule.aggregates.as_slice() {
-            if let Err(reason) = Self::check_scope_aggregate(
-                scope_key,
-                thr,
-                otr.as_ref(),
-                order,
-                order_notional,
-                is_reducing,
-                scope_exposure,
-                scope_orders,
-                replaces_existing,
-            ) {
-                return RiskVerdict::Rejected(reason);
-            }
-        }
-
-        RiskVerdict::Approved
+    /// Evaluates a hierarchical order check using a precompiled [`CompiledScopeRule`],
+    /// netting out an existing live order `(old_side, old_lots, old_notional)` during an
+    /// in-place replace/resize so resting lots/notional and open-order counts are not
+    /// double-counted against aggregate scope caps (**I10**, #8).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn evaluate_compiled_with_replaced(
+        &self,
+        ctx: &RiskContext,
+        rule: &CompiledScopeRule,
+        order: &NewOrderInput,
+        current_instrument_position: i128,
+        resting_reducing: u64,
+        scope_exposure: &dyn ScopeExposureView,
+        scope_orders: &ScopeOrderLedger,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        replaced: Option<(Side, u64, u128)>,
+    ) -> RiskVerdict {
+        self.evaluate_compiled_inner(
+            ctx,
+            rule,
+            order,
+            current_instrument_position,
+            resting_reducing,
+            scope_exposure,
+            scope_orders,
+            quote,
+            now,
+            replaced.is_some(),
+            replaced,
+        )
     }
 
     /// Evaluates a hierarchical order check with zero heap allocations on hot path (**I10**).
@@ -806,6 +956,7 @@ impl HierarchicalGate {
             quote,
             now,
             false,
+            None,
         )
     }
 }

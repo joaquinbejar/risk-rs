@@ -112,7 +112,9 @@ pub struct BucketedSlidingWindow {
 
 impl BucketedSlidingWindow {
     /// Creates a fixed-bucket sliding window covering at least `window_ns` nanoseconds
-    /// using `bucket_width_ns = window_ns.div_ceil(num_buckets as u64)`.
+    /// using `bucket_width_ns = window_ns.div_ceil(num_buckets as u64)` and
+    /// `num_buckets + 1` epoch slots (`cur_epoch.saturating_sub(num_buckets)..=cur_epoch`)
+    /// so the active span is always `>= window_ns` regardless of intra-bucket phase.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidConfig`] when `max_commands == 0`, `num_buckets == 0`, or
@@ -129,10 +131,13 @@ impl BucketedSlidingWindow {
                 "bucketed rate limit requires positive capacity, buckets, and window_ns >= buckets",
             ));
         }
+        let slot_count = num_buckets
+            .checked_add(1)
+            .ok_or(RiskError::ArithmeticOverflow)?;
         let bucket_width_ns = window_ns.div_ceil(nb_u64);
         Ok(Self {
-            buckets: vec![0; num_buckets],
-            bucket_epochs: vec![0; num_buckets],
+            buckets: vec![0; slot_count],
+            bucket_epochs: vec![0; slot_count],
             bucket_width_ns,
             num_buckets,
             max_commands,
@@ -154,14 +159,15 @@ impl BucketedSlidingWindow {
 
         let cur_epoch = effective_now / self.bucket_width_ns;
         let nb_u64 = self.num_buckets as u64;
+        let slot_count_u64 = self.buckets.len() as u64;
         if cur_epoch > self.last_epoch {
-            let cur_min = cur_epoch.saturating_sub(nb_u64.saturating_sub(1));
+            let cur_min = cur_epoch.saturating_sub(nb_u64);
             if self.total == 0 || cur_min > self.last_epoch {
                 self.total = 0;
                 self.counted_from_epoch = cur_min;
             } else if cur_min > self.counted_from_epoch {
                 for epoch in self.counted_from_epoch..cur_min {
-                    let slot = usize::try_from(epoch % nb_u64).unwrap_or(0);
+                    let slot = usize::try_from(epoch % slot_count_u64).unwrap_or(0);
                     if self.buckets[slot] > 0 && self.bucket_epochs[slot] == epoch {
                         self.total -= self.buckets[slot];
                         self.buckets[slot] = 0;
@@ -176,7 +182,7 @@ impl BucketedSlidingWindow {
             return false;
         }
 
-        let slot = usize::try_from(cur_epoch % nb_u64).unwrap_or(0);
+        let slot = usize::try_from(cur_epoch % slot_count_u64).unwrap_or(0);
         if self.bucket_epochs[slot] != cur_epoch {
             self.bucket_epochs[slot] = cur_epoch;
             self.buckets[slot] = 0;
