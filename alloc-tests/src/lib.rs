@@ -11,9 +11,9 @@ mod tests {
         BucketedSlidingWindow, FeeTreatment, FillSubsetSemantics, HierarchicalGate,
         IncrementalAccountCache, InstrumentId, InstrumentKind, LinearTierTable, NewOrderInput,
         OrderCheckInput, OrderId, OrderLimits, OrderShape, PositionEntry, PreTradeGate,
-        RingSlidingWindow, RiskContext, RiskError, ScaledTokenBucket, ScopeAggregateThresholds,
-        ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side, StrategyId, TimestampNs,
-        UnderlyingId, VenueId, ZeroFeeModel,
+        RestingOrderExposure, RingSlidingWindow, RiskContext, RiskError, ScaledTokenBucket,
+        ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
+        Side, StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
     };
 
     struct CountingAllocator;
@@ -292,6 +292,42 @@ mod tests {
         let sparse_host = Sparse64Host {
             pos: sparse_positions,
         };
+
+        // Issue #148: mixed-mark position-less IncrementalAccountCache with reserve_resting_capacity
+        // performs 0 heap allocations across rebuild, mixed-mark apply_order across multiple lines,
+        // remove_order triggering pairing-heap materialization, and on_fill.
+        let mut cache_posless = IncrementalAccountCache::new(
+            AccountId(77),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_posless.reserve_resting_capacity(2_048);
+        let mut initial_posless_orders: Vec<RestingOrderExposure> = Vec::with_capacity(64);
+        for line_i in 0..8_u64 {
+            for mark_off in 0..4_u128 {
+                initial_posless_orders.push(RestingOrderExposure {
+                    instrument_id: InstrumentId(100 + line_i),
+                    kind: InstrumentKind::Spot,
+                    side: Side::Sell,
+                    qty_lots: 2,
+                    limit_price_ticks: 90,
+                    mark_price_ticks: 100 + mark_off,
+                    index_price_ticks: 100 + mark_off,
+                    lot_size: 1,
+                    contract_num: 1,
+                    contract_den: 1,
+                    tick_size: 1,
+                    frag_loss_quanta: 0,
+                    raw_loss_quanta: 0,
+                    res_excluded: false,
+                    res_quanta: 0,
+                });
+            }
+        }
+        cache_posless.rebuild(&[], &initial_posless_orders, 1);
+
         let _ = BTreeMap::<u64, u64>::new();
 
         let start = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -509,6 +545,94 @@ mod tests {
         for k in (256 - 64)..256_u64 {
             adm_sparse_64.release(OrderId(5_000_000 + k));
         }
+
+        // Issue #148: 0 allocations for mixed-mark position-less IncrementalAccountCache ops
+        // (apply_order across multiple lines, remove_order triggering pairing-heap materialization,
+        // on_fill with both higher and lower marks, and sparse pairing-heap rebuild).
+        cache_posless.rebuild(&[], &initial_posless_orders, 2);
+        for line_i in 0..8_u64 {
+            for mark_off in 4..40_u128 {
+                let ord_sp = RestingOrderExposure {
+                    instrument_id: InstrumentId(100 + line_i),
+                    kind: InstrumentKind::Spot,
+                    side: Side::Sell,
+                    qty_lots: 2,
+                    limit_price_ticks: 90,
+                    mark_price_ticks: 100 + mark_off,
+                    index_price_ticks: 100 + mark_off,
+                    lot_size: 1,
+                    contract_num: 1,
+                    contract_den: 1,
+                    tick_size: 1,
+                    frag_loss_quanta: 0,
+                    raw_loss_quanta: 0,
+                    res_excluded: false,
+                    res_quanta: 0,
+                };
+                cache_posless.apply_order(&ord_sp).unwrap();
+            }
+        }
+        // Remove top orders from each line to trigger pairing-heap materialization + deletions.
+        for line_i in 0..8_u64 {
+            for rev_off in (20..40_u128).rev() {
+                let ord_sp = RestingOrderExposure {
+                    instrument_id: InstrumentId(100 + line_i),
+                    kind: InstrumentKind::Spot,
+                    side: Side::Sell,
+                    qty_lots: 2,
+                    limit_price_ticks: 90,
+                    mark_price_ticks: 100 + rev_off,
+                    index_price_ticks: 100 + rev_off,
+                    lot_size: 1,
+                    contract_num: 1,
+                    contract_den: 1,
+                    tick_size: 1,
+                    frag_loss_quanta: 0,
+                    raw_loss_quanta: 0,
+                    res_excluded: false,
+                    res_quanta: 0,
+                };
+                cache_posless.remove_order(&ord_sp).unwrap();
+            }
+            // Spot on_fill moving higher (to 180) and lower (to 105) in materialized heap mode.
+            let old_top = RestingOrderExposure {
+                instrument_id: InstrumentId(100 + line_i),
+                kind: InstrumentKind::Spot,
+                side: Side::Sell,
+                qty_lots: 2,
+                limit_price_ticks: 90,
+                mark_price_ticks: 119,
+                index_price_ticks: 119,
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                tick_size: 1,
+                frag_loss_quanta: 0,
+                raw_loss_quanta: 0,
+                res_excluded: false,
+                res_quanta: 0,
+            };
+            let rem_hi = RestingOrderExposure {
+                qty_lots: 1,
+                mark_price_ticks: 180,
+                index_price_ticks: 180,
+                ..old_top
+            };
+            cache_posless.on_fill(&old_top, Some(&rem_hi), 1).unwrap();
+            let old_mid = RestingOrderExposure {
+                mark_price_ticks: 118,
+                index_price_ticks: 118,
+                ..old_top
+            };
+            let rem_lo = RestingOrderExposure {
+                qty_lots: 1,
+                mark_price_ticks: 105,
+                index_price_ticks: 105,
+                ..old_top
+            };
+            cache_posless.on_fill(&old_mid, Some(&rem_lo), 1).unwrap();
+        }
+        cache_posless.rebuild(&[], &initial_posless_orders, 3);
 
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
         adm_scoped.rollback(active_bg_hold);

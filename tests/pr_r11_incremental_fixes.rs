@@ -1969,7 +1969,9 @@ fn issue135_n9_03_positionless_lexicographic_max_mark_c1_and_randomized_parity()
         expected_b
     );
 
-    // Partial on_fill moving max up (80 -> 120) then down (120 -> 70) must match fresh rebuilds.
+    // Partial on_fill moving max up (80 -> 120) or down (80 -> 70) on non-Spot opens a position
+    // with unknown host mark (`pos_mark_unknown`), so `evaluate_cached` fails closed until
+    // `on_position_entry` supplies the host PositionEntry, after which it matches `truth_fill`.
     let b_2lot = make_resting(3, Side::Buy, 2, 78, 80, ft, &ZeroFeeModel);
     let c_120 = make_resting(3, Side::Buy, 1, 78, 120, ft, &ZeroFeeModel);
     let c_70 = make_resting(3, Side::Buy, 1, 78, 70, ft, &ZeroFeeModel);
@@ -1977,11 +1979,53 @@ fn issue135_n9_03_positionless_lexicographic_max_mark_c1_and_randomized_parity()
         IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
     fill_cache.rebuild(&[], &[b_2lot], 1);
     fill_cache.on_fill(&b_2lot, Some(&c_120), 1).unwrap();
+    assert_eq!(
+        fill_cache.evaluate_cached(collateral, &cand, &ZeroFeeModel),
+        Err(RejectReason::InvalidState)
+    );
+    fill_cache.on_position_entry(&perp_pos(3, 1, 120)).unwrap();
+    fill_cache
+        .on_mark_with_losses(
+            InstrumentId(3),
+            120,
+            120,
+            c_120.frag_loss_quanta,
+            c_120.raw_loss_quanta.max(0),
+        )
+        .unwrap();
     let mut truth_fill =
         IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
     truth_fill.rebuild(&[perp_pos(3, 1, 120)], &[c_120], 1);
-    // Note: on_fill with non-Spot updates q_lots=1 on inst 3 while pos_count stays 0, so
-    // rebuild truth uses pos_count=0 when positions=[] (Spot test isolates pure resting mark).
+    assert_eq!(
+        fill_cache
+            .evaluate_cached(collateral, &cand, &ZeroFeeModel)
+            .unwrap(),
+        truth_fill
+            .evaluate_cached(collateral, &cand, &ZeroFeeModel)
+            .unwrap()
+    );
+    let mut fill_cache_down =
+        IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    fill_cache_down.rebuild(&[], &[b_2lot], 1);
+    fill_cache_down.on_fill(&b_2lot, Some(&c_70), 1).unwrap();
+    assert_eq!(
+        fill_cache_down.evaluate_cached(collateral, &cand, &ZeroFeeModel),
+        Err(RejectReason::InvalidState)
+    );
+    fill_cache_down
+        .on_position_entry(&perp_pos(3, 1, 80))
+        .unwrap();
+    let mut truth_down =
+        IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    truth_down.rebuild(&[perp_pos(3, 1, 80)], &[c_70], 1);
+    assert_eq!(
+        fill_cache_down
+            .evaluate_cached(collateral, &cand, &ZeroFeeModel)
+            .unwrap(),
+        truth_down
+            .evaluate_cached(collateral, &cand, &ZeroFeeModel)
+            .unwrap()
+    );
     let spot_a = RestingOrderExposure {
         instrument_id: InstrumentId(4),
         kind: InstrumentKind::Spot,
@@ -2004,7 +2048,6 @@ fn issue135_n9_03_positionless_lexicographic_max_mark_c1_and_randomized_parity()
         index_price_ticks: 120,
         ..spot_a
     };
-    let _ = (c_70, truth_fill, fill_cache);
     let mut spot_cache =
         IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
     spot_cache.rebuild(&[], &[spot_a], 1);
@@ -2276,6 +2319,18 @@ fn issue135_r10_01_and_n10_02_positionless_dirty_mixed_rejection_and_fill_positi
             .unwrap();
         assert_eq!(exp1, (false, 204, 205));
         assert_eq!(
+            c1.evaluate_cached(204, &cand_2, &ZeroFeeModel),
+            Err(RejectReason::InvalidState)
+        );
+        let mut c1_entry = c1.clone();
+        c1_entry.on_position_entry(&host_pos[0]).unwrap();
+        assert_eq!(
+            c1_entry
+                .evaluate_cached(204, &cand_2, &ZeroFeeModel)
+                .unwrap(),
+            exp1
+        );
+        assert_eq!(
             c1.evaluate_candidate_versioned(
                 204,
                 &host_pos,
@@ -2348,6 +2403,10 @@ fn issue135_r10_01_and_n10_02_positionless_dirty_mixed_rejection_and_fill_positi
         .unwrap();
     assert_eq!(exp2, (false, 44, 45));
     assert_eq!(
+        c2.evaluate_cached(44, &cand_2, &ZeroFeeModel),
+        Err(RejectReason::InvalidState)
+    );
+    assert_eq!(
         c2.evaluate_candidate_versioned(
             44,
             &host_pos2,
@@ -2360,6 +2419,567 @@ fn issue135_r10_01_and_n10_02_positionless_dirty_mixed_rejection_and_fill_positi
         .unwrap(),
         exp2
     );
+}
+
+#[test]
+fn issue145_r11_03_remove_position_on_synced_line_with_offmark_record() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+
+    for ft in [FeeTreatment::Adr0014, FeeTreatment::RestingFeesIncluded] {
+        let b10_100 = make_resting(1, Side::Buy, 10, 95, 100, ft, &ZeroFeeModel);
+        let b10_90 = make_resting(1, Side::Buy, 10, 95, 90, ft, &ZeroFeeModel);
+        let b5_130 = make_resting(1, Side::Buy, 5, 125, 130, ft, &ZeroFeeModel);
+        let pos_100 = perp_pos(1, 5, 100);
+        let cand_2 = perp_cand(2, Side::Buy, 1, 100, 100);
+
+        let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        cache.rebuild(&[pos_100], &[b10_100], 1);
+        cache
+            .on_mark_with_losses(
+                InstrumentId(1),
+                90,
+                90,
+                b10_90.frag_loss_quanta,
+                b10_90.raw_loss_quanta.max(0),
+            )
+            .unwrap();
+        cache.apply_order(&b5_130).unwrap();
+        cache.ack_state_version(3);
+
+        let mut fresh_pos =
+            IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        fresh_pos.rebuild(&[perp_pos(1, 5, 90)], &[b10_90, b5_130], 3);
+        let exp_pos = fresh_pos
+            .evaluate_candidate_versioned(
+                239,
+                &[perp_pos(1, 5, 90)],
+                &[b10_90, b5_130],
+                3,
+                &cand_2,
+                &ZeroFeeModel,
+                None,
+            )
+            .unwrap();
+        assert_eq!(exp_pos, (false, 239, 240));
+        assert_eq!(
+            cache
+                .evaluate_candidate_versioned(
+                    239,
+                    &[perp_pos(1, 5, 90)],
+                    &[b10_90, b5_130],
+                    3,
+                    &cand_2,
+                    &ZeroFeeModel,
+                    None,
+                )
+                .unwrap(),
+            exp_pos
+        );
+
+        // remove_position turns the dirty Known line into a dirty position-less line with mixed/
+        // off-mark records -> must fail closed on evaluate_cached and rebuild on versioned path.
+        cache.remove_position(InstrumentId(1)).unwrap();
+        cache.ack_state_version(4);
+        assert_eq!(
+            cache.evaluate_cached(254, &cand_2, &ZeroFeeModel),
+            Err(RejectReason::InvalidState)
+        );
+
+        let host_rest = [b10_90, b5_130];
+        let mut fresh = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        fresh.rebuild(&[], &host_rest, 4);
+        let exp = fresh
+            .evaluate_candidate_versioned(254, &[], &host_rest, 4, &cand_2, &ZeroFeeModel, None)
+            .unwrap();
+        assert_eq!(exp, (false, 254, 255));
+        assert_eq!(
+            cache
+                .evaluate_candidate_versioned(254, &[], &host_rest, 4, &cand_2, &ZeroFeeModel, None)
+                .unwrap(),
+            exp
+        );
+        assert_eq!(
+            cache.evaluate_cached(254, &cand_2, &ZeroFeeModel).unwrap(),
+            exp
+        );
+    }
+}
+
+#[test]
+fn issue145_r11_01_d1_remove_position_dirty_line_offmark_and_variants() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+
+    // 1) Exact D1 scenario across WorstCase and AllOrdersFilled.
+    for (sem, ft, collateral, expected) in [
+        (
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            53_i128,
+            (false, 53_i128, 56_i128),
+        ),
+        (
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            53_i128,
+            (false, 53_i128, 56_i128),
+        ),
+        (
+            FillSubsetSemantics::AllOrdersFilled,
+            FeeTreatment::Adr0014,
+            53_i128,
+            (true, 53_i128, -99_i128),
+        ),
+    ] {
+        let a_100 = make_resting(3, Side::Buy, 1, 78, 100, ft, &ZeroFeeModel);
+        let b_130 = make_resting(3, Side::Buy, 1, 78, 130, ft, &ZeroFeeModel);
+        let pos_100 = perp_pos(3, 5, 100);
+        let cand = perp_cand(1, Side::Buy, 3, 83, 100);
+
+        let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        cache.rebuild(&[pos_100], &[a_100], 1);
+        cache
+            .on_mark_with_losses(
+                InstrumentId(3),
+                100,
+                100,
+                a_100.frag_loss_quanta,
+                a_100.raw_loss_quanta.max(0),
+            )
+            .unwrap();
+        cache.ack_state_version(2);
+        cache.apply_order(&b_130).unwrap();
+        cache.on_position(InstrumentId(3), 0).unwrap();
+        cache.remove_position(InstrumentId(3)).unwrap();
+        cache.ack_state_version(3);
+
+        assert_eq!(
+            cache.evaluate_cached(collateral, &cand, &ZeroFeeModel),
+            Err(RejectReason::InvalidState)
+        );
+        let mut fresh = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        fresh.rebuild(&[], &[a_100, b_130], 3);
+        let exp = fresh
+            .evaluate_candidate_versioned(
+                collateral,
+                &[],
+                &[a_100, b_130],
+                3,
+                &cand,
+                &ZeroFeeModel,
+                None,
+            )
+            .unwrap();
+        assert_eq!(exp, expected);
+        assert_eq!(
+            cache
+                .evaluate_candidate_versioned(
+                    collateral,
+                    &[],
+                    &[a_100, b_130],
+                    3,
+                    &cand,
+                    &ZeroFeeModel,
+                    None,
+                )
+                .unwrap(),
+            exp
+        );
+    }
+
+    // 2) Single off-mark surviving order on dirty line after remove_position (top_count == total == 1,
+    // but top_pair != synced line mark) must also fail closed and rebuild cleanly.
+    {
+        let ft = FeeTreatment::RestingFeesIncluded;
+        let a_100 = make_resting(3, Side::Buy, 1, 78, 100, ft, &ZeroFeeModel);
+        let b_130 = make_resting(3, Side::Buy, 1, 78, 130, ft, &ZeroFeeModel);
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            ft,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache.rebuild(&[perp_pos(3, 5, 100)], &[a_100], 1);
+        cache
+            .on_mark_with_losses(
+                InstrumentId(3),
+                100,
+                100,
+                a_100.frag_loss_quanta,
+                a_100.raw_loss_quanta.max(0),
+            )
+            .unwrap();
+        cache.apply_order(&b_130).unwrap();
+        cache.remove_order(&a_100).unwrap();
+        cache.remove_position(InstrumentId(3)).unwrap();
+        cache.ack_state_version(2);
+        let cand = perp_cand(1, Side::Buy, 3, 83, 100);
+        assert_eq!(
+            cache.evaluate_cached(53, &cand, &ZeroFeeModel),
+            Err(RejectReason::InvalidState)
+        );
+        let mut fresh = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            ft,
+            tiers.clone(),
+        )
+        .unwrap();
+        fresh.rebuild(&[], &[b_130], 2);
+        assert_eq!(
+            cache
+                .evaluate_candidate_versioned(53, &[], &[b_130], 2, &cand, &ZeroFeeModel, None)
+                .unwrap(),
+            fresh
+                .evaluate_candidate_versioned(53, &[], &[b_130], 2, &cand, &ZeroFeeModel, None)
+                .unwrap()
+        );
+    }
+
+    // 3) on_fill (q_lots != 0 -> 0 on pos_count == 0) and on_position(inst, 0) (pos_count == 0)
+    // transitions cleanly sync to max resting mark on clean lines and fail closed on dirty lines.
+    {
+        let ft = FeeTreatment::RestingFeesIncluded;
+        let sell_100 = make_resting(3, Side::Sell, 1, 105, 100, ft, &ZeroFeeModel);
+        let buy_100 = make_resting(3, Side::Buy, 1, 95, 100, ft, &ZeroFeeModel);
+        let hold_130 = make_resting(3, Side::Buy, 1, 80, 130, ft, &ZeroFeeModel);
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            ft,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache.rebuild(&[], &[sell_100, buy_100, hold_130], 1);
+        cache.on_fill(&sell_100, None, 1).unwrap();
+        assert_eq!(
+            cache.evaluate_cached(500, &perp_cand(1, Side::Buy, 1, 100, 100), &ZeroFeeModel),
+            Err(RejectReason::InvalidState)
+        );
+        cache.on_fill(&buy_100, None, 1).unwrap();
+        let mut fresh = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            ft,
+            tiers.clone(),
+        )
+        .unwrap();
+        fresh.rebuild(&[], &[hold_130], 1);
+        let cand = perp_cand(3, Side::Buy, 1, 100, 130);
+        assert_eq!(
+            cache.evaluate_cached(500, &cand, &ZeroFeeModel).unwrap(),
+            fresh.evaluate_cached(500, &cand, &ZeroFeeModel).unwrap()
+        );
+
+        // on_position(3, 0) variant on pos_count == 0 (after fill opened q_lots != 0 + sync).
+        let mut c_onpos = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            ft,
+            tiers.clone(),
+        )
+        .unwrap();
+        c_onpos.rebuild(&[], &[sell_100, hold_130], 1);
+        c_onpos.on_fill(&sell_100, None, 1).unwrap();
+        c_onpos.on_position(InstrumentId(3), 0).unwrap();
+        let mut f_onpos = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            ft,
+            tiers,
+        )
+        .unwrap();
+        f_onpos.rebuild(&[], &[hold_130], 1);
+        assert_eq!(
+            c_onpos.evaluate_cached(500, &cand, &ZeroFeeModel).unwrap(),
+            f_onpos.evaluate_cached(500, &cand, &ZeroFeeModel).unwrap()
+        );
+    }
+}
+
+#[test]
+fn issue146_r11_02_n11_01_q_lots_crossing_flat_and_remove_position_stay_o1() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::RestingFeesIncluded;
+    let k = 10_000_usize;
+
+    let mut orders: Vec<RestingOrderExposure> = (0..k)
+        .map(|i| make_resting(0, Side::Buy, 1, 80, 100 + (i as u128), ft, &ZeroFeeModel))
+        .collect();
+    let work_sell = make_resting(0, Side::Sell, 1, 110, 95, ft, &ZeroFeeModel);
+    let work_buy = make_resting(0, Side::Buy, 1, 90, 95, ft, &ZeroFeeModel);
+    orders.push(work_sell);
+    orders.push(work_buy);
+
+    // 1) F1: fill through flat (pos_count == 0, q_lots: 0 -> -1 -> 0) stays O(1).
+    let mut cache_f1 = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    cache_f1.reserve_resting_capacity(k + 8);
+    cache_f1.rebuild(&[], &orders, 1);
+
+    let t_f1 = Instant::now();
+    let iters = 200_usize;
+    for _ in 0..iters {
+        cache_f1.on_fill(&work_sell, None, 1).unwrap();
+        cache_f1.on_fill(&work_buy, None, 1).unwrap();
+        cache_f1.apply_order(&work_sell).unwrap();
+        cache_f1.apply_order(&work_buy).unwrap();
+    }
+    let f1_ns = t_f1.elapsed().as_nanos() as f64 / (iters as f64);
+
+    // 2) T1: on_position_entry + remove_position at K=10k distinct marks stays O(1).
+    let pos_top = perp_pos(0, 5, 100 + (k as u128) - 1);
+    let mut cache_t1 = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    cache_t1.reserve_resting_capacity(k + 4);
+    cache_t1.rebuild(&[], &orders[..k], 1);
+
+    let t_t1 = Instant::now();
+    for _ in 0..iters {
+        cache_t1.on_position_entry(&pos_top).unwrap();
+        cache_t1.remove_position(InstrumentId(0)).unwrap();
+    }
+    let t1_ns = t_t1.elapsed().as_nanos() as f64 / (iters as f64);
+
+    let mut fresh = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers).unwrap();
+    fresh.rebuild(&[], &orders[..k], 1);
+    let cand = perp_cand(0, Side::Buy, 1, 100, 100 + (k as u128) - 1);
+    assert_eq!(
+        cache_t1
+            .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+            .unwrap(),
+        fresh
+            .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+            .unwrap()
+    );
+
+    eprintln!("R11-02/N11-01 K={k}: F1={f1_ns:.1} ns/cycle, T1={t1_ns:.1} ns/cycle");
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            f1_ns < 4_000.0,
+            "F1 fill-through-flat at K={k} took {f1_ns:.1} ns (expected O(1) < 4000 ns)"
+        );
+        assert!(
+            t1_ns < 2_500.0,
+            "T1 on_position_entry+remove_position at K={k} took {t1_ns:.1} ns (expected O(1) < 2500 ns)"
+        );
+    }
+}
+
+#[test]
+fn issue147_r11_04_spot_fill_heap_collapse_phantom_max() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::RestingFeesIncluded;
+
+    let spot_130 = RestingOrderExposure {
+        instrument_id: InstrumentId(5),
+        kind: InstrumentKind::Spot,
+        side: Side::Sell,
+        qty_lots: 2,
+        limit_price_ticks: 125,
+        mark_price_ticks: 130,
+        index_price_ticks: 130,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        tick_size: 1,
+        frag_loss_quanta: 0,
+        raw_loss_quanta: 0,
+        res_excluded: false,
+        res_quanta: 0,
+    };
+    let spot_120 = RestingOrderExposure {
+        qty_lots: 1,
+        limit_price_ticks: 95,
+        mark_price_ticks: 120,
+        index_price_ticks: 120,
+        ..spot_130
+    };
+    let spot_rem_120 = RestingOrderExposure {
+        qty_lots: 1,
+        limit_price_ticks: 125,
+        mark_price_ticks: 120,
+        index_price_ticks: 120,
+        ..spot_130
+    };
+
+    let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    cache.rebuild(&[], &[spot_130, spot_120], 1);
+    cache.on_fill(&spot_130, Some(&spot_rem_120), 1).unwrap();
+
+    // All remaining records are uniform at 120: on_mark_with_losses(5, 120, 120, 0, 0) MUST succeed!
+    cache
+        .on_mark_with_losses(InstrumentId(5), 120, 120, 0, 0)
+        .unwrap();
+    cache.ack_state_version(2);
+
+    let mut fresh = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers).unwrap();
+    fresh.rebuild(&[], &[spot_rem_120, spot_120], 2);
+    fresh
+        .on_mark_with_losses(InstrumentId(5), 120, 120, 0, 0)
+        .unwrap();
+    let cand = NewOrderInput {
+        instrument_id: InstrumentId(5),
+        kind: InstrumentKind::Spot,
+        side: Side::Sell,
+        qty_lots: 1,
+        limit_price_ticks: 100,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        mark_price_ticks: 120,
+        index_price_ticks: 120,
+        tick_size: 1,
+        is_cancel: false,
+    };
+    assert_eq!(
+        cache.evaluate_cached(5_000, &cand, &ZeroFeeModel).unwrap(),
+        fresh.evaluate_cached(5_000, &cand, &ZeroFeeModel).unwrap()
+    );
+}
+
+#[test]
+fn issue135_r11_01_and_r11_05_fill_opened_position_and_stale_mixed_mark_guard() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+
+    // 1) R11-01 `new_r11_fill_opened_position_below_host_mark`:
+    for ft in [FeeTreatment::Adr0014, FeeTreatment::RestingFeesIncluded] {
+        let b10_100 = make_resting(1, Side::Buy, 10, 95, 100, ft, &ZeroFeeModel);
+        let b1_100 = make_resting(1, Side::Buy, 1, 90, 100, ft, &ZeroFeeModel);
+        let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        cache.rebuild(&[], &[b10_100, b1_100], 1);
+        cache.on_fill(&b10_100, None, 10).unwrap();
+        cache.ack_state_version(3);
+
+        let cand_2 = perp_cand(2, Side::Buy, 1, 100, 100);
+        // Must fail closed on evaluate_cached until on_position_entry or rebuild!
+        assert_eq!(
+            cache.evaluate_cached(152, &cand_2, &ZeroFeeModel),
+            Err(RejectReason::InvalidState)
+        );
+
+        let host_pos = [perp_pos(1, 10, 130)];
+        let host_rest = [b1_100];
+        let mut fresh = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        fresh.rebuild(&host_pos, &host_rest, 3);
+        let exp = fresh
+            .evaluate_candidate_versioned(
+                152,
+                &host_pos,
+                &host_rest,
+                3,
+                &cand_2,
+                &ZeroFeeModel,
+                None,
+            )
+            .unwrap();
+        assert_eq!(exp, (false, 152, 153));
+        assert_eq!(
+            cache
+                .evaluate_candidate_versioned(
+                    152,
+                    &host_pos,
+                    &host_rest,
+                    3,
+                    &cand_2,
+                    &ZeroFeeModel,
+                    None,
+                )
+                .unwrap(),
+            exp
+        );
+    }
+
+    // 2) R11-01 `new_r11_fill_opened_position_keeps_max_record_mark` (both Buy and Sell):
+    for (side, limit, pos_lots) in [
+        (Side::Buy, 95_u128, 10_i64),
+        (Side::Sell, 105_u128, -10_i64),
+    ] {
+        let ft = FeeTreatment::Adr0014;
+        let stale_high = make_resting(1, side, 1, limit, 130, ft, &ZeroFeeModel);
+        let filled_100 = make_resting(1, side, 10, limit, 100, ft, &ZeroFeeModel);
+        let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        cache.rebuild(&[], &[stale_high, filled_100], 1);
+        cache.on_fill(&filled_100, None, 10).unwrap();
+        cache.ack_state_version(2);
+        let cand_2 = perp_cand(2, Side::Buy, 1, 100, 100);
+        assert_eq!(
+            cache.evaluate_cached(159, &cand_2, &ZeroFeeModel),
+            Err(RejectReason::InvalidState)
+        );
+
+        let host_pos = [perp_pos(1, pos_lots, 100)];
+        let host_rest = [stale_high];
+        let mut fresh = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        fresh.rebuild(&host_pos, &host_rest, 2);
+        let exp = fresh
+            .evaluate_candidate_versioned(
+                159,
+                &host_pos,
+                &host_rest,
+                2,
+                &cand_2,
+                &ZeroFeeModel,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            cache
+                .evaluate_candidate_versioned(
+                    159,
+                    &host_pos,
+                    &host_rest,
+                    2,
+                    &cand_2,
+                    &ZeroFeeModel,
+                    None,
+                )
+                .unwrap(),
+            exp
+        );
+    }
+
+    // 3) R11-05 `new_r11_stale_line_bypasses_mixed_mark_rejection`:
+    {
+        let ft = FeeTreatment::RestingFeesIncluded;
+        let a_100 = make_resting(3, Side::Buy, 1, 78, 100, ft, &ZeroFeeModel);
+        let b_80 = make_resting(3, Side::Buy, 1, 78, 80, ft, &ZeroFeeModel);
+        let cand = perp_cand(1, Side::Buy, 3, 83, 100);
+
+        let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        cache.rebuild(&[], &[a_100], 1);
+        cache.on_mark(InstrumentId(3), 80, 80).unwrap();
+        cache.apply_order(&b_80).unwrap();
+        assert!(matches!(
+            cache.on_mark_with_losses(InstrumentId(3), 90, 90, 0, 0),
+            Err(RiskError::InvalidInput(_))
+        ));
+        cache.ack_state_version(2);
+
+        let mut fresh = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers).unwrap();
+        fresh.rebuild(&[], &[a_100, b_80], 2);
+        let exp = fresh
+            .evaluate_candidate_versioned(904, &[], &[a_100, b_80], 2, &cand, &ZeroFeeModel, None)
+            .unwrap();
+        assert_eq!(exp, (true, 904, 50));
+        assert_eq!(
+            cache
+                .evaluate_candidate_versioned(
+                    904,
+                    &[],
+                    &[a_100, b_80],
+                    2,
+                    &cand,
+                    &ZeroFeeModel,
+                    None,
+                )
+                .unwrap(),
+            exp
+        );
+    }
 }
 
 #[test]
