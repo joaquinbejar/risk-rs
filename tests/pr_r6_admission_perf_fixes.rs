@@ -1,8 +1,8 @@
 //! Regression tests for Round-6 `AdmissionGate` performance and footprint fixes:
-//! - #64 (R4P-01): Compact split probe/body 2-way rule cache (`RuleCacheTag` <= 64 B,
-//!   NOOP rules store/read 0 bodies, deduplicated/recycled non-noop bodies, small 256-set
-//!   default, cold `Clone`, and 16k/65k context scaling).
-//! - #78 (R4P-02): `rollback_token` `O(1)` via self-locating `(gen << 32) | pending_slot`
+//! - #64 (R4P-01): Compact split probe/body 4-way rule cache (`RuleCacheTag` <= 64 B,
+//!   NOOP rules store/read 0 bodies, direct bump/reuse body pool, capacity-scaled
+//!   set count, cold `Clone`, and 16k/65k context scaling).
+//! - #78 (R4P-02): `rollback_token` `O(1)` via self-locating gate-bound `(gen40^tag | slot)`
 //!   token (no linear scan over freed `pending_holds` slab).
 
 use std::cell::Cell;
@@ -542,7 +542,7 @@ fn issue64_many_contexts_16k_and_65k_correctness_and_scaling() {
         let ns_1 = measure_k(1, with_limits).max(1);
         let ns_16k = measure_k(16_384, with_limits);
         let ns_65k = measure_k(65_536, with_limits);
-        // Compact 56B tag array fits in L2/L3 even at 131k slots, so K=16k and K=65k stay fast.
+        // Compact <=64B tag array fits in L2/L3 even at 131k slots, so K=16k and K=65k stay fast.
         let max_factor = if cfg!(debug_assertions) { 6 } else { 4 };
         assert!(
             ns_16k <= ns_1 * max_factor + 2_000_000,
@@ -723,7 +723,7 @@ fn issue78_self_locating_token_generation_and_slot_reuse_safety() {
         .unwrap();
     let tok2 = h2.token();
     assert_ne!(tok2, tok1);
-    assert_eq!(tok2 & 0xFFFF_FFFF, tok1 & 0xFFFF_FFFF);
+    assert_eq!(tok2 & 0x00FF_FFFF, tok1 & 0x00FF_FFFF);
     assert!(!gate.rollback_token(tok1));
     assert_eq!(gate.account_reserved(AccountId(1)), (50, 0));
 

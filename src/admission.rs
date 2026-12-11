@@ -400,6 +400,8 @@ impl LiveOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingHold {
     token: u64,
+    next_gen: u64,
+    minted_gate_id: u64,
     account: AccountId,
     acct_slot: usize,
     instrument: InstrumentId,
@@ -994,14 +996,16 @@ struct MarkEntry {
     dirty_head_line: Option<usize>,
 }
 
-const DEFAULT_RULE_CACHE_SETS: usize = 256;
+const DEFAULT_RULE_CACHE_SETS: usize = 512;
+const RULE_CACHE_WAYS: usize = 4;
 const DEFAULT_RULE_CACHE_BODY_CAP: usize = 64;
-const RULE_CACHE_NOOP_BODY: u32 = u32::MAX;
+const RULE_BODY_NOOP: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 struct RuleCacheTag {
     ctx: RiskContext,
+    cache_gen: u64,
     epoch: u64,
     body_idx: u32,
     valid: u8,
@@ -1019,61 +1023,12 @@ impl Default for RuleCacheTag {
                 underlying: UnderlyingId(0),
                 instrument: InstrumentId(0),
             },
+            cache_gen: 0,
             epoch: 0,
-            body_idx: RULE_CACHE_NOOP_BODY,
+            body_idx: RULE_BODY_NOOP,
             valid: 0,
         }
     }
-}
-
-#[inline]
-const fn hash_opt_u64(v: Option<u64>) -> u64 {
-    match v {
-        Some(x) => mix_u64(x ^ 0x517C_C1B7_2722_0A95),
-        None => 0x9E37_79B9_7F4A_7C15,
-    }
-}
-
-#[inline]
-const fn hash_opt_u128(v: Option<u128>) -> u64 {
-    match v {
-        Some(x) => mix_u64((x as u64) ^ mix_u64((x >> 64) as u64).rotate_left(19)),
-        None => 0xBF58_476D_1CE4_E5B9,
-    }
-}
-
-#[inline]
-fn hash_compiled_rule(rule: &CompiledScopeRule) -> u64 {
-    let mut h = mix_u64(rule.epoch);
-    let ks = match rule.scalar.kill_switch {
-        KillSwitchMode::Active => 0_u64,
-        KillSwitchMode::ReduceOnly => 1_u64,
-        KillSwitchMode::Halted => 2_u64,
-    };
-    h = mix_u64(h ^ ks ^ (u64::from(rule.scalar.restricted) << 8));
-    h = mix_u64(h ^ hash_opt_u64(rule.scalar.max_order_qty));
-    h = mix_u64(h ^ hash_opt_u128(rule.scalar.max_order_notional));
-    h = mix_u64(h ^ hash_opt_u64(rule.scalar.price_band_bps.map(u64::from)));
-    h = mix_u64(h ^ hash_opt_u64(rule.scalar.max_md_age_ns));
-    let aggs = rule.aggregates.as_slice();
-    h = mix_u64(h ^ (aggs.len() as u64));
-    for (scope, thr, otr) in aggs {
-        let (stag, sid) = scope_key_parts(*scope);
-        h = mix_u64(h ^ sid ^ (u64::from(stag) << 56));
-        h = mix_u64(h ^ hash_opt_u64(thr.max_open_orders.map(u64::from)));
-        h = mix_u64(h ^ hash_opt_u128(thr.max_position_abs.map(|v| v as u128)));
-        h = mix_u64(h ^ hash_opt_u128(thr.max_gross_notional));
-        h = mix_u64(h ^ hash_opt_u128(thr.max_net_notional));
-        h = mix_u64(h ^ hash_opt_u64(thr.max_leverage_bps.map(u64::from)));
-        if let Some(o) = otr {
-            h = mix_u64(
-                h ^ mix_u64(o.free_allowance)
-                    ^ mix_u64(o.max_ratio).rotate_left(13)
-                    ^ u64::from(o.exempt_reduce_only),
-            );
-        }
-    }
-    h
 }
 
 /// Computes `ceil(total * rem / init)` for non-negative `total`, `0 <= rem <= init`.
@@ -1360,17 +1315,14 @@ pub struct AdmissionGate {
     sparse_marks: Vec<MarkEntry>,
     sparse_mark_map: SlotHashTable<u64>,
     next_mark_seq: u64,
-    next_token_gen: u32,
     resting_scratch: Vec<RestingOrderExposure>,
     rule_cache_tags: Vec<RuleCacheTag>,
     rule_cache_lru: Vec<u8>,
     rule_cache_mask: usize,
     rule_cache_bodies: Vec<CompiledScopeRule>,
-    rule_cache_body_refs: Vec<u32>,
-    rule_cache_body_free: Vec<u32>,
-    rule_cache_body_buckets: Vec<u32>,
-    rule_cache_body_hashes: Vec<u64>,
-    rule_cache_body_live: usize,
+    rule_cache_bodies_len: usize,
+    rule_cache_free_bodies: Vec<u32>,
+    rule_cache_generation: u64,
     rule_cache_body_epoch: u64,
 }
 
@@ -1410,17 +1362,17 @@ impl Clone for AdmissionGate {
             sparse_marks: self.sparse_marks.clone(),
             sparse_mark_map: self.sparse_mark_map.clone(),
             next_mark_seq: self.next_mark_seq,
-            next_token_gen: 1,
             resting_scratch: Vec::with_capacity(self.resting_scratch.capacity()),
-            rule_cache_tags: vec![RuleCacheTag::default(); DEFAULT_RULE_CACHE_SETS * 2],
+            rule_cache_tags: vec![
+                RuleCacheTag::default();
+                DEFAULT_RULE_CACHE_SETS * RULE_CACHE_WAYS
+            ],
             rule_cache_lru: vec![0_u8; DEFAULT_RULE_CACHE_SETS],
             rule_cache_mask: DEFAULT_RULE_CACHE_SETS - 1,
             rule_cache_bodies: Vec::new(),
-            rule_cache_body_refs: Vec::new(),
-            rule_cache_body_free: Vec::new(),
-            rule_cache_body_buckets: Vec::new(),
-            rule_cache_body_hashes: Vec::new(),
-            rule_cache_body_live: 0,
+            rule_cache_bodies_len: 0,
+            rule_cache_free_bodies: Vec::new(),
+            rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
         };
         for acct in &mut cloned.accounts {
@@ -1500,7 +1452,13 @@ impl AdmissionGate {
         let cap_lines = lines.max(16);
         let cap_orders = orders.max(config.initial_order_capacity).max(16);
         let cap_pending = pending_holds.max(16);
-        let rule_cache_sets = DEFAULT_RULE_CACHE_SETS;
+        let rule_cache_sets = accounts
+            .max(lines)
+            .max(orders)
+            .max(config.initial_order_capacity)
+            .div_ceil(RULE_CACHE_WAYS)
+            .clamp(DEFAULT_RULE_CACHE_SETS, 4_096)
+            .next_power_of_two();
         let hierarchy = HierarchicalGate::new();
         let body_epoch = hierarchy.config_epoch();
         let gate = Self {
@@ -1534,17 +1492,14 @@ impl AdmissionGate {
             sparse_marks: Vec::with_capacity(cap_lines),
             sparse_mark_map: SlotHashTable::with_capacity(cap_lines),
             next_mark_seq: 0,
-            next_token_gen: 1,
             resting_scratch: Vec::with_capacity(cap_orders.min(256)),
-            rule_cache_tags: vec![RuleCacheTag::default(); rule_cache_sets * 2],
+            rule_cache_tags: vec![RuleCacheTag::default(); rule_cache_sets * RULE_CACHE_WAYS],
             rule_cache_lru: vec![0_u8; rule_cache_sets],
             rule_cache_mask: rule_cache_sets - 1,
             rule_cache_bodies: Vec::with_capacity(DEFAULT_RULE_CACHE_BODY_CAP),
-            rule_cache_body_refs: Vec::with_capacity(DEFAULT_RULE_CACHE_BODY_CAP),
-            rule_cache_body_free: Vec::with_capacity(DEFAULT_RULE_CACHE_BODY_CAP),
-            rule_cache_body_buckets: vec![RULE_CACHE_NOOP_BODY; DEFAULT_RULE_CACHE_BODY_CAP * 4],
-            rule_cache_body_hashes: Vec::with_capacity(DEFAULT_RULE_CACHE_BODY_CAP),
-            rule_cache_body_live: 0,
+            rule_cache_bodies_len: 0,
+            rule_cache_free_bodies: Vec::with_capacity(DEFAULT_RULE_CACHE_BODY_CAP),
+            rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
         };
         Ok((gate, cap))
@@ -1563,23 +1518,48 @@ impl AdmissionGate {
         self.scope_orders.reserve_inst_exposures(additional_orders);
     }
 
-    /// Pre-sizes the 2-way set-associative [`RiskContext`] rule cache to hold at least
-    /// `min_slots` compiled rules (rounded up to a power-of-two set count) so hot-path
-    /// evaluations across many distinct contexts avoid thrashing and perform zero heap
-    /// allocations (**I10**, #64).
+    /// Pre-sizes the 4-way set-associative [`RiskContext`] rule cache tag table to hold at least
+    /// `min_slots` context entries (rounded up to a power-of-two set count with 4 ways per set)
+    /// so hot-path evaluations across many distinct contexts avoid thrashing and perform zero heap
+    /// allocations on tag hits and NOOP rules (**I10**, #64).
+    ///
+    /// To also pre-size the compiled rule body pool for first-touch contexts with active limits,
+    /// call [`AdmissionGate::reserve_rule_cache_with_bodies`].
     pub fn reserve_rule_cache_capacity(&mut self, min_slots: usize) {
-        let min_sets = min_slots.div_ceil(2).max(1).next_power_of_two();
+        let min_sets = min_slots
+            .div_ceil(RULE_CACHE_WAYS)
+            .max(1)
+            .next_power_of_two();
         if min_sets <= self.rule_cache_lru.len() {
             return;
         }
-        let new_len = min_sets.saturating_mul(2);
+        let new_len = min_sets.saturating_mul(RULE_CACHE_WAYS);
         self.rule_cache_tags.clear();
         self.rule_cache_tags
             .resize(new_len, RuleCacheTag::default());
         self.rule_cache_lru.clear();
         self.rule_cache_lru.resize(min_sets, 0);
         self.rule_cache_mask = min_sets - 1;
-        self.clear_rule_cache_bodies();
+        let epoch = self.hierarchy.config_epoch();
+        self.invalidate_rule_cache_bodies(epoch);
+    }
+
+    /// Pre-sizes both the 4-way set-associative [`RiskContext`] rule cache tag table (for at least
+    /// `min_slots` entries) and the compiled rule body pool (for at least `min_bodies` non-noop
+    /// compiled rules) so first-touch reserves across many contexts with active limits perform
+    /// zero heap allocations (**I10**, #64, #95).
+    pub fn reserve_rule_cache_with_bodies(&mut self, min_slots: usize, min_bodies: usize) {
+        self.reserve_rule_cache_capacity(min_slots);
+        let bounded_bodies = min_bodies.min(self.rule_cache_tags.len());
+        if self.rule_cache_bodies.capacity() < bounded_bodies {
+            self.rule_cache_bodies.truncate(self.rule_cache_bodies_len);
+            self.rule_cache_bodies
+                .reserve(bounded_bodies.saturating_sub(self.rule_cache_bodies_len));
+        }
+        if self.rule_cache_free_bodies.capacity() < bounded_bodies {
+            self.rule_cache_free_bodies
+                .reserve(bounded_bodies.saturating_sub(self.rule_cache_free_bodies.len()));
+        }
     }
 
     /// Returns this gate's unique identifier bound to its minted [`PrivilegedCap`].
@@ -2399,7 +2379,7 @@ impl AdmissionGate {
         let is_valid_pending = self
             .pending_holds
             .get(pslot)
-            .is_some_and(|p| p.active && p.token == hold.token);
+            .is_some_and(|p| p.active && p.token == hold.token && p.minted_gate_id == self.gate_id);
         if !is_valid_pending {
             core::mem::forget(hold);
             return Err((None, RejectReason::InvalidState));
@@ -2441,14 +2421,15 @@ impl AdmissionGate {
     }
 
     /// Rolls back an unsettled pending hold on this [`AdmissionGate`] identified by its
-    /// [`AdmissionHold::token`], returning `true` if a matching active pending hold was
-    /// found and settled (`O(1)` via self-locating token; **I10**: 0 heap allocations, #70, #78).
+    /// [`AdmissionHold::token`], returning `true` if a matching active pending hold on this gate
+    /// was found and settled (`O(1)` via self-locating gate-bound token; **I10**: 0 heap
+    /// allocations, #70, #78, #92, #94).
     pub fn rollback_token(&mut self, token: u64) -> bool {
-        let pslot = (token & 0xFFFF_FFFF) as usize;
+        let pslot = (token & 0x00FF_FFFF) as usize;
         if !self
             .pending_holds
             .get(pslot)
-            .is_some_and(|p| p.active && p.token == token)
+            .is_some_and(|p| p.active && p.token == token && p.minted_gate_id == self.gate_id)
         {
             return false;
         }
@@ -4601,7 +4582,7 @@ impl AdmissionGate {
             .last()
             .copied()
             .unwrap_or(self.pending_holds.len());
-        let token = self.mint_token(next_pslot)?;
+        let (token, next_gen) = self.mint_token(next_pslot)?;
 
         // Apply pending hold deltas and register in pending_holds (#5).
         {
@@ -4669,6 +4650,8 @@ impl AdmissionGate {
         let old_rhead = old_slot_opt.and_then(|s| self.live_orders[s].pending_resize_head);
         let pending = PendingHold {
             token,
+            next_gen,
+            minted_gate_id: self.gate_id,
             account: ctx.account,
             acct_slot,
             instrument: order.instrument_id,
@@ -5320,142 +5303,61 @@ impl AdmissionGate {
     }
 
     #[inline]
-    fn mint_token(&mut self, pslot: usize) -> Result<u64, RejectReason> {
-        let slot_u32 = u32::try_from(pslot).map_err(|_| RejectReason::ArithmeticOverflow)?;
-        let generation = self.next_token_gen;
-        self.next_token_gen = if generation == u32::MAX {
-            1
+    const fn gate_token_tag(gate_id: u64) -> u64 {
+        mix_u64(gate_id ^ 0xA076_1D64_78BD_642F) & 0xFFFF_FFFF_FF00_0000
+    }
+
+    #[inline]
+    fn mint_token(&mut self, pslot: usize) -> Result<(u64, u64), RejectReason> {
+        if pslot >= (1 << 24) {
+            return Err(RejectReason::ArithmeticOverflow);
+        }
+        let gate_tag = Self::gate_token_tag(self.gate_id);
+        let mut slot_gen = self.pending_holds.get(pslot).map_or(1, |p| p.next_gen);
+        let mut token = (((slot_gen & 0x0000_00FF_FFFF_FFFF) << 24) ^ gate_tag) | (pslot as u64);
+        if token == 0 {
+            slot_gen = slot_gen.wrapping_add(1);
+            token = (((slot_gen & 0x0000_00FF_FFFF_FFFF) << 24) ^ gate_tag) | (pslot as u64);
+        }
+        let next_gen = slot_gen.wrapping_add(1);
+        if let Some(slot) = self.pending_holds.get_mut(pslot) {
+            slot.next_gen = next_gen;
+        }
+        Ok((token, next_gen))
+    }
+
+    #[inline]
+    fn invalidate_rule_cache_bodies(&mut self, epoch: u64) {
+        let next_gen = self.rule_cache_generation.wrapping_add(1);
+        if next_gen == 0 {
+            self.rule_cache_tags.fill(RuleCacheTag::default());
+            self.rule_cache_lru.fill(0);
+            self.rule_cache_generation = 1;
         } else {
-            generation + 1
-        };
-        Ok((u64::from(generation) << 32) | u64::from(slot_u32))
-    }
-
-    #[inline]
-    fn clear_rule_cache_bodies(&mut self) {
-        self.rule_cache_bodies.clear();
-        self.rule_cache_body_refs.clear();
-        self.rule_cache_body_free.clear();
-        self.rule_cache_body_hashes.clear();
-        self.rule_cache_body_buckets.fill(RULE_CACHE_NOOP_BODY);
-        self.rule_cache_body_live = 0;
-    }
-
-    #[cold]
-    fn rehash_rule_bodies(&mut self, new_cap: usize) {
-        let cap = new_cap.max(64).next_power_of_two();
-        let mask = cap - 1;
-        let mut new_buckets = vec![RULE_CACHE_NOOP_BODY; cap];
-        for (slot, &refs) in self.rule_cache_body_refs.iter().enumerate() {
-            if refs == 0 {
-                continue;
-            }
-            let h = self.rule_cache_body_hashes[slot];
-            let mut idx = (h as usize) & mask;
-            while new_buckets[idx] != RULE_CACHE_NOOP_BODY {
-                idx = (idx + 1) & mask;
-            }
-            new_buckets[idx] = slot as u32;
+            self.rule_cache_generation = next_gen;
         }
-        self.rule_cache_body_buckets = new_buckets;
+        self.rule_cache_body_epoch = epoch;
+        self.rule_cache_bodies_len = 0;
+        self.rule_cache_free_bodies.clear();
     }
 
     #[inline]
-    fn release_rule_body(&mut self, body_idx: u32) {
-        let b = body_idx as usize;
-        let refs = &mut self.rule_cache_body_refs[b];
-        debug_assert!(*refs > 0);
-        *refs -= 1;
-        if *refs == 0 {
-            let cap = self.rule_cache_body_buckets.len();
-            if cap > 0 {
-                let mask = cap - 1;
-                let h = self.rule_cache_body_hashes[b];
-                let mut idx = (h as usize) & mask;
-                let mut found = false;
-                loop {
-                    let cur = self.rule_cache_body_buckets[idx];
-                    if cur == body_idx {
-                        found = true;
-                        break;
-                    }
-                    if cur == RULE_CACHE_NOOP_BODY {
-                        break;
-                    }
-                    idx = (idx + 1) & mask;
-                }
-                if found {
-                    self.rule_cache_body_buckets[idx] = RULE_CACHE_NOOP_BODY;
-                    self.rule_cache_body_live -= 1;
-                    let mut hole = idx;
-                    let mut cur = (hole + 1) & mask;
-                    while self.rule_cache_body_buckets[cur] != RULE_CACHE_NOOP_BODY {
-                        let slot = self.rule_cache_body_buckets[cur];
-                        let natural = (self.rule_cache_body_hashes[slot as usize] as usize) & mask;
-                        let dist_hole = hole.wrapping_sub(natural) & mask;
-                        let dist_cur = cur.wrapping_sub(natural) & mask;
-                        if dist_hole < dist_cur {
-                            self.rule_cache_body_buckets[hole] = slot;
-                            self.rule_cache_body_buckets[cur] = RULE_CACHE_NOOP_BODY;
-                            hole = cur;
-                        }
-                        cur = (cur + 1) & mask;
-                    }
-                }
-            }
-            self.rule_cache_body_free.push(body_idx);
+    const fn plru4_touch(state: u8, way: usize) -> u8 {
+        match way {
+            0 => (state & 0b100) | 0b011,
+            1 => (state & 0b100) | 0b001,
+            2 => (state & 0b010) | 0b100,
+            _ => state & 0b010,
         }
     }
 
     #[inline]
-    fn intern_rule_body(&mut self, compiled: CompiledScopeRule) -> u32 {
-        let h = hash_compiled_rule(&compiled);
-        if !self.rule_cache_body_buckets.is_empty() {
-            let mask = self.rule_cache_body_buckets.len() - 1;
-            let mut idx = (h as usize) & mask;
-            loop {
-                let slot = self.rule_cache_body_buckets[idx];
-                if slot == RULE_CACHE_NOOP_BODY {
-                    break;
-                }
-                let s = slot as usize;
-                if self.rule_cache_body_hashes[s] == h && self.rule_cache_bodies[s] == compiled {
-                    self.rule_cache_body_refs[s] += 1;
-                    return slot;
-                }
-                idx = (idx + 1) & mask;
-            }
-        }
-        if self.rule_cache_body_buckets.is_empty()
-            || (self.rule_cache_body_live + 1).saturating_mul(2)
-                > self.rule_cache_body_buckets.len()
-        {
-            let new_cap = (self.rule_cache_body_buckets.len() * 2).max(256);
-            self.rehash_rule_bodies(new_cap);
-        }
-        let slot = if let Some(free_idx) = self.rule_cache_body_free.pop() {
-            let s = free_idx as usize;
-            self.rule_cache_bodies[s] = compiled;
-            self.rule_cache_body_refs[s] = 1;
-            self.rule_cache_body_hashes[s] = h;
-            free_idx
+    const fn plru4_victim(state: u8) -> usize {
+        if (state & 1) == 0 {
+            ((state >> 1) & 1) as usize
         } else {
-            let s = self.rule_cache_bodies.len();
-            let idx_u32 = u32::try_from(s).expect("rule cache body count exceeds u32::MAX - 1");
-            assert!(idx_u32 != RULE_CACHE_NOOP_BODY);
-            self.rule_cache_bodies.push(compiled);
-            self.rule_cache_body_refs.push(1);
-            self.rule_cache_body_hashes.push(h);
-            idx_u32
-        };
-        let mask = self.rule_cache_body_buckets.len() - 1;
-        let mut idx = (h as usize) & mask;
-        while self.rule_cache_body_buckets[idx] != RULE_CACHE_NOOP_BODY {
-            idx = (idx + 1) & mask;
+            2 | (((state >> 2) & 1) as usize)
         }
-        self.rule_cache_body_buckets[idx] = slot;
-        self.rule_cache_body_live += 1;
-        slot
     }
 
     #[inline]
@@ -5473,20 +5375,15 @@ impl AdmissionGate {
     #[inline]
     fn get_or_compile_rule(&mut self, ctx: &RiskContext) -> Option<usize> {
         let set = Self::ctx_cache_set(ctx, self.rule_cache_mask);
-        let base = set << 1;
+        let base = set << 2;
         let epoch = self.hierarchy.config_epoch();
-        {
-            let e0 = &self.rule_cache_tags[base];
-            if e0.valid != 0 && e0.epoch == epoch && e0.ctx == *ctx {
-                self.rule_cache_lru[set] = 1;
-                return (e0.body_idx != RULE_CACHE_NOOP_BODY).then_some(e0.body_idx as usize);
-            }
-        }
-        {
-            let e1 = &self.rule_cache_tags[base + 1];
-            if e1.valid != 0 && e1.epoch == epoch && e1.ctx == *ctx {
-                self.rule_cache_lru[set] = 0;
-                return (e1.body_idx != RULE_CACHE_NOOP_BODY).then_some(e1.body_idx as usize);
+        let cache_gen = self.rule_cache_generation;
+        let tags = &self.rule_cache_tags[base..base + RULE_CACHE_WAYS];
+        for (way, tag) in tags.iter().enumerate() {
+            if tag.valid != 0 && tag.cache_gen == cache_gen && tag.epoch == epoch && tag.ctx == *ctx
+            {
+                self.rule_cache_lru[set] = Self::plru4_touch(self.rule_cache_lru[set], way);
+                return (tag.body_idx != RULE_BODY_NOOP).then_some(tag.body_idx as usize);
             }
         }
         self.compile_and_cache_rule(ctx, set, base, epoch)
@@ -5501,17 +5398,22 @@ impl AdmissionGate {
         base: usize,
         epoch: u64,
     ) -> Option<usize> {
+        if self.rule_cache_body_epoch != epoch {
+            self.invalidate_rule_cache_bodies(epoch);
+        }
+        let cache_gen = self.rule_cache_generation;
         let victim_way = {
-            let e0 = &self.rule_cache_tags[base];
-            let e1 = &self.rule_cache_tags[base + 1];
-            if e0.valid == 0 || e0.epoch != epoch {
-                0
-            } else if e1.valid == 0 || e1.epoch != epoch {
-                1
-            } else {
-                usize::from(self.rule_cache_lru[set] & 1)
+            let tags = &self.rule_cache_tags[base..base + RULE_CACHE_WAYS];
+            let mut free_way = None;
+            for (way, tag) in tags.iter().enumerate() {
+                if tag.valid == 0 || tag.cache_gen != cache_gen || tag.epoch != epoch {
+                    free_way = Some(way);
+                    break;
+                }
             }
+            free_way.unwrap_or_else(|| Self::plru4_victim(self.rule_cache_lru[set]))
         };
+
         let compiled = self.hierarchy.compile_rule(ctx);
         let is_noop = compiled.scalar.kill_switch == KillSwitchMode::Active
             && !compiled.scalar.restricted
@@ -5521,30 +5423,49 @@ impl AdmissionGate {
             && compiled.scalar.max_md_age_ns.is_none()
             && compiled.aggregates.as_slice().is_empty();
 
-        if self.rule_cache_body_epoch != epoch {
-            self.clear_rule_cache_bodies();
-            self.rule_cache_body_epoch = epoch;
-        }
         let idx = base + victim_way;
         let old_tag = self.rule_cache_tags[idx];
-        if old_tag.valid != 0
-            && old_tag.epoch == self.rule_cache_body_epoch
-            && old_tag.body_idx != RULE_CACHE_NOOP_BODY
+        let old_live_body = if old_tag.valid != 0
+            && old_tag.cache_gen == cache_gen
+            && old_tag.body_idx != RULE_BODY_NOOP
         {
-            self.release_rule_body(old_tag.body_idx);
-        }
-        let body_idx = if is_noop {
-            RULE_CACHE_NOOP_BODY
+            Some(old_tag.body_idx)
         } else {
-            self.intern_rule_body(compiled)
+            None
         };
+
+        let body_idx = if is_noop {
+            if let Some(old_idx) = old_live_body {
+                self.rule_cache_free_bodies.push(old_idx);
+            }
+            RULE_BODY_NOOP
+        } else if let Some(old_idx) = old_live_body {
+            self.rule_cache_bodies[old_idx as usize] = compiled;
+            old_idx
+        } else if let Some(free_idx) = self.rule_cache_free_bodies.pop() {
+            self.rule_cache_bodies[free_idx as usize] = compiled;
+            free_idx
+        } else {
+            let slot = self.rule_cache_bodies_len;
+            let idx_u32 = u32::try_from(slot).expect("rule cache body count exceeds u32::MAX - 1");
+            assert!(idx_u32 != RULE_BODY_NOOP);
+            if slot < self.rule_cache_bodies.len() {
+                self.rule_cache_bodies[slot] = compiled;
+            } else {
+                self.rule_cache_bodies.push(compiled);
+            }
+            self.rule_cache_bodies_len = slot + 1;
+            idx_u32
+        };
+
         self.rule_cache_tags[idx] = RuleCacheTag {
             ctx: *ctx,
+            cache_gen,
             epoch,
             body_idx,
             valid: 1,
         };
-        self.rule_cache_lru[set] = (victim_way as u8) ^ 1;
+        self.rule_cache_lru[set] = Self::plru4_touch(self.rule_cache_lru[set], victim_way);
         if is_noop {
             None
         } else {
@@ -5869,7 +5790,7 @@ impl AdmissionEngine for AdmissionGate {
         let is_valid_pending = self
             .pending_holds
             .get(pslot)
-            .is_some_and(|p| p.active && p.token == hold.token);
+            .is_some_and(|p| p.active && p.token == hold.token && p.minted_gate_id == self.gate_id);
         if !is_valid_pending {
             core::mem::forget(hold);
             return;
@@ -6904,53 +6825,75 @@ mod tests {
         assert!(core::mem::size_of::<RuleCacheTag>() <= 64);
 
         let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
-        let mut gate = AdmissionGate::new(AdmissionGateConfig::default(), tiers)
+        let mut gate = AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone())
             .unwrap()
             .0;
-        assert_eq!(gate.rule_cache_tags.len(), DEFAULT_RULE_CACHE_SETS * 2);
+        assert_eq!(
+            gate.rule_cache_tags.len(),
+            DEFAULT_RULE_CACHE_SETS * RULE_CACHE_WAYS
+        );
         assert_eq!(gate.rule_cache_lru.len(), DEFAULT_RULE_CACHE_SETS);
         assert!(gate.rule_cache_bodies.is_empty());
+        assert_eq!(gate.rule_cache_bodies_len, 0);
+        assert_eq!(gate.rule_cache_generation, 1);
         assert_eq!(
             gate.rule_cache_tags.capacity() * core::mem::size_of::<RuleCacheTag>()
                 + gate.rule_cache_lru.capacity(),
-            512 * core::mem::size_of::<RuleCacheTag>() + 256
+            DEFAULT_RULE_CACHE_SETS * RULE_CACHE_WAYS * core::mem::size_of::<RuleCacheTag>()
+                + DEFAULT_RULE_CACHE_SETS
         );
+
+        // Configured capacities scale set count up to 4_096 sets (16_384 ways).
+        let sized_gate = AdmissionGate::with_capacities(
+            AdmissionGateConfig::default(),
+            tiers,
+            16_384,
+            16_384,
+            16_384,
+            16_384,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(sized_gate.rule_cache_lru.len(), 4_096);
+        assert_eq!(sized_gate.rule_cache_tags.len(), 4_096 * RULE_CACHE_WAYS);
 
         gate.reserve_rule_cache_capacity(131_072);
         assert_eq!(gate.rule_cache_tags.len(), 131_072);
+        assert_eq!(gate.rule_cache_lru.len(), 32_768);
         let probe_bytes = gate.rule_cache_tags.capacity() * core::mem::size_of::<RuleCacheTag>()
             + gate.rule_cache_lru.capacity();
         assert!(
-            probe_bytes <= 8 * 1024 * 1024,
-            "131k-slot rule cache probe footprint exceeded 8 MiB: {probe_bytes} bytes"
+            probe_bytes <= 131_072 * 64 + 32_768,
+            "131k-slot rule cache probe footprint exceeded ~8 MiB: {probe_bytes} bytes"
         );
         assert!(gate.rule_cache_bodies.is_empty());
 
         let cloned = gate.clone();
-        assert_eq!(cloned.rule_cache_tags.len(), DEFAULT_RULE_CACHE_SETS * 2);
+        assert_eq!(
+            cloned.rule_cache_tags.len(),
+            DEFAULT_RULE_CACHE_SETS * RULE_CACHE_WAYS
+        );
         assert_eq!(cloned.rule_cache_lru.len(), DEFAULT_RULE_CACHE_SETS);
         assert_eq!(cloned.rule_cache_bodies.capacity(), 0);
-        assert_eq!(cloned.rule_cache_body_buckets.capacity(), 0);
+        assert_eq!(cloned.rule_cache_free_bodies.capacity(), 0);
+        assert_eq!(cloned.rule_cache_bodies_len, 0);
+        assert_eq!(cloned.rule_cache_generation, 1);
     }
 
     #[test]
-    fn rule_cache_body_dedup_and_eviction_recycling() {
+    fn rule_cache_direct_body_reuse_pre_reserve_and_epoch_reset() {
         let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
         let mut gate = AdmissionGate::new(AdmissionGateConfig::default(), tiers)
             .unwrap()
             .0;
-        gate.hierarchy_mut()
-            .set_scope_limits(
-                ScopeKey::Global,
-                ScopeLimits {
-                    max_order_qty: Some(100),
-                    ..ScopeLimits::default()
-                },
-            )
-            .unwrap();
+        gate.reserve_rule_cache_with_bodies(8_192, 4_096);
+        assert_eq!(gate.rule_cache_tags.len(), 8_192);
+        assert!(gate.rule_cache_bodies.capacity() >= 4_096);
+        let bodies_ptr_before = gate.rule_cache_bodies.as_ptr();
+        let bodies_cap_before = gate.rule_cache_bodies.capacity();
 
-        // 2,000 contexts sharing the same effective rule must deduplicate to 1 body slot.
-        for s in 1..=2_000_u64 {
+        // NOOP contexts store RULE_BODY_NOOP and allocate 0 bodies.
+        for s in 1..=500_u64 {
             let c = RiskContext {
                 venue: VenueId(1),
                 account: AccountId(1),
@@ -6958,14 +6901,12 @@ mod tests {
                 underlying: UnderlyingId(1),
                 instrument: InstrumentId(1),
             };
-            let body_idx = gate.get_or_compile_rule(&c).expect("non-noop rule");
-            assert_eq!(body_idx, 0);
+            assert!(gate.get_or_compile_rule(&c).is_none());
         }
-        assert_eq!(gate.rule_cache_bodies.len(), 1);
-        assert_eq!(gate.rule_cache_body_live, 1);
+        assert_eq!(gate.rule_cache_bodies_len, 0);
 
-        // 1,500 distinct aggregate rules in a 512-way tag cache must recycle body slots.
-        for s in 1..=1_500_u64 {
+        // First-touch contexts with distinct limits cause 0 body reallocations after reserve_rule_cache_with_bodies.
+        for s in 1..=3_000_u64 {
             gate.hierarchy_mut()
                 .set_scope_limits(
                     ScopeKey::Strategy(StrategyId(s)),
@@ -6979,7 +6920,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        for s in 1..=1_500_u64 {
+        for s in 1..=3_000_u64 {
             let c = RiskContext {
                 venue: VenueId(1),
                 account: AccountId(1),
@@ -6987,15 +6928,62 @@ mod tests {
                 underlying: UnderlyingId(1),
                 instrument: InstrumentId(1),
             };
-            let _ = gate.get_or_compile_rule(&c).expect("non-noop rule");
+            assert!(gate.get_or_compile_rule(&c).is_some());
+        }
+        let gen_before = gate.rule_cache_generation;
+        assert_eq!(gate.rule_cache_bodies.as_ptr(), bodies_ptr_before);
+        assert_eq!(gate.rule_cache_bodies.capacity(), bodies_cap_before);
+        assert!(gate.rule_cache_bodies_len <= 3_000);
+
+        // Epoch change bumps rule_cache_generation and resets rule_cache_bodies_len in O(1) while retaining capacity.
+        gate.hierarchy_mut()
+            .set_scope_limits(
+                ScopeKey::Global,
+                ScopeLimits {
+                    max_order_qty: Some(100),
+                    ..ScopeLimits::default()
+                },
+            )
+            .unwrap();
+        let c1 = RiskContext {
+            venue: VenueId(1),
+            account: AccountId(1),
+            strategy: StrategyId(1),
+            underlying: UnderlyingId(1),
+            instrument: InstrumentId(1),
+        };
+        assert_eq!(gate.get_or_compile_rule(&c1), Some(0));
+        assert_eq!(gate.rule_cache_generation, gen_before + 1);
+        assert_eq!(gate.rule_cache_bodies_len, 1);
+        assert_eq!(gate.rule_cache_bodies.as_ptr(), bodies_ptr_before);
+        assert_eq!(gate.rule_cache_bodies.capacity(), bodies_cap_before);
+
+        // Force heavy evictions (10,000 contexts in 8,192 slots) and alternating NOOP/non-NOOP:
+        // body pool never grows beyond tag count.
+        gate.hierarchy_mut()
+            .set_scope_limits(ScopeKey::Global, ScopeLimits::default())
+            .unwrap();
+        for s in 1..=10_000_u64 {
+            let c = RiskContext {
+                venue: VenueId(1),
+                account: AccountId(if s % 5 == 0 { 999 } else { 1 }),
+                strategy: StrategyId(s),
+                underlying: UnderlyingId(1),
+                instrument: InstrumentId(1),
+            };
+            let res = gate.get_or_compile_rule(&c);
+            if s <= 3_000 {
+                assert!(res.is_some());
+            } else {
+                assert!(res.is_none());
+            }
         }
         assert!(
-            gate.rule_cache_bodies.len() <= gate.rule_cache_tags.len(),
-            "body table grew beyond tag count: {} vs {}",
-            gate.rule_cache_bodies.len(),
+            gate.rule_cache_bodies_len <= gate.rule_cache_tags.len(),
+            "body pool grew beyond tag count: {} vs {}",
+            gate.rule_cache_bodies_len,
             gate.rule_cache_tags.len()
         );
-        assert!(gate.rule_cache_body_live <= gate.rule_cache_tags.len());
     }
 
     #[test]
@@ -7004,17 +6992,100 @@ mod tests {
         let mut gate = AdmissionGate::new(AdmissionGateConfig::default(), tiers)
             .unwrap()
             .0;
-        gate.next_token_gen = u32::MAX;
-        let t1 = gate.mint_token(42).unwrap();
-        assert_eq!(t1 >> 32, u64::from(u32::MAX));
-        assert_eq!(t1 & 0xFFFF_FFFF, 42);
-        let t2 = gate.mint_token(0).unwrap();
-        assert_eq!(t2 >> 32, 1);
-        assert_eq!(t2 & 0xFFFF_FFFF, 0);
-        assert_ne!(t2, 0);
+        let gate_tag = AdmissionGate::gate_token_tag(gate.gate_id);
+
+        let (t1, ng1) = gate.mint_token(42).unwrap();
+        assert_ne!(t1, 0);
+        assert_eq!(t1 & 0x00FF_FFFF, 42);
+        assert_eq!(t1 & 0xFFFF_FFFF_FF00_0000, (1_u64 << 24) ^ gate_tag);
+        assert_eq!(ng1, 2);
+
+        // Slot >= 2^24 is rejected with ArithmeticOverflow.
         assert_eq!(
-            gate.mint_token((u32::MAX as usize) + 1).unwrap_err(),
+            gate.mint_token(1 << 24).unwrap_err(),
             RejectReason::ArithmeticOverflow
         );
+
+        // Reserve and rollback once so slot 0 exists in `pending_holds`, then drive 40-bit wrap.
+        gate.pending_holds.push(PendingHold {
+            token: 0,
+            next_gen: 0x0000_00FF_FFFF_FFFF,
+            minted_gate_id: gate.gate_id,
+            account: AccountId(1),
+            acct_slot: 0,
+            instrument: InstrumentId(1),
+            line_slot: 0,
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 100,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            order_notional: 100,
+            scope_chain: RiskContext {
+                venue: VenueId(1),
+                account: AccountId(1),
+                strategy: StrategyId(1),
+                underlying: UnderlyingId(1),
+                instrument: InstrumentId(1),
+            }
+            .scope_chain(),
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            d_lot: 0,
+            per_lot_fee_slack: 0,
+            sell_fee_bound: SellFeeBound::NonIncreasing,
+            res_excluded: false,
+            res_quanta: 0,
+            buyback_reserved_cash: 0,
+            replaces_order: None,
+            delta_open_orders: 0,
+            reserved_cash: 0,
+            reserved_base: 0,
+            delta_reserved_cash: 0,
+            delta_reserved_base: 0,
+            delta_spot_res_cash: 0,
+            delta_buyback_cash: 0,
+            delta_buys: 0,
+            delta_sells: 0,
+            delta_frag_loss: 0,
+            delta_raw_loss_pos: 0,
+            delta_cash_buy: 0,
+            delta_cash_sell: 0,
+            mark_seq: 0,
+            applied_scope_notional: 0,
+            inst_lots_slots: [usize::MAX; 6],
+            in_pending_scope_ledger: false,
+            active: false,
+            prev_in_line: None,
+            next_in_line: None,
+            prev_resize_for_live: None,
+            next_resize_for_live: None,
+            linked_live_slot: None,
+        });
+
+        let (t_max, ng_after_max) = gate.mint_token(0).unwrap();
+        assert_eq!(
+            t_max & 0xFFFF_FFFF_FF00_0000,
+            (0x0000_00FF_FFFF_FFFF_u64 << 24) ^ gate_tag
+        );
+        assert_eq!(t_max & 0x00FF_FFFF, 0);
+        assert_eq!(ng_after_max, 1_u64 << 40);
+
+        let (t_wrap, ng_after_wrap) = gate.mint_token(0).unwrap();
+        assert_ne!(t_wrap, 0);
+        assert_eq!(t_wrap & 0x00FF_FFFF, 0);
+        assert!(ng_after_wrap > ng_after_max);
+
+        // Even if gate_tag happens to be 0 and gen40 == 0 on slot 0, token == 0 is skipped.
+        gate.gate_id = 0xA076_1D64_78BD_642F; // mix_u64(0) == 0 -> gate_tag == 0
+        gate.pending_holds[0].next_gen = 1_u64 << 40;
+        let (t_nonzero, ng_nonzero) = gate.mint_token(0).unwrap();
+        assert_eq!(t_nonzero, 1_u64 << 24);
+        assert_eq!(ng_nonzero, (1_u64 << 40) + 2);
     }
 }

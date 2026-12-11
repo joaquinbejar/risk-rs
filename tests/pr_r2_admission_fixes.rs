@@ -686,7 +686,7 @@ fn pr_r2_issue46_hold_bound_to_gate_id_and_clone_isolation() {
     host.collateral.insert(AccountId(2), 150);
     host.cash.insert(AccountId(2), 150);
 
-    // Gate A issues hold_a (token 1) for account 1.
+    // Gate A issues hold_a (slot 0, gen 1, gate-bound) for account 1.
     let hold_a = gate_a
         .reserve(
             &ctx(1, 1),
@@ -700,7 +700,7 @@ fn pr_r2_issue46_hold_bound_to_gate_id_and_clone_isolation() {
         )
         .unwrap();
 
-    // Gate B issues hold_b (token 1) for account 2 exhausting collateral 150 (10 lots @ 105, mark 100 -> loss 50 + IM 100).
+    // Gate B issues hold_b (slot 0, gen 1, gate-bound) for account 2 exhausting collateral 150 (10 lots @ 105, mark 100 -> loss 50 + IM 100).
     let hold_b = gate_b
         .reserve(
             &ctx(2, 1),
@@ -713,7 +713,8 @@ fn pr_r2_issue46_hold_bound_to_gate_id_and_clone_isolation() {
             TimestampNs(1),
         )
         .unwrap();
-    assert_eq!(hold_a.token(), hold_b.token());
+    assert_ne!(hold_a.token(), hold_b.token());
+    assert_eq!(hold_a.token() & 0x00FF_FFFF, hold_b.token() & 0x00FF_FFFF);
     assert_eq!(gate_b.account_reserved(AccountId(2)), (50, 0));
 
     // Second order for account 2 on B MUST reject while hold_b is active.
