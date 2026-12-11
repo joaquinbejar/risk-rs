@@ -1322,11 +1322,17 @@ impl InstSlotMap {
 }
 
 const EMPTY_NODE: u32 = u32::MAX;
+const INITIAL_RESTING_BUCKETS: usize = 128;
 
 #[derive(Debug, Clone, Copy)]
-struct RestingIndexNode {
-    next: u32,
+struct RestingNode {
     ord: RestingOrderExposure,
+    multiplicity: u32,
+    shape_hash: u64,
+    line_prev: u32,
+    line_next: u32,
+    bucket_prev: u32,
+    bucket_next: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1340,7 +1346,7 @@ struct LineTable {
     slab: Vec<LineSlot>,
     overlay_memos: Vec<Option<LineOverlayMemo>>,
     resting_heads: Vec<u32>,
-    resting_index_valid: Vec<bool>,
+    resting_marks_dirty: Vec<bool>,
     free_slots: Vec<usize>,
     map: InstSlotMap,
 }
@@ -1351,7 +1357,7 @@ impl LineTable {
             slab: Vec::with_capacity(cap),
             overlay_memos: Vec::with_capacity(cap),
             resting_heads: Vec::with_capacity(cap),
-            resting_index_valid: Vec::with_capacity(cap),
+            resting_marks_dirty: Vec::with_capacity(cap),
             free_slots: Vec::with_capacity(cap.min(64)),
             map: InstSlotMap::with_capacity(cap),
         }
@@ -1363,7 +1369,7 @@ impl LineTable {
             self.slab.clear();
             self.overlay_memos.clear();
             self.resting_heads.clear();
-            self.resting_index_valid.clear();
+            self.resting_marks_dirty.clear();
             self.free_slots.clear();
             return;
         }
@@ -1381,7 +1387,7 @@ impl LineTable {
         self.slab.clear();
         self.overlay_memos.clear();
         self.resting_heads.clear();
-        self.resting_index_valid.clear();
+        self.resting_marks_dirty.clear();
         self.free_slots.clear();
     }
 
@@ -1427,14 +1433,14 @@ impl LineTable {
             self.slab[free] = LineSlot { active: true, line };
             self.overlay_memos[free] = None;
             self.resting_heads[free] = EMPTY_NODE;
-            self.resting_index_valid[free] = true;
+            self.resting_marks_dirty[free] = false;
             free
         } else {
             let idx = self.slab.len();
             self.slab.push(LineSlot { active: true, line });
             self.overlay_memos.push(None);
             self.resting_heads.push(EMPTY_NODE);
-            self.resting_index_valid.push(true);
+            self.resting_marks_dirty.push(false);
             idx
         };
         self.map.insert(inst.0, idx);
@@ -1452,7 +1458,7 @@ impl LineTable {
             self.slab[idx].active = false;
             self.overlay_memos[idx] = None;
             self.resting_heads[idx] = EMPTY_NODE;
-            self.resting_index_valid[idx] = true;
+            self.resting_marks_dirty[idx] = false;
             self.free_slots.push(idx);
         }
     }
@@ -1488,6 +1494,7 @@ struct LineRestingScanCtx<'a> {
     cash_quantum: u128,
     fee_treatment: FeeTreatment,
     require_matching_order_marks: bool,
+    allow_stored_order_losses: bool,
     compute_hash: bool,
 }
 
@@ -1538,8 +1545,11 @@ pub struct IncrementalAccountCache {
     fee_treatment: FeeTreatment,
     tier_table: LinearTierTable,
     lines: LineTable,
-    resting_arena: Vec<RestingIndexNode>,
+    resting_arena: Vec<RestingNode>,
     resting_free_head: u32,
+    resting_buckets: Vec<u32>,
+    resting_distinct_len: usize,
+    reserved_resting_capacity: usize,
     total_res: i128,
     total_req_lines: i128,
     abs_sum: u128,
@@ -1548,6 +1558,7 @@ pub struct IncrementalAccountCache {
     marks_epoch: u64,
     built: bool,
     positions_snapshot_dirty: bool,
+    resting_snapshot_dirty: bool,
     tracked_state_version: Option<u64>,
     tracked_positions_len: usize,
     tracked_resting_len: usize,
@@ -1614,6 +1625,9 @@ impl IncrementalAccountCache {
             lines: LineTable::with_capacity(64),
             resting_arena: Vec::with_capacity(64),
             resting_free_head: EMPTY_NODE,
+            resting_buckets: vec![EMPTY_NODE; INITIAL_RESTING_BUCKETS],
+            resting_distinct_len: 0,
+            reserved_resting_capacity: 0,
             total_res: 0,
             total_req_lines: 0,
             abs_sum: 0,
@@ -1622,6 +1636,7 @@ impl IncrementalAccountCache {
             marks_epoch: 0,
             built: false,
             positions_snapshot_dirty: false,
+            resting_snapshot_dirty: false,
             tracked_state_version: None,
             tracked_positions_len: 0,
             tracked_resting_len: 0,
@@ -1630,6 +1645,33 @@ impl IncrementalAccountCache {
             fallback_resting_scratch: Vec::with_capacity(64),
             stats: CacheStats::default(),
         })
+    }
+
+    /// Preallocates the internal resting-order index arena and power-of-two lookup buckets
+    /// to accommodate at least `max_resting_orders` distinct resting orders (`max_load = 0.75`)
+    /// without heap reallocation on subsequent [`Self::apply_order`] or [`Self::rebuild`] calls.
+    ///
+    /// Clamps the retained reservation to `reserved_resting_capacity.max(max_resting_orders)` so
+    /// subsequent [`Self::rebuild`] calls never shrink below the reserved capacity.
+    pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
+        self.reserved_resting_capacity = self.reserved_resting_capacity.max(max_resting_orders);
+        let target_arena = self.reserved_resting_capacity;
+        let additional = target_arena.saturating_sub(self.resting_arena.len());
+        if self.resting_arena.capacity() < target_arena {
+            self.resting_arena.reserve(additional);
+        }
+        let target_buckets = Self::bucket_capacity_for(target_arena);
+        if target_buckets > self.resting_buckets.len() {
+            self.rehash_resting_buckets(target_buckets);
+        }
+    }
+
+    #[inline]
+    fn bucket_capacity_for(distinct_orders: usize) -> usize {
+        (distinct_orders.saturating_mul(4) / 3)
+            .saturating_add(1)
+            .max(INITIAL_RESTING_BUCKETS)
+            .next_power_of_two()
     }
 
     /// Returns telemetry counters (`answered`, `fallbacks`, `builds`, `deferred`,
@@ -1687,6 +1729,46 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
+    fn shape_hash(r: &RestingOrderExposure) -> u64 {
+        let mut h = 0x9E37_79B9_7F4A_7C15_u64;
+        h = mix_u64(h, r.instrument_id.0);
+        h = mix_u64(h, kind_tag(r.kind));
+        h = mix_u64(h, side_tag(r.side));
+        h = mix_u64(h, r.qty_lots);
+        h = mix_u128(h, r.limit_price_ticks);
+        h = mix_u128(h, r.lot_size);
+        h = mix_u128(h, r.contract_num);
+        h = mix_u128(h, r.contract_den);
+        h = mix_u128(h, r.tick_size);
+        h = mix_u64(h, u64::from(r.res_excluded));
+        if r.res_excluded && r.kind == InstrumentKind::Spot && r.side == Side::Buy {
+            h = mix_u128(h, r.res_quanta as u128);
+        }
+        splitmix64(h)
+    }
+
+    #[inline]
+    fn same_order_shape(a: &RestingOrderExposure, b: &RestingOrderExposure) -> bool {
+        let spot_res_ok = if a.res_excluded && a.kind == InstrumentKind::Spot && a.side == Side::Buy
+        {
+            a.res_quanta == b.res_quanta
+        } else {
+            true
+        };
+        a.instrument_id == b.instrument_id
+            && a.kind == b.kind
+            && a.side == b.side
+            && a.qty_lots == b.qty_lots
+            && a.limit_price_ticks == b.limit_price_ticks
+            && a.lot_size == b.lot_size
+            && a.contract_num == b.contract_num
+            && a.contract_den == b.contract_den
+            && a.tick_size == b.tick_size
+            && a.res_excluded == b.res_excluded
+            && spot_res_ok
+    }
+
+    #[inline]
     fn resting_entry_hash(r: &RestingOrderExposure) -> u64 {
         let mut h = 0x9E37_79B9_7F4A_7C15_u64;
         h = mix_u64(h, r.instrument_id.0);
@@ -1724,100 +1806,196 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
-    fn alloc_resting_node(&mut self, ord: RestingOrderExposure, next: u32) -> Option<u32> {
+    fn alloc_resting_node(&mut self, node: RestingNode) -> Option<u32> {
         if self.resting_free_head != EMPTY_NODE {
             let idx = self.resting_free_head;
-            let node = &mut self.resting_arena[idx as usize];
-            self.resting_free_head = node.next;
-            node.next = next;
-            node.ord = ord;
+            self.resting_free_head = self.resting_arena[idx as usize].line_next;
+            self.resting_arena[idx as usize] = node;
             Some(idx)
         } else {
             let idx = u32::try_from(self.resting_arena.len()).ok()?;
             if idx == EMPTY_NODE {
                 return None;
             }
-            self.resting_arena.push(RestingIndexNode { next, ord });
+            self.resting_arena.push(node);
             Some(idx)
         }
     }
 
     #[inline]
     fn free_resting_node(&mut self, idx: u32) {
-        let next = self.resting_free_head;
-        self.resting_arena[idx as usize].next = next;
+        let next_free = self.resting_free_head;
+        let slot = &mut self.resting_arena[idx as usize];
+        slot.multiplicity = 0;
+        slot.line_prev = EMPTY_NODE;
+        slot.line_next = next_free;
+        slot.bucket_prev = EMPTY_NODE;
+        slot.bucket_next = EMPTY_NODE;
         self.resting_free_head = idx;
     }
 
-    #[inline]
-    fn push_resting_node(&mut self, line_idx: usize, ord: RestingOrderExposure) {
-        if !self.lines.resting_index_valid[line_idx] {
+    #[cold]
+    fn rehash_resting_buckets(&mut self, new_cap: usize) {
+        let new_cap = new_cap.max(INITIAL_RESTING_BUCKETS).next_power_of_two();
+        if new_cap <= self.resting_buckets.len() {
             return;
         }
-        let head = self.lines.resting_heads[line_idx];
-        if let Some(node_idx) = self.alloc_resting_node(ord, head) {
+        let mut new_buckets = vec![EMPTY_NODE; new_cap];
+        let mask = new_cap - 1;
+        for &head in &self.resting_buckets {
+            let mut cur = head;
+            while cur != EMPTY_NODE {
+                let next = self.resting_arena[cur as usize].bucket_next;
+                let b = (self.resting_arena[cur as usize].shape_hash as usize) & mask;
+                let old_head = new_buckets[b];
+                self.resting_arena[cur as usize].bucket_prev = EMPTY_NODE;
+                self.resting_arena[cur as usize].bucket_next = old_head;
+                if old_head != EMPTY_NODE {
+                    self.resting_arena[old_head as usize].bucket_prev = cur;
+                }
+                new_buckets[b] = cur;
+                cur = next;
+            }
+        }
+        self.resting_buckets = new_buckets;
+    }
+
+    #[inline]
+    fn find_resting_node(&self, line_idx: usize, ord: &RestingOrderExposure) -> Option<u32> {
+        if self.resting_buckets.is_empty() {
+            return None;
+        }
+        let sh = Self::shape_hash(ord);
+        let mask = self.resting_buckets.len() - 1;
+        let bucket_idx = (sh as usize) & mask;
+        let dirty = self.lines.resting_marks_dirty[line_idx];
+        let mut cur = self.resting_buckets[bucket_idx];
+        while cur != EMPTY_NODE {
+            let node = &self.resting_arena[cur as usize];
+            if node.shape_hash == sh {
+                let matched = if dirty {
+                    Self::same_order_shape(&node.ord, ord)
+                } else {
+                    node.ord == *ord
+                };
+                if matched {
+                    return Some(cur);
+                }
+            }
+            cur = node.bucket_next;
+        }
+        None
+    }
+
+    #[inline]
+    fn insert_resting_node(&mut self, line_idx: usize, ord: RestingOrderExposure) {
+        let sh = Self::shape_hash(&ord);
+        let dirty = self.lines.resting_marks_dirty[line_idx];
+        let mask = self.resting_buckets.len() - 1;
+        let bucket_idx = (sh as usize) & mask;
+        let mut cur = self.resting_buckets[bucket_idx];
+        while cur != EMPTY_NODE {
+            let node = &mut self.resting_arena[cur as usize];
+            if node.shape_hash == sh {
+                let matched = if dirty {
+                    Self::same_order_shape(&node.ord, &ord)
+                } else {
+                    node.ord == ord
+                };
+                if matched && let Some(next_mult) = node.multiplicity.checked_add(1) {
+                    node.multiplicity = next_mult;
+                    return;
+                }
+            }
+            cur = node.bucket_next;
+        }
+
+        if self.resting_distinct_len.saturating_mul(4)
+            >= self.resting_buckets.len().saturating_mul(3)
+        {
+            let next_cap = self.resting_buckets.len().saturating_mul(2);
+            self.rehash_resting_buckets(next_cap);
+        }
+
+        let mask = self.resting_buckets.len() - 1;
+        let bucket_idx = (sh as usize) & mask;
+        let line_head = self.lines.resting_heads[line_idx];
+        let bucket_head = self.resting_buckets[bucket_idx];
+
+        let new_node = RestingNode {
+            ord,
+            multiplicity: 1,
+            shape_hash: sh,
+            line_prev: EMPTY_NODE,
+            line_next: line_head,
+            bucket_prev: EMPTY_NODE,
+            bucket_next: bucket_head,
+        };
+        if let Some(node_idx) = self.alloc_resting_node(new_node) {
+            if line_head != EMPTY_NODE {
+                self.resting_arena[line_head as usize].line_prev = node_idx;
+            }
             self.lines.resting_heads[line_idx] = node_idx;
+
+            if bucket_head != EMPTY_NODE {
+                self.resting_arena[bucket_head as usize].bucket_prev = node_idx;
+            }
+            self.resting_buckets[bucket_idx] = node_idx;
+            self.resting_distinct_len = self.resting_distinct_len.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn unlink_resting_node(&mut self, line_idx: usize, node_idx: u32) {
+        let node = self.resting_arena[node_idx as usize];
+        let l_prev = node.line_prev;
+        let l_next = node.line_next;
+        if l_prev == EMPTY_NODE {
+            self.lines.resting_heads[line_idx] = l_next;
         } else {
-            self.free_line_resting_nodes(line_idx);
-            self.lines.resting_index_valid[line_idx] = false;
+            self.resting_arena[l_prev as usize].line_next = l_next;
+        }
+        if l_next != EMPTY_NODE {
+            self.resting_arena[l_next as usize].line_prev = l_prev;
+        }
+
+        let b_prev = node.bucket_prev;
+        let b_next = node.bucket_next;
+        if b_prev == EMPTY_NODE {
+            let mask = self.resting_buckets.len() - 1;
+            let bucket_idx = (node.shape_hash as usize) & mask;
+            self.resting_buckets[bucket_idx] = b_next;
+        } else {
+            self.resting_arena[b_prev as usize].bucket_next = b_next;
+        }
+        if b_next != EMPTY_NODE {
+            self.resting_arena[b_next as usize].bucket_prev = b_prev;
+        }
+
+        self.resting_distinct_len = self.resting_distinct_len.saturating_sub(1);
+        self.free_resting_node(node_idx);
+    }
+
+    #[inline]
+    fn decrement_or_unlink_resting_node(&mut self, line_idx: usize, node_idx: u32) {
+        let mult = &mut self.resting_arena[node_idx as usize].multiplicity;
+        if *mult > 1 {
+            *mult -= 1;
+        } else {
+            self.unlink_resting_node(line_idx, node_idx);
         }
     }
 
     #[inline]
     fn free_line_resting_nodes(&mut self, line_idx: usize) {
         let mut cur = self.lines.resting_heads[line_idx];
+        while cur != EMPTY_NODE {
+            let next = self.resting_arena[cur as usize].line_next;
+            self.unlink_resting_node(line_idx, cur);
+            cur = next;
+        }
         self.lines.resting_heads[line_idx] = EMPTY_NODE;
-        while cur != EMPTY_NODE {
-            let next = self.resting_arena[cur as usize].next;
-            self.free_resting_node(cur);
-            cur = next;
-        }
-    }
-
-    fn unlink_matching_resting_node(
-        &mut self,
-        line_idx: usize,
-        target: &RestingOrderExposure,
-    ) -> Option<u32> {
-        let mut prev = EMPTY_NODE;
-        let mut cur = self.lines.resting_heads[line_idx];
-        while cur != EMPTY_NODE {
-            let next = self.resting_arena[cur as usize].next;
-            if self.resting_arena[cur as usize].ord == *target {
-                if prev == EMPTY_NODE {
-                    self.lines.resting_heads[line_idx] = next;
-                } else {
-                    self.resting_arena[prev as usize].next = next;
-                }
-                return Some(cur);
-            }
-            prev = cur;
-            cur = next;
-        }
-        None
-    }
-
-    #[inline]
-    fn invalidate_line_resting_index(&mut self, instrument: InstrumentId) {
-        if let Some(line_idx) = self.lines.get_idx(instrument) {
-            let l = self.lines.get_by_idx(line_idx);
-            if l.buys_lots > 0 || l.sells_lots > 0 {
-                self.free_line_resting_nodes(line_idx);
-                self.lines.resting_index_valid[line_idx] = false;
-            }
-        }
-    }
-
-    #[inline]
-    fn clear_resting_index_if_empty(&mut self, line_idx: usize) -> bool {
-        let l = self.lines.get_by_idx(line_idx);
-        if l.buys_lots == 0 && l.sells_lots == 0 {
-            self.free_line_resting_nodes(line_idx);
-            self.lines.resting_index_valid[line_idx] = true;
-            true
-        } else {
-            false
-        }
+        self.lines.resting_marks_dirty[line_idx] = false;
     }
 
     /// Rebuilds the incremental cache from current host positions and resting orders.
@@ -1828,13 +2006,24 @@ impl IncrementalAccountCache {
         marks_epoch: u64,
     ) {
         self.lines.clear();
+        let target_arena = resting.len().max(self.reserved_resting_capacity);
         self.resting_arena.clear();
+        let additional = target_arena.saturating_sub(self.resting_arena.len());
+        if self.resting_arena.capacity() < target_arena {
+            self.resting_arena.reserve(additional);
+        }
         self.resting_free_head = EMPTY_NODE;
-        self.resting_arena.reserve(resting.len());
+        self.resting_distinct_len = 0;
+        let target_buckets = Self::bucket_capacity_for(target_arena);
+        if self.resting_buckets.len() < target_buckets {
+            self.resting_buckets.resize(target_buckets, EMPTY_NODE);
+        }
+        self.resting_buckets.fill(EMPTY_NODE);
         self.marks_epoch = marks_epoch;
         self.built = true;
         self.stale_lines_count = 0;
         self.positions_snapshot_dirty = false;
+        self.resting_snapshot_dirty = false;
         self.tracked_state_version = Some(marks_epoch);
         self.tracked_positions_len = positions.len();
         self.tracked_resting_len = resting.len();
@@ -1868,9 +2057,8 @@ impl IncrementalAccountCache {
             line.apply_resting_order(cash_quantum, ord);
             if line.accum_bad {
                 self.free_line_resting_nodes(line_idx);
-                self.lines.resting_index_valid[line_idx] = false;
             } else {
-                self.push_resting_node(line_idx, *ord);
+                self.insert_resting_node(line_idx, *ord);
             }
         }
         self.tracked_resting_hash = rest_sum_hash;
@@ -2235,7 +2423,7 @@ impl IncrementalAccountCache {
         line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
         self.commit_line_delta(ord.instrument_id, existing.as_ref(), line)?;
         if let Some(line_idx) = self.lines.get_idx(ord.instrument_id) {
-            self.push_resting_node(line_idx, *ord);
+            self.insert_resting_node(line_idx, *ord);
         }
         self.built = true;
         self.tracked_resting_len = self.tracked_resting_len.saturating_add(1);
@@ -2250,7 +2438,7 @@ impl IncrementalAccountCache {
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
     ///
     /// # Errors
-    /// Returns [`RiskError::InvalidInput`] if the instrument line or quantities are absent/invalid,
+    /// Returns [`RiskError::InvalidInput`] if the instrument line or target order is absent/invalid,
     /// or [`RiskError::ArithmeticOverflow`] on `i128` overflow.
     pub fn remove_order(&mut self, ord: &RestingOrderExposure) -> Result<(), RiskError> {
         if ord.qty_lots == 0
@@ -2264,25 +2452,27 @@ impl IncrementalAccountCache {
                 "remove_order requires positive qty_lots, multipliers, tick_size, and non-option mark",
             ));
         }
-        let Some(old_line) = self.lines.get(ord.instrument_id).copied() else {
+        let Some(line_idx) = self.lines.get_idx(ord.instrument_id) else {
             return Err(RiskError::InvalidInput(
                 "remove_order target instrument not present in cache",
             ));
         };
+        let Some(node_idx) = self.find_resting_node(line_idx, ord) else {
+            return Err(RiskError::InvalidInput(
+                "remove_order target order not present in cache",
+            ));
+        };
+        let old_line = *self.lines.get_by_idx(line_idx);
         let rh = Self::resting_entry_hash(ord);
         let mut line = old_line;
         line.remove_resting_order_checked(self.tier_table.cash_quantum, ord)?;
         line.rest_entry_hash = line.rest_entry_hash.wrapping_sub(rh);
         self.commit_line_delta(ord.instrument_id, Some(&old_line), line)?;
-        if let Some(line_idx) = self.lines.get_idx(ord.instrument_id)
-            && !self.clear_resting_index_if_empty(line_idx)
-            && self.lines.resting_index_valid[line_idx]
-        {
-            if let Some(node_idx) = self.unlink_matching_resting_node(line_idx, ord) {
-                self.free_resting_node(node_idx);
-            } else {
-                self.free_line_resting_nodes(line_idx);
-                self.lines.resting_index_valid[line_idx] = false;
+        if let Some(cur_line_idx) = self.lines.get_idx(ord.instrument_id) {
+            self.decrement_or_unlink_resting_node(cur_line_idx, node_idx);
+            let l = self.lines.get_by_idx(cur_line_idx);
+            if l.buys_lots == 0 && l.sells_lots == 0 {
+                self.lines.resting_marks_dirty[cur_line_idx] = false;
             }
         }
         self.built = true;
@@ -2339,11 +2529,17 @@ impl IncrementalAccountCache {
             }
         }
 
-        let Some(old_line) = self.lines.get(old_ord.instrument_id).copied() else {
+        let Some(line_idx) = self.lines.get_idx(old_ord.instrument_id) else {
             return Err(RiskError::InvalidInput(
                 "on_fill target instrument not present in cache",
             ));
         };
+        let Some(old_node_idx) = self.find_resting_node(line_idx, old_ord) else {
+            return Err(RiskError::InvalidInput(
+                "on_fill target order not present in cache",
+            ));
+        };
+        let old_line = *self.lines.get_by_idx(line_idx);
         let old_rh = Self::resting_entry_hash(old_ord);
         let new_rh = new_ord.map(Self::resting_entry_hash);
         let mut line = old_line;
@@ -2382,22 +2578,15 @@ impl IncrementalAccountCache {
         };
 
         self.commit_line_delta(old_ord.instrument_id, Some(&old_line), line)?;
-        if let Some(line_idx) = self.lines.get_idx(old_ord.instrument_id)
-            && !self.clear_resting_index_if_empty(line_idx)
-            && self.lines.resting_index_valid[line_idx]
-        {
-            if let Some(node_idx) = self.unlink_matching_resting_node(line_idx, old_ord) {
-                if let Some(next_ord) = new_ord {
-                    let head = self.lines.resting_heads[line_idx];
-                    self.resting_arena[node_idx as usize].ord = *next_ord;
-                    self.resting_arena[node_idx as usize].next = head;
-                    self.lines.resting_heads[line_idx] = node_idx;
-                } else {
-                    self.free_resting_node(node_idx);
-                }
+        if let Some(cur_line_idx) = self.lines.get_idx(old_ord.instrument_id) {
+            self.decrement_or_unlink_resting_node(cur_line_idx, old_node_idx);
+            if let Some(next_ord) = new_ord {
+                self.insert_resting_node(cur_line_idx, *next_ord);
             } else {
-                self.free_line_resting_nodes(line_idx);
-                self.lines.resting_index_valid[line_idx] = false;
+                let l = self.lines.get_by_idx(cur_line_idx);
+                if l.buys_lots == 0 && l.sells_lots == 0 {
+                    self.lines.resting_marks_dirty[cur_line_idx] = false;
+                }
             }
         }
         self.built = true;
@@ -2576,6 +2765,12 @@ impl IncrementalAccountCache {
             None
         };
         self.commit_line_delta(instrument, Some(&old_line), line)?;
+        if mark_changed
+            && (old_line.buys_lots > 0 || old_line.sells_lots > 0)
+            && let Some(line_idx) = self.lines.get_idx(instrument)
+        {
+            self.lines.resting_marks_dirty[line_idx] = true;
+        }
         self.marks_epoch = self.marks_epoch.wrapping_add(1);
         if let Some(ph) = new_ph {
             self.tracked_positions_hash = self
@@ -2628,7 +2823,12 @@ impl IncrementalAccountCache {
             None
         };
         self.commit_line_delta(instrument, Some(&old_line), line)?;
-        self.invalidate_line_resting_index(instrument);
+        if (old_line.buys_lots > 0 || old_line.sells_lots > 0)
+            && let Some(line_idx) = self.lines.get_idx(instrument)
+        {
+            self.lines.resting_marks_dirty[line_idx] = true;
+            self.resting_snapshot_dirty = true;
+        }
         self.marks_epoch = self.marks_epoch.wrapping_add(1);
         if let Some(ph) = new_ph {
             self.tracked_positions_hash = self
@@ -2669,7 +2869,14 @@ impl IncrementalAccountCache {
             line.rest_entry_hash = rh;
         }
         self.commit_line_delta(instrument, Some(&old_line), line)?;
-        self.invalidate_line_resting_index(instrument);
+        if (old_line.buys_lots > 0 || old_line.sells_lots > 0)
+            && let Some(line_idx) = self.lines.get_idx(instrument)
+        {
+            self.lines.resting_marks_dirty[line_idx] = true;
+            if new_losses.is_some() && new_rest_entry_hash.is_none() {
+                self.resting_snapshot_dirty = true;
+            }
+        }
         self.marks_epoch = self.marks_epoch.wrapping_add(1);
         Ok(())
     }
@@ -2910,7 +3117,6 @@ impl IncrementalAccountCache {
     fn fast_eval_differing_mark_overlay(
         &mut self,
         collateral_quanta: i128,
-        resting: &[RestingOrderExposure],
         cand: &NewOrderInput,
         fee_model: &dyn FeeModel,
         cand_frag_loss: i128,
@@ -2956,25 +3162,13 @@ impl IncrementalAccountCache {
         overlaid.mark_price_ticks = cand.mark_price_ticks;
         overlaid.index_price_ticks = cand.index_price_ticks;
         let used_fee_model = if has_resting {
-            let scan = if self.lines.resting_index_valid[line_idx] {
-                self.scan_indexed_line_resting_at_mark(
-                    line_idx,
-                    &stored_copy,
-                    cand.mark_price_ticks,
-                    cand.index_price_ticks,
-                    fee_model,
-                )?
-            } else {
-                self.scan_line_resting_at_mark(
-                    resting,
-                    &stored_copy,
-                    cand.mark_price_ticks,
-                    cand.index_price_ticks,
-                    fee_model,
-                    false,
-                    false,
-                )?
-            };
+            let scan = self.scan_indexed_line_resting_at_mark(
+                line_idx,
+                &stored_copy,
+                cand.mark_price_ticks,
+                cand.index_price_ticks,
+                fee_model,
+            )?;
             match scan {
                 LineRestingScan::Matched(patch) => {
                     overlaid.frag_loss_sum = patch.frag_loss_sum;
@@ -3040,7 +3234,6 @@ impl IncrementalAccountCache {
     fn fast_eval_candidate_with_overlay(
         &mut self,
         collateral_quanta: i128,
-        resting: &[RestingOrderExposure],
         cand: &NewOrderInput,
         fee_model: &dyn FeeModel,
         cand_frag_loss: i128,
@@ -3064,7 +3257,6 @@ impl IncrementalAccountCache {
             if mark_differs && !Self::line_terms_differ(stored_line, cand) {
                 return self.fast_eval_differing_mark_overlay(
                     collateral_quanta,
-                    resting,
                     cand,
                     fee_model,
                     cand_frag_loss,
@@ -3180,6 +3372,7 @@ impl IncrementalAccountCache {
         acc: &mut LineRestingAcc,
         ctx: &LineRestingScanCtx<'_>,
         ord: &RestingOrderExposure,
+        multiplicity: u32,
         fee_model: &dyn FeeModel,
     ) -> Result<core::ops::ControlFlow<LineRestingScan>, RejectReason> {
         use core::ops::ControlFlow;
@@ -3209,20 +3402,26 @@ impl IncrementalAccountCache {
             return Ok(ControlFlow::Break(LineRestingScan::Mismatch));
         }
 
+        let mult_u64 = u64::from(multiplicity);
+        let mult_i128 = i128::from(multiplicity);
+
         if ctx.compute_hash {
             acc.rest_entry_hash = acc
                 .rest_entry_hash
-                .wrapping_add(Self::resting_entry_hash(ord));
+                .wrapping_add(Self::resting_entry_hash(ord).wrapping_mul(mult_u64));
         }
+        let Some(total_qty) = ord.qty_lots.checked_mul(mult_u64) else {
+            return Ok(ControlFlow::Break(LineRestingScan::Overflow));
+        };
         match ord.side {
             Side::Buy => {
-                let Some(next) = acc.buys_lots.checked_add(ord.qty_lots) else {
+                let Some(next) = acc.buys_lots.checked_add(total_qty) else {
                     return Ok(ControlFlow::Break(LineRestingScan::Overflow));
                 };
                 acc.buys_lots = next;
             }
             Side::Sell => {
-                let Some(next) = acc.sells_lots.checked_add(ord.qty_lots) else {
+                let Some(next) = acc.sells_lots.checked_add(total_qty) else {
                     return Ok(ControlFlow::Break(LineRestingScan::Overflow));
                 };
                 acc.sells_lots = next;
@@ -3230,14 +3429,17 @@ impl IncrementalAccountCache {
         }
 
         if ord.res_excluded && ord.kind == InstrumentKind::Spot && ord.side == Side::Buy {
-            let Some(next_res) = acc.res_quanta.checked_add(ord.res_quanta) else {
+            let Some(total_res) = ord.res_quanta.checked_mul(mult_i128) else {
+                return Ok(ControlFlow::Break(LineRestingScan::Overflow));
+            };
+            let Some(next_res) = acc.res_quanta.checked_add(total_res) else {
                 return Ok(ControlFlow::Break(LineRestingScan::Overflow));
             };
             acc.res_quanta = next_res;
             return Ok(ControlFlow::Continue(()));
         }
 
-        let Ok(cash_move) = Self::order_cash_signed_cq(
+        let Ok(cash_move_one) = Self::order_cash_signed_cq(
             cash_quantum,
             ord.side,
             ord.qty_lots,
@@ -3246,6 +3448,9 @@ impl IncrementalAccountCache {
             ord.contract_num,
             ord.contract_den,
         ) else {
+            return Ok(ControlFlow::Break(LineRestingScan::Overflow));
+        };
+        let Some(cash_move) = cash_move_one.checked_mul(mult_i128) else {
             return Ok(ControlFlow::Break(LineRestingScan::Overflow));
         };
         match ord.side {
@@ -3263,7 +3468,9 @@ impl IncrementalAccountCache {
             }
         }
 
-        let (fl, rl) = if ord.mark_price_ticks == mark_ticks && ord.index_price_ticks == index_ticks
+        let (fl_one, rl_one) = if ctx.allow_stored_order_losses
+            && ord.mark_price_ticks == mark_ticks
+            && ord.index_price_ticks == index_ticks
         {
             (ord.frag_loss_quanta, ord.raw_loss_quanta)
         } else {
@@ -3433,11 +3640,17 @@ impl IncrementalAccountCache {
             }
         };
 
+        let Some(fl) = fl_one.checked_mul(mult_i128) else {
+            return Ok(ControlFlow::Break(LineRestingScan::Overflow));
+        };
         let Some(next_frag) = acc.frag_loss_sum.checked_add(fl) else {
             return Ok(ControlFlow::Break(LineRestingScan::Overflow));
         };
         acc.frag_loss_sum = next_frag;
-        let raw_pos = if rl > 0 { rl } else { 0 };
+        let raw_pos_one = if rl_one > 0 { rl_one } else { 0 };
+        let Some(raw_pos) = raw_pos_one.checked_mul(mult_i128) else {
+            return Ok(ControlFlow::Break(LineRestingScan::Overflow));
+        };
         let Some(next_raw) = acc.raw_loss_pos_sum.checked_add(raw_pos) else {
             return Ok(ControlFlow::Break(LineRestingScan::Overflow));
         };
@@ -3478,17 +3691,22 @@ impl IncrementalAccountCache {
             cash_quantum: self.tier_table.cash_quantum,
             fee_treatment: self.fee_treatment,
             require_matching_order_marks: false,
+            allow_stored_order_losses: !self.lines.resting_marks_dirty[line_idx],
             compute_hash: false,
         };
         let mut cur = self.lines.resting_heads[line_idx];
         while cur != EMPTY_NODE {
             let node = &self.resting_arena[cur as usize];
-            if let core::ops::ControlFlow::Break(early) =
-                Self::step_line_resting_acc(&mut acc, &ctx, &node.ord, fee_model)?
-            {
+            if let core::ops::ControlFlow::Break(early) = Self::step_line_resting_acc(
+                &mut acc,
+                &ctx,
+                &node.ord,
+                node.multiplicity,
+                fee_model,
+            )? {
                 return Ok(early);
             }
-            cur = node.next;
+            cur = node.line_next;
         }
         Ok(Self::finish_line_resting_acc(acc, existing))
     }
@@ -3512,6 +3730,7 @@ impl IncrementalAccountCache {
             cash_quantum: self.tier_table.cash_quantum,
             fee_treatment: self.fee_treatment,
             require_matching_order_marks,
+            allow_stored_order_losses: true,
             compute_hash,
         };
         for ord in resting {
@@ -3519,7 +3738,7 @@ impl IncrementalAccountCache {
                 continue;
             }
             if let core::ops::ControlFlow::Break(early) =
-                Self::step_line_resting_acc(&mut acc, &ctx, ord, fee_model)?
+                Self::step_line_resting_acc(&mut acc, &ctx, ord, 1, fee_model)?
             {
                 return Ok(early);
             }
@@ -3544,9 +3763,11 @@ impl IncrementalAccountCache {
     ///     `R_line` resting orders in `O(R_line)` (not `O(R_total)`);
     ///   - under [`FeeTreatment::RestingFeesIncluded`] when resting orders require fee-model
     ///     repricing, the first candidate-mark overlay at `(instrument, mark, index)` scans only
-    ///     that line's resting orders in `O(R_line)` via the per-line resting index (falling back
-    ///     to an `O(R)` slice scan only if the index was invalidated by
-    ///     [`Self::on_mark_with_losses`]) and memoizes per line if and only if
+    ///     that line's resting orders in `O(R_line)` via the per-line doubly-linked multiset
+    ///     resting index (even after [`Self::on_mark_with_losses`] or single-line mark patches,
+    ///     which mark the line dirty in `O(1)` so nodes are repriced from
+    ///     `(side, qty_lots, limit_price_ticks)` without scanning the full `resting` slice) and
+    ///     memoizes per line if and only if
     ///     [`FeeModel::schedule_identity`] returns `Some(id)` (so repeat evaluations with matching
     ///     `(line_rev, mark, index, id)` run in `O(1)` even across mutations or alternating
     ///     evaluations on other instruments); fee models returning `None` (the default) increment
@@ -3613,6 +3834,7 @@ impl IncrementalAccountCache {
         if !self.built
             || self.stale_lines_count > 0
             || self.positions_snapshot_dirty
+            || self.resting_snapshot_dirty
             || positions.len() != self.tracked_positions_len
             || resting.len() != self.tracked_resting_len
         {
@@ -3709,14 +3931,6 @@ impl IncrementalAccountCache {
                         .is_err()
                     {
                         return Ok(false);
-                    }
-                    if let Some(line_idx) = self.lines.get_idx(cand.instrument_id) {
-                        self.lines.resting_index_valid[line_idx] = true;
-                        for ord in resting {
-                            if ord.instrument_id == cand.instrument_id {
-                                self.push_resting_node(line_idx, *ord);
-                            }
-                        }
                     }
                     if p_changed {
                         self.tracked_positions_hash = p_hash;
@@ -3830,7 +4044,6 @@ impl IncrementalAccountCache {
 
         if let Some(res) = self.fast_eval_candidate_with_overlay(
             collateral_quanta,
-            resting,
             cand,
             fee_model,
             cand_frag_loss,
