@@ -51,10 +51,12 @@ impl RingSlidingWindow {
     }
 
     fn evict_expired(&mut self, effective_now: u64) {
-        let cutoff = effective_now.saturating_sub(self.window_ns);
         while self.count > 0 {
             let oldest = self.ring[self.head].0;
-            if oldest <= cutoff {
+            if oldest
+                .checked_add(self.window_ns)
+                .is_some_and(|exp| exp <= effective_now)
+            {
                 self.head = (self.head + 1) % self.capacity;
                 self.count -= 1;
             } else {
@@ -91,7 +93,8 @@ impl RingSlidingWindow {
 }
 
 /// Fixed-bucket sliding window counter for high-volume thresholds (e.g. `100_000`
-/// commands/min) bounding memory to `O(buckets)` with zero hot-path allocations.
+/// commands/min) bounding memory to `O(buckets)` with `O(1)` amortized checks and
+/// zero hot-path allocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BucketedSlidingWindow {
@@ -100,12 +103,16 @@ pub struct BucketedSlidingWindow {
     bucket_width_ns: u64,
     num_buckets: usize,
     max_commands: u64,
+    total: u64,
+    last_epoch: u64,
+    counted_from_epoch: u64,
     last_ts: TimestampNs,
     exempt_cancels: bool,
 }
 
 impl BucketedSlidingWindow {
-    /// Creates a fixed-bucket sliding window over `num_buckets * bucket_width_ns` nanoseconds.
+    /// Creates a fixed-bucket sliding window covering at least `window_ns` nanoseconds
+    /// using `bucket_width_ns = window_ns.div_ceil(num_buckets as u64)`.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidConfig`] when `max_commands == 0`, `num_buckets == 0`, or
@@ -122,19 +129,22 @@ impl BucketedSlidingWindow {
                 "bucketed rate limit requires positive capacity, buckets, and window_ns >= buckets",
             ));
         }
-        let bucket_width_ns = window_ns / nb_u64;
+        let bucket_width_ns = window_ns.div_ceil(nb_u64);
         Ok(Self {
             buckets: vec![0; num_buckets],
-            bucket_epochs: vec![u64::MAX; num_buckets],
+            bucket_epochs: vec![0; num_buckets],
             bucket_width_ns,
             num_buckets,
             max_commands,
+            total: 0,
+            last_epoch: 0,
+            counted_from_epoch: 0,
             last_ts: TimestampNs(0),
             exempt_cancels,
         })
     }
 
-    /// Checks and records one command in `O(num_buckets)` with zero allocations.
+    /// Checks and records one command in `O(1)` amortized time with zero allocations.
     pub fn check_and_record(&mut self, now: TimestampNs, is_cancel: bool) -> bool {
         if is_cancel && self.exempt_cancels {
             return true;
@@ -144,15 +154,25 @@ impl BucketedSlidingWindow {
 
         let cur_epoch = effective_now / self.bucket_width_ns;
         let nb_u64 = self.num_buckets as u64;
-        let min_active_epoch = cur_epoch.saturating_sub(nb_u64.saturating_sub(1));
-
-        let mut total = 0_u64;
-        for idx in 0..self.num_buckets {
-            if self.bucket_epochs[idx] != u64::MAX && self.bucket_epochs[idx] >= min_active_epoch {
-                total = total.saturating_add(self.buckets[idx]);
+        if cur_epoch > self.last_epoch {
+            let cur_min = cur_epoch.saturating_sub(nb_u64.saturating_sub(1));
+            if self.total == 0 || cur_min > self.last_epoch {
+                self.total = 0;
+                self.counted_from_epoch = cur_min;
+            } else if cur_min > self.counted_from_epoch {
+                for epoch in self.counted_from_epoch..cur_min {
+                    let slot = usize::try_from(epoch % nb_u64).unwrap_or(0);
+                    if self.buckets[slot] > 0 && self.bucket_epochs[slot] == epoch {
+                        self.total -= self.buckets[slot];
+                        self.buckets[slot] = 0;
+                    }
+                }
+                self.counted_from_epoch = cur_min;
             }
+            self.last_epoch = cur_epoch;
         }
-        if total >= self.max_commands {
+
+        if self.total >= self.max_commands {
             return false;
         }
 
@@ -162,6 +182,7 @@ impl BucketedSlidingWindow {
             self.buckets[slot] = 0;
         }
         self.buckets[slot] = self.buckets[slot].saturating_add(1);
+        self.total = self.total.saturating_add(1);
         true
     }
 }
