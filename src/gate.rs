@@ -228,7 +228,7 @@ pub struct HierarchicalGate {
     sparse_strategies: SlotMap<u64, ScopeLimits>,
     sparse_underlyings: SlotMap<u64, ScopeLimits>,
     sparse_instruments: SlotMap<u64, ScopeLimits>,
-    #[cfg_attr(feature = "serde", serde(skip_serializing))]
+    #[cfg_attr(feature = "serde", serde(skip))]
     config_epoch: u64,
     configured_tiers: u8,
     aggregate_tiers: u8,
@@ -303,13 +303,11 @@ impl<'de> serde::Deserialize<'de> for HierarchicalGate {
             sparse_instruments: SlotMap<u64, ScopeLimits>,
             configured_tiers: u8,
             aggregate_tiers: u8,
-            #[serde(default)]
-            config_epoch: u64,
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        let _ = wire.config_epoch;
-        Ok(Self {
+        let (_, _) = (wire.configured_tiers, wire.aggregate_tiers);
+        let mut gate = Self {
             global: wire.global,
             dense_venues: wire.dense_venues,
             dense_accounts: wire.dense_accounts,
@@ -322,13 +320,62 @@ impl<'de> serde::Deserialize<'de> for HierarchicalGate {
             sparse_underlyings: wire.sparse_underlyings,
             sparse_instruments: wire.sparse_instruments,
             config_epoch: next_global_epoch(),
-            configured_tiers: wire.configured_tiers,
-            aggregate_tiers: wire.aggregate_tiers,
-        })
+            configured_tiers: 0,
+            aggregate_tiers: 0,
+        };
+        gate.recompute_tier_masks();
+        Ok(gate)
     }
 }
 
 impl HierarchicalGate {
+    #[cfg(feature = "serde")]
+    fn recompute_tier_masks(&mut self) {
+        let mut configured = 0_u8;
+        let mut aggregate = 0_u8;
+
+        if self.global != ScopeLimits::default() {
+            configured |= 1_u8 << 0;
+            if self.global.has_aggregates() {
+                aggregate |= 1_u8 << 0;
+            }
+        }
+
+        let tiers = [
+            (&self.dense_venues[..], &self.sparse_venues, 1_u8 << 1),
+            (&self.dense_accounts[..], &self.sparse_accounts, 1_u8 << 2),
+            (
+                &self.dense_strategies[..],
+                &self.sparse_strategies,
+                1_u8 << 3,
+            ),
+            (
+                &self.dense_underlyings[..],
+                &self.sparse_underlyings,
+                1_u8 << 4,
+            ),
+            (
+                &self.dense_instruments[..],
+                &self.sparse_instruments,
+                1_u8 << 5,
+            ),
+        ];
+
+        for &(dense, sparse, bit) in &tiers {
+            if dense.iter().any(Option::is_some) || sparse.len() != 0 {
+                configured |= bit;
+            }
+            if dense.iter().flatten().any(ScopeLimits::has_aggregates)
+                || sparse.iter().any(|(_, lim)| lim.has_aggregates())
+            {
+                aggregate |= bit;
+            }
+        }
+
+        self.configured_tiers = configured;
+        self.aggregate_tiers = aggregate;
+    }
+
     /// Creates an empty [`HierarchicalGate`].
     #[must_use]
     pub fn new() -> Self {
