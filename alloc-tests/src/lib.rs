@@ -328,6 +328,53 @@ mod tests {
         }
         cache_posless.rebuild(&[], &initial_posless_orders, 1);
 
+        // Issue #139 (R12-01) & #148 (N12-02): uniform distinct-limit book + high-quote 2-node
+        // promote/collapse cycle (posless and positioned) after reserve_resting_capacity /
+        // reserve_resting_capacity_with_mark_pairs.
+        let mut cache_r12_posless = IncrementalAccountCache::new(
+            AccountId(78),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_r12_posless.reserve_resting_capacity(1_280);
+        let mut cache_r12_positioned = IncrementalAccountCache::new(
+            AccountId(79),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_r12_positioned.reserve_resting_capacity_with_mark_pairs(1_280, 16);
+        let uniform_1k: Vec<RestingOrderExposure> = (0..1_000_usize)
+            .map(|i| RestingOrderExposure {
+                instrument_id: InstrumentId(1),
+                kind: InstrumentKind::LinearFutureOrPerp,
+                side: Side::Buy,
+                qty_lots: 1,
+                limit_price_ticks: 1 + (i as u128),
+                mark_price_ticks: 100,
+                index_price_ticks: 100,
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                tick_size: 1,
+                frag_loss_quanta: 0,
+                raw_loss_quanta: 0,
+                res_excluded: false,
+                res_quanta: 0,
+            })
+            .collect();
+        let quote_hi_r12 = RestingOrderExposure {
+            limit_price_ticks: 60,
+            mark_price_ticks: 101,
+            index_price_ticks: 101,
+            ..uniform_1k[0]
+        };
+        cache_r12_posless.rebuild(&[], &uniform_1k, 1);
+        cache_r12_positioned.rebuild(&host.pos, &uniform_1k, 1);
+
         let _ = BTreeMap::<u64, u64>::new();
 
         let start = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -633,6 +680,22 @@ mod tests {
             cache_posless.on_fill(&old_mid, Some(&rem_lo), 1).unwrap();
         }
         cache_posless.rebuild(&[], &initial_posless_orders, 3);
+
+        // Issue #139 (R12-01): 0 heap allocations on uniform-book + high-quote 2-node
+        // promote/collapse cycle (posless and positioned + Flow C sync).
+        for _ in 0..32_u32 {
+            cache_r12_posless.apply_order(&quote_hi_r12).unwrap();
+            cache_r12_posless.remove_order(&quote_hi_r12).unwrap();
+
+            cache_r12_positioned.apply_order(&quote_hi_r12).unwrap();
+            cache_r12_positioned.remove_order(&quote_hi_r12).unwrap();
+
+            cache_r12_positioned
+                .on_mark_with_losses(InstrumentId(1), 100, 100, 0, 0)
+                .unwrap();
+            cache_r12_positioned.apply_order(&quote_hi_r12).unwrap();
+            cache_r12_positioned.remove_order(&quote_hi_r12).unwrap();
+        }
 
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
         adm_scoped.rollback(active_bg_hold);
