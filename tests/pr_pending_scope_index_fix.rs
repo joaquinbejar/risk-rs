@@ -199,6 +199,14 @@ impl FullScanOracle {
         now: TimestampNs,
         replaces_order: Option<OrderId>,
     ) -> Result<(), RejectReason> {
+        if let Some(old_id) = replaces_order {
+            let Some(old_live) = self.live.get(&old_id) else {
+                return Err(RejectReason::InvalidState);
+            };
+            if old_live.scope_chain != ctx.scope_chain() {
+                return Err(RejectReason::InvalidState);
+            }
+        }
         let cur_pos = host
             .position_lots(ctx.account, order.instrument_id)
             .map_err(|_| RejectReason::InvalidState)?;
