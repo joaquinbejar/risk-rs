@@ -2417,7 +2417,8 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
-    fn fast_eval_candidate_on_cache(
+    #[allow(clippy::too_many_arguments)]
+    fn fast_eval_with_line(
         &self,
         collateral_quanta: i128,
         cand: &NewOrderInput,
@@ -2425,15 +2426,14 @@ impl IncrementalAccountCache {
         cand_raw_loss: i128,
         cand_res: i128,
         cand_fee_lhs: i128,
+        baseline_res: i128,
+        baseline_req: i128,
+        baseline_abs: u128,
+        existing_line: LineAggregate,
     ) -> Option<(bool, i128, i128)> {
         if self.bad_count != 0 {
             return None;
         }
-        let existing_line = self
-            .lines
-            .get(cand.instrument_id)
-            .copied()
-            .unwrap_or_else(|| LineAggregate::from_candidate(cand));
 
         let extra_lhs_fee = match self.fee_treatment {
             FeeTreatment::RestingFeesIncluded => 0,
@@ -2569,18 +2569,18 @@ impl IncrementalAccountCache {
 
         let proj_res = self
             .total_res
-            .checked_sub(existing_line.res_quanta)?
+            .checked_sub(baseline_res)?
             .checked_add(new_line_res)?;
         let proj_req = self
             .total_req_lines
-            .checked_sub(existing_line.req_line)?
+            .checked_sub(baseline_req)?
             .checked_add(new_line_req)?;
 
         let total_abs = collateral_quanta
             .unsigned_abs()
             .saturating_add(proj_res.unsigned_abs())
             .saturating_add(extra_lhs_fee.unsigned_abs())
-            .saturating_add(self.abs_sum.saturating_sub(existing_line.line_abs))
+            .saturating_add(self.abs_sum.saturating_sub(baseline_abs))
             .saturating_add(new_line_abs)
             .saturating_add(cand_frag_loss.unsigned_abs());
 
@@ -2591,6 +2591,116 @@ impl IncrementalAccountCache {
             .checked_sub(proj_res)?
             .checked_sub(extra_lhs_fee)?;
         Some((avail >= proj_req, avail, proj_req))
+    }
+
+    #[inline]
+    fn fast_eval_candidate_on_cache(
+        &self,
+        collateral_quanta: i128,
+        cand: &NewOrderInput,
+        cand_frag_loss: i128,
+        cand_raw_loss: i128,
+        cand_res: i128,
+        cand_fee_lhs: i128,
+    ) -> Option<(bool, i128, i128)> {
+        let (baseline_res, baseline_req, baseline_abs, existing_line) =
+            match self.lines.get(cand.instrument_id).copied() {
+                Some(line) => (line.res_quanta, line.req_line, line.line_abs, line),
+                None => (0, 0, 0, LineAggregate::from_candidate(cand)),
+            };
+        self.fast_eval_with_line(
+            collateral_quanta,
+            cand,
+            cand_frag_loss,
+            cand_raw_loss,
+            cand_res,
+            cand_fee_lhs,
+            baseline_res,
+            baseline_req,
+            baseline_abs,
+            existing_line,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fast_eval_candidate_with_overlay(
+        &self,
+        collateral_quanta: i128,
+        resting: &[RestingOrderExposure],
+        cand: &NewOrderInput,
+        fee_model: &dyn FeeModel,
+        cand_frag_loss: i128,
+        cand_raw_loss: i128,
+        cand_res: i128,
+        cand_fee_lhs: i128,
+    ) -> Result<Option<(bool, i128, i128)>, RejectReason> {
+        if self.bad_count != 0 {
+            return Ok(None);
+        }
+        let Some(stored_line) = self.lines.get(cand.instrument_id).copied() else {
+            return Ok(self.fast_eval_with_line(
+                collateral_quanta,
+                cand,
+                cand_frag_loss,
+                cand_raw_loss,
+                cand_res,
+                cand_fee_lhs,
+                0,
+                0,
+                0,
+                LineAggregate::from_candidate(cand),
+            ));
+        };
+
+        let mark_differs = stored_line.mark_price_ticks != cand.mark_price_ticks
+            || stored_line.index_price_ticks != cand.index_price_ticks;
+        let existing_line = if mark_differs && !Self::line_terms_differ(&stored_line, cand) {
+            let mut overlaid = stored_line;
+            overlaid.mark_price_ticks = cand.mark_price_ticks;
+            overlaid.index_price_ticks = cand.index_price_ticks;
+            if stored_line.buys_lots > 0 || stored_line.sells_lots > 0 {
+                match self.scan_line_resting_at_mark(
+                    resting,
+                    &stored_line,
+                    cand.mark_price_ticks,
+                    cand.index_price_ticks,
+                    fee_model,
+                    false,
+                )? {
+                    LineRestingScan::Matched(patch) => {
+                        overlaid.frag_loss_sum = patch.frag_loss_sum;
+                        overlaid.raw_loss_pos_sum = patch.raw_loss_pos_sum;
+                    }
+                    LineRestingScan::Mismatch | LineRestingScan::Overflow => return Ok(None),
+                }
+            }
+            if Self::recompute_line_with(
+                &self.tier_table,
+                self.semantics,
+                self.fee_treatment,
+                &mut overlaid,
+            )
+            .is_err()
+            {
+                return Ok(None);
+            }
+            overlaid
+        } else {
+            stored_line
+        };
+
+        Ok(self.fast_eval_with_line(
+            collateral_quanta,
+            cand,
+            cand_frag_loss,
+            cand_raw_loss,
+            cand_res,
+            cand_fee_lhs,
+            stored_line.res_quanta,
+            stored_line.req_line,
+            stored_line.line_abs,
+            existing_line,
+        ))
     }
 
     /// Evaluates candidate admission using only the incrementally maintained cache state
@@ -2677,6 +2787,7 @@ impl IncrementalAccountCache {
         mark_ticks: u128,
         index_ticks: u128,
         fee_model: &dyn FeeModel,
+        require_matching_order_marks: bool,
     ) -> Result<LineRestingScan, RejectReason> {
         let mut buys_lots = 0_u64;
         let mut sells_lots = 0_u64;
@@ -2705,6 +2816,11 @@ impl IncrementalAccountCache {
                 || ord.contract_num != existing.contract_num
                 || ord.contract_den != existing.contract_den
                 || ord.tick_size != existing.tick_size
+            {
+                return Ok(LineRestingScan::Mismatch);
+            }
+            if require_matching_order_marks
+                && (ord.mark_price_ticks != mark_ticks || ord.index_price_ticks != index_ticks)
             {
                 return Ok(LineRestingScan::Mismatch);
             }
@@ -2811,77 +2927,6 @@ impl IncrementalAccountCache {
         }))
     }
 
-    fn mark_line_overflow(&mut self, existing: &LineAggregate) -> Result<(), RiskError> {
-        let mut line = *existing;
-        line.accum_bad = true;
-        self.commit_line_delta(existing.instrument_id, Some(existing), line)
-    }
-
-    fn patch_candidate_line_mark(
-        &mut self,
-        resting: &[RestingOrderExposure],
-        existing: &LineAggregate,
-        cand: &NewOrderInput,
-        fee_model: &dyn FeeModel,
-        new_pos_entry_hash: Option<u64>,
-        new_rest_entry_hash: Option<u64>,
-    ) -> Result<bool, RejectReason> {
-        let new_losses = if existing.buys_lots == 0 && existing.sells_lots == 0 {
-            None
-        } else {
-            match self.scan_line_resting_at_mark(
-                resting,
-                existing,
-                cand.mark_price_ticks,
-                cand.index_price_ticks,
-                fee_model,
-            )? {
-                LineRestingScan::Matched(patch) => {
-                    Some((patch.frag_loss_sum, patch.raw_loss_pos_sum))
-                }
-                LineRestingScan::Mismatch => return Ok(false),
-                LineRestingScan::Overflow => {
-                    if self.mark_line_overflow(existing).is_err() {
-                        return Ok(false);
-                    }
-                    return Ok(true);
-                }
-            }
-        };
-
-        Ok(self
-            .on_mark_single_line_in_place(
-                cand.instrument_id,
-                cand.mark_price_ticks,
-                cand.index_price_ticks,
-                new_losses,
-                new_pos_entry_hash,
-                new_rest_entry_hash,
-            )
-            .is_ok())
-    }
-
-    fn ensure_candidate_mark_wins_after_rebuild(
-        &mut self,
-        resting: &[RestingOrderExposure],
-        cand: &NewOrderInput,
-        fee_model: &dyn FeeModel,
-    ) -> Result<(), RejectReason> {
-        let Some(existing) = self.lines.get(cand.instrument_id).copied() else {
-            return Ok(());
-        };
-        if Self::line_terms_differ(&existing, cand) {
-            return Ok(());
-        }
-        let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
-            || existing.index_price_ticks != cand.index_price_ticks;
-        if !mark_differs {
-            return Ok(());
-        }
-        let _ = self.patch_candidate_line_mark(resting, &existing, cand, fee_model, None, None)?;
-        Ok(())
-    }
-
     /// Evaluates candidate admission using the O(1) incremental path when `bad == 0` and
     /// `ABS < 2^126`, using an explicit host `state_version` for O(1) staleness detection
     /// and falling back to `oracle` when out of domain (**I5**).
@@ -2890,15 +2935,15 @@ impl IncrementalAccountCache {
     ///   has no stale lines (`stale_lines_count == 0`), and its tracked version equals
     ///   `state_version`, slice hashing is skipped entirely. If `cand`'s
     ///   `(mark_price_ticks, index_price_ticks)` differs from the cached line and contract
-    ///   terms match, `cand`'s mark/index wins for `cand.instrument_id` and only that single
-    ///   line is patched in-place (repricing its resting orders in `resting` when present)
-    ///   without a full `rebuild`.
+    ///   terms match, `cand`'s mark/index is applied as a non-mutating single-evaluation
+    ///   overlay (repricing its resting orders in `resting` when present) without mutating
+    ///   cached lines or triggering a `rebuild`.
     /// - **Version-bumped single-instrument mark patch (`O(P + R)`, zero `rebuild`):** when
     ///   `state_version` advances, before falling back to a full `rebuild`, the cache checks
     ///   the `(positions, resting)` hashes modulo `cand.instrument_id`; if only
-    ///   `cand.instrument_id`'s mark/index/resting-losses moved (all other instruments, lots,
-    ///   terms, and slice lengths unchanged), only that line is patched in-place and
-    ///   `state_version` is recorded without rebuilding.
+    ///   `cand.instrument_id`'s host slice mark/index/resting-losses moved (all other
+    ///   instruments, lots, terms, and slice lengths unchanged), only that line is patched
+    ///   in-place and `state_version` is recorded without rebuilding.
     /// - **Constant-time mark updates across version bumps (`O(1)`):** hosts that apply
     ///   incremental mark/loss updates via [`Self::on_mark_with_losses`] (or [`Self::on_mark`]
     ///   when no resting orders exist) followed by [`Self::ack_state_version`] stay on the
@@ -2921,29 +2966,17 @@ impl IncrementalAccountCache {
             && self.tracked_state_version == Some(state_version);
 
         if !version_ok {
-            if self.try_patch_candidate_from_slices(positions, resting, cand, fee_model, false)? {
+            if self.try_patch_candidate_from_slices(positions, resting, cand, fee_model)? {
                 self.tracked_state_version = Some(state_version);
             } else {
                 self.stats.deferred = self.stats.deferred.saturating_add(1);
                 self.rebuild(positions, resting, state_version);
-                self.ensure_candidate_mark_wins_after_rebuild(resting, cand, fee_model)?;
             }
-        } else if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
-            let terms_differ = Self::line_terms_differ(&existing, cand);
-            let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
-                || existing.index_price_ticks != cand.index_price_ticks;
-            if terms_differ {
-                self.stats.deferred = self.stats.deferred.saturating_add(1);
-                self.rebuild(positions, resting, state_version);
-            } else if mark_differs {
-                self.stats.deferred = self.stats.deferred.saturating_add(1);
-                if !self
-                    .patch_candidate_line_mark(resting, &existing, cand, fee_model, None, None)?
-                {
-                    self.rebuild(positions, resting, state_version);
-                    self.ensure_candidate_mark_wins_after_rebuild(resting, cand, fee_model)?;
-                }
-            }
+        } else if let Some(existing) = self.lines.get(cand.instrument_id)
+            && Self::line_terms_differ(existing, cand)
+        {
+            self.stats.deferred = self.stats.deferred.saturating_add(1);
+            self.rebuild(positions, resting, state_version);
         }
 
         self.evaluate_candidate_inner(
@@ -2962,7 +2995,6 @@ impl IncrementalAccountCache {
         resting: &[RestingOrderExposure],
         cand: &NewOrderInput,
         fee_model: &dyn FeeModel,
-        allow_overflow_without_rebuild: bool,
     ) -> Result<bool, RejectReason> {
         if !self.built
             || self.stale_lines_count > 0
@@ -2979,21 +3011,10 @@ impl IncrementalAccountCache {
         let p_changed = p_hash != self.tracked_positions_hash;
 
         if !r_changed && !p_changed {
-            if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
-                let terms_differ = Self::line_terms_differ(&existing, cand);
-                let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
-                    || existing.index_price_ticks != cand.index_price_ticks;
-                if terms_differ {
-                    return Ok(false);
-                }
-                if mark_differs {
-                    self.stats.deferred = self.stats.deferred.saturating_add(1);
-                    if !self.patch_candidate_line_mark(
-                        resting, &existing, cand, fee_model, None, None,
-                    )? {
-                        return Ok(false);
-                    }
-                }
+            if let Some(existing) = self.lines.get(cand.instrument_id)
+                && Self::line_terms_differ(existing, cand)
+            {
+                return Ok(false);
             }
             return Ok(true);
         }
@@ -3041,12 +3062,16 @@ impl IncrementalAccountCache {
             if existing.buys_lots == 0 && existing.sells_lots == 0 {
                 return Ok(false);
             }
+            if !p_changed && existing.pos_count > 0 && mark_differs {
+                return Ok(false);
+            }
             match self.scan_line_resting_at_mark(
                 resting,
                 &existing,
                 cand.mark_price_ticks,
                 cand.index_price_ticks,
                 fee_model,
+                true,
             )? {
                 LineRestingScan::Matched(patch) => {
                     let expected_r_hash = self
@@ -3076,34 +3101,29 @@ impl IncrementalAccountCache {
                     self.tracked_resting_hash = r_hash;
                     return Ok(true);
                 }
-                LineRestingScan::Mismatch => return Ok(false),
-                LineRestingScan::Overflow => {
-                    if !allow_overflow_without_rebuild
-                        || self.mark_line_overflow(&existing).is_err()
-                    {
-                        return Ok(false);
-                    }
-                    return Ok(true);
-                }
+                LineRestingScan::Mismatch | LineRestingScan::Overflow => return Ok(false),
             }
         }
 
         if mark_differs {
             self.stats.deferred = self.stats.deferred.saturating_add(1);
-            if self.patch_candidate_line_mark(
-                resting,
-                &existing,
-                cand,
-                fee_model,
-                new_pos_hash,
-                None,
-            )? {
-                if p_changed {
-                    self.tracked_positions_hash = p_hash;
-                }
-                return Ok(true);
+            if self
+                .on_mark_single_line_in_place(
+                    cand.instrument_id,
+                    cand.mark_price_ticks,
+                    cand.index_price_ticks,
+                    None,
+                    new_pos_hash,
+                    None,
+                )
+                .is_err()
+            {
+                return Ok(false);
             }
-            return Ok(false);
+            if p_changed {
+                self.tracked_positions_hash = p_hash;
+            }
+            return Ok(true);
         }
 
         if let Some(ph) = new_pos_hash {
@@ -3122,11 +3142,12 @@ impl IncrementalAccountCache {
     /// `ABS < 2^126`, falling back to `oracle` otherwise (**I5**, ADR 0003 §4.A).
     ///
     /// Automatically detects stale cache snapshots against `(positions, resting)` or candidate
-    /// line terms by hashing every field of `positions` and `resting`. When only `cand`'s
-    /// `(mark_price_ticks, index_price_ticks)` (and optionally `cand.instrument_id`'s slice
-    /// mark/losses) changed and contract terms match, `cand`'s mark/index wins and only that
-    /// single line is patched in-place (repricing its resting orders when present) without a full
-    /// `rebuild`.
+    /// line terms by hashing every field of `positions` and `resting`. When host slices moved
+    /// only `cand.instrument_id`'s mark/index (and losses when resting orders moved), only that
+    /// single line is patched in-place without a full `rebuild`. When only `cand`'s
+    /// `(mark_price_ticks, index_price_ticks)` differs from the host slices and contract terms
+    /// match, `cand`'s mark/index is applied as a non-mutating single-evaluation overlay without
+    /// mutating cached lines or tracked hashes.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_candidate(
         &mut self,
@@ -3139,10 +3160,9 @@ impl IncrementalAccountCache {
     ) -> Result<(bool, i128, i128), RejectReason> {
         Self::validate_candidate(cand)?;
 
-        if !self.try_patch_candidate_from_slices(positions, resting, cand, fee_model, true)? {
+        if !self.try_patch_candidate_from_slices(positions, resting, cand, fee_model)? {
             self.stats.deferred = self.stats.deferred.saturating_add(1);
             self.rebuild(positions, resting, self.marks_epoch.wrapping_add(1));
-            self.ensure_candidate_mark_wins_after_rebuild(resting, cand, fee_model)?;
         }
 
         self.evaluate_candidate_inner(
@@ -3180,14 +3200,16 @@ impl IncrementalAccountCache {
             fee_model,
         )?;
 
-        if let Some(res) = self.fast_eval_candidate_on_cache(
+        if let Some(res) = self.fast_eval_candidate_with_overlay(
             collateral_quanta,
+            resting,
             cand,
+            fee_model,
             cand_frag_loss,
             cand_raw_loss,
             cand_res,
             cand_fee_lhs,
-        ) {
+        )? {
             self.stats.answered = self.stats.answered.saturating_add(1);
             return Ok(res);
         }
