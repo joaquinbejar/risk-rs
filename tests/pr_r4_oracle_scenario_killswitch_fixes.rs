@@ -133,28 +133,29 @@ fn issue71_reject_burst_bucketed_high_limit_10000() {
     let window_ns = 60_000_000_000_u64;
     let mut monitor = RiskMonitor::new(monitor_cfg(Some(10_000), window_ns), 0, TimestampNs(0));
 
-    // Boundary burst across 60s: 1 at t=0, 9997 at t=59.9s, 2 at t=60.1s -> trips.
+    // Boundary burst across 60s: 1 at t=0 (expired at 60.1s), 9998 at t=59.9s, 2 at t=60.1s -> trips on 2nd.
     assert!(monitor.on_reject(TimestampNs(0)).is_empty());
-    for _ in 0..9_997 {
+    for _ in 0..9_998 {
         assert!(monitor.on_reject(TimestampNs(59_900_000_000)).is_empty());
     }
     assert!(monitor.on_reject(TimestampNs(60_100_000_000)).is_empty());
+    assert_eq!(monitor.current_mode(), KillSwitchMode::Active);
     let actions = monitor.on_reject(TimestampNs(60_100_000_000));
     assert_halted_reject_burst(&actions);
     assert_eq!(monitor.current_mode(), KillSwitchMode::Halted);
 
-    // Expiry check for bucketed window (bucket_width = ceil(60s / 64) = 937_500_000ns).
+    // Exact expiry check at t = 60_000_000_000 (0 + 60s <= 60s expires t=0).
     let mut m_exp = RiskMonitor::new(monitor_cfg(Some(10_000), window_ns), 0, TimestampNs(0));
     for _ in 0..9_999 {
         assert!(m_exp.on_reject(TimestampNs(0)).is_empty());
     }
-    // Advance past full bucketed span (65 buckets).
-    let t_expired = TimestampNs(62_000_000_000);
+    let t_expired = TimestampNs(60_000_000_000);
     for _ in 0..9_999 {
         assert!(m_exp.on_reject(t_expired).is_empty());
     }
     assert_eq!(m_exp.current_mode(), KillSwitchMode::Active);
     assert_halted_reject_burst(&m_exp.on_reject(t_expired));
+    assert_eq!(m_exp.current_mode(), KillSwitchMode::Halted);
 
     // Edge case: limit > 4096 with tiny window_ns < 64 works without error/panic.
     let mut m_tiny = RiskMonitor::new(monitor_cfg(Some(10_000), 10), 0, TimestampNs(0));

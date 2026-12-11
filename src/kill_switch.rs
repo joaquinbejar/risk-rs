@@ -1,10 +1,8 @@
 //! Automated post-trade and telemetry kill-switch triggers (`RiskMonitor`, ADR 0004 §5).
 
-use crate::rate_limit::{BucketedSlidingWindow, RingSlidingWindow};
-use crate::types::{KillSwitchActionFilter, KillSwitchMode, ScopeKey, TimestampNs};
+use std::collections::VecDeque;
 
-const REJECT_RING_THRESHOLD: u32 = 4_096;
-const REJECT_BUCKET_COUNT: usize = 64;
+use crate::types::{KillSwitchActionFilter, KillSwitchMode, ScopeKey, TimestampNs};
 
 /// Policy & threshold configuration for [`RiskMonitor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -74,12 +72,27 @@ pub enum RiskAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct RejectRun {
+    ts: TimestampNs,
+    count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-enum RejectWindow {
-    Uninitialized,
-    Ring(RingSlidingWindow),
-    Bucketed(BucketedSlidingWindow),
+struct ExactRejectWindow {
+    runs: VecDeque<RejectRun>,
+    total: u64,
+}
+
+impl ExactRejectWindow {
+    const fn new() -> Self {
+        Self {
+            runs: VecDeque::new(),
+            total: 0,
+        }
+    }
 }
 
 /// Stateful deterministic real-time monitor decoupled from `AccountHealth` (Claude R9).
@@ -93,7 +106,7 @@ pub struct RiskMonitor {
     consecutive_losses: u32,
     reject_last_ts: TimestampNs,
     reject_count: u32,
-    reject_window: RejectWindow,
+    reject_window: ExactRejectWindow,
     last_heartbeat: TimestampNs,
     current_mode: KillSwitchMode,
 }
@@ -110,7 +123,7 @@ impl RiskMonitor {
             consecutive_losses: 0,
             reject_last_ts: now,
             reject_count: 0,
-            reject_window: RejectWindow::Uninitialized,
+            reject_window: ExactRejectWindow::new(),
             last_heartbeat: now,
             current_mode: KillSwitchMode::Active,
         }
@@ -186,7 +199,14 @@ impl RiskMonitor {
     }
 
     /// Records an upstream/ordstate order rejection and checks reject-burst limits
-    /// using a true sliding window.
+    /// using an exact half-open sliding window `(effective_now - window_ns, effective_now]`.
+    ///
+    /// Timestamps are clamped monotonically (`effective_now = now.max(last_ts)`). Any
+    /// previously recorded reject whose timestamp satisfies
+    /// `oldest + window_ns <= effective_now` has expired and is evicted before counting
+    /// the current reject. When `reject_burst_window_ns == 0`, only rejects at the same
+    /// effective timestamp are counted together. When `reject_burst_limit <= Some(1)`,
+    /// the first reject immediately trips [`KillSwitchMode::Halted`].
     pub fn on_reject(&mut self, now: TimestampNs) -> Vec<RiskAction> {
         let mut actions = Vec::new();
         let Some(limit) = self.config.reject_burst_limit else {
@@ -215,35 +235,55 @@ impl RiskMonitor {
         }
 
         self.reject_last_ts = effective_now;
-        if matches!(self.reject_window, RejectWindow::Uninitialized) {
-            let cap = limit - 1;
-            self.reject_window = if limit <= REJECT_RING_THRESHOLD {
-                match RingSlidingWindow::new(cap as usize, window_ns, false) {
-                    Ok(w) => RejectWindow::Ring(w),
-                    Err(_) => {
-                        self.trip_mode(KillSwitchMode::Halted, "REJECT_BURST", &mut actions);
-                        return actions;
-                    }
-                }
+        while let Some(front) = self.reject_window.runs.front() {
+            if front
+                .ts
+                .0
+                .checked_add(window_ns)
+                .is_some_and(|exp| exp <= effective_now.0)
+            {
+                self.reject_window.total = self
+                    .reject_window
+                    .total
+                    .saturating_sub(u64::from(front.count));
+                self.reject_window.runs.pop_front();
             } else {
-                let buckets = usize::try_from(window_ns.min(REJECT_BUCKET_COUNT as u64))
-                    .unwrap_or(REJECT_BUCKET_COUNT);
-                match BucketedSlidingWindow::new(u64::from(cap), window_ns, buckets, false) {
-                    Ok(w) => RejectWindow::Bucketed(w),
-                    Err(_) => {
-                        self.trip_mode(KillSwitchMode::Halted, "REJECT_BURST", &mut actions);
-                        return actions;
-                    }
-                }
-            };
+                break;
+            }
         }
 
-        let within_limit = match &mut self.reject_window {
-            RejectWindow::Uninitialized => false,
-            RejectWindow::Ring(w) => w.check_and_record(effective_now, false),
-            RejectWindow::Bucketed(w) => w.check_and_record(effective_now, false),
-        };
-        if !within_limit {
+        match self.reject_window.runs.back_mut() {
+            Some(back) if back.ts == effective_now && back.count < u32::MAX => {
+                back.count += 1;
+            }
+            _ => {
+                self.reject_window.runs.push_back(RejectRun {
+                    ts: effective_now,
+                    count: 1,
+                });
+            }
+        }
+        self.reject_window.total += 1;
+
+        let limit_u64 = u64::from(limit);
+        while self.reject_window.total > limit_u64 {
+            let excess = self.reject_window.total - limit_u64;
+            let Some(front) = self.reject_window.runs.front_mut() else {
+                break;
+            };
+            let front_count = u64::from(front.count);
+            if front_count <= excess {
+                self.reject_window.total -= front_count;
+                self.reject_window.runs.pop_front();
+            } else if let Ok(drop_count) = u32::try_from(excess) {
+                front.count -= drop_count;
+                self.reject_window.total -= excess;
+            } else {
+                break;
+            }
+        }
+
+        if self.reject_window.total >= limit_u64 {
             self.trip_mode(KillSwitchMode::Halted, "REJECT_BURST", &mut actions);
         }
         actions
