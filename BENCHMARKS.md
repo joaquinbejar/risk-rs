@@ -1,6 +1,6 @@
 # Benchmarks (`risk-rs`)
 
-This document tracks latency, throughput, and allocation baselines for `risk-rs` (`v0.4.0`, Round-12 refresh at `fix/r12-incremental-slice-patch-shape-key-and-clear`) and compares measured performance against architectural design targets.
+This document tracks latency, throughput, and allocation baselines for `risk-rs` (`v0.4.0`, Round-13 refresh at `fix/r13-incremental-synced-mark-compact-shape-and-live-clear`) and compares measured performance against architectural design targets.
 
 ## Environment & Profile
 
@@ -32,9 +32,10 @@ This document tracks latency, throughput, and allocation baselines for `risk-rs`
     - `incremental_cache_remove_order_fifo_{1000r,10000r}` vs `incremental_cache_remove_order_lifo_10000r`: removes the **oldest** order at the FIFO tail of a single populated line (`R_line = 1_000` or `10_000`) and immediately re-applies it at the list head (advancing a ring cursor so every removal hits the true FIFO tail), compared directly against LIFO head removal at `R_line = 10_000`.
     - `incremental_cache_on_fill_fifo_{1000r,10000r}`: executes a full `on_fill` against the **oldest** alternating `Buy`/`Sell` order at the FIFO tail (`R_line = 1_000` and `10_000`) and re-applies at the list head (keeping `q_lots` bounded in `{10, 15}`).
     - `incremental_cache_apply_remove_order_presized_beyond_rebuild_1k_to_9k` & `incremental_cache_apply_order_burst_9k_presized_beyond_rebuild_1k`: rebuilds with `1,000` orders after `reserve_resting_capacity(10_000)`, then exercises steady-state `apply_order` + `remove_order` at `9,000` live orders and a `9,000`-order fresh `apply_order` burst pushing `resting_arena` from `1,000` to `10,000` (`resting_free_head == EMPTY_NODE`) with zero growth reallocations.
-    - **Same-shape distinct-mark index & sparse `rebuild` clearing (`#127`, `#128`)**:
-      - `incremental_cache_same_shape_distinct_marks_remove_apply_1000r` & `incremental_cache_same_shape_distinct_marks_rebuild_1000r`: `1,000` `Buy 1 @ 90` orders on a single line with distinct placement marks (`100..1099`), verifying `O(1)` `remove_order + apply_order` and `O(K)` `rebuild` via dual exact/per-shape buckets.
-      - `incremental_cache_rebuild_10p_100r_after_1m_reserved`: `rebuild(P=10, R=100)` after `reserve_resting_capacity(1_000_000)`, verifying `O(old_live + R)` sparse bucket clearing instead of `O(peak_capacity)`.
+    - **Same-shape distinct-mark index & live-line sparse `rebuild` clearing (`#127`, `#128`, `#134`, `#135`)**:
+      - `incremental_cache_same_shape_distinct_marks_remove_apply_1000r` & `incremental_cache_same_shape_distinct_marks_rebuild_1000r`: `1,000` `Buy 1 @ 90` orders on a single line with distinct placement marks (`100..1099`) and an open position (`single_pos`) setting the line mark (`#135`: clean position-less lines deterministically take the lexicographic maximum `(mark_price_ticks, index_price_ticks)`), verifying `O(1)` `remove_order + apply_order` and `O(K)` `rebuild` via dual exact/compact-shape buckets.
+      - `incremental_cache_rebuild_10p_100r_after_1m_reserved`: `rebuild(P=10, R=100)` after `reserve_resting_capacity(1_000_000)`, verifying `O(old_live_nodes + live_lines + R)` live-line bucket clearing instead of `O(peak_capacity)`.
+      - `incremental_cache_rebuild_10p_100r_after_100k_cancelled_to_100`: `rebuild(P=10, R=100)` after rebuilding `100,000` live orders and cancelling `99,900` via `remove_order` (leaving `99,900` freed tombstones in `resting_arena`), verifying that clearing only live lines' `resting_heads` lists avoids scanning freed arena slots (`R9P-01` / `N9-02`).
   - `incremental_cache_incremental_cycle` exercises `apply_order` + `on_mark_with_losses` + `on_mark` + `on_fill` across oscillating marks (`100 <-> 101`) with `100` positions.
   - `dense_scenario_cache_s15` measures full portfolio recomputation (`evaluate_portfolio_b`, `20` legs × `20` orders, `S = 15`), while `dense_scenario_cache_s15_apply_leg_delta` and `dense_scenario_cache_s15_evaluate_candidate_delta` measure the `O(S)` incremental API (`S = 15`).
   - `admission` benches cover:
@@ -70,33 +71,34 @@ make alloc-test
 | `hierarchical_gate_6level` | 64 | 322.91 | 350.25 | 365.89 | 548.17 | 321.25 | 3.11 M ops/s |
 | `hierarchical_gate_6level_compiled_replaced` | 64 | 79.44 | 82.03 | 83.34 | 98.31 | 80.01 | 12.45 M ops/s |
 | `scaled_token_bucket_consume` | 4096 | 2.67 | 3.18 | 3.34 | 3.36 | 2.70 | 369.75 M ops/s |
-| `incremental_cache_evaluate` | 512 | 54.69 | 56.48 | 60.87 | 67.14 | 54.88 | 18.21 M ops/s |
-| `incremental_cache_evaluate_18dp_5tier` | 512 | 61.69 | 63.40 | 68.04 | 83.98 | 61.97 | 16.13 M ops/s |
-| `incremental_cache_evaluate_versioned_100p_100r` | 512 | 46.14 | 47.77 | 52.08 | 62.17 | 46.26 | 21.60 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_empty_line0_100p_100r` | 512 | 55.83 | 61.04 | 66.65 | 80.73 | 56.23 | 17.77 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_populated_line0_100p_100r` | 512 | 58.27 | 60.06 | 64.29 | 73.89 | 58.64 | 17.04 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_c_other_inst_mut_100p_10000r` | 128 | 300.45 | 307.62 | 319.34 | 354.82 | 301.71 | 3.31 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_d_alt_insts_100p_10000r` | 512 | 72.02 | 73.81 | 78.61 | 89.03 | 72.38 | 13.81 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_100p_10000r` | 64 | 2655.59 | 2728.52 | 2799.48 | 2968.09 | 2662.10 | 0.38 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_1000p_100000r` | 64 | 2648.44 | 2729.83 | 2826.83 | 2975.91 | 2658.10 | 0.38 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_noid_resting_fees_100p_10000r` | 64 | 2631.52 | 2702.48 | 2913.42 | 3457.03 | 2638.61 | 0.38 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_noid_adr0014_100p_10000r` | 512 | 66.89 | 73.00 | 78.29 | 93.99 | 67.55 | 14.79 M ops/s |
-| `incremental_cache_evaluate_fresh_slice_100p_100r` | 64 | 1261.06 | 1356.11 | 1499.36 | 1608.06 | 1278.81 | 0.78 M ops/s |
-| `incremental_cache_incremental_cycle` | 128 | 355.47 | 383.46 | 391.28 | 451.17 | 355.80 | 2.81 M ops/s |
-| `incremental_cache_remove_order_fifo_1000r` | 256 | 248.86 | 263.51 | 283.53 | 351.40 | 249.25 | 4.01 M ops/s |
-| `incremental_cache_remove_order_fifo_10000r` | 256 | 266.44 | 282.71 | 296.39 | 388.67 | 266.51 | 3.75 M ops/s |
-| `incremental_cache_remove_order_lifo_10000r` | 256 | 204.43 | 220.21 | 232.10 | 286.30 | 205.02 | 4.88 M ops/s |
-| `incremental_cache_on_fill_fifo_1000r` | 256 | 273.60 | 290.20 | 304.04 | 335.94 | 273.84 | 3.65 M ops/s |
-| `incremental_cache_on_fill_fifo_10000r` | 256 | 288.41 | 305.01 | 328.12 | 412.76 | 288.87 | 3.46 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_100p_10000r` | 64 | 2634.11 | 2737.62 | 2848.97 | 2957.03 | 2639.40 | 0.38 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_100p_10000r` | 64 | 2714.84 | 2904.30 | 3023.44 | 3575.52 | 2727.80 | 0.37 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_1000p_100000r` | 64 | 2630.20 | 2729.83 | 2869.14 | 3006.52 | 2642.57 | 0.38 M ops/s |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_1000p_100000r` | 64 | 2701.83 | 2774.09 | 2879.56 | 3025.39 | 2703.15 | 0.37 M ops/s |
-| `incremental_cache_apply_remove_order_presized_beyond_rebuild_1k_to_9k` | 256 | 251.79 | 268.88 | 285.48 | 362.96 | 253.50 | 3.94 M ops/s |
-| `incremental_cache_apply_order_burst_9k_presized_beyond_rebuild_1k` | 1 | 1237208.00 | 1254041.00 | 1268500.00 | 1268500.00 | 1232392.46 | 0.00 M ops/s |
-| `incremental_cache_same_shape_distinct_marks_remove_apply_1000r` | 256 | 238.45 | 250.16 | 279.30 | 385.58 | 239.70 | 4.17 M ops/s |
-| `incremental_cache_same_shape_distinct_marks_rebuild_1000r` | 16 | 41078.12 | 42065.12 | 43721.31 | 48385.44 | 41167.74 | 0.02 M ops/s |
-| `incremental_cache_rebuild_10p_100r_after_1m_reserved` | 64 | 3948.56 | 4093.11 | 4253.27 | 6330.73 | 3959.19 | 0.25 M ops/s |
+| `incremental_cache_evaluate` | 512 | 54.77 | 82.60 | 99.61 | 1366.21 | 63.74 | 15.68 M ops/s |
+| `incremental_cache_evaluate_18dp_5tier` | 512 | 100.18 | 104.49 | 165.69 | 271.97 | 90.50 | 11.04 M ops/s |
+| `incremental_cache_evaluate_versioned_100p_100r` | 512 | 45.90 | 79.43 | 112.47 | 199.79 | 52.53 | 19.02 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_empty_line0_100p_100r` | 512 | 55.74 | 85.61 | 99.45 | 139.89 | 58.73 | 17.01 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_populated_line0_100p_100r` | 512 | 60.06 | 70.31 | 104.98 | 159.02 | 61.77 | 16.18 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_c_other_inst_mut_100p_10000r` | 128 | 299.48 | 304.69 | 395.51 | 773.76 | 301.99 | 3.31 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_d_alt_insts_100p_10000r` | 512 | 73.41 | 85.37 | 116.94 | 180.66 | 75.43 | 13.25 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_100p_10000r` | 64 | 2690.75 | 4232.42 | 4315.11 | 5084.62 | 3063.72 | 0.33 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_1000p_100000r` | 64 | 2688.80 | 4235.03 | 4312.50 | 4843.75 | 2998.16 | 0.33 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_noid_resting_fees_100p_10000r` | 64 | 2617.84 | 4195.97 | 4274.09 | 8393.23 | 2909.23 | 0.34 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_noid_adr0014_100p_10000r` | 512 | 69.58 | 70.88 | 72.75 | 90.33 | 69.30 | 14.42 M ops/s |
+| `incremental_cache_evaluate_fresh_slice_100p_100r` | 64 | 1332.03 | 1353.52 | 1417.31 | 3442.70 | 1341.49 | 0.75 M ops/s |
+| `incremental_cache_incremental_cycle` | 128 | 351.56 | 501.30 | 600.59 | 1712.56 | 393.01 | 2.54 M ops/s |
+| `incremental_cache_remove_order_fifo_1000r` | 256 | 244.14 | 336.43 | 395.02 | 2784.50 | 276.02 | 3.62 M ops/s |
+| `incremental_cache_remove_order_fifo_10000r` | 256 | 279.95 | 389.81 | 495.28 | 1138.02 | 306.07 | 3.27 M ops/s |
+| `incremental_cache_remove_order_lifo_10000r` | 256 | 211.59 | 286.62 | 358.40 | 1051.11 | 227.70 | 4.39 M ops/s |
+| `incremental_cache_on_fill_fifo_1000r` | 256 | 266.60 | 273.60 | 282.88 | 326.66 | 267.38 | 3.74 M ops/s |
+| `incremental_cache_on_fill_fifo_10000r` | 256 | 394.04 | 502.77 | 626.46 | 8101.40 | 393.47 | 2.54 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_100p_10000r` | 64 | 2832.03 | 4404.30 | 4839.84 | 5195.31 | 3247.69 | 0.31 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_100p_10000r` | 64 | 2758.47 | 4361.98 | 4679.05 | 5336.59 | 3065.80 | 0.33 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_1000p_100000r` | 64 | 2663.41 | 4175.78 | 4488.28 | 4808.59 | 2899.55 | 0.34 M ops/s |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_1000p_100000r` | 64 | 2784.50 | 4474.61 | 4946.61 | 9762.38 | 3307.90 | 0.30 M ops/s |
+| `incremental_cache_apply_remove_order_presized_beyond_rebuild_1k_to_9k` | 256 | 329.10 | 366.70 | 458.33 | 593.59 | 328.93 | 3.04 M ops/s |
+| `incremental_cache_apply_order_burst_9k_presized_beyond_rebuild_1k` | 1 | 1148125.00 | 1636500.00 | 2217250.00 | 2217250.00 | 1267215.80 | 0.00 M ops/s |
+| `incremental_cache_same_shape_distinct_marks_remove_apply_1000r` | 256 | 230.47 | 307.62 | 518.39 | 759.60 | 242.77 | 4.12 M ops/s |
+| `incremental_cache_same_shape_distinct_marks_rebuild_1000r` | 16 | 39174.44 | 42182.25 | 50539.06 | 55080.69 | 39529.89 | 0.03 M ops/s |
+| `incremental_cache_rebuild_10p_100r_after_1m_reserved` | 64 | 3839.19 | 3978.52 | 4369.80 | 5652.34 | 3854.02 | 0.26 M ops/s |
+| `incremental_cache_rebuild_10p_100r_after_100k_cancelled_to_100` | 1 | 7541.00 | 8458.00 | 9625.00 | 9625.00 | 7480.79 | 0.13 M ops/s |
 | `dense_scenario_cache_s15` *(full recompute)* | 128 | 389.32 | 420.25 | 437.83 | 497.07 | 389.85 | 2.56 M ops/s |
 | `dense_scenario_cache_s15_apply_leg_delta` | 1024 | 22.79 | 25.55 | 26.86 | 30.35 | 22.80 | 43.82 M ops/s |
 | `dense_scenario_cache_s15_evaluate_candidate_delta` | 1024 | 15.26 | 17.29 | 18.96 | 23.32 | 15.18 | 65.80 M ops/s |
@@ -154,33 +156,34 @@ make alloc-test
 | `hierarchical_gate_6level` | **265.93 ns** | `[260.82 ns, 271.41 ns]` |
 | `hierarchical_gate_6level_compiled_replaced` | **81.758 ns** | `[80.731 ns, 83.627 ns]` |
 | `scaled_token_bucket_consume` | **1.8972 ns** | `[1.8672 ns, 1.9398 ns]` |
-| `incremental_cache_evaluate` | **61.390 ns** | `[61.292 ns, 61.492 ns]` |
-| `incremental_cache_evaluate_18dp_5tier` | **62.509 ns** | `[62.427 ns, 62.603 ns]` |
-| `incremental_cache_evaluate_versioned_100p_100r` | **45.258 ns** | `[45.193 ns, 45.324 ns]` |
-| `incremental_cache_evaluate_versioned_diff_mark_empty_line0_100p_100r` | **54.853 ns** | `[54.747 ns, 54.969 ns]` |
-| `incremental_cache_evaluate_versioned_diff_mark_populated_line0_100p_100r` | **57.501 ns** | `[57.409 ns, 57.613 ns]` |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_c_other_inst_mut_100p_10000r` | **300.18 ns** | `[299.60 ns, 300.86 ns]` |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_d_alt_insts_100p_10000r` | **72.799 ns** | `[72.541 ns, 73.140 ns]` |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_100p_10000r` | **2.6379 µs** | `[2.6353 µs, 2.6411 µs]` |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_1000p_100000r` | **2.5826 µs** | `[2.5750 µs, 2.5920 µs]` |
-| `incremental_cache_evaluate_versioned_diff_mark_noid_resting_fees_100p_10000r` | **2.5360 µs** | `[2.5308 µs, 2.5422 µs]` |
-| `incremental_cache_evaluate_versioned_diff_mark_noid_adr0014_100p_10000r` | **64.895 ns** | `[64.693 ns, 65.141 ns]` |
-| `incremental_cache_evaluate_fresh_slice_100p_100r` | **1.2906 µs** | `[1.2823 µs, 1.3002 µs]` |
-| `incremental_cache_incremental_cycle` | **335.27 ns** | `[333.16 ns, 337.63 ns]` |
-| `incremental_cache_remove_order_fifo_1000r` | **236.31 ns** | `[235.35 ns, 237.47 ns]` |
-| `incremental_cache_remove_order_fifo_10000r` | **255.42 ns** | `[253.62 ns, 257.34 ns]` |
-| `incremental_cache_remove_order_lifo_10000r` | **209.09 ns** | `[205.38 ns, 213.96 ns]` |
-| `incremental_cache_on_fill_fifo_1000r` | **313.88 ns** | `[289.70 ns, 344.19 ns]` |
-| `incremental_cache_on_fill_fifo_10000r` | **292.08 ns** | `[290.68 ns, 293.50 ns]` |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_100p_10000r` | **2.9576 µs** | `[2.7788 µs, 3.1835 µs]` |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_100p_10000r` | **2.8612 µs** | `[2.8060 µs, 2.9185 µs]` |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_1000p_100000r` | **2.7411 µs** | `[2.6971 µs, 2.7962 µs]` |
-| `incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_1000p_100000r` | **3.0156 µs** | `[2.9243 µs, 3.1111 µs]` |
-| `incremental_cache_apply_remove_order_presized_beyond_rebuild_1k_to_9k` | **265.27 ns** | `[262.09 ns, 269.16 ns]` |
-| `incremental_cache_apply_order_burst_9k_presized_beyond_rebuild_1k` | **1.2591 ms** | `[1.2570 ms, 1.2613 ms]` |
-| `incremental_cache_same_shape_distinct_marks_remove_apply_1000r` | **240.15 ns** | `[238.80 ns, 242.21 ns]` |
-| `incremental_cache_same_shape_distinct_marks_rebuild_1000r` | **40.687 µs** | `[40.622 µs, 40.754 µs]` |
-| `incremental_cache_rebuild_10p_100r_after_1m_reserved` | **3.9314 µs** | `[3.9250 µs, 3.9391 µs]` |
+| `incremental_cache_evaluate` | **57.805 ns** | `[56.942 ns, 58.775 ns]` |
+| `incremental_cache_evaluate_18dp_5tier` | **66.272 ns** | `[65.393 ns, 67.343 ns]` |
+| `incremental_cache_evaluate_versioned_100p_100r` | **46.502 ns** | `[46.353 ns, 46.691 ns]` |
+| `incremental_cache_evaluate_versioned_diff_mark_empty_line0_100p_100r` | **57.227 ns** | `[56.880 ns, 57.709 ns]` |
+| `incremental_cache_evaluate_versioned_diff_mark_populated_line0_100p_100r` | **59.614 ns** | `[59.261 ns, 60.204 ns]` |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_c_other_inst_mut_100p_10000r` | **298.59 ns** | `[298.14 ns, 299.19 ns]` |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_d_alt_insts_100p_10000r` | **75.222 ns** | `[75.000 ns, 75.492 ns]` |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_100p_10000r` | **2.6563 µs** | `[2.6354 µs, 2.6809 µs]` |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_1000p_100000r` | **2.6711 µs** | `[2.6509 µs, 2.6980 µs]` |
+| `incremental_cache_evaluate_versioned_diff_mark_noid_resting_fees_100p_10000r` | **2.5976 µs** | `[2.5840 µs, 2.6194 µs]` |
+| `incremental_cache_evaluate_versioned_diff_mark_noid_adr0014_100p_10000r` | **67.593 ns** | `[67.240 ns, 68.052 ns]` |
+| `incremental_cache_evaluate_fresh_slice_100p_100r` | **1.2720 µs** | `[1.2673 µs, 1.2775 µs]` |
+| `incremental_cache_incremental_cycle` | **337.06 ns** | `[335.91 ns, 338.37 ns]` |
+| `incremental_cache_remove_order_fifo_1000r` | **236.16 ns** | `[234.72 ns, 237.45 ns]` |
+| `incremental_cache_remove_order_fifo_10000r` | **245.98 ns** | `[245.26 ns, 246.82 ns]` |
+| `incremental_cache_remove_order_lifo_10000r` | **206.40 ns** | `[205.60 ns, 207.21 ns]` |
+| `incremental_cache_on_fill_fifo_1000r` | **258.41 ns** | `[257.78 ns, 259.12 ns]` |
+| `incremental_cache_on_fill_fifo_10000r` | **270.83 ns** | `[269.77 ns, 272.05 ns]` |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_100p_10000r` | **2.6318 µs** | `[2.6189 µs, 2.6493 µs]` |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_100p_10000r` | **2.6693 µs** | `[2.6614 µs, 2.6790 µs]` |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_1000p_100000r` | **2.5979 µs** | `[2.5919 µs, 2.6062 µs]` |
+| `incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_1000p_100000r` | **2.7052 µs** | `[2.6965 µs, 2.7130 µs]` |
+| `incremental_cache_apply_remove_order_presized_beyond_rebuild_1k_to_9k` | **234.04 ns** | `[233.39 ns, 234.79 ns]` |
+| `incremental_cache_apply_order_burst_9k_presized_beyond_rebuild_1k` | **1.0134 ms** | `[1.0103 ms, 1.0170 ms]` |
+| `incremental_cache_same_shape_distinct_marks_remove_apply_1000r` | **223.65 ns** | `[222.63 ns, 224.61 ns]` |
+| `incremental_cache_same_shape_distinct_marks_rebuild_1000r` | **36.567 µs** | `[36.444 µs, 36.709 µs]` |
+| `incremental_cache_rebuild_10p_100r_after_1m_reserved` | **3.7033 µs** | `[3.6895 µs, 3.7185 µs]` |
+| `incremental_cache_mass_cancel/incremental_cache_rebuild_10p_100r_after_100k_cancelled_to_100` | **6.1541 µs** | `[5.7792 µs, 6.5040 µs]` |
 | `dense_scenario_cache_s15` *(full recompute)* | **387.28 ns** | `[383.53 ns, 391.11 ns]` |
 | `dense_scenario_cache_s15_apply_leg_delta` | **23.358 ns** | `[23.308 ns, 23.417 ns]` |
 | `dense_scenario_cache_s15_evaluate_candidate_delta` | **14.789 ns** | `[14.696 ns, 14.885 ns]` |
@@ -226,6 +229,19 @@ make alloc-test
 | `mc_var_10k_paths_10_assets` | **539.59 µs** | `[537.60 µs, 541.74 µs]` |
 | `mc_var_10k_paths_50_assets` | **3.3398 ms** | `[3.3296 ms, 3.3509 ms]` |
 
+### Incremental Cache Resting-Index Memory Footprint (`#134`)
+
+Measured in release mode (`--release`) via `core::mem::size_of` and exact `Vec` capacity totals (`resting_arena`, `resting_buckets`, `shape_arena`, `shape_buckets`):
+
+- `size_of::<RestingNode>()`: **`240 B`**
+- `size_of::<ShapeNode>()`: **`32 B`** (reduced from `224 B` by dropping the redundant 192 B `sample_ord` copy and comparing against `resting_arena[shape.head_exact].ord`)
+
+| Scenario | `resting_arena` | `resting_buckets` | `shape_arena` | `shape_buckets` | Total Index Footprint | Per-Order Cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `reserve_resting_capacity(1_000_000)` | 240,000,000 B (228.88 MiB) | 8,388,608 B (8.00 MiB) | 32,000,000 B (30.52 MiB) | 8,388,608 B (8.00 MiB) | **288,777,216 B (275.40 MiB)** | **288.8 B/order** |
+| Unreserved `rebuild(1_000, 1_000_000)` (collapsed to `1,000` shapes) | 240,000,000 B (228.88 MiB) | 8,388,608 B (8.00 MiB) | **32,768 B (32.00 KiB)** *(cap=1,024)* | **8,192 B (8.00 KiB)** *(2,048 slots)* | **248,429,568 B (236.92 MiB)** | **248.4 B/order** |
+| Unreserved `rebuild(1_000, 1_000_000)` (`1,000,000` distinct shapes) | 240,000,000 B (228.88 MiB) | 8,388,608 B (8.00 MiB) | 33,554,432 B (32.00 MiB) *(cap=1,048,576)* | 8,388,608 B (8.00 MiB) | **290,331,648 B (276.88 MiB)** | **290.3 B/order** |
+
 ### Baseline vs Design Targets
 
 | Path / Benchmark | Measured p50 (`throughput_bench`) | Criterion Estimate | Design Target | Status |
@@ -261,11 +277,11 @@ make alloc-test
    - **Remaining admission gap (`< 45 ns` target)**: Even on static marks with `(P=1, R=0)`, `reserve` + `rollback` is `121.42 ns p50` (`113.47 ns` Criterion) and `reserve` + `commit` + `release` is `219.24 ns p50` (`216.69 ns` Criterion) due to host trait calls, mark recording, scope checks, and hold lifecycle bookkeeping.
 
 4. **Caches, `MarginRsOracle`, Greeks, and Stress Grid**:
-   - **`IncrementalAccountCache` (`#45`, `#107`, `#109`, `#116`, `#118`, `#119`, `#120`, `#123`, `#126`, `#127`, `#128`)**: Uses a pre-allocated slab + `InstSlotMap` hash table (`LineTable`), per-line `LineOverlayMemo` entries keyed by `(line_rev, mark, index, fee_identity)`, and a dual-bucket `O(1)` intrusive per-line multiset resting-order index (`resting_arena` + exact `entry_hash` `resting_buckets` + per-shape `(line_idx, shape_hash)` `shape_arena`/`shape_buckets` + per-line `resting_marks_dirty`/`resting_synced_mark`). Equal-mark `evaluate_candidate_versioned` stays `O(1)` (`45.26 ns` Criterion / `46.14 ns p50` at `100p/100r`), whereas `evaluate_candidate` with alternating slice buffers pays `O(P + R)` full field hashing (`1.29 µs` Criterion / `1.26 µs p50`).
-     - **`O(1)` same-shape distinct-mark ops & linear `rebuild` (`#127`)**: Keying `resting_buckets` by exact `entry_hash` distributes `1,000` `Buy 1 @ 90` orders at distinct placement marks uniformly across buckets (`incremental_cache_same_shape_distinct_marks_remove_apply_1000r`: `240.15 ns` Criterion / `238.45 ns p50`, and `incremental_cache_same_shape_distinct_marks_rebuild_1000r`: `40.69 µs` Criterion / `41.08 µs p50`), while the parallel `ShapeNode` registry keeps dirty-line shape lookup `O(1)` and enforces `resting_synced_mark` (`#116`).
-     - **Sparse `O(old_live + R)` `rebuild` clearing (`#128`)**: `rebuild` clears `resting_buckets` and `shape_buckets` by iterating live arena entries when sparsely populated instead of `.fill(EMPTY_NODE)` over peak capacity (`incremental_cache_rebuild_10p_100r_after_1m_reserved`: `3.93 µs` Criterion / `3.95 µs p50`).
-     - **`O(1)` FIFO worst-case `remove_order` & `on_fill` (`#119`, `#123`)**: Open-addressing bucket lookup unlinks even the oldest (FIFO tail) resting order in `O(1)` regardless of `R_line`: `incremental_cache_remove_order_fifo_1000r` (`236.31 ns` Criterion / `248.86 ns p50`) and `incremental_cache_remove_order_fifo_10000r` (`255.42 ns` Criterion / `266.44 ns p50`) vs LIFO head removal (`209.09 ns` Criterion / `204.43 ns p50`), and `incremental_cache_on_fill_fifo_{1000r,10000r}` stays flat at `292.08–313.88 ns` Criterion (`273.60–288.41 ns p50`).
-     - **`O(1)` pre-sized `apply_order` beyond rebuild size (`#118`, `#119`, `#123`)**: Calling `reserve_resting_capacity(10_000)` before/after a `1,000`-order `rebuild` keeps both steady-state `apply_order` + `remove_order` at `9,000` live orders (`265.27 ns` Criterion / `251.79 ns p50`) and a fresh `9,000`-order `apply_order` burst pushing `resting_arena` from `1,000` to `10,000` (`1.259 ms` Criterion / `1.237 ms p50`) allocation-free and `O(1)`.
+   - **`IncrementalAccountCache` (`#45`, `#107`, `#109`, `#116`, `#118`, `#119`, `#120`, `#123`, `#126`, `#127`, `#128`, `#132`, `#133`, `#134`, `#135`)**: Uses a pre-allocated slab + `InstSlotMap` hash table (`LineTable`), per-line `LineOverlayMemo` entries keyed by `(line_rev, mark, index, fee_identity)`, and a dual-bucket `O(1)` intrusive per-line multiset resting-order index (`resting_arena` `240 B/node` + exact `entry_hash` `resting_buckets` + compact `32 B/node` per-shape `(line_idx, shape_hash)` `shape_arena`/`shape_buckets` + per-line `resting_marks_dirty`/`resting_synced_mark`/`resting_sync_epoch`). Equal-mark `evaluate_candidate_versioned` stays `O(1)` (`46.50 ns` Criterion / `45.90 ns p50` at `100p/100r`), whereas `evaluate_candidate` with alternating slice buffers pays `O(P + R)` full field hashing (`1.27 µs` Criterion / `1.33 µs p50`).
+     - **`O(1)` same-shape distinct-mark ops, single-hash fast path, & linear `rebuild` (`#127`, `#134`)**: Keying `resting_buckets` by exact `entry_hash` distributes `1,000` `Buy 1 @ 90` orders at distinct placement marks uniformly across buckets (`incremental_cache_same_shape_distinct_marks_remove_apply_1000r`: `223.65 ns` Criterion / `230.47 ns p50`, and `incremental_cache_same_shape_distinct_marks_rebuild_1000r`: `36.57 µs` Criterion / `39.17 µs p50`), while compact `32 B` `ShapeNode`s, pre-hashed lookup/insert helpers (`find_resting_node_with_hash` / `insert_resting_node_with_hash`), and lazy unreserved `shape_arena` growth cut memory footprint by ~40% (`275.40 MiB` reserved 1M; `32.00 KiB` `shape_arena` on collapsed 1M rebuild) and enforce exact + `Known` synced-mark safety (`#116`, `#132`, `#133`, `#135`).
+     - **Live-line `O(old_live_nodes + live_lines + R)` `rebuild` clearing (`#128`)**: `rebuild` clears `resting_buckets` and `shape_buckets` by walking only live lines' `resting_heads` lists (never freed arena tombstones) when sparsely populated instead of `.fill(EMPTY_NODE)` over peak capacity (`incremental_cache_rebuild_10p_100r_after_1m_reserved`: `3.70 µs` Criterion / `3.84 µs p50`; `incremental_cache_rebuild_10p_100r_after_100k_cancelled_to_100`: `6.15 µs` Criterion / `7.54 µs p50`).
+     - **`O(1)` FIFO worst-case `remove_order` & `on_fill` (`#119`, `#123`)**: Open-addressing bucket lookup unlinks even the oldest (FIFO tail) resting order in `O(1)` regardless of `R_line`: `incremental_cache_remove_order_fifo_1000r` (`236.16 ns` Criterion / `244.14 ns p50`) and `incremental_cache_remove_order_fifo_10000r` (`245.98 ns` Criterion / `279.95 ns p50`) vs LIFO head removal (`206.40 ns` Criterion / `211.59 ns p50`), and `incremental_cache_on_fill_fifo_{1000r,10000r}` measures `258.41–270.83 ns` Criterion (`266.60–394.04 ns p50`).
+     - **`O(1)` pre-sized `apply_order` beyond rebuild size (`#118`, `#119`, `#123`)**: Calling `reserve_resting_capacity(10_000)` before/after a `1,000`-order `rebuild` keeps both steady-state `apply_order` + `remove_order` at `9,000` live orders (`234.04 ns` Criterion / `329.10 ns p50`) and a fresh `9,000`-order `apply_order` burst pushing `resting_arena` from `1,000` to `10,000` (`1.013 ms` Criterion / `1.148 ms p50`) allocation-free and `O(1)`.
      - **`O(1)` per-line overlay memo hit**: Unchanged `(line_rev, mark, index)` when fee-free / `Adr0014` or when `FeeModel::schedule_identity()` returns `Some(id)`: repeated queries on empty line `0` (`58.31 ns` Criterion / `55.18 ns p50`), populated line `0` with `ZeroFeeModel` (`62.15 ns` Criterion / `59.73 ns p50`), Flow C interleaved with `apply_order`/`remove_order` on another instrument (`266.10 ns` Criterion / `269.53 ns p50` for the full 3-op cycle at `100p/10_000r`), Flow D alternating between two instruments (`72.45 ns` Criterion / `71.94 ns p50` at `100p/10_000r`), and `FeeTreatment::Adr0014` even with `NoIdForwardingFeeModel` returning `schedule_identity() == None` (`68.09 ns` Criterion / `67.71 ns p50`).
      - **`O(R_line)` per-line intrusive-index miss (conditional on `R_line`, independent of `R_total`)**: Occurs on candidate mark ticks (`Flow E`, `101 <-> 102`), on candidate overlays after `on_mark_with_losses` (`resting_marks_dirty[line_idx]`), on first differing-mark evaluation after a line mutation, or on every differing-mark evaluation under `FeeTreatment::RestingFeesIncluded` when a custom `FeeModel` returns `schedule_identity() == None` (`overlay_unmemoizable_misses`). This miss path is `O(R_line)` (not `O(1)` and not `O(R_total)`): Flow E (`R_line = 100`) stays flat across a 10× increase in `R_total` (`2.674 µs` Criterion at `100p/10_000r` vs `2.613 µs` at `1_000p/100_000r`), Flow E after `on_mark_with_losses` stays flat (`2.609 µs` vs `2.598 µs` Criterion), and live `on_mark_with_losses` round-trip ticks + Flow E overlay (`100 <-> 101` line tick + `100 <-> 102` overlay) stay flat (`2.664 µs` vs `2.668 µs` Criterion). `NoIdForwardingFeeModel` under `RestingFeesIncluded` (`R_line = 100`) measures `2.581 µs` Criterion (`2.615 µs p50`).
    - **`MarginRsOracle` (`#79`, `#80`)**: Precompiled tiers and `O(1)` generation-stamped `OracleSlotMap` evaluate `64` positions + `64` resting orders across `5` tiers at `18`-dp wide arithmetic (`margin_rs_oracle_wide_64p_64r_5tier_18dp`) in `21.89 µs` Criterion (`21.89 µs p50`).

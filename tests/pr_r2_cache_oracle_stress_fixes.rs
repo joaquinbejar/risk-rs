@@ -430,7 +430,7 @@ fn issue44_on_mark_marks_resting_order_losses_stale_until_refreshed() {
             .unwrap_err(),
         RejectReason::InvalidState
     );
-    let mut r1_remove = r1;
+    let mut r1_remove = r1_at_50;
     r1_remove.frag_loss_quanta = 500;
     r1_remove.raw_loss_quanta = 500;
     cache.remove_order(&r1_remove).unwrap();
