@@ -3685,6 +3685,115 @@ fn bench_incremental_resting_index(
             },
         ));
 
+        // Issue #160 (R14-03): Z1 closing fill (q: +1 -> 0) and Z3 remove_position with an
+        // off-mark quote placed while positioned still resting on a K=10,000 uniform line.
+        let z1_x0 = resting_order_with_fee(
+            0,
+            Side::Sell,
+            1_000_000_000,
+            200,
+            100,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let z1_y0 = resting_order_with_fee(
+            0,
+            Side::Buy,
+            1_000_000_000,
+            95,
+            100,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let mut z1_init = uniform_10k.clone();
+        z1_init.push(z1_x0);
+        z1_init.push(z1_y0);
+        let mut cache_z1 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_z1.reserve_resting_capacity_with_mark_pairs(k + 16, 16);
+        cache_z1.rebuild(&[], &z1_init, 1);
+        let mut z1_state = (cache_z1, z1_x0, z1_y0, z1_x0, false);
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_z1_quote_while_positioned_closing_fill_10000r",
+            512,
+            &mut z1_state,
+            |(cache, x, y, nx, has_quote)| {
+                if *has_quote {
+                    cache.remove_order(&quote_hi).unwrap();
+                    *has_quote = false;
+                }
+                if x.qty_lots <= 2 || y.qty_lots <= 2 {
+                    cache.remove_order(x).unwrap();
+                    cache.remove_order(y).unwrap();
+                    *x = z1_x0;
+                    *y = z1_y0;
+                    cache.apply_order(x).unwrap();
+                    cache.apply_order(y).unwrap();
+                }
+                let ny = resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    y.qty_lots - 1,
+                    95,
+                    100,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                );
+                cache.on_fill(y, Some(&ny), 1).unwrap();
+                *y = ny;
+                cache.apply_order(&quote_hi).unwrap();
+                *has_quote = true;
+                *nx = resting_order_with_fee(
+                    0,
+                    Side::Sell,
+                    x.qty_lots - 1,
+                    200,
+                    100,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                );
+            },
+            |(cache, x, _y, nx, _has_quote)| {
+                cache.on_fill(black_box(x), Some(black_box(nx)), 1).unwrap();
+                *x = *nx;
+                black_box(cache);
+            },
+        ));
+
+        let mut cache_z3 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_z3.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+        cache_z3.rebuild(&[], &uniform_10k, 1);
+        let mut z3_state = (cache_z3, false);
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_z3_quote_while_positioned_remove_position_10000r",
+            512,
+            &mut z3_state,
+            |(cache, has_quote)| {
+                if *has_quote {
+                    cache.remove_order(&quote_hi).unwrap();
+                    *has_quote = false;
+                }
+                cache.on_position_entry(&single_pos[0]).unwrap();
+                cache.apply_order(&quote_hi).unwrap();
+                *has_quote = true;
+            },
+            |(cache, _has_quote)| {
+                cache.remove_position(black_box(InstrumentId(0))).unwrap();
+                black_box(cache);
+            },
+        ));
+
         let k_100k = 100_000_usize;
         let asc_100k: Vec<RestingOrderExposure> = (0..k_100k)
             .map(|i| {
@@ -3880,24 +3989,24 @@ fn bench_incremental_resting_index(
                 true,
             ),
         ] {
-            let mut cache_q6 = IncrementalAccountCache::new(
+            let mut template_q6 = IncrementalAccountCache::new(
                 AccountId(1),
                 FillSubsetSemantics::WorstCaseFillSubset,
                 FeeTreatment::RestingFeesIncluded,
                 tiers.clone(),
             )
             .unwrap();
-            cache_q6.reserve_resting_capacity(k_q6 + k_q6 + 16);
+            template_q6.reserve_resting_capacity(k_q6 + k_q6 + 16);
             let mut live = q6_base.clone();
             if positioned {
-                cache_q6.rebuild(&single_pos, &live, 1);
+                template_q6.rebuild(&single_pos, &live, 1);
             } else {
-                cache_q6.rebuild(&[], &live, 1);
+                template_q6.rebuild(&[], &live, 1);
             }
-            cache_q6.apply_order(&q6_anchor).unwrap();
+            template_q6.apply_order(&q6_anchor).unwrap();
             let mut cur_mark = 4_999_999_u128;
             for (step, slot) in live.iter_mut().enumerate() {
-                cache_q6.remove_order(slot).unwrap();
+                template_q6.remove_order(slot).unwrap();
                 let next_ord = resting_order_with_fee(
                     0,
                     Side::Buy,
@@ -3908,13 +4017,23 @@ fn bench_incremental_resting_index(
                     prop_fee,
                 );
                 cur_mark -= 1;
-                cache_q6.apply_order(&next_ord).unwrap();
+                template_q6.apply_order(&next_ord).unwrap();
                 *slot = next_ord;
             }
-            rows.push(measure_custom(bench_name, 128, 500, || {
-                cache_q6.remove_order(black_box(&q6_anchor)).unwrap();
-                cache_q6.apply_order(black_box(&q6_anchor)).unwrap();
-            }));
+            let work_q6 = template_q6.clone();
+            let mut state_q6 = (template_q6, work_q6);
+            rows.push(measure_custom_with_setup(
+                bench_name,
+                64,
+                &mut state_q6,
+                |(template, work)| {
+                    work.clone_from(template);
+                },
+                |(_template, work)| {
+                    work.remove_order(black_box(&q6_anchor)).unwrap();
+                    black_box(work);
+                },
+            ));
         }
 
         let b_q1b = 10_000_usize;
@@ -3958,20 +4077,27 @@ fn bench_incremental_resting_index(
             )
             .unwrap();
             cache_q1b.reserve_resting_capacity(b_q1b + 16);
-            let mut ver_q1b = 1_u64;
-            rows.push(measure_custom(bench_name, 1, 16, || {
-                ver_q1b = ver_q1b.wrapping_add(1);
-                if positioned {
-                    cache_q1b.rebuild(&single_pos, &[q1b_anchor], ver_q1b);
-                } else {
-                    cache_q1b.rebuild(&[], &[q1b_anchor], ver_q1b);
-                }
-                for ord in &q1b_falling {
-                    cache_q1b.apply_order(black_box(ord)).unwrap();
-                }
-                cache_q1b.remove_order(black_box(&q1b_anchor)).unwrap();
-                cache_q1b.apply_order(black_box(&q1b_anchor)).unwrap();
-            }));
+            let mut state_q1b = (cache_q1b, 1_u64);
+            rows.push(measure_custom_with_setup(
+                bench_name,
+                32,
+                &mut state_q1b,
+                |(cache, ver)| {
+                    *ver = ver.wrapping_add(1);
+                    if positioned {
+                        cache.rebuild(&single_pos, &[q1b_anchor], *ver);
+                    } else {
+                        cache.rebuild(&[], &[q1b_anchor], *ver);
+                    }
+                    for ord in &q1b_falling {
+                        cache.apply_order(black_box(ord)).unwrap();
+                    }
+                },
+                |(cache, _ver)| {
+                    cache.remove_order(black_box(&q1b_anchor)).unwrap();
+                    black_box(cache);
+                },
+            ));
         }
     }
 }
