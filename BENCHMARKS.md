@@ -1,36 +1,42 @@
 # Benchmarks (`risk-rs`)
 
-This document tracks latency and throughput baselines for `risk-rs` and records identified hot-path bottlenecks.
+This document tracks latency and throughput baselines for `risk-rs` and records identified hot-path optimizations.
 
 ## Environment & Profile
 
-- **Architecture**: Apple Silicon (`arm64`, macOS `27.2.1`)
-- **Compiler**: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`
+- **Architecture**: Apple Silicon (`arm64`)
+- **Compiler**: Rust Edition 2024
 - **Release Profile**: `lto = "thin"`, `codegen-units = 1`
 - **Cargo Targets**:
-  - `benches/throughput_bench.rs`: batched `Instant::now()` percentile & sustained throughput suite (20,000 samples × 64 ops after 10,000 warmup iterations)
+  - `benches/throughput_bench.rs`: batched `Instant::now()` percentile & sustained throughput suite
   - `benches/core_bench.rs`: Criterion microbenchmark suite
 
 ## Reproduction
 
 ```sh
-make throughput   # cargo bench --bench throughput_bench
-make bench        # cargo bench --bench core_bench
+cargo bench --all-features --bench throughput_bench
+cargo bench --all-features --bench core_bench
 ```
 
-## Baseline Results (`v0.1.0` + dense/sparse optimization)
+## Results (`v0.4.0`, `--all-features`)
 
 ### Percentile Latency & Sustained Throughput (`throughput_bench`)
 
 | Benchmark | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) | Mean (ns) | Throughput |
 |---|---:|---:|---:|---:|---:|---:|
-| `evaluate_approve_dense_1024` | 2.0 | 2.6 | 3.3 | 4.6 | 2.3 | 379.79 M ops/s |
-| `evaluate_approve_sparse_1024` | 8.5 | 9.8 | 14.3 | 26.0 | 8.4 | 113.80 M ops/s |
-| `evaluate_reject_position_limit` | 2.0 | 2.6 | 2.6 | 3.9 | 2.1 | 418.15 M ops/s |
-| `evaluate_reduce_only` | 2.0 | 2.6 | 2.6 | 3.9 | 2.0 | 422.81 M ops/s |
-| `evaluate_kill_switch_halted` | 0.6 | 0.7 | 0.7 | 2.0 | 0.5 | 1216.97 M ops/s |
+| `evaluate_approve_dense_1024` | 2.6 | 2.6 | 2.6 | 4.6 | 2.3 | 372.27 M ops/s |
+| `evaluate_approve_sparse_1024` | 8.5 | 9.8 | 13.7 | 24.7 | 8.4 | 114.64 M ops/s |
+| `evaluate_reject_position_limit` | 2.0 | 2.6 | 2.6 | 3.9 | 2.1 | 416.50 M ops/s |
+| `evaluate_reduce_only` | 2.0 | 2.0 | 2.6 | 3.9 | 2.0 | 425.76 M ops/s |
+| `evaluate_kill_switch_halted` | 0.6 | 0.7 | 0.7 | 0.7 | 0.5 | 1203.10 M ops/s |
+| `hierarchical_gate_6level` | 36.4 | 39.1 | 45.6 | 106.8 | 36.7 | 26.76 M ops/s |
+| `scaled_token_bucket_consume` | 2.6 | 3.2 | 3.3 | 4.6 | 2.7 | 327.47 M ops/s |
+| `incremental_cache_evaluate` | 83.3 | 87.2 | 89.8 | 113.3 | 84.2 | 11.77 M ops/s |
+| `admission_reserve_commit_release` | 192.8 | 198.0 | 208.4 | 250.0 | 196.9 | 5.01 M ops/s |
+| `ledoit_wolf_cov_32x32` | 49125.0 | 57250.0 | 80875.0 | 87167.0 | 50248.1 | 0.02 M ops/s |
+| `mc_var_10k_paths_10_assets` | 668958.0 | 736334.0 | 758375.0 | 758375.0 | 680935.8 | 0.00 M ops/s |
 
-### Criterion Microbenchmarks (`core_bench`)
+### Baseline Criterion (`v0.1.0`)
 
 | Benchmark | Median Estimate | Confidence Interval |
 |---|---:|---|
@@ -40,12 +46,11 @@ make bench        # cargo bench --bench core_bench
 | `evaluate_reduce_only` | **2.12 ns** | `[2.1028 ns, 2.1336 ns]` |
 | `evaluate_kill_switch_halted` | **667 ps** | `[644.82 ps, 688.89 ps]` |
 
-## Bottlenecks Found & Design Notes
+## Bottlenecks Found & Optimization Notes
 
-1. **Dual `BTreeMap` lookup eliminated (`v0.1.0` → dense + sparse layout)**:
-   - Initially `PreTradeGate::evaluate` performed two separate `BTreeMap::get` lookups (`instrument_modes` and `limits`).
-   - Merging per-instrument state into a `Copy` `InstrumentState` and backing IDs `< 4_096` with a contiguous `Vec<InstrumentState>` reduces hot-path evaluation across 1,024 instruments from **8.12 ns** (sparse `BTreeMap`) to **2.10 ns** (dense `O(1)` slice indexing) — a **~3.9× speedup**, with zero heap allocations on `evaluate`.
-2. **Early global halt fast-path**:
-   - Checking `global_mode == KillSwitchMode::Halted` before any instrument lookup drops halted rejection latency to **~667 ps** (>1.2 B ops/s).
-3. **Future scaling**:
-   - As multi-account, rate-limiting, and incremental margin aggregates are added, keep per-account/per-instrument lookups contiguous (`Vec` / generational slab) and benchmark every new gate path against this baseline.
+1. **Zero-allocation fast paths (`risk-alloc-tests`)**:
+   - `PreTradeGate::evaluate`, `HierarchicalGate::evaluate`, `RingSlidingWindow`, `BucketedSlidingWindow`, `ScaledTokenBucket`, `IncrementalAccountCache::evaluate_candidate`, and `AdmissionGate::{reserve, commit, on_fill, release}` execute with **0 heap allocations** after startup registration (`dense_order_slot`, pre-reserved `resting_scratch`, and stack `ScopeThresholdList`).
+2. **Contiguous dense indexing & single-lookup composition**:
+   - Instrument IDs `< 4_096` resolve in `O(1)` dense indexing (~`2.6 ns` on `PreTradeGate`, ~`36.4 ns` across full 6-level `HierarchicalGate` composition).
+3. **`ABS < 2^126` incremental guard**:
+   - Single-account incremental admission answers in **~83.3 ns** (`11.77 M ops/s`) while transparently falling back to `MarginOracle` only when overflow or uncertified tariffs arise.

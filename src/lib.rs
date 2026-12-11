@@ -9,6 +9,8 @@
 #![deny(missing_docs)]
 
 pub mod admission;
+#[cfg(feature = "analytics")]
+pub mod analytics;
 pub mod gate;
 #[cfg(feature = "decimal")]
 pub mod greeks;
@@ -25,6 +27,16 @@ pub mod types;
 
 pub use admission::{
     AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, PrivilegedCap,
+};
+#[cfg(feature = "analytics")]
+pub use analytics::{
+    AnalyticsError, CovarianceMatrix, DrawdownMetrics, EmpiricalTailReport, FullRevalPricer,
+    GpdFit, ParametricVarReport, SplitMix64, Xoshiro256PlusPlus, cholesky_lower,
+    compute_drawdown_metrics, cornish_fisher_var, evt_var_es, ewma_covariance,
+    filtered_historical_var_es, fit_gpd_pot, historical_var_es, kelly_weights,
+    ledoit_wolf_constant_correlation, ledoit_wolf_scaled_identity, monte_carlo_var_es,
+    norm_inv_cdf, norm_pdf, parametric_var_es, project_psd_jacobi, risk_parity_weights,
+    sample_covariance, volatility_target_scale,
 };
 pub use gate::{
     HierarchicalGate, PreTradeGate, is_per_instrument_reducing, is_risk_reducing_input,
