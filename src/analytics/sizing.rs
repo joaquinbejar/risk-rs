@@ -8,12 +8,14 @@ use crate::analytics::cov::CovarianceMatrix;
 /// deterministic Gaussian elimination with partial pivoting.
 ///
 /// # Errors
-/// Returns [`AnalyticsError`] when matrix is singular or dimensions/fraction are invalid.
+/// Returns [`AnalyticsError`] when the covariance matrix is invalid or singular,
+/// dimensions/fraction are invalid, or any resulting weight is non-finite.
 pub fn kelly_weights(
     expected_returns: &[f64],
     cov: &CovarianceMatrix,
     fraction: f64,
 ) -> Result<Vec<f64>, AnalyticsError> {
+    cov.validate_matrix()?;
     let n = cov.dim;
     if expected_returns.len() != n || !fraction.is_finite() || fraction <= 0.0 {
         return Err(AnalyticsError::InvalidInput(
@@ -41,6 +43,11 @@ pub fn kelly_weights(
                 pivot_row = row;
             }
         }
+        if !max_val.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "non-finite pivot in Kelly solver",
+            ));
+        }
         if max_val <= 1.0e-14 {
             return Err(AnalyticsError::NotPositiveDefinite(
                 "covariance matrix is singular in Kelly solver",
@@ -67,7 +74,13 @@ pub fn kelly_weights(
         for j in (i + 1)..n {
             rhs -= aug[i * (n + 1) + j] * sol[j];
         }
-        sol[i] = (rhs / aug[i * (n + 1) + i]) * fraction;
+        let w = (rhs / aug[i * (n + 1) + i]) * fraction;
+        if !w.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "Kelly weights contain non-finite value",
+            ));
+        }
+        sol[i] = w;
     }
     Ok(sol)
 }
@@ -107,8 +120,9 @@ pub fn risk_parity_weights(
     max_iters: usize,
     tol: f64,
 ) -> Result<Vec<f64>, AnalyticsError> {
+    cov.validate_matrix()?;
     let n = cov.dim;
-    if n == 0 || max_iters == 0 || !tol.is_finite() || tol <= 0.0 {
+    if max_iters == 0 || !tol.is_finite() || tol <= 0.0 {
         return Err(AnalyticsError::InvalidInput(
             "invalid risk parity parameters",
         ));
@@ -173,6 +187,11 @@ pub fn risk_parity_weights(
     }
     for val in &mut y {
         *val /= sum_y;
+        if !val.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "non-finite risk parity weight",
+            ));
+        }
     }
     Ok(y)
 }
