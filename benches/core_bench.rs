@@ -2784,7 +2784,9 @@ fn bench_incremental_resting_index(
         );
     }
 
-    // 5) Issue #127 (R8P-02): 1_000 same-price 1-lot orders (Buy 1 @ 90) at distinct placement marks.
+    // 5) Issue #127 (R8P-02): 1_000 same-price 1-lot orders (Buy 1 @ 90) at distinct placement marks
+    // on an open-position line (`single_pos` sets the line mark; mixed marks on position-less lines
+    // deterministically use lexicographic max per #135).
     {
         let k_orders = 1_000_usize;
         let same_shape_orders: Vec<RestingOrderExposure> = (0..k_orders)
@@ -2882,5 +2884,59 @@ fn bench_incremental_resting_index(
                 });
             },
         );
+    }
+
+    // 7) Issue #128 / #134 (R9P-01 / N9-02): FIRST rebuild(P=10, R=100) after 100k live orders
+    // were cancelled down to 100 (leaving 99,900 freed tombstones in `resting_arena`).
+    {
+        let pos_10: Vec<PositionEntry> = (0..10_u64).map(|id| perp_pos(id, 10, 100)).collect();
+        let rest_100k: Vec<RestingOrderExposure> = (0..100_000_usize)
+            .map(|k| {
+                resting_order_with_fee(
+                    (k % 10) as u64,
+                    Side::Buy,
+                    1,
+                    90 + ((k / 10) as u128),
+                    100,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let rest_100 = &rest_100k[..100];
+        let mut cache_mass_cancel = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        let mut ver = 1_u64;
+        let mut group = c.benchmark_group("incremental_cache_mass_cancel");
+        group.sample_size(10);
+        group.warm_up_time(std::time::Duration::from_millis(1));
+        group.measurement_time(std::time::Duration::from_millis(1));
+        group.bench_function(
+            "incremental_cache_rebuild_10p_100r_after_100k_cancelled_to_100",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver = ver.wrapping_add(1);
+                        cache_mass_cancel.rebuild(&pos_10, &rest_100k, ver);
+                        for ord in &rest_100k[100..] {
+                            cache_mass_cancel.remove_order(ord).unwrap();
+                        }
+                        ver = ver.wrapping_add(1);
+                        let t0 = std::time::Instant::now();
+                        cache_mass_cancel.rebuild(black_box(&pos_10), black_box(rest_100), ver);
+                        total += t0.elapsed();
+                        black_box(&cache_mass_cancel);
+                    }
+                    total
+                });
+            },
+        );
+        group.finish();
     }
 }

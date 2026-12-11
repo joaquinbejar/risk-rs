@@ -1044,6 +1044,7 @@ struct LineSpec {
     kind: InstrumentKind,
     q: i64,
     mark: u128,
+    has_pos: bool,
     lot_size: u128,
     num: u128,
     den: u128,
@@ -1255,6 +1256,7 @@ impl MarginOracle for MarginRsOracle {
                 kind: pos.kind,
                 q: pos.position_lots,
                 mark: pos.mark_price_ticks,
+                has_pos: true,
                 lot_size: pos.lot_size,
                 num: pos.contract_num,
                 den: pos.contract_den,
@@ -1309,6 +1311,7 @@ impl MarginOracle for MarginRsOracle {
                         kind: ord.kind,
                         q: 0,
                         mark: ord.mark_price_ticks,
+                        has_pos: false,
                         lot_size: ord.lot_size,
                         num: ord.contract_num,
                         den: ord.contract_den,
@@ -1328,6 +1331,7 @@ impl MarginOracle for MarginRsOracle {
                     kind: ord.kind,
                     q: 0,
                     mark: ord.mark_price_ticks,
+                    has_pos: false,
                     lot_size: ord.lot_size,
                     num: ord.contract_num,
                     den: ord.contract_den,
@@ -1341,6 +1345,9 @@ impl MarginOracle for MarginRsOracle {
             };
 
             let entry = &mut scratch.lines[slot];
+            if !entry.has_pos && ord.mark_price_ticks > entry.mark {
+                entry.mark = ord.mark_price_ticks;
+            }
             match ord.side {
                 Side::Buy => {
                     entry.buys = entry

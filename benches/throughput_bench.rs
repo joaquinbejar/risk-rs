@@ -3057,4 +3057,47 @@ fn bench_incremental_resting_index(
             },
         ));
     }
+
+    {
+        let pos_10: Vec<PositionEntry> = (0..10_u64).map(|id| perp_pos(id, 10, 100)).collect();
+        let rest_100k: Vec<RestingOrderExposure> = (0..100_000_usize)
+            .map(|k| {
+                resting_order_with_fee(
+                    (k % 10) as u64,
+                    Side::Buy,
+                    1,
+                    90 + ((k / 10) as u128),
+                    100,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let rest_100 = &rest_100k[..100];
+        let cache_mass_cancel = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        let mut state = (cache_mass_cancel, 1_u64);
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_rebuild_10p_100r_after_100k_cancelled_to_100",
+            24,
+            &mut state,
+            |(cache, ver)| {
+                *ver = ver.wrapping_add(1);
+                cache.rebuild(&pos_10, &rest_100k, *ver);
+                for ord in &rest_100k[100..] {
+                    cache.remove_order(ord).unwrap();
+                }
+            },
+            |(cache, ver)| {
+                *ver = ver.wrapping_add(1);
+                cache.rebuild(black_box(&pos_10), black_box(rest_100), *ver);
+                black_box(cache);
+            },
+        ));
+    }
 }
