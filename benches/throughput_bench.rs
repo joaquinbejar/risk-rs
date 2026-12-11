@@ -3668,4 +3668,136 @@ fn bench_incremental_resting_index(
             },
         ));
     }
+
+    // Issue #155 (R13-01): Q6 trending anchor cancel (K=100k falling churn) and Q1b anchor +
+    // B=10k falling-mark burst on both position-less (O(log D) AVL) and positioned (O(1) deferred).
+    {
+        let k_q6 = 100_000_usize;
+        let q6_anchor = resting_order_with_fee(
+            0,
+            Side::Buy,
+            1,
+            50,
+            10_000_000,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let q6_base: Vec<RestingOrderExposure> = (0..k_q6)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    50 + ((i % 64) as u128),
+                    5_000_000,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+
+        for (bench_name, positioned) in [
+            (
+                "incremental_cache_trending_anchor_cancel_posless_100kr",
+                false,
+            ),
+            (
+                "incremental_cache_trending_anchor_cancel_positioned_100kr",
+                true,
+            ),
+        ] {
+            let mut cache_q6 = IncrementalAccountCache::new(
+                AccountId(1),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::RestingFeesIncluded,
+                tiers.clone(),
+            )
+            .unwrap();
+            cache_q6.reserve_resting_capacity(k_q6 + k_q6 + 16);
+            let mut live = q6_base.clone();
+            if positioned {
+                cache_q6.rebuild(&single_pos, &live, 1);
+            } else {
+                cache_q6.rebuild(&[], &live, 1);
+            }
+            cache_q6.apply_order(&q6_anchor).unwrap();
+            let mut cur_mark = 4_999_999_u128;
+            for (step, slot) in live.iter_mut().enumerate() {
+                cache_q6.remove_order(slot).unwrap();
+                let next_ord = resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    50 + ((step % 64) as u128),
+                    cur_mark,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                );
+                cur_mark -= 1;
+                cache_q6.apply_order(&next_ord).unwrap();
+                *slot = next_ord;
+            }
+            rows.push(measure_custom(bench_name, 128, 500, || {
+                cache_q6.remove_order(black_box(&q6_anchor)).unwrap();
+                cache_q6.apply_order(black_box(&q6_anchor)).unwrap();
+            }));
+        }
+
+        let b_q1b = 10_000_usize;
+        let q1b_anchor = resting_order_with_fee(
+            0,
+            Side::Buy,
+            1,
+            60,
+            10_000_000,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let q1b_falling: Vec<RestingOrderExposure> = (0..b_q1b)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    60,
+                    9_000_000 - (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        for (bench_name, positioned) in [
+            (
+                "incremental_cache_q1b_anchor_falling_burst_posless_10kr",
+                false,
+            ),
+            (
+                "incremental_cache_q1b_anchor_falling_burst_positioned_10kr",
+                true,
+            ),
+        ] {
+            let mut cache_q1b = IncrementalAccountCache::new(
+                AccountId(1),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::RestingFeesIncluded,
+                tiers.clone(),
+            )
+            .unwrap();
+            cache_q1b.reserve_resting_capacity(b_q1b + 16);
+            let mut ver_q1b = 1_u64;
+            rows.push(measure_custom(bench_name, 1, 16, || {
+                ver_q1b = ver_q1b.wrapping_add(1);
+                if positioned {
+                    cache_q1b.rebuild(&single_pos, &[q1b_anchor], ver_q1b);
+                } else {
+                    cache_q1b.rebuild(&[], &[q1b_anchor], ver_q1b);
+                }
+                for ord in &q1b_falling {
+                    cache_q1b.apply_order(black_box(ord)).unwrap();
+                }
+                cache_q1b.remove_order(black_box(&q1b_anchor)).unwrap();
+                cache_q1b.apply_order(black_box(&q1b_anchor)).unwrap();
+            }));
+        }
+    }
 }

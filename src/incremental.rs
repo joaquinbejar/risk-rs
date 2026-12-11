@@ -1391,17 +1391,49 @@ struct ShapeNode {
     bucket_next: u32,
 }
 
+const LINE_IDX_MASK: u32 = 0x3FFF_FFFF;
+const AVL_BF_SHIFT: u32 = 30;
+const AVL_BF_BALANCED: u32 = 0;
+const AVL_BF_LEFT_HEAVY: u32 = 1;
+const AVL_BF_RIGHT_HEAVY: u32 = 2;
+
 #[derive(Debug, Clone, Copy)]
 struct MarkPairNode {
     mark: u128,
     index: u128,
     count: u64,
-    line_idx: u32,
-    heap_child: u32,
-    heap_next_sib: u32,
-    heap_prev: u32,
+    line_idx_and_bf: u32,
+    avl_left: u32,
+    avl_right: u32,
+    avl_parent: u32,
     bucket_prev: u32,
     bucket_next: u32,
+}
+
+impl MarkPairNode {
+    #[inline]
+    const fn line_idx(self) -> u32 {
+        self.line_idx_and_bf & LINE_IDX_MASK
+    }
+
+    #[inline]
+    const fn bf(self) -> i8 {
+        match self.line_idx_and_bf >> AVL_BF_SHIFT {
+            AVL_BF_LEFT_HEAVY => -1,
+            AVL_BF_RIGHT_HEAVY => 1,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn set_bf(&mut self, bf: i8) {
+        let bits = match bf {
+            -1 => AVL_BF_LEFT_HEAVY,
+            1 => AVL_BF_RIGHT_HEAVY,
+            _ => AVL_BF_BALANCED,
+        };
+        self.line_idx_and_bf = (self.line_idx_and_bf & LINE_IDX_MASK) | (bits << AVL_BF_SHIFT);
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<RestingNode>() == 240);
@@ -1679,24 +1711,33 @@ struct LineOverlayMemo {
 /// allocates on unreserved caches), while all subsequent removals/fills on that line are `O(1)`.
 ///
 /// Order-mark tracking maintains `(posless_top_pair, posless_top_count, posless_total_orders)`
-/// lazily across [`Self::rebuild`] (`O(1)` per order, `0 B` `mark_pair_arena` allocated). Adding a
-/// distinct `(mark, index)` pair on a uniform/clean line via [`Self::apply_order`] or
-/// [`Self::on_fill`] promotes in `O(1)` to a 2-node intrusive pairing max-heap (consuming
-/// **2 `MarkPairNode`s** for that line, and collapsing back in `O(1)`). On a mixed-mark line from
-/// [`Self::rebuild`], removing/replacing the unique top-mark order triggers at most once per line
-/// per rebuild a balanced `O(R_line + D)` binomial-forest `materialize_line_mark_heap` scan on
-/// position-less lines (`0` heap allocations when [`Self::reserve_resting_capacity`],
-/// [`Self::try_reserve_resting_capacity`], [`Self::reserve_resting_capacity_with_mark_pairs`], or
+/// lazily across [`Self::rebuild`] (`O(1)` per order, `0 B` `mark_pair_arena` allocated). On
+/// position-less lines (`pos_count == 0 && q_lots == 0`), adding a distinct `(mark, index)` pair
+/// on a uniform/clean line via [`Self::apply_order`] or [`Self::on_fill`] promotes in `O(1)` to a
+/// 2-node intrusive `64 B` balanced AVL tree over `mark_pair_arena` (consuming **2 `MarkPairNode`s**
+/// for that line, and collapsing back in `O(1)`), with **worst-case `O(log D)`** insert,
+/// arbitrary delete, and top-mark removal regardless of trending/anchor patterns. Positioned lines
+/// (`pos_count > 0 || q_lots != 0`) defer promotion and materialization in `O(1)` (`top_count = 0`,
+/// `0` `MarkPairNode`s allocated) until transitioning to position-less. On a mixed-mark line from
+/// [`Self::rebuild`] (or a deferred positioned line transitioning to position-less), removing/replacing
+/// the unique top-mark order (or transitioning) triggers at most once per line per rebuild a one-off
+/// `O(R_line + D log D)` `materialize_line_mark_heap` AVL scan (`0` heap allocations when
+/// [`Self::reserve_resting_capacity`], [`Self::try_reserve_resting_capacity`],
+/// [`Self::reserve_resting_capacity_with_mark_pairs`], or
 /// [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches
-/// or if live pairs across all lines exceed `reserved_mark_pair_capacity` during
-/// `apply_order`/`on_fill` 2-node promotion or `materialize_line_mark_heap`; deferred on positioned
-/// lines until transitioning to position-less), with subsequent top removals running in `O(log D)`.
+/// or if live pairs across all lines exceed `reserved_mark_pair_capacity`), with subsequent top
+/// removals running in worst-case `O(log D)`. On a cold unreserved `1M`-record line, initial
+/// `mark_pair_arena` / `mark_pair_buckets` growth makes the first materialization ~2.5× the warm
+/// figure (~`126 ms` vs `~45–50 ms` warm median); preallocate via
+/// [`Self::reserve_resting_capacity`] or [`Self::reserve_resting_capacity_with_mark_pairs`]
+/// whenever first-top-cancel tail latency matters.
 ///
 /// Note on multi-line mark-pair sizing: `max_distinct_mark_pairs` bounds total live distinct
 /// `(mark, index)` pairs **summed across all instrument lines**, including the 2 `MarkPairNode`s
-/// per line allocated by 2-node promotion whenever a uniform line receives a second distinct pair;
-/// size `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers up
-/// to `512` uniform lines each carrying one off-mark quote; `600` such lines require `>= 1_200`).
+/// per line allocated by 2-node promotion whenever a uniform position-less line receives a second
+/// distinct pair; size `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example,
+/// `1_024` covers up to `512` uniform position-less lines each carrying one off-mark quote; `600`
+/// such lines require `>= 1_200`).
 #[derive(Debug, Clone)]
 pub struct IncrementalAccountCache {
     account: AccountId,
@@ -1834,12 +1875,15 @@ impl IncrementalAccountCache {
     /// **Multi-line mark-pair sizing:** `max_distinct_mark_pairs` bounds total live distinct
     /// `(mark, index)` pairs **summed across all instrument lines**, including the **2
     /// `MarkPairNode`s per line** allocated during [`Self::apply_order`] / [`Self::on_fill`]
-    /// 2-node promotion whenever a second distinct pair appears on a uniform line. Size
+    /// 2-node AVL promotion whenever a second distinct pair appears on a uniform position-less
+    /// line (positioned / `q_lots != 0` lines defer in `O(1)`). Size
     /// `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers up
-    /// to `512` uniform lines each carrying one off-mark quote; `600` such lines require
-    /// `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion and
-    /// `materialize_line_mark_heap` will allocate if total live pairs across all lines exceed
-    /// `reserved_mark_pair_capacity`.
+    /// to `512` uniform position-less lines each carrying one off-mark quote; `600` such lines
+    /// require `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion
+    /// and `materialize_line_mark_heap` will allocate if total live pairs across all lines exceed
+    /// `reserved_mark_pair_capacity` (on a cold unreserved `1M`-record line, initial arena/bucket
+    /// growth makes the first materialization ~2.5× the warm figure: ~`126 ms` vs `~45–50 ms`
+    /// warm median).
     ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
@@ -1975,12 +2019,15 @@ impl IncrementalAccountCache {
     /// **Multi-line mark-pair sizing:** `max_distinct_mark_pairs` bounds total live distinct
     /// `(mark, index)` pairs **summed across all instrument lines**, including the **2
     /// `MarkPairNode`s per line** allocated during [`Self::apply_order`] / [`Self::on_fill`]
-    /// 2-node promotion whenever a second distinct pair appears on a uniform line. Callers should
-    /// size `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers
-    /// up to `512` uniform lines each carrying one off-mark quote; `600` such lines require
-    /// `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion and
-    /// `materialize_line_mark_heap` will allocate if live pairs across all lines exceed
-    /// `reserved_mark_pair_capacity`.
+    /// 2-node AVL promotion whenever a second distinct pair appears on a uniform position-less
+    /// line (positioned / `q_lots != 0` lines defer in `O(1)`). Callers should size
+    /// `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers
+    /// up to `512` uniform position-less lines each carrying one off-mark quote; `600` such lines
+    /// require `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion
+    /// and `materialize_line_mark_heap` will allocate if live pairs across all lines exceed
+    /// `reserved_mark_pair_capacity` (on a cold unreserved `1M`-record line, initial arena/bucket
+    /// growth makes the first materialization ~2.5× the warm figure: ~`126 ms` vs `~45–50 ms`
+    /// warm median).
     ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
@@ -2012,7 +2059,7 @@ impl IncrementalAccountCache {
     /// to accommodate at least `max_resting_orders` distinct resting orders and distinct
     /// `(mark, index)` pairs (`max_load = 0.75`) without heap reallocation on subsequent
     /// [`Self::apply_order`], [`Self::remove_order`], [`Self::on_fill`], or [`Self::rebuild`]
-    /// calls (including mixed-mark pairing max-heap materialization, `apply_order` / `on_fill`
+    /// calls (including mixed-mark balanced AVL tree materialization, `apply_order` / `on_fill`
     /// 2-node promotion, and dirty-line shape-chain indexing).
     ///
     /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] with
@@ -2026,10 +2073,12 @@ impl IncrementalAccountCache {
     /// Unreserved [`Self::rebuild`] calls instead leave `shape_arena` / `shape_buckets` and
     /// `mark_pair_arena` / `mark_pair_buckets` unallocated (`236.88 MiB` at `1_000_000` orders):
     /// shape chains are built lazily on the first dirty-line shape-fallback lookup per line per
-    /// rebuild (a one-off `O(R_line)` scan), and pairing max-heaps are materialized lazily at
+    /// rebuild (a one-off `O(R_line)` scan), and balanced AVL trees are materialized lazily at
     /// most once per line per rebuild when removing the unique top-mark order on a rebuilt
     /// mixed-mark position-less line (or deferred on positioned lines until transitioning to
-    /// position-less), allocating on unreserved caches.
+    /// position-less), allocating on unreserved caches (making the first cold unreserved `1M`
+    /// materialization ~2.5× the warm figure: ~`126 ms` vs `~45–50 ms` warm median; preallocate
+    /// when first-top-cancel tail latency matters).
     pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
         let _ = self
             .try_reserve_resting_capacity_with_mark_pairs(max_resting_orders, max_resting_orders);
@@ -2290,9 +2339,10 @@ impl IncrementalAccountCache {
         let next_free = self.mark_pair_free_head;
         let slot = &mut self.mark_pair_arena[idx as usize];
         slot.count = 0;
-        slot.heap_child = EMPTY_NODE;
-        slot.heap_next_sib = EMPTY_NODE;
-        slot.heap_prev = EMPTY_NODE;
+        slot.line_idx_and_bf &= LINE_IDX_MASK;
+        slot.avl_left = EMPTY_NODE;
+        slot.avl_right = EMPTY_NODE;
+        slot.avl_parent = EMPTY_NODE;
         slot.bucket_prev = EMPTY_NODE;
         slot.bucket_next = next_free;
         self.mark_pair_free_head = idx;
@@ -2380,7 +2430,7 @@ impl IncrementalAccountCache {
             while cur != EMPTY_NODE {
                 let node = self.mark_pair_arena[cur as usize];
                 let next = node.bucket_next;
-                let h = Self::mark_pair_hash(node.line_idx, node.mark, node.index);
+                let h = Self::mark_pair_hash(node.line_idx(), node.mark, node.index);
                 let b = (h as usize) & mask;
                 let old_head = new_buckets[b];
                 self.mark_pair_arena[cur as usize].bucket_prev = EMPTY_NODE;
@@ -2415,7 +2465,7 @@ impl IncrementalAccountCache {
         let mut cur = self.mark_pair_buckets[bucket_idx];
         while cur != EMPTY_NODE {
             let node = &self.mark_pair_arena[cur as usize];
-            if node.line_idx == line_idx && node.mark == mark && node.index == index {
+            if node.line_idx() == line_idx && node.mark == mark && node.index == index {
                 return Some(cur);
             }
             cur = node.bucket_next;
@@ -2432,6 +2482,9 @@ impl IncrementalAccountCache {
         count: u64,
         h: u64,
     ) -> Option<u32> {
+        if line_idx > LINE_IDX_MASK {
+            return None;
+        }
         if self.mark_pair_buckets.is_empty() {
             self.mark_pair_buckets
                 .resize(INITIAL_RESTING_BUCKETS, EMPTY_NODE);
@@ -2448,10 +2501,10 @@ impl IncrementalAccountCache {
             mark,
             index,
             count,
-            line_idx,
-            heap_child: EMPTY_NODE,
-            heap_next_sib: EMPTY_NODE,
-            heap_prev: EMPTY_NODE,
+            line_idx_and_bf: line_idx,
+            avl_left: EMPTY_NODE,
+            avl_right: EMPTY_NODE,
+            avl_parent: EMPTY_NODE,
             bucket_prev: EMPTY_NODE,
             bucket_next: old_head,
         };
@@ -2470,7 +2523,7 @@ impl IncrementalAccountCache {
         let b_prev = node.bucket_prev;
         let b_next = node.bucket_next;
         if b_prev == EMPTY_NODE {
-            let h = Self::mark_pair_hash(node.line_idx, node.mark, node.index);
+            let h = Self::mark_pair_hash(node.line_idx(), node.mark, node.index);
             let mask = self.mark_pair_buckets.len() - 1;
             self.mark_pair_buckets[(h as usize) & mask] = b_next;
         } else {
@@ -2484,185 +2537,375 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
-    fn pairing_meld(&mut self, a: u32, b: u32) -> u32 {
-        if a == EMPTY_NODE {
-            return b;
+    fn avl_rotate_left(&mut self, root: &mut u32, x: u32) -> u32 {
+        let y = self.mark_pair_arena[x as usize].avl_right;
+        debug_assert_ne!(y, EMPTY_NODE);
+        let p = self.mark_pair_arena[x as usize].avl_parent;
+        let b = self.mark_pair_arena[y as usize].avl_left;
+
+        self.mark_pair_arena[x as usize].avl_right = b;
+        if b != EMPTY_NODE {
+            self.mark_pair_arena[b as usize].avl_parent = x;
         }
-        if b == EMPTY_NODE {
-            return a;
-        }
-        let a_node = self.mark_pair_arena[a as usize];
-        let b_node = self.mark_pair_arena[b as usize];
-        let (winner, loser) = if (a_node.mark, a_node.index) >= (b_node.mark, b_node.index) {
-            (a, b)
+        self.mark_pair_arena[y as usize].avl_left = x;
+        self.mark_pair_arena[x as usize].avl_parent = y;
+        self.mark_pair_arena[y as usize].avl_parent = p;
+        if p == EMPTY_NODE {
+            *root = y;
+        } else if self.mark_pair_arena[p as usize].avl_left == x {
+            self.mark_pair_arena[p as usize].avl_left = y;
         } else {
-            (b, a)
-        };
-        let old_child = self.mark_pair_arena[winner as usize].heap_child;
-        let loser_slot = &mut self.mark_pair_arena[loser as usize];
-        loser_slot.heap_next_sib = old_child;
-        loser_slot.heap_prev = winner;
-        if old_child != EMPTY_NODE {
-            self.mark_pair_arena[old_child as usize].heap_prev = loser;
+            self.mark_pair_arena[p as usize].avl_right = y;
         }
-        let winner_slot = &mut self.mark_pair_arena[winner as usize];
-        winner_slot.heap_child = loser;
-        winner_slot.heap_prev = EMPTY_NODE;
-        winner_slot.heap_next_sib = EMPTY_NODE;
-        winner
+        y
     }
 
     #[inline]
-    fn pairing_insert(&mut self, root: u32, node: u32) -> u32 {
-        let slot = &mut self.mark_pair_arena[node as usize];
-        slot.heap_child = EMPTY_NODE;
-        slot.heap_next_sib = EMPTY_NODE;
-        slot.heap_prev = EMPTY_NODE;
-        self.pairing_meld(root, node)
+    fn avl_rotate_right(&mut self, root: &mut u32, y: u32) -> u32 {
+        let x = self.mark_pair_arena[y as usize].avl_left;
+        debug_assert_ne!(x, EMPTY_NODE);
+        let p = self.mark_pair_arena[y as usize].avl_parent;
+        let b = self.mark_pair_arena[x as usize].avl_right;
+
+        self.mark_pair_arena[y as usize].avl_left = b;
+        if b != EMPTY_NODE {
+            self.mark_pair_arena[b as usize].avl_parent = y;
+        }
+        self.mark_pair_arena[x as usize].avl_right = y;
+        self.mark_pair_arena[y as usize].avl_parent = x;
+        self.mark_pair_arena[x as usize].avl_parent = p;
+        if p == EMPTY_NODE {
+            *root = x;
+        } else if self.mark_pair_arena[p as usize].avl_left == y {
+            self.mark_pair_arena[p as usize].avl_left = x;
+        } else {
+            self.mark_pair_arena[p as usize].avl_right = x;
+        }
+        x
     }
 
     #[inline]
-    fn pairing_merge_pairs(&mut self, first_child: u32) -> u32 {
-        if first_child == EMPTY_NODE {
+    fn avl_max(&self, mut cur: u32) -> u32 {
+        if cur == EMPTY_NODE {
             return EMPTY_NODE;
         }
-        if self.mark_pair_arena[first_child as usize].heap_next_sib == EMPTY_NODE {
-            let slot = &mut self.mark_pair_arena[first_child as usize];
-            slot.heap_prev = EMPTY_NODE;
-            slot.heap_next_sib = EMPTY_NODE;
-            return first_child;
+        while self.mark_pair_arena[cur as usize].avl_right != EMPTY_NODE {
+            cur = self.mark_pair_arena[cur as usize].avl_right;
         }
-        let mut stack_head = EMPTY_NODE;
-        let mut cur = first_child;
-        while cur != EMPTY_NODE {
-            let a = cur;
-            let b = self.mark_pair_arena[a as usize].heap_next_sib;
-            if b == EMPTY_NODE {
-                let a_slot = &mut self.mark_pair_arena[a as usize];
-                a_slot.heap_next_sib = EMPTY_NODE;
-                a_slot.heap_prev = stack_head;
-                stack_head = a;
-                break;
-            }
-            cur = self.mark_pair_arena[b as usize].heap_next_sib;
-            let a_slot = &mut self.mark_pair_arena[a as usize];
-            a_slot.heap_next_sib = EMPTY_NODE;
-            a_slot.heap_prev = EMPTY_NODE;
-            let b_slot = &mut self.mark_pair_arena[b as usize];
-            b_slot.heap_next_sib = EMPTY_NODE;
-            b_slot.heap_prev = EMPTY_NODE;
-            let merged = self.pairing_meld(a, b);
-            self.mark_pair_arena[merged as usize].heap_prev = stack_head;
-            stack_head = merged;
-        }
-        let mut acc = stack_head;
-        let mut next = self.mark_pair_arena[acc as usize].heap_prev;
-        self.mark_pair_arena[acc as usize].heap_prev = EMPTY_NODE;
-        while next != EMPTY_NODE {
-            let m = next;
-            next = self.mark_pair_arena[m as usize].heap_prev;
-            self.mark_pair_arena[m as usize].heap_prev = EMPTY_NODE;
-            acc = self.pairing_meld(acc, m);
-        }
-        acc
+        cur
     }
 
     #[inline]
-    fn pairing_delete(&mut self, root: u32, node: u32) -> u32 {
-        if node == root {
-            let first_child = self.mark_pair_arena[node as usize].heap_child;
+    fn avl_insert(&mut self, root: &mut u32, node: u32) {
+        let key = {
             let slot = &mut self.mark_pair_arena[node as usize];
-            slot.heap_child = EMPTY_NODE;
-            slot.heap_next_sib = EMPTY_NODE;
-            slot.heap_prev = EMPTY_NODE;
-            return self.pairing_merge_pairs(first_child);
-        }
-        let (prev, next_sib, first_child) = {
-            let slot = &mut self.mark_pair_arena[node as usize];
-            let p = slot.heap_prev;
-            let n = slot.heap_next_sib;
-            let c = slot.heap_child;
-            slot.heap_child = EMPTY_NODE;
-            slot.heap_next_sib = EMPTY_NODE;
-            slot.heap_prev = EMPTY_NODE;
-            (p, n, c)
+            slot.avl_left = EMPTY_NODE;
+            slot.avl_right = EMPTY_NODE;
+            slot.avl_parent = EMPTY_NODE;
+            slot.set_bf(0);
+            (slot.mark, slot.index)
         };
-        if prev != EMPTY_NODE {
-            if self.mark_pair_arena[prev as usize].heap_child == node {
-                self.mark_pair_arena[prev as usize].heap_child = next_sib;
+        if *root == EMPTY_NODE {
+            *root = node;
+            return;
+        }
+
+        let mut cur = *root;
+        let mut parent = EMPTY_NODE;
+        let mut went_left = false;
+        while cur != EMPTY_NODE {
+            parent = cur;
+            let c = &self.mark_pair_arena[cur as usize];
+            if key < (c.mark, c.index) {
+                cur = c.avl_left;
+                went_left = true;
             } else {
-                self.mark_pair_arena[prev as usize].heap_next_sib = next_sib;
+                cur = c.avl_right;
+                went_left = false;
             }
         }
-        if next_sib != EMPTY_NODE {
-            self.mark_pair_arena[next_sib as usize].heap_prev = prev;
+        self.mark_pair_arena[node as usize].avl_parent = parent;
+        if went_left {
+            self.mark_pair_arena[parent as usize].avl_left = node;
+        } else {
+            self.mark_pair_arena[parent as usize].avl_right = node;
         }
-        let merged_children = self.pairing_merge_pairs(first_child);
-        self.pairing_meld(root, merged_children)
+
+        let mut child = node;
+        let mut p = parent;
+        while p != EMPTY_NODE {
+            let came_from_left = self.mark_pair_arena[p as usize].avl_left == child;
+            let old_bf = self.mark_pair_arena[p as usize].bf();
+            let new_bf = if came_from_left {
+                old_bf - 1
+            } else {
+                old_bf + 1
+            };
+            if new_bf == 0 {
+                self.mark_pair_arena[p as usize].set_bf(0);
+                break;
+            }
+            if new_bf == -1 || new_bf == 1 {
+                self.mark_pair_arena[p as usize].set_bf(new_bf);
+                child = p;
+                p = self.mark_pair_arena[p as usize].avl_parent;
+                continue;
+            }
+            if new_bf == -2 {
+                let child_bf = self.mark_pair_arena[child as usize].bf();
+                if child_bf <= 0 {
+                    self.avl_rotate_right(root, p);
+                    self.mark_pair_arena[p as usize].set_bf(0);
+                    self.mark_pair_arena[child as usize].set_bf(0);
+                } else {
+                    let g = self.mark_pair_arena[child as usize].avl_right;
+                    let g_bf = self.mark_pair_arena[g as usize].bf();
+                    self.avl_rotate_left(root, child);
+                    self.avl_rotate_right(root, p);
+                    self.mark_pair_arena[child as usize].set_bf(if g_bf == 1 { -1 } else { 0 });
+                    self.mark_pair_arena[p as usize].set_bf(if g_bf == -1 { 1 } else { 0 });
+                    self.mark_pair_arena[g as usize].set_bf(0);
+                }
+                break;
+            }
+            // new_bf == 2
+            let child_bf = self.mark_pair_arena[child as usize].bf();
+            if child_bf >= 0 {
+                self.avl_rotate_left(root, p);
+                self.mark_pair_arena[p as usize].set_bf(0);
+                self.mark_pair_arena[child as usize].set_bf(0);
+            } else {
+                let g = self.mark_pair_arena[child as usize].avl_left;
+                let g_bf = self.mark_pair_arena[g as usize].bf();
+                self.avl_rotate_right(root, child);
+                self.avl_rotate_left(root, p);
+                self.mark_pair_arena[p as usize].set_bf(if g_bf == 1 { -1 } else { 0 });
+                self.mark_pair_arena[child as usize].set_bf(if g_bf == -1 { 1 } else { 0 });
+                self.mark_pair_arena[g as usize].set_bf(0);
+            }
+            break;
+        }
+    }
+
+    #[inline]
+    fn avl_delete(&mut self, root: &mut u32, node: u32) {
+        let (node_left, node_right, node_parent, node_bf) = {
+            let n = self.mark_pair_arena[node as usize];
+            (n.avl_left, n.avl_right, n.avl_parent, n.bf())
+        };
+
+        let (mut p, mut came_from_left) = if node_left != EMPTY_NODE && node_right != EMPTY_NODE {
+            let mut succ = node_right;
+            while self.mark_pair_arena[succ as usize].avl_left != EMPTY_NODE {
+                succ = self.mark_pair_arena[succ as usize].avl_left;
+            }
+            let succ_parent = self.mark_pair_arena[succ as usize].avl_parent;
+            let succ_right = self.mark_pair_arena[succ as usize].avl_right;
+
+            let (rebal_parent, rebal_from_left) = if succ == node_right {
+                (succ, false)
+            } else {
+                self.mark_pair_arena[succ_parent as usize].avl_left = succ_right;
+                if succ_right != EMPTY_NODE {
+                    self.mark_pair_arena[succ_right as usize].avl_parent = succ_parent;
+                }
+                self.mark_pair_arena[succ as usize].avl_right = node_right;
+                self.mark_pair_arena[node_right as usize].avl_parent = succ;
+                (succ_parent, true)
+            };
+
+            self.mark_pair_arena[succ as usize].avl_left = node_left;
+            self.mark_pair_arena[node_left as usize].avl_parent = succ;
+            self.mark_pair_arena[succ as usize].avl_parent = node_parent;
+            self.mark_pair_arena[succ as usize].set_bf(node_bf);
+            if node_parent == EMPTY_NODE {
+                *root = succ;
+            } else if self.mark_pair_arena[node_parent as usize].avl_left == node {
+                self.mark_pair_arena[node_parent as usize].avl_left = succ;
+            } else {
+                self.mark_pair_arena[node_parent as usize].avl_right = succ;
+            }
+
+            let slot = &mut self.mark_pair_arena[node as usize];
+            slot.avl_left = EMPTY_NODE;
+            slot.avl_right = EMPTY_NODE;
+            slot.avl_parent = EMPTY_NODE;
+            slot.set_bf(0);
+
+            (rebal_parent, rebal_from_left)
+        } else {
+            let child = if node_left != EMPTY_NODE {
+                node_left
+            } else {
+                node_right
+            };
+            let slot = &mut self.mark_pair_arena[node as usize];
+            slot.avl_left = EMPTY_NODE;
+            slot.avl_right = EMPTY_NODE;
+            slot.avl_parent = EMPTY_NODE;
+            slot.set_bf(0);
+
+            if node_parent == EMPTY_NODE {
+                *root = child;
+                if child != EMPTY_NODE {
+                    self.mark_pair_arena[child as usize].avl_parent = EMPTY_NODE;
+                }
+                return;
+            }
+            let from_left = self.mark_pair_arena[node_parent as usize].avl_left == node;
+            if from_left {
+                self.mark_pair_arena[node_parent as usize].avl_left = child;
+            } else {
+                self.mark_pair_arena[node_parent as usize].avl_right = child;
+            }
+            if child != EMPTY_NODE {
+                self.mark_pair_arena[child as usize].avl_parent = node_parent;
+            }
+            (node_parent, from_left)
+        };
+
+        while p != EMPTY_NODE {
+            let old_bf = self.mark_pair_arena[p as usize].bf();
+            if came_from_left {
+                let new_bf = old_bf + 1;
+                if new_bf == 1 {
+                    self.mark_pair_arena[p as usize].set_bf(1);
+                    break;
+                }
+                if new_bf == 0 {
+                    self.mark_pair_arena[p as usize].set_bf(0);
+                    let grand = self.mark_pair_arena[p as usize].avl_parent;
+                    if grand != EMPTY_NODE {
+                        came_from_left = self.mark_pair_arena[grand as usize].avl_left == p;
+                    }
+                    p = grand;
+                    continue;
+                }
+                // new_bf == 2
+                let r = self.mark_pair_arena[p as usize].avl_right;
+                let r_bf = self.mark_pair_arena[r as usize].bf();
+                if r_bf == 0 {
+                    self.avl_rotate_left(root, p);
+                    self.mark_pair_arena[p as usize].set_bf(1);
+                    self.mark_pair_arena[r as usize].set_bf(-1);
+                    break;
+                }
+                let new_sub = if r_bf == 1 {
+                    let sub = self.avl_rotate_left(root, p);
+                    self.mark_pair_arena[p as usize].set_bf(0);
+                    self.mark_pair_arena[r as usize].set_bf(0);
+                    sub
+                } else {
+                    let g = self.mark_pair_arena[r as usize].avl_left;
+                    let g_bf = self.mark_pair_arena[g as usize].bf();
+                    self.avl_rotate_right(root, r);
+                    let sub = self.avl_rotate_left(root, p);
+                    self.mark_pair_arena[p as usize].set_bf(if g_bf == 1 { -1 } else { 0 });
+                    self.mark_pair_arena[r as usize].set_bf(if g_bf == -1 { 1 } else { 0 });
+                    self.mark_pair_arena[g as usize].set_bf(0);
+                    sub
+                };
+                let grand = self.mark_pair_arena[new_sub as usize].avl_parent;
+                if grand != EMPTY_NODE {
+                    came_from_left = self.mark_pair_arena[grand as usize].avl_left == new_sub;
+                }
+                p = grand;
+            } else {
+                let new_bf = old_bf - 1;
+                if new_bf == -1 {
+                    self.mark_pair_arena[p as usize].set_bf(-1);
+                    break;
+                }
+                if new_bf == 0 {
+                    self.mark_pair_arena[p as usize].set_bf(0);
+                    let grand = self.mark_pair_arena[p as usize].avl_parent;
+                    if grand != EMPTY_NODE {
+                        came_from_left = self.mark_pair_arena[grand as usize].avl_left == p;
+                    }
+                    p = grand;
+                    continue;
+                }
+                // new_bf == -2
+                let l = self.mark_pair_arena[p as usize].avl_left;
+                let l_bf = self.mark_pair_arena[l as usize].bf();
+                if l_bf == 0 {
+                    self.avl_rotate_right(root, p);
+                    self.mark_pair_arena[p as usize].set_bf(-1);
+                    self.mark_pair_arena[l as usize].set_bf(1);
+                    break;
+                }
+                let new_sub = if l_bf == -1 {
+                    let sub = self.avl_rotate_right(root, p);
+                    self.mark_pair_arena[p as usize].set_bf(0);
+                    self.mark_pair_arena[l as usize].set_bf(0);
+                    sub
+                } else {
+                    let g = self.mark_pair_arena[l as usize].avl_right;
+                    let g_bf = self.mark_pair_arena[g as usize].bf();
+                    self.avl_rotate_left(root, l);
+                    let sub = self.avl_rotate_right(root, p);
+                    self.mark_pair_arena[l as usize].set_bf(if g_bf == 1 { -1 } else { 0 });
+                    self.mark_pair_arena[p as usize].set_bf(if g_bf == -1 { 1 } else { 0 });
+                    self.mark_pair_arena[g as usize].set_bf(0);
+                    sub
+                };
+                let grand = self.mark_pair_arena[new_sub as usize].avl_parent;
+                if grand != EMPTY_NODE {
+                    came_from_left = self.mark_pair_arena[grand as usize].avl_left == new_sub;
+                }
+                p = grand;
+            }
+        }
     }
 
     #[inline]
     fn free_line_mark_heap(&mut self, line_idx: usize) {
-        let root = self.lines.posless_heap_root[line_idx];
-        if root == EMPTY_NODE {
+        let mut cur = self.lines.posless_heap_root[line_idx];
+        if cur == EMPTY_NODE {
             return;
         }
         self.lines.posless_heap_root[line_idx] = EMPTY_NODE;
-        let mut worklist = root;
-        self.mark_pair_arena[root as usize].heap_prev = EMPTY_NODE;
-        while worklist != EMPTY_NODE {
-            let node_idx = worklist;
-            let node = self.mark_pair_arena[node_idx as usize];
-            worklist = node.heap_prev;
-            if node.heap_next_sib != EMPTY_NODE {
-                self.mark_pair_arena[node.heap_next_sib as usize].heap_prev = worklist;
-                worklist = node.heap_next_sib;
+        while cur != EMPTY_NODE {
+            let left = self.mark_pair_arena[cur as usize].avl_left;
+            if left != EMPTY_NODE {
+                self.mark_pair_arena[cur as usize].avl_left = EMPTY_NODE;
+                cur = left;
+                continue;
             }
-            if node.heap_child != EMPTY_NODE {
-                self.mark_pair_arena[node.heap_child as usize].heap_prev = worklist;
-                worklist = node.heap_child;
+            let right = self.mark_pair_arena[cur as usize].avl_right;
+            if right != EMPTY_NODE {
+                self.mark_pair_arena[cur as usize].avl_right = EMPTY_NODE;
+                cur = right;
+                continue;
             }
-            self.unlink_mark_pair_node(node_idx);
+            let parent = self.mark_pair_arena[cur as usize].avl_parent;
+            self.unlink_mark_pair_node(cur);
+            cur = parent;
         }
     }
 
     #[inline]
-    fn heap_insert_or_inc(
+    fn avl_insert_or_inc(
         &mut self,
         line_u32: u32,
         root: &mut u32,
         pair: (u128, u128),
         count: u64,
-    ) {
+    ) -> Option<u32> {
         let h = Self::mark_pair_hash(line_u32, pair.0, pair.1);
         if let Some(existing) = self.find_mark_pair_node(line_u32, pair.0, pair.1, h) {
             self.mark_pair_arena[existing as usize].count = self.mark_pair_arena[existing as usize]
                 .count
                 .saturating_add(count);
+            Some(existing)
         } else if let Some(new_node) =
             self.insert_mark_pair_node_with_hash(line_u32, pair.0, pair.1, count, h)
         {
-            *root = self.pairing_insert(*root, new_node);
+            self.avl_insert(root, new_node);
+            Some(new_node)
+        } else {
+            None
         }
-    }
-
-    #[inline]
-    fn binomial_insert(&mut self, trees: &mut [u32; 32], node: u32) {
-        let slot = &mut self.mark_pair_arena[node as usize];
-        slot.heap_child = EMPTY_NODE;
-        slot.heap_next_sib = EMPTY_NODE;
-        slot.heap_prev = EMPTY_NODE;
-        let mut cur = node;
-        for slot_tree in trees.iter_mut() {
-            if *slot_tree == EMPTY_NODE {
-                *slot_tree = cur;
-                return;
-            }
-            let existing = *slot_tree;
-            *slot_tree = EMPTY_NODE;
-            cur = self.pairing_meld(cur, existing);
-        }
-        trees[31] = cur;
     }
 
     fn materialize_line_mark_heap(&mut self, line_idx: usize) {
@@ -2686,7 +2929,7 @@ impl IncrementalAccountCache {
 
         let mut single_pair: Option<(u128, u128)> = None;
         let mut single_count: u64 = 0;
-        let mut trees = [EMPTY_NODE; 32];
+        let mut tree_root = EMPTY_NODE;
         let mut has_multiple_pairs = false;
         let mut total_orders: u64 = 0;
 
@@ -2725,45 +2968,22 @@ impl IncrementalAccountCache {
                         }
                         Some(sp) => {
                             has_multiple_pairs = true;
-                            let sp_h = Self::mark_pair_hash(line_u32, sp.0, sp.1);
-                            if let Some(sp_node) = self.insert_mark_pair_node_with_hash(
-                                line_u32,
-                                sp.0,
-                                sp.1,
-                                single_count,
-                                sp_h,
-                            ) {
-                                self.binomial_insert(&mut trees, sp_node);
-                            }
+                            let _ =
+                                self.avl_insert_or_inc(line_u32, &mut tree_root, sp, single_count);
                         }
                     }
                 }
-                let h = Self::mark_pair_hash(line_u32, pair.0, pair.1);
-                if let Some(existing) = self.find_mark_pair_node(line_u32, pair.0, pair.1, h) {
-                    self.mark_pair_arena[existing as usize].count = self.mark_pair_arena
-                        [existing as usize]
-                        .count
-                        .saturating_add(count);
-                } else if let Some(new_node) =
-                    self.insert_mark_pair_node_with_hash(line_u32, pair.0, pair.1, count, h)
-                {
-                    self.binomial_insert(&mut trees, new_node);
-                }
+                let _ = self.avl_insert_or_inc(line_u32, &mut tree_root, pair, count);
             }
             cur = node.line_next;
         }
 
         self.lines.posless_total_orders[line_idx] = total_orders;
         if has_multiple_pairs {
-            let mut heap_root = EMPTY_NODE;
-            for tree_root in trees {
-                if tree_root != EMPTY_NODE {
-                    heap_root = self.pairing_meld(heap_root, tree_root);
-                }
-            }
-            if heap_root != EMPTY_NODE {
-                self.lines.posless_heap_root[line_idx] = heap_root;
-                let top_node = self.mark_pair_arena[heap_root as usize];
+            if tree_root != EMPTY_NODE {
+                self.lines.posless_heap_root[line_idx] = tree_root;
+                let top_idx = self.avl_max(tree_root);
+                let top_node = self.mark_pair_arena[top_idx as usize];
                 self.lines.posless_top_pair[line_idx] = (top_node.mark, top_node.index);
                 self.lines.posless_top_count[line_idx] = top_node.count;
             }
@@ -2815,6 +3035,7 @@ impl IncrementalAccountCache {
         line_idx: usize,
         pair: (u128, u128),
         count: u64,
+        is_positionless: bool,
     ) -> (u128, u128) {
         if count == 0 {
             return self.lines.posless_top_pair[line_idx];
@@ -2840,19 +3061,27 @@ impl IncrementalAccountCache {
                 self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
                 return top_pair;
             }
+            if !is_positionless {
+                self.lines.posless_top_count[line_idx] = 0;
+                self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+                return top_pair;
+            }
             if top_count == total
                 && let Ok(line_u32) = u32::try_from(line_idx)
             {
                 let mut cur_root = EMPTY_NODE;
-                self.heap_insert_or_inc(line_u32, &mut cur_root, top_pair, top_count);
-                self.heap_insert_or_inc(line_u32, &mut cur_root, pair, count);
-                if cur_root != EMPTY_NODE {
+                let first = self.avl_insert_or_inc(line_u32, &mut cur_root, top_pair, top_count);
+                let second = self.avl_insert_or_inc(line_u32, &mut cur_root, pair, count);
+                if cur_root != EMPTY_NODE && first.is_some() && second.is_some() {
                     self.lines.posless_heap_root[line_idx] = cur_root;
                     self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
-                    let top_node = self.mark_pair_arena[cur_root as usize];
-                    let new_top = (top_node.mark, top_node.index);
-                    self.lines.posless_top_pair[line_idx] = new_top;
-                    self.lines.posless_top_count[line_idx] = top_node.count;
+                    let new_top = if pair > top_pair {
+                        self.lines.posless_top_pair[line_idx] = pair;
+                        self.lines.posless_top_count[line_idx] = count;
+                        pair
+                    } else {
+                        top_pair
+                    };
                     return new_top;
                 }
             }
@@ -2870,14 +3099,23 @@ impl IncrementalAccountCache {
             return self.lines.posless_top_pair[line_idx].max(pair);
         };
         let mut cur_root = root;
-        self.heap_insert_or_inc(line_u32, &mut cur_root, pair, count);
+        let inserted = self.avl_insert_or_inc(line_u32, &mut cur_root, pair, count);
         self.lines.posless_heap_root[line_idx] = cur_root;
         self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
-        let top_node = self.mark_pair_arena[cur_root as usize];
-        let top_pair = (top_node.mark, top_node.index);
-        self.lines.posless_top_pair[line_idx] = top_pair;
-        self.lines.posless_top_count[line_idx] = top_node.count;
-        top_pair
+        let old_top = self.lines.posless_top_pair[line_idx];
+        if let Some(node_idx) = inserted {
+            if pair > old_top {
+                self.lines.posless_top_pair[line_idx] = pair;
+                self.lines.posless_top_count[line_idx] =
+                    self.mark_pair_arena[node_idx as usize].count;
+                return pair;
+            }
+            if pair == old_top {
+                self.lines.posless_top_count[line_idx] =
+                    self.mark_pair_arena[node_idx as usize].count;
+            }
+        }
+        old_top
     }
 
     #[inline]
@@ -2932,18 +3170,23 @@ impl IncrementalAccountCache {
         let Ok(line_u32) = u32::try_from(line_idx) else {
             return None;
         };
+        let old_top_pair = self.lines.posless_top_pair[line_idx];
         let hash = Self::mark_pair_hash(line_u32, pair.0, pair.1);
         let mut cur_root = root;
+        let mut deleted_node = false;
+        let mut decremented_count: Option<u64> = None;
         if let Some(pair_idx) = self.find_mark_pair_node(line_u32, pair.0, pair.1, hash) {
             let next_count = self.mark_pair_arena[pair_idx as usize]
                 .count
                 .saturating_sub(1);
             if next_count == 0 {
-                cur_root = self.pairing_delete(cur_root, pair_idx);
+                self.avl_delete(&mut cur_root, pair_idx);
                 self.lines.posless_heap_root[line_idx] = cur_root;
                 self.unlink_mark_pair_node(pair_idx);
+                deleted_node = true;
             } else {
                 self.mark_pair_arena[pair_idx as usize].count = next_count;
+                decremented_count = Some(next_count);
             }
         }
         if cur_root == EMPTY_NODE {
@@ -2952,20 +3195,32 @@ impl IncrementalAccountCache {
             self.lines.posless_total_orders[line_idx] = 0;
             return None;
         }
-        if self.mark_pair_arena[cur_root as usize].heap_child == EMPTY_NODE {
-            let last_node = self.mark_pair_arena[cur_root as usize];
-            let last_pair = (last_node.mark, last_node.index);
+        let root_node = self.mark_pair_arena[cur_root as usize];
+        if root_node.avl_left == EMPTY_NODE && root_node.avl_right == EMPTY_NODE {
+            let last_pair = (root_node.mark, root_node.index);
             self.lines.posless_heap_root[line_idx] = EMPTY_NODE;
             self.unlink_mark_pair_node(cur_root);
             self.lines.posless_top_pair[line_idx] = last_pair;
             self.lines.posless_top_count[line_idx] = next_total;
             return Some(last_pair);
         }
-        let top_node = self.mark_pair_arena[cur_root as usize];
-        let top_pair = (top_node.mark, top_node.index);
-        self.lines.posless_top_pair[line_idx] = top_pair;
-        self.lines.posless_top_count[line_idx] = top_node.count;
-        Some(top_pair)
+        if pair == old_top_pair {
+            if deleted_node {
+                let top_idx = self.avl_max(cur_root);
+                let top_node = self.mark_pair_arena[top_idx as usize];
+                let top_pair = (top_node.mark, top_node.index);
+                self.lines.posless_top_pair[line_idx] = top_pair;
+                self.lines.posless_top_count[line_idx] = top_node.count;
+                Some(top_pair)
+            } else {
+                if let Some(next_c) = decremented_count {
+                    self.lines.posless_top_count[line_idx] = next_c;
+                }
+                Some(old_top_pair)
+            }
+        } else {
+            Some(old_top_pair)
+        }
     }
 
     #[inline]
@@ -3505,26 +3760,24 @@ impl IncrementalAccountCache {
             } else if !self.mark_pair_buckets.is_empty() {
                 let mp_mask = self.mark_pair_buckets.len() - 1;
                 for &line_idx_u32 in &self.lines.active_lines {
-                    let root = self.lines.posless_heap_root[line_idx_u32 as usize];
-                    if root != EMPTY_NODE {
-                        let mut worklist = root;
-                        self.mark_pair_arena[root as usize].heap_prev = EMPTY_NODE;
-                        while worklist != EMPTY_NODE {
-                            let node_idx = worklist;
-                            let node = self.mark_pair_arena[node_idx as usize];
-                            worklist = node.heap_prev;
-                            let hash = Self::mark_pair_hash(node.line_idx, node.mark, node.index);
-                            self.mark_pair_buckets[(hash as usize) & mp_mask] = EMPTY_NODE;
-                            if node.heap_next_sib != EMPTY_NODE {
-                                self.mark_pair_arena[node.heap_next_sib as usize].heap_prev =
-                                    worklist;
-                                worklist = node.heap_next_sib;
-                            }
-                            if node.heap_child != EMPTY_NODE {
-                                self.mark_pair_arena[node.heap_child as usize].heap_prev = worklist;
-                                worklist = node.heap_child;
-                            }
+                    let mut cur = self.lines.posless_heap_root[line_idx_u32 as usize];
+                    while cur != EMPTY_NODE {
+                        let left = self.mark_pair_arena[cur as usize].avl_left;
+                        if left != EMPTY_NODE {
+                            self.mark_pair_arena[cur as usize].avl_left = EMPTY_NODE;
+                            cur = left;
+                            continue;
                         }
+                        let right = self.mark_pair_arena[cur as usize].avl_right;
+                        if right != EMPTY_NODE {
+                            self.mark_pair_arena[cur as usize].avl_right = EMPTY_NODE;
+                            cur = right;
+                            continue;
+                        }
+                        let node = self.mark_pair_arena[cur as usize];
+                        let hash = Self::mark_pair_hash(node.line_idx(), node.mark, node.index);
+                        self.mark_pair_buckets[(hash as usize) & mp_mask] = EMPTY_NODE;
+                        cur = node.avl_parent;
                     }
                 }
             }
@@ -3969,12 +4222,15 @@ impl IncrementalAccountCache {
     /// lots remain). On a dirty synced position-less line (`pos_count == 0`,
     /// `resting_marks_dirty == true`), off-mark orders are rejected with [`RiskError::InvalidInput`].
     ///
-    /// Adding a distinct `(mark, index)` pair on a uniform/clean line promotes that line's
-    /// mark tracker in `O(1)` to a 2-node pairing max-heap, allocating **2 `MarkPairNode`s**
-    /// counted toward `reserved_mark_pair_capacity` summed across all lines (`0` heap allocations
-    /// when `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes`, e.g. `1_024` for up to
-    /// `512` lines or `>= 1_200` for `600` lines; allocates if live pairs across all lines exceed
-    /// `reserved_mark_pair_capacity`).
+    /// On a clean position-less line (`pos_count == 0 && q_lots == 0`), adding a distinct
+    /// `(mark, index)` pair promotes that line's mark tracker in `O(1)` to a 2-node intrusive
+    /// `64 B` balanced AVL tree over `mark_pair_arena`, allocating **2 `MarkPairNode`s** counted
+    /// toward `reserved_mark_pair_capacity` summed across all lines (`0` heap allocations when
+    /// `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes`, e.g. `1_024` for up to `512`
+    /// lines or `>= 1_200` for `600` lines; allocates if live pairs across all lines exceed
+    /// `reserved_mark_pair_capacity`), with subsequent inserts running in worst-case `O(log D)`.
+    /// Positioned lines (`pos_count > 0 || q_lots != 0`) defer mark-tree promotion in `O(1)`
+    /// (`top_count = 0`, `0` `MarkPairNode`s allocated) until transitioning to position-less.
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
@@ -4028,8 +4284,13 @@ impl IncrementalAccountCache {
         line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
         self.commit_line_delta(ord.instrument_id, existing.as_ref(), line)?;
         if let Some(line_idx) = self.lines.get_idx(ord.instrument_id) {
-            let _ =
-                self.posless_add_order(line_idx, (ord.mark_price_ticks, ord.index_price_ticks), 1);
+            let is_posless = self.lines.get_by_idx(line_idx).is_positionless();
+            let _ = self.posless_add_order(
+                line_idx,
+                (ord.mark_price_ticks, ord.index_price_ticks),
+                1,
+                is_posless,
+            );
             self.insert_resting_node_with_hash(line_idx, *ord, rh);
         }
         self.built = true;
@@ -4046,15 +4307,18 @@ impl IncrementalAccountCache {
     ///   `rebuild` lazily builds that line's shape chains in a one-off `O(R_line)` scan (`0` heap
     ///   allocations when [`Self::reserve_resting_capacity`] is sized; allocates on unreserved
     ///   caches), while all subsequent removals/fills on that line run in `O(1)`.
-    /// - On a clean/uniform line, removing an order runs in `O(1)` (or `O(log D)` when a pairing
-    ///   max-heap is active, collapsing back to `O(1)` when down to 1 pair). On a mixed-mark line
-    ///   built by [`Self::rebuild`], removing the unique top-mark order on a position-less line
-    ///   runs a one-off `O(R_line + D)` balanced binomial-forest `materialize_line_mark_heap` scan
-    ///   at most once per line per rebuild (`0` heap allocations when
-    ///   [`Self::reserve_resting_capacity`] / [`Self::reserve_resting_capacity_with_mark_pairs`] is
-    ///   sized; allocates on unreserved caches; deferred in `O(1)` on positioned lines until
-    ///   [`Self::remove_position`] / transition to position-less), with subsequent top removals in
-    ///   `O(log D)`.
+    /// - On a clean/uniform line, removing an order runs in `O(1)` (or worst-case `O(log D)` when an
+    ///   intrusive `64 B` balanced AVL tree is active on a position-less line, collapsing back to
+    ///   `O(1)` when down to 1 pair). Positioned (`pos_count > 0 || q_lots != 0`) lines defer
+    ///   materialization in `O(1)` (`top_count = 0`) until [`Self::remove_position`] / transition to
+    ///   position-less. On a mixed-mark line built by [`Self::rebuild`], removing the unique
+    ///   top-mark order on a position-less line runs a one-off `O(R_line + D log D)`
+    ///   `materialize_line_mark_heap` AVL scan at most once per line per rebuild (`0` heap
+    ///   allocations when [`Self::reserve_resting_capacity`] /
+    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches,
+    ///   where cold initial arena/bucket growth on `1M` records costs ~`126 ms` vs `~45–50 ms` warm
+    ///   median — preallocate whenever first-top-cancel tail latency matters), with subsequent
+    ///   arbitrary and top-mark removals in worst-case `O(log D)`.
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
@@ -4148,19 +4412,21 @@ impl IncrementalAccountCache {
     ///   lazily builds that line's shape chains in a one-off `O(R_line)` scan (`0` heap allocations
     ///   when [`Self::reserve_resting_capacity`] is sized; allocates on unreserved caches), while all
     ///   subsequent fills/removals on that line run in `O(1)`.
-    /// - Adding/promoting a distinct mark on a uniform/clean line runs in `O(1)` via 2-node pairing
-    ///   heap promotion (allocating **2 `MarkPairNode`s** counted toward
+    /// - Adding/promoting a distinct mark on a uniform/clean position-less line runs in `O(1)` via
+    ///   2-node AVL promotion (allocating **2 `MarkPairNode`s** counted toward
     ///   `reserved_mark_pair_capacity` summed across all lines, allocating if live pairs across all
-    ///   lines exceed `reserved_mark_pair_capacity`); on a mixed-mark line built by [`Self::rebuild`],
-    ///   filling/replacing the unique top-mark order with a lower mark or `None` on a position-less
-    ///   line runs a one-off `O(R_line + D)` balanced binomial-forest `materialize_line_mark_heap`
-    ///   scan at most once per line per rebuild (`0` heap allocations when
-    ///   [`Self::reserve_resting_capacity`] / [`Self::try_reserve_resting_capacity`] /
+    ///   lines exceed `reserved_mark_pair_capacity`; positioned / `q_lots != 0` lines defer in
+    ///   `O(1)`). On a mixed-mark line built by [`Self::rebuild`] (or a deferred `pos_count == 0`
+    ///   line whose fill closes `q_lots` back to `0`), filling/replacing the unique top-mark order
+    ///   with a lower mark or `None` on a position-less line runs a one-off `O(R_line + D log D)`
+    ///   `materialize_line_mark_heap` AVL scan at most once per line per rebuild (`0` heap
+    ///   allocations when [`Self::reserve_resting_capacity`] / [`Self::try_reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] /
     ///   [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized for all live pairs summed
-    ///   across lines; allocates on unreserved caches or if live pairs exceed
-    ///   `reserved_mark_pair_capacity`; deferred in `O(1)` on positioned lines until transitioning
-    ///   to position-less), with subsequent top operations in `O(log D)`.
+    ///   across lines; allocates on unreserved caches — cold `1M` growth ~`126 ms` vs `~45–50 ms`
+    ///   warm median — or if live pairs exceed `reserved_mark_pair_capacity`; deferred in `O(1)` on
+    ///   positioned lines until transitioning to position-less), with subsequent top operations in
+    ///   worst-case `O(log D)`.
     ///
     /// Updates tracked position and resting hashes incrementally (when `pos_count == 1`) and
     /// preserves [`Self::evaluate_candidate_versioned`]'s tracked state version.
@@ -4303,7 +4569,8 @@ impl IncrementalAccountCache {
                     self.lines.posless_top_count[cur_line_idx] = 1;
                     self.lines.posless_total_orders[cur_line_idx] = 1;
                 } else {
-                    let defer_materialize = !l.is_positionless();
+                    let is_posless = l.is_positionless();
+                    let defer_materialize = !is_posless;
                     let new_ord_pair = new_ord.map(|n| (n.mark_price_ticks, n.index_price_ticks));
                     if new_ord_pair != Some(old_eff_pair) {
                         if self.lines.posless_heap_root[cur_line_idx] == EMPTY_NODE
@@ -4316,14 +4583,14 @@ impl IncrementalAccountCache {
                                 defer_materialize,
                             );
                             if let Some(np) = new_ord_pair {
-                                let _ = self.posless_add_order(cur_line_idx, np, 1);
+                                let _ = self.posless_add_order(cur_line_idx, np, 1, is_posless);
                             }
                         } else if self.lines.posless_heap_root[cur_line_idx] == EMPTY_NODE
                             && new_ord_pair
                                 .is_some_and(|np| np >= self.lines.posless_top_pair[cur_line_idx])
                         {
                             if let Some(np) = new_ord_pair {
-                                let _ = self.posless_add_order(cur_line_idx, np, 1);
+                                let _ = self.posless_add_order(cur_line_idx, np, 1, is_posless);
                             }
                             let _ = self.posless_remove_order(
                                 cur_line_idx,
@@ -4337,7 +4604,7 @@ impl IncrementalAccountCache {
                                 defer_materialize,
                             );
                             if let Some(np) = new_ord_pair {
-                                let _ = self.posless_add_order(cur_line_idx, np, 1);
+                                let _ = self.posless_add_order(cur_line_idx, np, 1, is_posless);
                             }
                         }
                     }
@@ -4555,10 +4822,12 @@ impl IncrementalAccountCache {
     /// - If `pos_count == 1` and no resting orders remain, removes the instrument line.
     /// - If `pos_count == 1` and resting orders remain, transitions the line to position-less
     ///   (`pos_count = 0, q_lots = 0`), resolves position-less mark tracking from the live
-    ///   resting orders (running the one-off `O(R_line + D)` balanced binomial-forest
-    ///   `materialize_line_mark_heap` scan if top-mark tracking was deferred on a rebuilt
-    ///   mixed-mark positioned line; `0` heap allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized), and (when
+    ///   resting orders (running the one-off `O(R_line + D log D)` `materialize_line_mark_heap`
+    ///   balanced AVL scan if top-mark tracking was deferred on a mixed-mark positioned line; `0`
+    ///   heap allocations when [`Self::reserve_resting_capacity`] /
+    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized, whereas on a cold unreserved
+    ///   `1M`-record line initial arena/bucket growth costs ~`126 ms` vs `~45–50 ms` warm median), and
+    ///   (when
     ///   `!orders_stale && !resting_marks_dirty`) updates the line mark to the lexicographic
     ///   maximum across those live resting orders, or marks `orders_stale = true` if a dirty line
     ///   holds mixed or off-mark resting orders.
@@ -7112,5 +7381,472 @@ mod tests {
         cache.reserve_resting_capacity(usize::MAX / 2);
         assert_eq!(cache.reserved_resting_capacity, 64);
         assert_eq!(cache.reserved_mark_pair_capacity, 16);
+    }
+
+    fn validate_avl_subtree(
+        cache: &IncrementalAccountCache,
+        line_u32: u32,
+        node_idx: u32,
+        expected_parent: u32,
+        min_key: Option<(u128, u128)>,
+        max_key: Option<(u128, u128)>,
+    ) -> (isize, usize, u64, (u128, u128), u64) {
+        let node = cache.mark_pair_arena[node_idx as usize];
+        assert_eq!(node.line_idx(), line_u32);
+        assert_eq!(node.avl_parent, expected_parent);
+        assert!(node.count > 0);
+        let key = (node.mark, node.index);
+        if let Some(lo) = min_key {
+            assert!(key > lo, "BST violation: {key:?} <= {lo:?}");
+        }
+        if let Some(hi) = max_key {
+            assert!(key < hi, "BST violation: {key:?} >= {hi:?}");
+        }
+        let h = IncrementalAccountCache::mark_pair_hash(line_u32, node.mark, node.index);
+        assert_eq!(
+            cache.find_mark_pair_node(line_u32, node.mark, node.index, h),
+            Some(node_idx),
+            "hash lookup failed for node {node_idx} key={key:?}"
+        );
+
+        let (lh, l_cnt, l_sum, _, _) = if node.avl_left != EMPTY_NODE {
+            validate_avl_subtree(cache, line_u32, node.avl_left, node_idx, min_key, Some(key))
+        } else {
+            (0, 0, 0, key, 0)
+        };
+        let (rh, r_cnt, r_sum, r_max_key, r_max_cnt) = if node.avl_right != EMPTY_NODE {
+            validate_avl_subtree(
+                cache,
+                line_u32,
+                node.avl_right,
+                node_idx,
+                Some(key),
+                max_key,
+            )
+        } else {
+            (0, 0, 0, key, node.count)
+        };
+
+        let expected_bf = rh - lh;
+        assert!(
+            (-1..=1).contains(&expected_bf),
+            "AVL balance violation at node {node_idx} key={key:?}: lh={lh}, rh={rh}"
+        );
+        assert_eq!(
+            i8::try_from(expected_bf).unwrap(),
+            node.bf(),
+            "AVL stored bf mismatch at node {node_idx} key={key:?}"
+        );
+        let height = 1 + lh.max(rh);
+        let total_nodes = 1 + l_cnt + r_cnt;
+        let total_count = node.count + l_sum + r_sum;
+        (height, total_nodes, total_count, r_max_key, r_max_cnt)
+    }
+
+    fn validate_line_avl_state(
+        cache: &IncrementalAccountCache,
+        line_idx: usize,
+        expected: &std::collections::BTreeMap<(u128, u128), u64>,
+    ) {
+        let root = cache.lines.posless_heap_root[line_idx];
+        let exp_total: u64 = expected.values().sum();
+        assert_eq!(cache.lines.posless_total_orders[line_idx], exp_total);
+        if expected.is_empty() {
+            assert_eq!(root, EMPTY_NODE);
+            assert_eq!(cache.lines.posless_top_count[line_idx], 0);
+            return;
+        }
+        if expected.len() == 1 {
+            assert_eq!(root, EMPTY_NODE);
+            let (&top_pair, &top_cnt) = expected.iter().next_back().unwrap();
+            assert_eq!(cache.lines.posless_top_pair[line_idx], top_pair);
+            assert_eq!(cache.lines.posless_top_count[line_idx], top_cnt);
+            return;
+        }
+        assert_ne!(root, EMPTY_NODE);
+        let line_u32 = u32::try_from(line_idx).unwrap();
+        let (_, tree_nodes, tree_sum, max_key, max_cnt) =
+            validate_avl_subtree(cache, line_u32, root, EMPTY_NODE, None, None);
+        assert_eq!(tree_nodes, expected.len());
+        assert_eq!(tree_sum, exp_total);
+        let (&exp_top_pair, &exp_top_cnt) = expected.iter().next_back().unwrap();
+        assert_eq!(max_key, exp_top_pair);
+        assert_eq!(max_cnt, exp_top_cnt);
+        assert_eq!(cache.lines.posless_top_pair[line_idx], exp_top_pair);
+        assert_eq!(cache.lines.posless_top_count[line_idx], exp_top_cnt);
+    }
+
+    #[test]
+    fn issue155_avl_tree_invariants_and_trending_anchor_stress() {
+        // 1) Bit-packed MarkPairNode line_idx and balance factor round-trips.
+        for line_id in [0_u32, 1, 1_000_000, LINE_IDX_MASK] {
+            for bf in [-1_i8, 0, 1] {
+                let mut node = MarkPairNode {
+                    mark: 42,
+                    index: 7,
+                    count: 3,
+                    line_idx_and_bf: line_id,
+                    avl_left: EMPTY_NODE,
+                    avl_right: EMPTY_NODE,
+                    avl_parent: EMPTY_NODE,
+                    bucket_prev: EMPTY_NODE,
+                    bucket_next: EMPTY_NODE,
+                };
+                node.set_bf(bf);
+                assert_eq!(node.line_idx(), line_id);
+                assert_eq!(node.bf(), bf);
+            }
+        }
+
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache.reserve_resting_capacity_with_mark_pairs(4_096, 4_096);
+
+        let dummy_ord = RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::Spot,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 50,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+
+        // 2) Ascending + Descending + 2-child deletions + collapse verification.
+        for ascending in [true, false] {
+            cache.rebuild(&[], &[dummy_ord], 1);
+            let line_idx = cache.lines.get_idx(InstrumentId(0)).unwrap();
+            let mut oracle = std::collections::BTreeMap::<(u128, u128), u64>::new();
+            oracle.insert((100, 100), 1);
+
+            for step in 1..=256_u128 {
+                let m = if ascending { 200 + step } else { 1_000 - step };
+                let pair = (m, m);
+                let _ = cache.posless_add_order(line_idx, pair, 1, true);
+                *oracle.entry(pair).or_insert(0) += 1;
+                if step <= 32 || step % 16 == 0 {
+                    validate_line_avl_state(&cache, line_idx, &oracle);
+                }
+            }
+
+            // Explicitly delete root repeatedly (guaranteed 2-child deletions until <= 2 nodes).
+            while oracle.len() > 2 {
+                let root = cache.lines.posless_heap_root[line_idx];
+                let r_node = cache.mark_pair_arena[root as usize];
+                let key = (r_node.mark, r_node.index);
+                let _ = cache.posless_remove_order(line_idx, key, false);
+                let c = oracle.get_mut(&key).unwrap();
+                *c -= 1;
+                if *c == 0 {
+                    oracle.remove(&key);
+                }
+                validate_line_avl_state(&cache, line_idx, &oracle);
+            }
+
+            // Delete remaining pairs down to empty.
+            let rem: Vec<(u128, u128)> = oracle.keys().copied().collect();
+            for key in rem {
+                let _ = cache.posless_remove_order(line_idx, key, false);
+                oracle.remove(&key);
+                validate_line_avl_state(&cache, line_idx, &oracle);
+            }
+            assert_eq!(cache.mark_pair_distinct_len, 0);
+        }
+
+        // 3) 10,000+ deterministic PRNG mixed inserts, multiplicity increments, 2-child/root/top deletes.
+        cache.rebuild(&[], &[dummy_ord], 2);
+        let line_idx = cache.lines.get_idx(InstrumentId(0)).unwrap();
+        let mut oracle = std::collections::BTreeMap::<(u128, u128), u64>::new();
+        oracle.insert((100, 100), 1);
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut live_keys: Vec<(u128, u128)> = vec![(100, 100)];
+
+        for step in 0..10_500_u32 {
+            rng = splitmix64(rng ^ u64::from(step));
+            let do_insert = oracle.len() < 32 || (rng & 3) != 0 && oracle.len() < 400;
+            if do_insert {
+                let m = 1 + u128::from((rng >> 8) % 512);
+                let idx = 1 + u128::from((rng >> 20) % 4);
+                let pair = (m, idx);
+                let _ = cache.posless_add_order(line_idx, pair, 1, true);
+                let entry = oracle.entry(pair).or_insert(0);
+                if *entry == 0 {
+                    live_keys.push(pair);
+                }
+                *entry += 1;
+            } else {
+                let key = match (rng >> 4) % 4 {
+                    0 => *oracle.keys().next_back().unwrap(), // top delete
+                    1 => {
+                        let root = cache.lines.posless_heap_root[line_idx];
+                        if root != EMPTY_NODE {
+                            let rn = cache.mark_pair_arena[root as usize];
+                            (rn.mark, rn.index)
+                        } else {
+                            *oracle.keys().next().unwrap()
+                        }
+                    }
+                    _ => {
+                        let pick = (rng as usize) % live_keys.len();
+                        live_keys[pick]
+                    }
+                };
+                let _ = cache.posless_remove_order(line_idx, key, false);
+                let c = oracle.get_mut(&key).unwrap();
+                *c -= 1;
+                if *c == 0 {
+                    oracle.remove(&key);
+                    let pos = live_keys.iter().position(|&k| k == key).unwrap();
+                    live_keys.swap_remove(pos);
+                }
+            }
+            if step % 25 == 0 || oracle.len() <= 4 {
+                validate_line_avl_state(&cache, line_idx, &oracle);
+            }
+        }
+        validate_line_avl_state(&cache, line_idx, &oracle);
+
+        // 4) Q6-style trending anchor churn on both position-less and positioned lines, plus q_lots != 0 fill deferral.
+        let pos = PositionEntry {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            position_lots: 5,
+            basis_quanta: 0,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+        };
+        let make_perp = |limit: u128, mark: u128| RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: limit,
+            mark_price_ticks: mark,
+            index_price_ticks: mark,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+        let anchor = make_perp(50, 10_000_000);
+        let base_orders: Vec<RestingOrderExposure> =
+            (0..500_usize).map(|_i| make_perp(50, 5_000_000)).collect();
+
+        for (positioned, apply_anchor_after_rebuild) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut c = IncrementalAccountCache::new(
+                AccountId(2),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::Adr0014,
+                tiers.clone(),
+            )
+            .unwrap();
+            c.reserve_resting_capacity_with_mark_pairs(2_048, 2_048);
+            let mut live = base_orders.clone();
+            if positioned {
+                if apply_anchor_after_rebuild {
+                    c.rebuild(&[pos], &live, 1);
+                    c.apply_order(&anchor).unwrap();
+                } else {
+                    live.push(anchor);
+                    c.rebuild(&[pos], &live, 1);
+                }
+            } else if apply_anchor_after_rebuild {
+                c.rebuild(&[], &live, 1);
+                c.apply_order(&anchor).unwrap();
+            } else {
+                live.push(anchor);
+                c.rebuild(&[], &live, 1);
+            }
+            if apply_anchor_after_rebuild {
+                live.push(anchor);
+            }
+
+            let mut cur_mark = 4_999_999_u128;
+            for step in 0..1_000_usize {
+                let idx = (step * 37) % 500;
+                c.remove_order(&live[idx]).unwrap();
+                let new_ord = make_perp(50 + ((step % 13) as u128), cur_mark);
+                cur_mark -= 1;
+                c.apply_order(&new_ord).unwrap();
+                live[idx] = new_ord;
+            }
+            let l_idx = c.lines.get_idx(InstrumentId(0)).unwrap();
+            if positioned {
+                assert_eq!(c.lines.posless_heap_root[l_idx], EMPTY_NODE);
+                assert_eq!(c.lines.posless_top_count[l_idx], 0);
+                assert_eq!(c.mark_pair_distinct_len, 0);
+            } else if apply_anchor_after_rebuild {
+                assert_ne!(c.lines.posless_heap_root[l_idx], EMPTY_NODE);
+                let mut exp = std::collections::BTreeMap::new();
+                for o in &live {
+                    *exp.entry((o.mark_price_ticks, o.index_price_ticks))
+                        .or_insert(0) += 1;
+                }
+                validate_line_avl_state(&c, l_idx, &exp);
+            } else {
+                // Lazy mode stayed O(1) across churn while anchor remained untouched.
+                assert_eq!(c.lines.posless_heap_root[l_idx], EMPTY_NODE);
+                assert_eq!(
+                    c.lines.posless_top_pair[l_idx],
+                    (anchor.mark_price_ticks, anchor.index_price_ticks)
+                );
+                assert_eq!(c.lines.posless_top_count[l_idx], 1);
+            }
+
+            // Cancel anchor and check exact parity with fresh rebuild (and AVL state on posless).
+            c.remove_order(&anchor).unwrap();
+            live.pop();
+            if !positioned {
+                let mut exp = std::collections::BTreeMap::new();
+                for o in &live {
+                    *exp.entry((o.mark_price_ticks, o.index_price_ticks))
+                        .or_insert(0) += 1;
+                }
+                validate_line_avl_state(&c, l_idx, &exp);
+            }
+            let mut fresh = IncrementalAccountCache::new(
+                AccountId(3),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::Adr0014,
+                tiers.clone(),
+            )
+            .unwrap();
+            if positioned {
+                fresh.rebuild(&[pos], &live, 1);
+            } else {
+                fresh.rebuild(&[], &live, 1);
+            }
+            let cand = NewOrderInput {
+                instrument_id: InstrumentId(0),
+                kind: InstrumentKind::LinearFutureOrPerp,
+                side: Side::Buy,
+                qty_lots: 1,
+                limit_price_ticks: 60,
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                mark_price_ticks: 4_999_999,
+                index_price_ticks: 4_999_999,
+                tick_size: 1,
+                is_cancel: false,
+            };
+            assert_eq!(
+                c.evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                    .unwrap(),
+                fresh
+                    .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                    .unwrap()
+            );
+
+            // If positioned, transition back to position-less via remove_position and verify AVL tree + parity.
+            if positioned {
+                c.on_position(InstrumentId(0), 0).unwrap();
+                c.remove_position(InstrumentId(0)).unwrap();
+                let l_idx2 = c.lines.get_idx(InstrumentId(0)).unwrap();
+                let mut exp = std::collections::BTreeMap::new();
+                for o in &live {
+                    *exp.entry((o.mark_price_ticks, o.index_price_ticks))
+                        .or_insert(0) += 1;
+                }
+                validate_line_avl_state(&c, l_idx2, &exp);
+                fresh.rebuild(&[], &live, 1);
+                assert_eq!(
+                    c.evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                        .unwrap(),
+                    fresh
+                        .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                        .unwrap()
+                );
+            }
+        }
+
+        // 5) Fill-opened q_lots != 0 (pos_count == 0) defers mixed-mark insertions and materializes on closing fill.
+        let mut q_cache = IncrementalAccountCache::new(
+            AccountId(4),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers.clone(),
+        )
+        .unwrap();
+        q_cache.reserve_resting_capacity_with_mark_pairs(64, 64);
+        let buy_open = make_perp(80, 100);
+        let sell_close = RestingOrderExposure {
+            side: Side::Sell,
+            limit_price_ticks: 120,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            ..buy_open
+        };
+        let extra_hi = make_perp(81, 105);
+        let extra_lo = make_perp(82, 95);
+        q_cache.rebuild(&[], &[buy_open, sell_close], 1);
+        q_cache.on_fill(&buy_open, None, 1).unwrap(); // q_lots: 0 -> +1
+        q_cache.apply_order(&extra_hi).unwrap();
+        q_cache.apply_order(&extra_lo).unwrap();
+        let q_line = q_cache.lines.get_idx(InstrumentId(0)).unwrap();
+        assert_eq!(q_cache.lines.posless_heap_root[q_line], EMPTY_NODE);
+        assert_eq!(q_cache.lines.posless_top_count[q_line], 0);
+        assert_eq!(q_cache.mark_pair_distinct_len, 0);
+
+        // Closing fill returns q_lots: 1 -> 0 -> materializes AVL tree & updates line mark to 105.
+        q_cache.on_fill(&sell_close, None, 1).unwrap();
+        assert_ne!(q_cache.lines.posless_heap_root[q_line], EMPTY_NODE);
+        assert_eq!(q_cache.lines.posless_top_pair[q_line], (105, 105));
+        assert_eq!(q_cache.lines.get_by_idx(q_line).mark_price_ticks, 105);
+
+        let mut fresh_q = IncrementalAccountCache::new(
+            AccountId(5),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers,
+        )
+        .unwrap();
+        fresh_q.rebuild(&[], &[extra_hi, extra_lo], 1);
+        let cand_q = NewOrderInput {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 85,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            mark_price_ticks: 105,
+            index_price_ticks: 105,
+            tick_size: 1,
+            is_cancel: false,
+        };
+        assert_eq!(
+            q_cache
+                .evaluate_cached(100_000_000, &cand_q, &ZeroFeeModel)
+                .unwrap(),
+            fresh_q
+                .evaluate_cached(100_000_000, &cand_q, &ZeroFeeModel)
+                .unwrap()
+        );
     }
 }
