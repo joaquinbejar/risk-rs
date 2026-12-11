@@ -396,30 +396,71 @@ impl LinearTierTable {
     }
 
     #[inline]
-    fn compute_margins_inner(
+    fn compute_margins_fast_u128(
         &self,
-        lots: i128,
-        mark_ticks: u128,
-        lot_size: u128,
-        contract_num: u128,
+        raw_num: u128,
+        contract_den: u128,
+        compute_mm: bool,
+    ) -> Option<(u128, u128, u128)> {
+        let den = contract_den.checked_mul(BPS_SCALE)?;
+        den.checked_mul(self.cash_quantum)?;
+
+        let mut im_num = 0_u128;
+        let mut mm_num = 0_u128;
+        if contract_den == 1 {
+            for (idx, tier) in self.tiers.iter().enumerate() {
+                if raw_num <= tier.floor_notional {
+                    break;
+                }
+                let slice = match self.tiers.get(idx + 1) {
+                    Some(next) if raw_num >= next.floor_notional => {
+                        next.floor_notional - tier.floor_notional
+                    }
+                    _ => raw_num - tier.floor_notional,
+                };
+                im_num = im_num.checked_add(slice.checked_mul(u128::from(tier.im_bps))?)?;
+                if compute_mm {
+                    mm_num = mm_num.checked_add(slice.checked_mul(u128::from(tier.mm_bps))?)?;
+                }
+            }
+        } else if self.tiers.len() == 1 {
+            im_num = raw_num.checked_mul(u128::from(self.tiers[0].im_bps))?;
+            if compute_mm {
+                mm_num = raw_num.checked_mul(u128::from(self.tiers[0].mm_bps))?;
+            }
+        } else {
+            let mut floor_num = 0_u128;
+            for (idx, tier) in self.tiers.iter().enumerate() {
+                if raw_num <= floor_num {
+                    break;
+                }
+                let slice_num = if let Some(next) = self.tiers.get(idx + 1) {
+                    let upper_num = next.floor_notional.checked_mul(contract_den)?;
+                    let slice = if raw_num >= upper_num {
+                        upper_num - floor_num
+                    } else {
+                        raw_num - floor_num
+                    };
+                    floor_num = upper_num;
+                    slice
+                } else {
+                    raw_num - floor_num
+                };
+                im_num = im_num.checked_add(slice_num.checked_mul(u128::from(tier.im_bps))?)?;
+                if compute_mm {
+                    mm_num = mm_num.checked_add(slice_num.checked_mul(u128::from(tier.mm_bps))?)?;
+                }
+            }
+        }
+        Some((im_num, mm_num, den))
+    }
+
+    fn compute_margins_split(
+        &self,
+        raw_num: u128,
         contract_den: u128,
         compute_mm: bool,
     ) -> Result<(i128, i128), RiskError> {
-        if lot_size == 0 || contract_num == 0 || contract_den == 0 {
-            return Err(RiskError::InvalidInput(
-                "lot_size, contract_num, and contract_den must be positive",
-            ));
-        }
-        if lots == 0 || mark_ticks == 0 {
-            return Ok((0, 0));
-        }
-        let raw_num = lots
-            .unsigned_abs()
-            .checked_mul(mark_ticks)
-            .and_then(|v| v.checked_mul(lot_size))
-            .and_then(|v| v.checked_mul(contract_num))
-            .ok_or(RiskError::ArithmeticOverflow)?;
-
         let q_n = raw_num / contract_den;
         let r_n = raw_num % contract_den;
 
@@ -491,6 +532,46 @@ impl LinearTierTable {
             0
         };
         Ok((im, mm))
+    }
+
+    #[inline]
+    fn compute_margins_inner(
+        &self,
+        lots: i128,
+        mark_ticks: u128,
+        lot_size: u128,
+        contract_num: u128,
+        contract_den: u128,
+        compute_mm: bool,
+    ) -> Result<(i128, i128), RiskError> {
+        if lot_size == 0 || contract_num == 0 || contract_den == 0 {
+            return Err(RiskError::InvalidInput(
+                "lot_size, contract_num, and contract_den must be positive",
+            ));
+        }
+        if lots == 0 || mark_ticks == 0 {
+            return Ok((0, 0));
+        }
+        let raw_num = lots
+            .unsigned_abs()
+            .checked_mul(mark_ticks)
+            .and_then(|v| v.checked_mul(lot_size))
+            .and_then(|v| v.checked_mul(contract_num))
+            .ok_or(RiskError::ArithmeticOverflow)?;
+
+        if let Some((im_num, mm_num, den)) =
+            self.compute_margins_fast_u128(raw_num, contract_den, compute_mm)
+        {
+            let im = quantize_fee_quanta(im_num, den, self.cash_quantum, true)?;
+            let mm = if compute_mm {
+                quantize_fee_quanta(mm_num, den, self.cash_quantum, true)?
+            } else {
+                0
+            };
+            return Ok((im, mm));
+        }
+
+        self.compute_margins_split(raw_num, contract_den, compute_mm)
     }
 
     /// Computes exact `(initial_margin, maintenance_margin)` for signed lots `lots`,
@@ -792,6 +873,7 @@ struct LineAggregate {
     req_line: i128,
     line_abs: u128,
     pos_entry_hash: u64,
+    rest_entry_hash: u64,
     pos_count: u32,
     orders_stale: bool,
     accum_bad: bool,
@@ -1328,6 +1410,18 @@ impl LineTable {
     }
 }
 
+struct LineRestingPatch {
+    frag_loss_sum: i128,
+    raw_loss_pos_sum: i128,
+    rest_entry_hash: u64,
+}
+
+enum LineRestingScan {
+    Matched(LineRestingPatch),
+    Mismatch,
+    Overflow,
+}
+
 /// Per-account exact fixed-point incremental evaluator (ADR 0003 §4.A).
 #[derive(Debug, Clone)]
 pub struct IncrementalAccountCache {
@@ -1438,6 +1532,31 @@ impl IncrementalAccountCache {
         self.marks_epoch
     }
 
+    /// Records that the cache's incremental state now matches host snapshot `state_version`
+    /// so subsequent [`Self::evaluate_candidate_versioned`] calls with `state_version` avoid
+    /// a full rebuild.
+    #[inline]
+    pub fn ack_state_version(&mut self, state_version: u64) {
+        self.built = true;
+        self.tracked_state_version = Some(state_version);
+    }
+
+    #[inline]
+    fn line_position_entry(line: &LineAggregate) -> PositionEntry {
+        PositionEntry {
+            instrument_id: line.instrument_id,
+            kind: line.kind,
+            position_lots: line.q_lots,
+            basis_quanta: line.basis_quanta,
+            mark_price_ticks: line.mark_price_ticks,
+            index_price_ticks: line.index_price_ticks,
+            lot_size: line.lot_size,
+            contract_num: line.contract_num,
+            contract_den: line.contract_den,
+            tick_size: line.tick_size,
+        }
+    }
+
     #[inline]
     fn position_entry_hash(p: &PositionEntry) -> u64 {
         let mut h = 0x517C_C1B7_2722_0A95_u64;
@@ -1523,13 +1642,15 @@ impl IncrementalAccountCache {
         let mut rest_sum_hash = 0_u64;
         let cash_quantum = self.tier_table.cash_quantum;
         for ord in resting {
-            rest_sum_hash = rest_sum_hash.wrapping_add(Self::resting_entry_hash(ord));
+            let rh = Self::resting_entry_hash(ord);
+            rest_sum_hash = rest_sum_hash.wrapping_add(rh);
             let line = if let Some(existing) = self.lines.get_mut(ord.instrument_id) {
                 existing
             } else {
                 self.lines
                     .upsert(ord.instrument_id, LineAggregate::from_resting(ord))
             };
+            line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
             line.apply_resting_order(cash_quantum, ord);
         }
         self.tracked_resting_hash = rest_sum_hash;
@@ -1864,6 +1985,9 @@ impl IncrementalAccountCache {
     /// Incrementally applies a newly committed resting order to its single instrument line,
     /// adjusting `total_res`, `total_req_lines`, `abs_sum`, and `bad_count` by delta.
     ///
+    /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
+    /// [`Self::ack_state_version`] if the host bumped its snapshot version.
+    ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] on zero multipliers/tick size/non-option mark or
     /// [`RiskError::ArithmeticOverflow`] if `i128` accumulation overflows.
@@ -1880,21 +2004,23 @@ impl IncrementalAccountCache {
             ));
         }
 
+        let rh = Self::resting_entry_hash(ord);
         let existing = self.lines.get(ord.instrument_id).copied();
         let mut line = existing.unwrap_or_else(|| LineAggregate::from_resting(ord));
         line.apply_resting_order_checked(self.tier_table.cash_quantum, ord)?;
+        line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
         self.commit_line_delta(ord.instrument_id, existing.as_ref(), line)?;
         self.built = true;
-        self.tracked_state_version = None;
         self.tracked_resting_len = self.tracked_resting_len.saturating_add(1);
-        self.tracked_resting_hash = self
-            .tracked_resting_hash
-            .wrapping_add(Self::resting_entry_hash(ord));
+        self.tracked_resting_hash = self.tracked_resting_hash.wrapping_add(rh);
         Ok(())
     }
 
     /// Incrementally removes a resting order (cancel or release) from its single instrument line,
     /// adjusting cache totals by delta.
+    ///
+    /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
+    /// [`Self::ack_state_version`] if the host bumped its snapshot version.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] if the instrument line or quantities are absent/invalid,
@@ -1916,20 +2042,22 @@ impl IncrementalAccountCache {
                 "remove_order target instrument not present in cache",
             ));
         };
+        let rh = Self::resting_entry_hash(ord);
         let mut line = old_line;
         line.remove_resting_order_checked(self.tier_table.cash_quantum, ord)?;
+        line.rest_entry_hash = line.rest_entry_hash.wrapping_sub(rh);
         self.commit_line_delta(ord.instrument_id, Some(&old_line), line)?;
         self.built = true;
-        self.tracked_state_version = None;
         self.tracked_resting_len = self.tracked_resting_len.saturating_sub(1);
-        self.tracked_resting_hash = self
-            .tracked_resting_hash
-            .wrapping_sub(Self::resting_entry_hash(ord));
+        self.tracked_resting_hash = self.tracked_resting_hash.wrapping_sub(rh);
         Ok(())
     }
 
     /// Incrementally applies an execution fill of `filled_lots` against `old_ord`, replacing any
     /// remaining resting order with `new_ord` (`None` on full fill) and updating position `q_lots`.
+    ///
+    /// Updates tracked position and resting hashes incrementally (when `pos_count == 1`) and
+    /// preserves [`Self::evaluate_candidate_versioned`]'s tracked state version.
     ///
     /// # Errors
     /// Returns [`RiskError`] on invalid fill sizes or arithmetic overflow.
@@ -1978,11 +2106,17 @@ impl IncrementalAccountCache {
                 "on_fill target instrument not present in cache",
             ));
         };
+        let old_rh = Self::resting_entry_hash(old_ord);
+        let new_rh = new_ord.map(Self::resting_entry_hash);
         let mut line = old_line;
 
         line.remove_resting_order_checked(self.tier_table.cash_quantum, old_ord)?;
+        line.rest_entry_hash = line.rest_entry_hash.wrapping_sub(old_rh);
         if let Some(next_ord) = new_ord {
             line.apply_resting_order_checked(self.tier_table.cash_quantum, next_ord)?;
+            if let Some(rh) = new_rh {
+                line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
+            }
         }
 
         let fill_signed = match old_ord.side {
@@ -2001,17 +2135,29 @@ impl IncrementalAccountCache {
         line.reducing_buys = if line.q_lots < 0 { line.buys_lots } else { 0 };
         line.reducing_sells = if line.q_lots > 0 { line.sells_lots } else { 0 };
 
+        let new_ph = if old_line.pos_count == 1 {
+            let ph = Self::position_entry_hash(&Self::line_position_entry(&line));
+            line.pos_entry_hash = ph;
+            Some(ph)
+        } else {
+            None
+        };
+
         self.commit_line_delta(old_ord.instrument_id, Some(&old_line), line)?;
         self.built = true;
-        self.positions_snapshot_dirty = true;
-        self.tracked_state_version = None;
-        self.tracked_resting_hash = self
-            .tracked_resting_hash
-            .wrapping_sub(Self::resting_entry_hash(old_ord));
-        if let Some(next_ord) = new_ord {
-            self.tracked_resting_hash = self
-                .tracked_resting_hash
-                .wrapping_add(Self::resting_entry_hash(next_ord));
+        if let Some(ph) = new_ph {
+            self.tracked_positions_hash = self
+                .tracked_positions_hash
+                .wrapping_sub(old_line.pos_entry_hash)
+                .wrapping_add(ph);
+        } else if (old_line.pos_count == 0 && old_line.kind != InstrumentKind::Spot)
+            || old_line.pos_count > 1
+        {
+            self.positions_snapshot_dirty = true;
+        }
+        self.tracked_resting_hash = self.tracked_resting_hash.wrapping_sub(old_rh);
+        if let Some(rh) = new_rh {
+            self.tracked_resting_hash = self.tracked_resting_hash.wrapping_add(rh);
         } else {
             self.tracked_resting_len = self.tracked_resting_len.saturating_sub(1);
         }
@@ -2019,6 +2165,9 @@ impl IncrementalAccountCache {
     }
 
     /// Incrementally updates signed `position_lots` for an instrument already present in the cache.
+    ///
+    /// Updates `tracked_positions_hash` incrementally when `pos_count == 1` and preserves
+    /// [`Self::evaluate_candidate_versioned`]'s tracked state version.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] if `instrument` is absent and `position_lots != 0`, or
@@ -2044,15 +2193,31 @@ impl IncrementalAccountCache {
         } else {
             0
         };
+        let new_ph = if old_line.pos_count == 1 {
+            let ph = Self::position_entry_hash(&Self::line_position_entry(&line));
+            line.pos_entry_hash = ph;
+            Some(ph)
+        } else {
+            None
+        };
 
         self.commit_line_delta(instrument, Some(&old_line), line)?;
         self.built = true;
-        self.positions_snapshot_dirty = true;
-        self.tracked_state_version = None;
+        if let Some(ph) = new_ph {
+            self.tracked_positions_hash = self
+                .tracked_positions_hash
+                .wrapping_sub(old_line.pos_entry_hash)
+                .wrapping_add(ph);
+        } else if (old_line.pos_count == 0 && position_lots != 0) || old_line.pos_count > 1 {
+            self.positions_snapshot_dirty = true;
+        }
         Ok(())
     }
 
     /// Incrementally upserts a [`PositionEntry`] into the cache, adjusting totals by delta.
+    ///
+    /// Updates `tracked_positions_hash` incrementally (when `pos_count <= 1`) and preserves
+    /// [`Self::evaluate_candidate_versioned`]'s tracked state version.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] on zero multipliers/tick size/non-option mark or
@@ -2070,7 +2235,8 @@ impl IncrementalAccountCache {
         }
         let ph = Self::position_entry_hash(pos);
         let existing = self.lines.get(pos.instrument_id).copied();
-        let had_old = existing.is_some();
+        let old_pos_count = existing.map_or(0, |l| l.pos_count);
+        let old_ph = existing.map_or(0, |l| l.pos_entry_hash);
         let mut line = existing.unwrap_or_else(|| LineAggregate::from_position(pos, ph));
         line.kind = pos.kind;
         line.q_lots = pos.position_lots;
@@ -2096,10 +2262,16 @@ impl IncrementalAccountCache {
 
         self.commit_line_delta(pos.instrument_id, existing.as_ref(), line)?;
         self.built = true;
-        self.positions_snapshot_dirty = true;
-        self.tracked_state_version = None;
-        if !had_old && pos.position_lots != 0 {
+        if old_pos_count == 1 {
+            self.tracked_positions_hash = self
+                .tracked_positions_hash
+                .wrapping_sub(old_ph)
+                .wrapping_add(ph);
+        } else if old_pos_count == 0 && pos.position_lots != 0 {
             self.tracked_positions_len = self.tracked_positions_len.saturating_add(1);
+            self.tracked_positions_hash = self.tracked_positions_hash.wrapping_add(ph);
+        } else {
+            self.positions_snapshot_dirty = true;
         }
         Ok(())
     }
@@ -2111,6 +2283,9 @@ impl IncrementalAccountCache {
     /// or `index_ticks` changed, marks the line's resting order losses as stale so
     /// [`Self::evaluate_cached`] fails closed until refreshed via [`Self::on_mark_with_losses`]
     /// or by re-applying orders.
+    ///
+    /// Updates `tracked_positions_hash` incrementally when `pos_count == 1` and preserves
+    /// [`Self::evaluate_candidate_versioned`]'s tracked state version.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] for non-option `mark_ticks == 0` or
@@ -2137,16 +2312,32 @@ impl IncrementalAccountCache {
         if mark_changed && (old_line.buys_lots > 0 || old_line.sells_lots > 0) {
             line.orders_stale = true;
         }
-        self.marks_epoch = self.marks_epoch.wrapping_add(1);
+        let new_ph = if old_line.pos_count == 1 {
+            let ph = Self::position_entry_hash(&Self::line_position_entry(&line));
+            line.pos_entry_hash = ph;
+            Some(ph)
+        } else {
+            None
+        };
         self.commit_line_delta(instrument, Some(&old_line), line)?;
-        self.positions_snapshot_dirty = true;
-        self.tracked_state_version = None;
+        self.marks_epoch = self.marks_epoch.wrapping_add(1);
+        if let Some(ph) = new_ph {
+            self.tracked_positions_hash = self
+                .tracked_positions_hash
+                .wrapping_sub(old_line.pos_entry_hash)
+                .wrapping_add(ph);
+        } else if old_line.pos_count > 1 {
+            self.positions_snapshot_dirty = true;
+        }
         Ok(())
     }
 
     /// Incrementally refreshes `(mark_ticks, index_ticks)` together with updated resting order
     /// loss sums (`new_frag_loss_sum`, `new_raw_loss_pos_sum`) for `instrument`, clearing any
     /// resting-order staleness flag set by [`Self::on_mark`].
+    ///
+    /// Updates `tracked_positions_hash` incrementally when `pos_count == 1` and preserves
+    /// [`Self::evaluate_candidate_versioned`]'s tracked state version.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] for non-option `mark_ticks == 0` or
@@ -2173,10 +2364,23 @@ impl IncrementalAccountCache {
         line.frag_loss_sum = new_frag_loss_sum;
         line.raw_loss_pos_sum = new_raw_loss_pos_sum;
         line.orders_stale = false;
-        self.marks_epoch = self.marks_epoch.wrapping_add(1);
+        let new_ph = if old_line.pos_count == 1 {
+            let ph = Self::position_entry_hash(&Self::line_position_entry(&line));
+            line.pos_entry_hash = ph;
+            Some(ph)
+        } else {
+            None
+        };
         self.commit_line_delta(instrument, Some(&old_line), line)?;
-        self.positions_snapshot_dirty = true;
-        self.tracked_state_version = None;
+        self.marks_epoch = self.marks_epoch.wrapping_add(1);
+        if let Some(ph) = new_ph {
+            self.tracked_positions_hash = self
+                .tracked_positions_hash
+                .wrapping_sub(old_line.pos_entry_hash)
+                .wrapping_add(ph);
+        } else if old_line.pos_count > 1 {
+            self.positions_snapshot_dirty = true;
+        }
         Ok(())
     }
 
@@ -2186,7 +2390,9 @@ impl IncrementalAccountCache {
         instrument: InstrumentId,
         mark_ticks: u128,
         index_ticks: u128,
+        new_losses: Option<(i128, i128)>,
         new_pos_entry_hash: Option<u64>,
+        new_rest_entry_hash: Option<u64>,
     ) -> Result<(), RiskError> {
         let Some(old_line) = self.lines.get(instrument).copied() else {
             return Ok(());
@@ -2194,11 +2400,20 @@ impl IncrementalAccountCache {
         let mut line = old_line;
         line.mark_price_ticks = mark_ticks;
         line.index_price_ticks = index_ticks;
+        if let Some((frag_sum, raw_sum)) = new_losses {
+            line.frag_loss_sum = frag_sum;
+            line.raw_loss_pos_sum = raw_sum;
+            line.orders_stale = false;
+        }
         if let Some(ph) = new_pos_entry_hash {
             line.pos_entry_hash = ph;
         }
+        if let Some(rh) = new_rest_entry_hash {
+            line.rest_entry_hash = rh;
+        }
+        self.commit_line_delta(instrument, Some(&old_line), line)?;
         self.marks_epoch = self.marks_epoch.wrapping_add(1);
-        self.commit_line_delta(instrument, Some(&old_line), line)
+        Ok(())
     }
 
     #[inline]
@@ -2446,13 +2661,235 @@ impl IncrementalAccountCache {
         Ok(())
     }
 
+    #[inline]
+    fn line_terms_differ(existing: &LineAggregate, cand: &NewOrderInput) -> bool {
+        existing.kind != cand.kind
+            || existing.lot_size != cand.lot_size
+            || existing.contract_num != cand.contract_num
+            || existing.contract_den != cand.contract_den
+            || existing.tick_size != cand.tick_size
+    }
+
+    fn scan_line_resting_at_mark(
+        &self,
+        resting: &[RestingOrderExposure],
+        existing: &LineAggregate,
+        mark_ticks: u128,
+        index_ticks: u128,
+        fee_model: &dyn FeeModel,
+    ) -> Result<LineRestingScan, RejectReason> {
+        let mut buys_lots = 0_u64;
+        let mut sells_lots = 0_u64;
+        let mut res_quanta = 0_i128;
+        let mut cash_buy_net = 0_i128;
+        let mut cash_sell_net = 0_i128;
+        let mut frag_loss_sum = 0_i128;
+        let mut raw_loss_pos_sum = 0_i128;
+        let mut rest_entry_hash = 0_u64;
+        let cash_quantum = self.tier_table.cash_quantum;
+
+        for ord in resting {
+            if ord.instrument_id != existing.instrument_id {
+                continue;
+            }
+            if ord.lot_size == 0
+                || ord.contract_num == 0
+                || ord.contract_den == 0
+                || ord.tick_size == 0
+                || (ord.kind != InstrumentKind::Option && ord.mark_price_ticks == 0)
+            {
+                return Ok(LineRestingScan::Mismatch);
+            }
+            if ord.kind != existing.kind
+                || ord.lot_size != existing.lot_size
+                || ord.contract_num != existing.contract_num
+                || ord.contract_den != existing.contract_den
+                || ord.tick_size != existing.tick_size
+            {
+                return Ok(LineRestingScan::Mismatch);
+            }
+
+            rest_entry_hash = rest_entry_hash.wrapping_add(Self::resting_entry_hash(ord));
+            match ord.side {
+                Side::Buy => {
+                    let Some(next) = buys_lots.checked_add(ord.qty_lots) else {
+                        return Ok(LineRestingScan::Overflow);
+                    };
+                    buys_lots = next;
+                }
+                Side::Sell => {
+                    let Some(next) = sells_lots.checked_add(ord.qty_lots) else {
+                        return Ok(LineRestingScan::Overflow);
+                    };
+                    sells_lots = next;
+                }
+            }
+
+            if ord.res_excluded && ord.kind == InstrumentKind::Spot && ord.side == Side::Buy {
+                let Some(next_res) = res_quanta.checked_add(ord.res_quanta) else {
+                    return Ok(LineRestingScan::Overflow);
+                };
+                res_quanta = next_res;
+            } else {
+                let Ok(cash_move) = Self::order_cash_signed_cq(
+                    cash_quantum,
+                    ord.side,
+                    ord.qty_lots,
+                    ord.limit_price_ticks,
+                    ord.lot_size,
+                    ord.contract_num,
+                    ord.contract_den,
+                ) else {
+                    return Ok(LineRestingScan::Overflow);
+                };
+                match ord.side {
+                    Side::Buy => {
+                        let Some(next) = cash_buy_net.checked_add(cash_move) else {
+                            return Ok(LineRestingScan::Overflow);
+                        };
+                        cash_buy_net = next;
+                    }
+                    Side::Sell => {
+                        let Some(next) = cash_sell_net.checked_add(cash_move) else {
+                            return Ok(LineRestingScan::Overflow);
+                        };
+                        cash_sell_net = next;
+                    }
+                }
+
+                let (fl, rl) =
+                    if ord.mark_price_ticks == mark_ticks && ord.index_price_ticks == index_ticks {
+                        (ord.frag_loss_quanta, ord.raw_loss_quanta)
+                    } else {
+                        match compute_order_risk_terms(
+                            ord.instrument_id,
+                            ord.kind,
+                            ord.side,
+                            ord.qty_lots,
+                            ord.limit_price_ticks,
+                            mark_ticks,
+                            index_ticks,
+                            ord.lot_size,
+                            ord.contract_num,
+                            ord.contract_den,
+                            cash_quantum,
+                            self.fee_treatment,
+                            fee_model,
+                        ) {
+                            Ok((fl, rl, _, _, _)) => (fl, rl),
+                            Err(RejectReason::ArithmeticOverflow) => {
+                                return Ok(LineRestingScan::Overflow);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                let Some(next_frag) = frag_loss_sum.checked_add(fl) else {
+                    return Ok(LineRestingScan::Overflow);
+                };
+                frag_loss_sum = next_frag;
+                let raw_pos = if rl > 0 { rl } else { 0 };
+                let Some(next_raw) = raw_loss_pos_sum.checked_add(raw_pos) else {
+                    return Ok(LineRestingScan::Overflow);
+                };
+                raw_loss_pos_sum = next_raw;
+            }
+        }
+
+        if buys_lots != existing.buys_lots
+            || sells_lots != existing.sells_lots
+            || res_quanta != existing.res_quanta
+            || cash_buy_net != existing.cash_buy_net
+            || cash_sell_net != existing.cash_sell_net
+        {
+            return Ok(LineRestingScan::Mismatch);
+        }
+
+        Ok(LineRestingScan::Matched(LineRestingPatch {
+            frag_loss_sum,
+            raw_loss_pos_sum,
+            rest_entry_hash,
+        }))
+    }
+
+    fn mark_line_overflow(&mut self, existing: &LineAggregate) -> Result<(), RiskError> {
+        let mut line = *existing;
+        line.accum_bad = true;
+        self.commit_line_delta(existing.instrument_id, Some(existing), line)
+    }
+
+    fn patch_candidate_line_mark(
+        &mut self,
+        resting: &[RestingOrderExposure],
+        existing: &LineAggregate,
+        cand: &NewOrderInput,
+        fee_model: &dyn FeeModel,
+        new_pos_entry_hash: Option<u64>,
+        new_rest_entry_hash: Option<u64>,
+    ) -> Result<bool, RejectReason> {
+        let new_losses = if existing.buys_lots == 0 && existing.sells_lots == 0 {
+            None
+        } else {
+            match self.scan_line_resting_at_mark(
+                resting,
+                existing,
+                cand.mark_price_ticks,
+                cand.index_price_ticks,
+                fee_model,
+            )? {
+                LineRestingScan::Matched(patch) => {
+                    Some((patch.frag_loss_sum, patch.raw_loss_pos_sum))
+                }
+                LineRestingScan::Mismatch => return Ok(false),
+                LineRestingScan::Overflow => {
+                    if self.mark_line_overflow(existing).is_err() {
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+            }
+        };
+
+        Ok(self
+            .on_mark_single_line_in_place(
+                cand.instrument_id,
+                cand.mark_price_ticks,
+                cand.index_price_ticks,
+                new_losses,
+                new_pos_entry_hash,
+                new_rest_entry_hash,
+            )
+            .is_ok())
+    }
+
+    fn ensure_candidate_mark_wins_after_rebuild(
+        &mut self,
+        resting: &[RestingOrderExposure],
+        cand: &NewOrderInput,
+        fee_model: &dyn FeeModel,
+    ) -> Result<(), RejectReason> {
+        let Some(existing) = self.lines.get(cand.instrument_id).copied() else {
+            return Ok(());
+        };
+        if Self::line_terms_differ(&existing, cand) {
+            return Ok(());
+        }
+        let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
+            || existing.index_price_ticks != cand.index_price_ticks;
+        if !mark_differs {
+            return Ok(());
+        }
+        let _ = self.patch_candidate_line_mark(resting, &existing, cand, fee_model, None, None)?;
+        Ok(())
+    }
+
     /// Evaluates candidate admission using the O(1) incremental path when `bad == 0` and
     /// `ABS < 2^126`, using an explicit host `state_version` for O(1) staleness detection
     /// (zero slice hashing) and falling back to `oracle` when out of domain (**I5**).
     ///
-    /// If `state_version` matches and only `cand`'s `(mark_price_ticks, index_price_ticks)`
-    /// changed on a line with no resting orders, updates only that line in-place in `O(1)`
-    /// without a full rebuild.
+    /// When `cand`'s `(mark_price_ticks, index_price_ticks)` differs from the cached line (or
+    /// the host slices) and contract terms match, `cand`'s mark/index wins for
+    /// `cand.instrument_id` and only that single line is updated in-place (repricing its
+    /// resting orders in `resting` when present) without a full `rebuild`.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_candidate_versioned(
         &mut self,
@@ -2473,34 +2910,21 @@ impl IncrementalAccountCache {
         if !version_ok {
             self.stats.deferred = self.stats.deferred.saturating_add(1);
             self.rebuild(positions, resting, state_version);
+            self.ensure_candidate_mark_wins_after_rebuild(resting, cand, fee_model)?;
         } else if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
-            let terms_differ = existing.kind != cand.kind
-                || existing.lot_size != cand.lot_size
-                || existing.contract_num != cand.contract_num
-                || existing.contract_den != cand.contract_den
-                || existing.tick_size != cand.tick_size;
+            let terms_differ = Self::line_terms_differ(&existing, cand);
             let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
                 || existing.index_price_ticks != cand.index_price_ticks;
             if terms_differ {
                 self.stats.deferred = self.stats.deferred.saturating_add(1);
                 self.rebuild(positions, resting, state_version);
             } else if mark_differs {
-                if existing.buys_lots == 0 && existing.sells_lots == 0 {
-                    self.stats.deferred = self.stats.deferred.saturating_add(1);
-                    if self
-                        .on_mark_single_line_in_place(
-                            cand.instrument_id,
-                            cand.mark_price_ticks,
-                            cand.index_price_ticks,
-                            None,
-                        )
-                        .is_err()
-                    {
-                        self.rebuild(positions, resting, state_version);
-                    }
-                } else {
-                    self.stats.deferred = self.stats.deferred.saturating_add(1);
+                self.stats.deferred = self.stats.deferred.saturating_add(1);
+                if !self
+                    .patch_candidate_line_mark(resting, &existing, cand, fee_model, None, None)?
+                {
                     self.rebuild(positions, resting, state_version);
+                    self.ensure_candidate_mark_wins_after_rebuild(resting, cand, fee_model)?;
                 }
             }
         }
@@ -2519,9 +2943,11 @@ impl IncrementalAccountCache {
     /// `ABS < 2^126`, falling back to `oracle` otherwise (**I5**, ADR 0003 §4.A).
     ///
     /// Automatically detects stale cache snapshots against `(positions, resting)` or candidate
-    /// line terms by hashing every field of `positions` and `resting`, performing an `O(1)`
-    /// single-line mark update when only the candidate line's mark/index changed or a deferred
-    /// rebuild otherwise.
+    /// line terms by hashing every field of `positions` and `resting`. When only `cand`'s
+    /// `(mark_price_ticks, index_price_ticks)` (and optionally `cand.instrument_id`'s slice
+    /// mark/losses) changed and contract terms match, `cand`'s mark/index wins and only that
+    /// single line is patched in-place (repricing its resting orders when present) without a full
+    /// `rebuild`.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_candidate(
         &mut self,
@@ -2542,23 +2968,32 @@ impl IncrementalAccountCache {
 
         if !need_rebuild {
             let r_hash = Self::resting_sum_hash(resting);
-            if r_hash != self.tracked_resting_hash {
-                need_rebuild = true;
-            } else {
-                let p_hash = Self::positions_sum_hash(positions);
-                if p_hash != self.tracked_positions_hash {
-                    if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
-                        let can_patch_single_mark = existing.pos_count == 1
-                            && existing.buys_lots == 0
-                            && existing.sells_lots == 0
-                            && existing.kind == cand.kind
-                            && existing.lot_size == cand.lot_size
-                            && existing.contract_num == cand.contract_num
-                            && existing.contract_den == cand.contract_den
-                            && existing.tick_size == cand.tick_size
-                            && (existing.mark_price_ticks != cand.mark_price_ticks
-                                || existing.index_price_ticks != cand.index_price_ticks);
-                        if can_patch_single_mark {
+            let p_hash = Self::positions_sum_hash(positions);
+            let r_changed = r_hash != self.tracked_resting_hash;
+            let p_changed = p_hash != self.tracked_positions_hash;
+
+            if !r_changed && !p_changed {
+                if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
+                    let terms_differ = Self::line_terms_differ(&existing, cand);
+                    let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
+                        || existing.index_price_ticks != cand.index_price_ticks;
+                    if terms_differ {
+                        need_rebuild = true;
+                    } else if mark_differs {
+                        self.stats.deferred = self.stats.deferred.saturating_add(1);
+                        if !self.patch_candidate_line_mark(
+                            resting, &existing, cand, fee_model, None, None,
+                        )? {
+                            need_rebuild = true;
+                        }
+                    }
+                }
+            } else if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
+                if Self::line_terms_differ(&existing, cand) {
+                    need_rebuild = true;
+                } else {
+                    let new_pos_hash = if p_changed {
+                        if existing.pos_count == 1 {
                             let new_pos = PositionEntry {
                                 instrument_id: cand.instrument_id,
                                 kind: existing.kind,
@@ -2577,64 +3012,111 @@ impl IncrementalAccountCache {
                                 .wrapping_sub(existing.pos_entry_hash)
                                 .wrapping_add(new_ph);
                             if p_hash == expected_p_hash {
-                                self.stats.deferred = self.stats.deferred.saturating_add(1);
-                                if self
-                                    .on_mark_single_line_in_place(
-                                        cand.instrument_id,
-                                        cand.mark_price_ticks,
-                                        cand.index_price_ticks,
-                                        Some(new_ph),
-                                    )
-                                    .is_ok()
-                                {
+                                Some(new_ph)
+                            } else {
+                                need_rebuild = true;
+                                None
+                            }
+                        } else {
+                            need_rebuild = true;
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if !need_rebuild {
+                        let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
+                            || existing.index_price_ticks != cand.index_price_ticks;
+                        if r_changed {
+                            if existing.buys_lots == 0 && existing.sells_lots == 0 {
+                                need_rebuild = true;
+                            } else {
+                                match self.scan_line_resting_at_mark(
+                                    resting,
+                                    &existing,
+                                    cand.mark_price_ticks,
+                                    cand.index_price_ticks,
+                                    fee_model,
+                                )? {
+                                    LineRestingScan::Matched(patch) => {
+                                        let expected_r_hash = self
+                                            .tracked_resting_hash
+                                            .wrapping_sub(existing.rest_entry_hash)
+                                            .wrapping_add(patch.rest_entry_hash);
+                                        if r_hash == expected_r_hash {
+                                            self.stats.deferred =
+                                                self.stats.deferred.saturating_add(1);
+                                            if self
+                                                .on_mark_single_line_in_place(
+                                                    cand.instrument_id,
+                                                    cand.mark_price_ticks,
+                                                    cand.index_price_ticks,
+                                                    Some((
+                                                        patch.frag_loss_sum,
+                                                        patch.raw_loss_pos_sum,
+                                                    )),
+                                                    new_pos_hash,
+                                                    Some(patch.rest_entry_hash),
+                                                )
+                                                .is_ok()
+                                            {
+                                                if p_changed {
+                                                    self.tracked_positions_hash = p_hash;
+                                                }
+                                                self.tracked_resting_hash = r_hash;
+                                            } else {
+                                                need_rebuild = true;
+                                            }
+                                        } else {
+                                            need_rebuild = true;
+                                        }
+                                    }
+                                    LineRestingScan::Mismatch => {
+                                        need_rebuild = true;
+                                    }
+                                    LineRestingScan::Overflow => {
+                                        if self.mark_line_overflow(&existing).is_err() {
+                                            need_rebuild = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if mark_differs {
+                            self.stats.deferred = self.stats.deferred.saturating_add(1);
+                            if self.patch_candidate_line_mark(
+                                resting,
+                                &existing,
+                                cand,
+                                fee_model,
+                                new_pos_hash,
+                                None,
+                            )? {
+                                if p_changed {
                                     self.tracked_positions_hash = p_hash;
-                                } else {
-                                    need_rebuild = true;
                                 }
                             } else {
                                 need_rebuild = true;
                             }
-                        } else {
-                            need_rebuild = true;
-                        }
-                    } else {
-                        need_rebuild = true;
-                    }
-                } else if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
-                    let terms_differ = existing.kind != cand.kind
-                        || existing.lot_size != cand.lot_size
-                        || existing.contract_num != cand.contract_num
-                        || existing.contract_den != cand.contract_den
-                        || existing.tick_size != cand.tick_size;
-                    let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
-                        || existing.index_price_ticks != cand.index_price_ticks;
-                    if terms_differ {
-                        need_rebuild = true;
-                    } else if mark_differs {
-                        if existing.buys_lots == 0 && existing.sells_lots == 0 {
-                            self.stats.deferred = self.stats.deferred.saturating_add(1);
-                            if self
-                                .on_mark_single_line_in_place(
-                                    cand.instrument_id,
-                                    cand.mark_price_ticks,
-                                    cand.index_price_ticks,
-                                    None,
-                                )
-                                .is_err()
-                            {
+                        } else if let Some(ph) = new_pos_hash {
+                            if let Some(line_mut) = self.lines.get_mut(cand.instrument_id) {
+                                line_mut.pos_entry_hash = ph;
+                                self.tracked_positions_hash = p_hash;
+                            } else {
                                 need_rebuild = true;
                             }
-                        } else {
-                            need_rebuild = true;
                         }
                     }
                 }
+            } else {
+                need_rebuild = true;
             }
         }
 
         if need_rebuild {
             self.stats.deferred = self.stats.deferred.saturating_add(1);
             self.rebuild(positions, resting, self.marks_epoch.wrapping_add(1));
+            self.ensure_candidate_mark_wins_after_rebuild(resting, cand, fee_model)?;
         }
 
         self.evaluate_candidate_inner(
