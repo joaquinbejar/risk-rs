@@ -329,10 +329,17 @@ struct LiveOrder {
     initial_reserved_total: i128,
     mark_seq: u64,
     pending_cancel: bool,
-    pending_resize: bool,
+    pending_resize_head: Option<usize>,
     active: bool,
     prev_in_acct: Option<usize>,
     next_in_acct: Option<usize>,
+}
+
+impl LiveOrder {
+    #[inline]
+    const fn has_pending_resize(&self) -> bool {
+        self.pending_resize_head.is_some()
+    }
 }
 
 /// Unsettled [`AdmissionHold`] tracked by `token` until `commit`, `try_commit`, or `rollback`.
@@ -372,9 +379,290 @@ struct PendingHold {
     delta_cash_buy: i128,
     delta_cash_sell: i128,
     mark_seq: u64,
+    applied_scope_notional: u128,
     active: bool,
     prev_in_acct: Option<usize>,
     next_in_acct: Option<usize>,
+    prev_resize_for_live: Option<usize>,
+    next_resize_for_live: Option<usize>,
+    linked_live_slot: Option<usize>,
+}
+
+impl PendingHold {
+    #[inline]
+    const fn scope_delta_lots(&self) -> (u64, u64) {
+        if self.replaces_order.is_none() {
+            match self.side {
+                Side::Buy => (self.qty_lots, 0),
+                Side::Sell => (0, self.qty_lots),
+            }
+        } else {
+            (self.delta_buys, self.delta_sells)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PendingScopeStats {
+    open_orders: u32,
+    buy_notional: u128,
+    sell_notional: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PendingScopeInstLots {
+    buy_lots: u64,
+    sell_lots: u64,
+}
+
+/// O(1) indexed ledger of active unsettled [`PendingHold`] contributions per scope and
+/// `(scope, instrument)`, mirroring `ScopeOrderLedger` dense `< 4_096` tables + `BTreeMap`
+/// fallback (retaining zeroed sparse entries once allocated for zero-alloc warm cycles).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PendingScopeLedger {
+    global: PendingScopeStats,
+    venues: Vec<PendingScopeStats>,
+    accounts: Vec<PendingScopeStats>,
+    strategies: Vec<PendingScopeStats>,
+    underlyings: Vec<PendingScopeStats>,
+    instruments: Vec<PendingScopeStats>,
+    sparse: BTreeMap<ScopeKey, PendingScopeStats>,
+    global_inst: Vec<PendingScopeInstLots>,
+    instruments_inst: Vec<PendingScopeInstLots>,
+    inst_lots: BTreeMap<(ScopeKey, InstrumentId), PendingScopeInstLots>,
+}
+
+impl PendingScopeLedger {
+    const fn new() -> Self {
+        Self {
+            global: PendingScopeStats {
+                open_orders: 0,
+                buy_notional: 0,
+                sell_notional: 0,
+            },
+            venues: Vec::new(),
+            accounts: Vec::new(),
+            strategies: Vec::new(),
+            underlyings: Vec::new(),
+            instruments: Vec::new(),
+            sparse: BTreeMap::new(),
+            global_inst: Vec::new(),
+            instruments_inst: Vec::new(),
+            inst_lots: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    fn get_stats(&self, scope: ScopeKey) -> Option<&PendingScopeStats> {
+        let (vec_ref, raw_id) = match scope {
+            ScopeKey::Global => return Some(&self.global),
+            ScopeKey::Venue(v) => (&self.venues, v.0),
+            ScopeKey::Account(a) => (&self.accounts, a.0),
+            ScopeKey::Strategy(s) => (&self.strategies, s.0),
+            ScopeKey::Underlying(u) => (&self.underlyings, u.0),
+            ScopeKey::Instrument(i) => (&self.instruments, i.0),
+        };
+        if let Ok(idx) = usize::try_from(raw_id) {
+            if idx < DENSE_LIMIT {
+                return vec_ref.get(idx);
+            }
+        }
+        self.sparse.get(&scope)
+    }
+
+    #[inline]
+    fn stats_mut(&mut self, scope: ScopeKey) -> &mut PendingScopeStats {
+        let (vec_ref, raw_id) = match scope {
+            ScopeKey::Global => return &mut self.global,
+            ScopeKey::Venue(v) => (&mut self.venues, v.0),
+            ScopeKey::Account(a) => (&mut self.accounts, a.0),
+            ScopeKey::Strategy(s) => (&mut self.strategies, s.0),
+            ScopeKey::Underlying(u) => (&mut self.underlyings, u.0),
+            ScopeKey::Instrument(i) => (&mut self.instruments, i.0),
+        };
+        if let Ok(idx) = usize::try_from(raw_id) {
+            if idx < DENSE_LIMIT {
+                if idx >= vec_ref.len() {
+                    vec_ref.resize(idx + 1, PendingScopeStats::default());
+                }
+                return &mut vec_ref[idx];
+            }
+        }
+        self.sparse.entry(scope).or_default()
+    }
+
+    #[inline]
+    fn get_inst_lots(
+        &self,
+        scope: ScopeKey,
+        instrument: InstrumentId,
+    ) -> Option<&PendingScopeInstLots> {
+        match scope {
+            ScopeKey::Global => {
+                if let Ok(idx) = usize::try_from(instrument.0) {
+                    if idx < DENSE_LIMIT {
+                        return self.global_inst.get(idx);
+                    }
+                }
+            }
+            ScopeKey::Instrument(id) if id == instrument => {
+                if let Ok(idx) = usize::try_from(id.0) {
+                    if idx < DENSE_LIMIT {
+                        return self.instruments_inst.get(idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.inst_lots.get(&(scope, instrument))
+    }
+
+    #[inline]
+    fn inst_lots_mut(
+        &mut self,
+        scope: ScopeKey,
+        instrument: InstrumentId,
+    ) -> &mut PendingScopeInstLots {
+        match scope {
+            ScopeKey::Global => {
+                if let Ok(idx) = usize::try_from(instrument.0) {
+                    if idx < DENSE_LIMIT {
+                        if idx >= self.global_inst.len() {
+                            self.global_inst
+                                .resize(idx + 1, PendingScopeInstLots::default());
+                        }
+                        return &mut self.global_inst[idx];
+                    }
+                }
+            }
+            ScopeKey::Instrument(id) if id == instrument => {
+                if let Ok(idx) = usize::try_from(id.0) {
+                    if idx < DENSE_LIMIT {
+                        if idx >= self.instruments_inst.len() {
+                            self.instruments_inst
+                                .resize(idx + 1, PendingScopeInstLots::default());
+                        }
+                        return &mut self.instruments_inst[idx];
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.inst_lots.entry((scope, instrument)).or_default()
+    }
+
+    fn register_scope(&mut self, scope: ScopeKey) {
+        let _ = self.stats_mut(scope);
+        if let ScopeKey::Instrument(id) = scope {
+            let _ = self.inst_lots_mut(scope, id);
+        }
+    }
+
+    fn register_scope_instrument(&mut self, scope: ScopeKey, instrument: InstrumentId) {
+        let _ = self.stats_mut(scope);
+        let _ = self.inst_lots_mut(scope, instrument);
+    }
+
+    fn register_scope_chain(&mut self, chain: &[ScopeKey; 6], instrument: InstrumentId) {
+        for &scope in chain {
+            self.register_scope_instrument(scope, instrument);
+        }
+    }
+
+    #[inline]
+    fn scope_totals(&self, scope: ScopeKey) -> (u32, u128, u128) {
+        self.get_stats(scope).map_or((0, 0, 0), |s| {
+            (s.open_orders, s.buy_notional, s.sell_notional)
+        })
+    }
+
+    #[inline]
+    fn inst_lots(&self, scope: ScopeKey, instrument: InstrumentId) -> (u64, u64) {
+        self.get_inst_lots(scope, instrument)
+            .map_or((0, 0), |e| (e.buy_lots, e.sell_lots))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_pending(
+        &mut self,
+        chain: &[ScopeKey; 6],
+        instrument: InstrumentId,
+        side: Side,
+        delta_open: u32,
+        delta_buys: u64,
+        delta_sells: u64,
+        extra_notional: u128,
+    ) {
+        for &scope in chain {
+            if delta_open > 0 || extra_notional > 0 {
+                let s = self.stats_mut(scope);
+                s.open_orders = s.open_orders.saturating_add(delta_open);
+                match side {
+                    Side::Buy => s.buy_notional = s.buy_notional.saturating_add(extra_notional),
+                    Side::Sell => s.sell_notional = s.sell_notional.saturating_add(extra_notional),
+                }
+            }
+            if delta_buys > 0 || delta_sells > 0 {
+                let e = self.inst_lots_mut(scope, instrument);
+                e.buy_lots = e.buy_lots.saturating_add(delta_buys);
+                e.sell_lots = e.sell_lots.saturating_add(delta_sells);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sub_pending(
+        &mut self,
+        chain: &[ScopeKey; 6],
+        instrument: InstrumentId,
+        side: Side,
+        delta_open: u32,
+        delta_buys: u64,
+        delta_sells: u64,
+        extra_notional: u128,
+    ) {
+        for &scope in chain {
+            if delta_open > 0 || extra_notional > 0 {
+                let s = self.stats_mut(scope);
+                s.open_orders = s.open_orders.saturating_sub(delta_open);
+                match side {
+                    Side::Buy => s.buy_notional = s.buy_notional.saturating_sub(extra_notional),
+                    Side::Sell => s.sell_notional = s.sell_notional.saturating_sub(extra_notional),
+                }
+            }
+            if delta_buys > 0 || delta_sells > 0 {
+                let e = self.inst_lots_mut(scope, instrument);
+                e.buy_lots = e.buy_lots.saturating_sub(delta_buys);
+                e.sell_lots = e.sell_lots.saturating_sub(delta_sells);
+            }
+        }
+    }
+
+    fn add_notional(&mut self, chain: &[ScopeKey; 6], side: Side, delta_notional: u128) {
+        if delta_notional == 0 {
+            return;
+        }
+        for &scope in chain {
+            let s = self.stats_mut(scope);
+            match side {
+                Side::Buy => s.buy_notional = s.buy_notional.saturating_add(delta_notional),
+                Side::Sell => s.sell_notional = s.sell_notional.saturating_add(delta_notional),
+            }
+        }
+    }
+
+    fn sub_notional(&mut self, chain: &[ScopeKey; 6], side: Side, delta_notional: u128) {
+        if delta_notional == 0 {
+            return;
+        }
+        for &scope in chain {
+            let s = self.stats_mut(scope);
+            match side {
+                Side::Buy => s.buy_notional = s.buy_notional.saturating_sub(delta_notional),
+                Side::Sell => s.sell_notional = s.sell_notional.saturating_sub(delta_notional),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -631,6 +919,7 @@ pub struct AdmissionGate {
     tier_table: LinearTierTable,
     hierarchy: HierarchicalGate,
     scope_orders: ScopeOrderLedger,
+    pending_scope_ledger: PendingScopeLedger,
     accounts: Vec<AccountAdmissionState>,
     account_map: SlotHashTable<u64>,
     live_orders: Vec<LiveOrder>,
@@ -673,6 +962,7 @@ impl AdmissionGate {
             tier_table,
             hierarchy: HierarchicalGate::new(),
             scope_orders: ScopeOrderLedger::new(),
+            pending_scope_ledger: PendingScopeLedger::new(),
             accounts: Vec::with_capacity(cap_orders),
             account_map: SlotHashTable::with_capacity(cap_orders),
             live_orders: Vec::with_capacity(cap_orders),
@@ -818,6 +1108,27 @@ impl AdmissionGate {
         self.free_line_slots.push(line_slot);
     }
 
+    /// Pre-registers `scope` in committed and pending scope ledgers so hot-path checks do `0` allocs.
+    pub fn register_scope(&mut self, scope: ScopeKey) {
+        self.scope_orders.register_scope(scope);
+        self.pending_scope_ledger.register_scope(scope);
+    }
+
+    /// Pre-registers `(scope, instrument)` in committed and pending scope ledgers so hot-path checks do `0` allocs.
+    pub fn register_scope_instrument(&mut self, scope: ScopeKey, instrument: InstrumentId) {
+        self.scope_orders
+            .register_scope_instrument(scope, instrument);
+        self.pending_scope_ledger
+            .register_scope_instrument(scope, instrument);
+    }
+
+    /// Pre-registers all 6 `(scope, instrument)` entries in committed and pending scope ledgers.
+    pub fn register_scope_chain(&mut self, chain: &[ScopeKey; 6], instrument: InstrumentId) {
+        self.scope_orders.register_scope_chain(chain, instrument);
+        self.pending_scope_ledger
+            .register_scope_chain(chain, instrument);
+    }
+
     /// Pre-registers `(account, scope_chain)` entries so hot-path checks/commits do `0` allocs.
     pub fn pre_register(&mut self, account: AccountId, scope_chain: &[ScopeKey; 6]) {
         let _ = self.get_or_create_account_slot(account);
@@ -828,13 +1139,13 @@ impl AdmissionGate {
             }
         }
         if let Some(inst) = inst_opt {
-            self.scope_orders.register_scope_chain(scope_chain, inst);
+            self.register_scope_chain(scope_chain, inst);
             if usize::try_from(inst.0).is_ok_and(|u| u >= DENSE_LIMIT) {
                 self.sparse_marks.entry(inst).or_default();
             }
         } else {
             for &s in scope_chain {
-                self.scope_orders.register_scope(s);
+                self.register_scope(s);
             }
         }
     }
@@ -1848,63 +2159,11 @@ impl AdmissionGate {
         let replaces_existing = replaces_order.is_some();
 
         for &(scope_key, ref thr, _) in rule.aggregates.as_slice() {
-            let mut pend_open = 0_u32;
-            let mut pend_inst_buys = 0_u64;
-            let mut pend_inst_sells = 0_u64;
-            let mut pend_buy_notional = 0_u128;
-            let mut pend_sell_notional = 0_u128;
-
-            for ph in &self.pending_holds {
-                if !ph.active {
-                    continue;
-                }
-                if !self.scope_matches(ph, scope_key) {
-                    continue;
-                }
-                pend_open = pend_open.saturating_add(ph.delta_open_orders);
-                if ph.replaces_order.is_none() {
-                    if ph.instrument == order.instrument_id {
-                        match ph.side {
-                            Side::Buy => {
-                                pend_inst_buys = pend_inst_buys.saturating_add(ph.qty_lots);
-                            }
-                            Side::Sell => {
-                                pend_inst_sells = pend_inst_sells.saturating_add(ph.qty_lots);
-                            }
-                        }
-                    }
-                    match ph.side {
-                        Side::Buy => {
-                            pend_buy_notional = pend_buy_notional.saturating_add(ph.order_notional);
-                        }
-                        Side::Sell => {
-                            pend_sell_notional =
-                                pend_sell_notional.saturating_add(ph.order_notional);
-                        }
-                    }
-                } else {
-                    if ph.instrument == order.instrument_id {
-                        pend_inst_buys = pend_inst_buys.saturating_add(ph.delta_buys);
-                        pend_inst_sells = pend_inst_sells.saturating_add(ph.delta_sells);
-                    }
-                    // For a pending resize, compute extra notional if resized up.
-                    if let Some(old_id) = ph.replaces_order {
-                        if let Some(old_slot) = self.find_slot(old_id) {
-                            let old_not = self.live_orders[old_slot].remaining_notional;
-                            let extra_not = ph.order_notional.saturating_sub(old_not);
-                            match ph.side {
-                                Side::Buy => {
-                                    pend_buy_notional = pend_buy_notional.saturating_add(extra_not);
-                                }
-                                Side::Sell => {
-                                    pend_sell_notional =
-                                        pend_sell_notional.saturating_add(extra_not);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (pend_open, pend_buy_notional, pend_sell_notional) =
+                self.pending_scope_ledger.scope_totals(scope_key);
+            let (pend_inst_buys, pend_inst_sells) = self
+                .pending_scope_ledger
+                .inst_lots(scope_key, order.instrument_id);
 
             if !order.is_cancel
                 && !replaces_existing
@@ -2103,12 +2362,6 @@ impl AdmissionGate {
         Ok(())
     }
 
-    #[inline]
-    fn scope_matches(&self, ph: &PendingHold, scope_key: ScopeKey) -> bool {
-        let _ = self;
-        ph.scope_chain.contains(&scope_key)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn evaluate_and_build_hold(
         &mut self,
@@ -2158,17 +2411,17 @@ impl AdmissionGate {
         );
         let acct_slot = self.get_or_create_account_slot(ctx.account);
 
-        let old_order_opt = if let Some(old_id) = replaces_order {
+        let (old_order_opt, old_slot_opt) = if let Some(old_id) = replaces_order {
             let Some(old_slot) = self.find_slot(old_id) else {
                 return Err(RejectReason::InvalidState);
             };
             let old = self.live_orders[old_slot];
-            if !old.active || old.pending_resize {
+            if !old.active || old.has_pending_resize() {
                 return Err(RejectReason::InvalidState);
             }
-            Some(old)
+            (Some(old), Some(old_slot))
         } else {
-            None
+            (None, None)
         };
 
         // Compute existing spot-buy reservation (committed + pending, excluding `old_order_opt` if Spot Buy).
@@ -2812,11 +3065,6 @@ impl AdmissionGate {
         self.next_token = self.next_token.wrapping_add(1);
 
         // Apply pending hold deltas and register in pending_holds (#5).
-        if let Some(old_id) = replaces_order {
-            if let Some(old_slot) = self.find_slot(old_id) {
-                self.live_orders[old_slot].pending_resize = true;
-            }
-        }
         {
             let acct = &mut self.accounts[acct_slot];
             acct.pending_reserved_cash += delta_reserved_cash;
@@ -2851,7 +3099,22 @@ impl AdmissionGate {
             self.update_line_cached_req(acct_slot, line_slot);
         }
 
+        let scope_chain = ctx.scope_chain();
+        let extra_not = if replaces_order.is_none() {
+            order_notional
+        } else {
+            old_order_opt.map_or(0, |o| order_notional.saturating_sub(o.remaining_notional))
+        };
+        let (scope_delta_buys, scope_delta_sells) = if replaces_order.is_none() {
+            match order.side {
+                Side::Buy => (order.qty_lots, 0),
+                Side::Sell => (0, order.qty_lots),
+            }
+        } else {
+            (delta_buys, delta_sells)
+        };
         let old_phead = self.accounts[acct_slot].head_pending;
+        let old_rhead = old_slot_opt.and_then(|s| self.live_orders[s].pending_resize_head);
         let pending = PendingHold {
             token,
             account: ctx.account,
@@ -2867,7 +3130,7 @@ impl AdmissionGate {
             contract_den: order.contract_den,
             tick_size: order.tick_size,
             order_notional,
-            scope_chain: ctx.scope_chain(),
+            scope_chain,
             frag_loss_quanta: cand_frag_loss,
             raw_loss_quanta: cand_raw_loss,
             d_lot,
@@ -2887,15 +3150,34 @@ impl AdmissionGate {
             delta_cash_buy,
             delta_cash_sell,
             mark_seq: cand_mark_seq,
+            applied_scope_notional: extra_not,
             active: true,
             prev_in_acct: None,
             next_in_acct: old_phead,
+            prev_resize_for_live: None,
+            next_resize_for_live: old_rhead,
+            linked_live_slot: old_slot_opt,
         };
         let pslot = self.alloc_pending_slot(pending);
         if let Some(prev_ph) = old_phead {
             self.pending_holds[prev_ph].prev_in_acct = Some(pslot);
         }
         self.accounts[acct_slot].head_pending = Some(pslot);
+        if let Some(old_slot) = old_slot_opt {
+            if let Some(prev_r) = old_rhead {
+                self.pending_holds[prev_r].prev_resize_for_live = Some(pslot);
+            }
+            self.live_orders[old_slot].pending_resize_head = Some(pslot);
+        }
+        self.pending_scope_ledger.add_pending(
+            &scope_chain,
+            order.instrument_id,
+            order.side,
+            delta_open_orders,
+            scope_delta_buys,
+            scope_delta_sells,
+            extra_not,
+        );
         self.pending_token_map.insert(token, pslot);
         self.active_pending_count += 1;
 
@@ -2903,7 +3185,7 @@ impl AdmissionGate {
             token,
             account: ctx.account,
             instrument: order.instrument_id,
-            scope_chain: ctx.scope_chain(),
+            scope_chain,
             order: *order,
             reserved_cash,
             reserved_base,
@@ -3105,9 +3387,36 @@ impl AdmissionGate {
         if !ph.active {
             return None;
         }
-        self.pending_holds[pslot].active = false;
-        self.pending_holds[pslot].prev_in_acct = None;
-        self.pending_holds[pslot].next_in_acct = None;
+        let (scope_buys, scope_sells) = ph.scope_delta_lots();
+        self.pending_scope_ledger.sub_pending(
+            &ph.scope_chain,
+            ph.instrument,
+            ph.side,
+            ph.delta_open_orders,
+            scope_buys,
+            scope_sells,
+            ph.applied_scope_notional,
+        );
+        if let Some(live_slot) = ph.linked_live_slot {
+            if let Some(prev_r) = ph.prev_resize_for_live {
+                self.pending_holds[prev_r].next_resize_for_live = ph.next_resize_for_live;
+            } else {
+                self.live_orders[live_slot].pending_resize_head = ph.next_resize_for_live;
+            }
+            if let Some(next_r) = ph.next_resize_for_live {
+                self.pending_holds[next_r].prev_resize_for_live = ph.prev_resize_for_live;
+            }
+        }
+        {
+            let p = &mut self.pending_holds[pslot];
+            p.active = false;
+            p.prev_in_acct = None;
+            p.next_in_acct = None;
+            p.applied_scope_notional = 0;
+            p.prev_resize_for_live = None;
+            p.next_resize_for_live = None;
+            p.linked_live_slot = None;
+        }
 
         if let Some(acct_slot) = self.get_account_slot(ph.account) {
             if let Some(prev_s) = ph.prev_in_acct {
@@ -3145,12 +3454,6 @@ impl AdmissionGate {
                     self.update_line_cached_req(acct_slot, line_slot);
                     self.maybe_free_line(acct_slot, line_slot);
                 }
-            }
-        }
-
-        if let Some(old_id) = ph.replaces_order {
-            if let Some(old_slot) = self.find_slot(old_id) {
-                self.live_orders[old_slot].pending_resize = false;
             }
         }
 
@@ -3285,7 +3588,7 @@ impl AdmissionEngine for AdmissionGate {
         };
         let live = self.live_orders[slot];
         if !live.active
-            || live.pending_resize
+            || live.has_pending_resize()
             || ctx.account != live.account
             || ctx.instrument != live.order.instrument_id
             || old.side != live.order.side
@@ -3428,7 +3731,7 @@ impl AdmissionEngine for AdmissionGate {
                             initial_reserved_total: hold.reserved_cash,
                             mark_seq: hold.mark_seq,
                             pending_cancel: false,
-                            pending_resize: false,
+                            pending_resize_head: None,
                             active: true,
                             prev_in_acct: prev_ord.prev_in_acct,
                             next_in_acct: prev_ord.next_in_acct,
@@ -3494,7 +3797,7 @@ impl AdmissionEngine for AdmissionGate {
             initial_reserved_total: hold.reserved_cash,
             mark_seq: hold.mark_seq,
             pending_cancel: false,
-            pending_resize: false,
+            pending_resize_head: None,
             active: true,
             prev_in_acct: None,
             next_in_acct: old_head,
@@ -3668,6 +3971,30 @@ impl AdmissionEngine for AdmissionGate {
                 true,
                 false,
             );
+            let mut rcursor = self.live_orders[slot].pending_resize_head;
+            while let Some(pslot) = rcursor {
+                let ph = self.pending_holds[pslot];
+                rcursor = ph.next_resize_for_live;
+                if !ph.active {
+                    continue;
+                }
+                let new_extra = ph.order_notional.saturating_sub(new_remaining_notional);
+                let old_applied = ph.applied_scope_notional;
+                if new_extra > old_applied {
+                    self.pending_scope_ledger.add_notional(
+                        &ph.scope_chain,
+                        ph.side,
+                        new_extra - old_applied,
+                    );
+                } else if new_extra < old_applied {
+                    self.pending_scope_ledger.sub_notional(
+                        &ph.scope_chain,
+                        ph.side,
+                        old_applied - new_extra,
+                    );
+                }
+                self.pending_holds[pslot].applied_scope_notional = new_extra;
+            }
         }
 
         self.scope_orders.record_fill_order(
@@ -3687,9 +4014,27 @@ impl AdmissionEngine for AdmissionGate {
         if !prev_ord.active {
             return;
         }
+        let mut rcursor = prev_ord.pending_resize_head;
+        while let Some(pslot) = rcursor {
+            let ph = self.pending_holds[pslot];
+            rcursor = ph.next_resize_for_live;
+            if ph.active && ph.applied_scope_notional > 0 {
+                self.pending_scope_ledger.sub_notional(
+                    &ph.scope_chain,
+                    ph.side,
+                    ph.applied_scope_notional,
+                );
+            }
+            let p = &mut self.pending_holds[pslot];
+            p.applied_scope_notional = 0;
+            p.prev_resize_for_live = None;
+            p.next_resize_for_live = None;
+            p.linked_live_slot = None;
+        }
         {
             let ord = &mut self.live_orders[slot];
             ord.active = false;
+            ord.pending_resize_head = None;
             ord.reserved_cash = 0;
             ord.reserved_base = 0;
             ord.frag_loss_quanta = 0;
