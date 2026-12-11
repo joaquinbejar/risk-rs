@@ -54,20 +54,47 @@ impl U768 {
     }
 
     #[inline]
-    fn is_zero(&self) -> bool {
-        self.0.iter().all(|&l| l == 0)
+    fn mul_u128(a: u128, b: u128) -> Self {
+        let a0 = a & 0xFFFF_FFFF_FFFF_FFFF;
+        let a1 = a >> 64;
+        let b0 = b & 0xFFFF_FFFF_FFFF_FFFF;
+        let b1 = b >> 64;
+
+        let p00 = a0 * b0;
+        let p01 = a0 * b1;
+        let p10 = a1 * b0;
+        let p11 = a1 * b1;
+
+        let l0 = p00 as u64;
+        let mid = (p00 >> 64) + (p01 & 0xFFFF_FFFF_FFFF_FFFF) + (p10 & 0xFFFF_FFFF_FFFF_FFFF);
+        let l1 = mid as u64;
+        let hi = (mid >> 64) + (p01 >> 64) + (p10 >> 64) + p11;
+        let l2 = hi as u64;
+        let l3 = (hi >> 64) as u64;
+
+        let mut limbs = [0_u64; U768_LIMBS];
+        limbs[0] = l0;
+        limbs[1] = l1;
+        limbs[2] = l2;
+        limbs[3] = l3;
+        Self(limbs)
     }
 
     #[inline]
-    fn to_u128(self) -> Option<u128> {
-        let [low, high, rest @ ..] = self.0;
-        if rest.iter().any(|&l| l != 0) {
-            return None;
-        }
-        Some(u128::from(low) | (u128::from(high) << 64))
+    fn is_zero(&self) -> bool {
+        self.0 == [0; U768_LIMBS]
     }
 
-    fn checked_add(self, other: Self) -> Option<Self> {
+    #[inline]
+    fn active_limbs(&self) -> usize {
+        let mut n = U768_LIMBS;
+        while n > 0 && self.0[n - 1] == 0 {
+            n -= 1;
+        }
+        n
+    }
+
+    fn checked_add(&self, other: &Self) -> Option<Self> {
         let mut out = [0_u64; U768_LIMBS];
         let mut carry = 0_u128;
         for i in 0..U768_LIMBS {
@@ -78,7 +105,7 @@ impl U768 {
         (carry == 0).then_some(Self(out))
     }
 
-    fn checked_sub(self, other: Self) -> Option<Self> {
+    fn checked_sub(&self, other: &Self) -> Option<Self> {
         let mut out = [0_u64; U768_LIMBS];
         let mut borrow = false;
         for i in 0..U768_LIMBS {
@@ -90,139 +117,237 @@ impl U768 {
         (!borrow).then_some(Self(out))
     }
 
-    fn checked_mul(self, other: Self) -> Option<Self> {
-        let mut wide = [0_u64; 2 * U768_LIMBS];
-        for (i, a) in self.0.into_iter().enumerate() {
-            if a == 0 {
-                continue;
+    fn checked_mul_u128(&self, rhs: u128) -> Option<Self> {
+        let m = self.active_limbs();
+        if m == 0 || rhs == 0 {
+            return Some(Self::ZERO);
+        }
+        let r0 = u128::from(rhs as u64);
+        let r1 = rhs >> 64;
+        let mut out = [0_u64; U768_LIMBS];
+        let mut carry = 0_u128;
+        for (i, &limb) in self.0[..m].iter().enumerate() {
+            let cur = u128::from(limb) * r0 + carry;
+            out[i] = cur as u64;
+            carry = cur >> 64;
+        }
+        if carry != 0 {
+            if m >= U768_LIMBS {
+                return None;
             }
-            let mut carry = 0_u128;
-            for (j, b) in other.0.into_iter().enumerate() {
-                let cur = u128::from(a) * u128::from(b) + u128::from(wide[i + j]) + carry;
-                wide[i + j] = (cur & (u64::MAX as u128)) as u64;
-                carry = cur >> 64;
+            out[m] = carry as u64;
+        }
+        if r1 != 0 {
+            let mut carry1 = 0_u128;
+            for (i, &limb) in self.0[..m].iter().enumerate() {
+                let idx = i + 1;
+                if idx >= U768_LIMBS {
+                    if limb != 0 {
+                        return None;
+                    }
+                    continue;
+                }
+                let cur = u128::from(limb) * r1 + u128::from(out[idx]) + carry1;
+                out[idx] = cur as u64;
+                carry1 = cur >> 64;
             }
-            let mut k = i + U768_LIMBS;
-            while carry != 0 {
-                if k >= wide.len() {
+            if carry1 != 0 {
+                if m + 1 >= U768_LIMBS {
                     return None;
                 }
-                let cur = u128::from(wide[k]) + carry;
-                wide[k] = (cur & (u64::MAX as u128)) as u64;
-                carry = cur >> 64;
-                k += 1;
+                out[m + 1] = carry1 as u64;
             }
         }
-        if wide[U768_LIMBS..].iter().any(|&l| l != 0) {
-            return None;
-        }
-        let mut out = [0_u64; U768_LIMBS];
-        out.copy_from_slice(&wide[..U768_LIMBS]);
         Some(Self(out))
     }
 
-    fn pow10(mut exp: u32) -> Option<Self> {
-        let mut base = Self::from_u128(10);
-        let mut acc = Self::from_u128(1);
-        while exp > 0 {
-            if exp & 1 == 1 {
-                acc = acc.checked_mul(base)?;
+    /// Limb-wise division returning `ceil(self / den)` as `u128`.
+    ///
+    /// Uses chunked `u128 / u64` division for single-limb divisors and normalized
+    /// Knuth Algorithm D over the active non-zero limb prefix for multi-limb divisors.
+    fn div_ceil_to_u128(&self, den: &Self) -> Result<u128, RiskError> {
+        if den.is_zero() {
+            return Err(RiskError::ArithmeticOverflow);
+        }
+        if self.is_zero() {
+            return Ok(0);
+        }
+        let n = den.active_limbs();
+        let m = self.active_limbs();
+        if m < n {
+            return Ok(1);
+        }
+        if n == 1 {
+            let d = u128::from(den.0[0]);
+            let mut rem = 0_u128;
+            let mut q = [0_u64; U768_LIMBS];
+            for i in (0..m).rev() {
+                let cur = (rem << 64) | u128::from(self.0[i]);
+                q[i] = (cur / d) as u64;
+                rem = cur % d;
             }
-            exp >>= 1;
-            if exp > 0 {
-                base = base.checked_mul(base)?;
+            if rem != 0 {
+                let mut c = 1_u64;
+                for limb in &mut q[..m] {
+                    let (next, ov) = limb.overflowing_add(c);
+                    *limb = next;
+                    c = u64::from(ov);
+                    if c == 0 {
+                        break;
+                    }
+                }
+                if c != 0 {
+                    if m >= U768_LIMBS {
+                        return Err(RiskError::ArithmeticOverflow);
+                    }
+                    q[m] = 1;
+                }
+            }
+            if q[2..].iter().any(|&l| l != 0) {
+                return Err(RiskError::ArithmeticOverflow);
+            }
+            return Ok(u128::from(q[0]) | (u128::from(q[1]) << 64));
+        }
+
+        // Normalized 64-bit limb Knuth Algorithm D (n >= 2, m >= n).
+        let shift = den.0[n - 1].leading_zeros();
+        let mut v_norm = [0_u64; U768_LIMBS];
+        let mut u_norm = [0_u64; U768_LIMBS + 1];
+        if shift == 0 {
+            v_norm[..n].copy_from_slice(&den.0[..n]);
+            u_norm[..m].copy_from_slice(&self.0[..m]);
+        } else {
+            let rshift = 64 - shift;
+            for i in (1..n).rev() {
+                v_norm[i] = (den.0[i] << shift) | (den.0[i - 1] >> rshift);
+            }
+            v_norm[0] = den.0[0] << shift;
+
+            u_norm[m] = self.0[m - 1] >> rshift;
+            for i in (1..m).rev() {
+                u_norm[i] = (self.0[i] << shift) | (self.0[i - 1] >> rshift);
+            }
+            u_norm[0] = self.0[0] << shift;
+        }
+
+        let vn1 = u128::from(v_norm[n - 1]);
+        let vn2 = u128::from(v_norm[n - 2]);
+        let mut q = [0_u64; U768_LIMBS];
+        let q_len = m - n + 1;
+
+        for j in (0..q_len).rev() {
+            let u2 = u128::from(u_norm[j + n]);
+            let u1 = u128::from(u_norm[j + n - 1]);
+            let u0 = u128::from(u_norm[j + n - 2]);
+            let top2 = (u2 << 64) | u1;
+
+            let (mut q_hat, mut r_hat) = if u2 >= vn1 {
+                (u128::from(u64::MAX), top2 - u128::from(u64::MAX) * vn1)
+            } else {
+                (top2 / vn1, top2 % vn1)
+            };
+
+            while r_hat < (1_u128 << 64) && q_hat * vn2 > ((r_hat << 64) | u0) {
+                q_hat -= 1;
+                r_hat += vn1;
+            }
+
+            let mut borrow = 0_u128;
+            for i in 0..n {
+                let prod = q_hat * u128::from(v_norm[i]) + borrow;
+                let sub_lo = prod as u64;
+                borrow = prod >> 64;
+                let cur = u_norm[j + i];
+                if cur >= sub_lo {
+                    u_norm[j + i] = cur - sub_lo;
+                } else {
+                    u_norm[j + i] = cur.wrapping_sub(sub_lo);
+                    borrow += 1;
+                }
+            }
+            let cur_top = u_norm[j + n];
+            let neg = u128::from(cur_top) < borrow;
+            u_norm[j + n] = cur_top.wrapping_sub(borrow as u64);
+
+            if neg {
+                q_hat -= 1;
+                let mut carry = 0_u128;
+                for i in 0..n {
+                    let sum = u128::from(u_norm[j + i]) + u128::from(v_norm[i]) + carry;
+                    u_norm[j + i] = sum as u64;
+                    carry = sum >> 64;
+                }
+                u_norm[j + n] = u_norm[j + n].wrapping_add(carry as u64);
+            }
+            q[j] = q_hat as u64;
+        }
+
+        if u_norm[..n].iter().any(|&x| x != 0) {
+            let mut c = 1_u64;
+            for limb in &mut q[..q_len] {
+                let (next, ov) = limb.overflowing_add(c);
+                *limb = next;
+                c = u64::from(ov);
+                if c == 0 {
+                    break;
+                }
+            }
+            if c != 0 {
+                if q_len >= U768_LIMBS {
+                    return Err(RiskError::ArithmeticOverflow);
+                }
+                q[q_len] = 1;
             }
         }
-        Some(acc)
-    }
-
-    fn bit_length(&self) -> usize {
-        for (i, &limb) in self.0.iter().enumerate().rev() {
-            if limb != 0 {
-                return i * 64 + (64 - limb.leading_zeros() as usize);
-            }
+        if q[2..].iter().any(|&l| l != 0) {
+            return Err(RiskError::ArithmeticOverflow);
         }
-        0
-    }
-
-    #[inline]
-    fn bit(&self, index: usize) -> bool {
-        ((self.0[index / 64] >> (index % 64)) & 1) == 1
-    }
-
-    #[inline]
-    fn set_bit(&mut self, index: usize) {
-        self.0[index / 64] |= 1_u64 << (index % 64);
-    }
-
-    fn shl1(self) -> Self {
-        let mut out = [0_u64; U768_LIMBS];
-        let mut carry = 0_u64;
-        for (dst, src) in out.iter_mut().zip(self.0) {
-            *dst = (src << 1) | carry;
-            carry = src >> 63;
-        }
-        Self(out)
-    }
-
-    fn div_rem(self, divisor: Self) -> Option<(Self, Self)> {
-        if divisor.is_zero() {
-            return None;
-        }
-        let mut quotient = Self::ZERO;
-        let mut remainder = Self::ZERO;
-        for index in (0..self.bit_length()).rev() {
-            remainder = remainder.shl1();
-            if self.bit(index) {
-                remainder.0[0] |= 1;
-            }
-            if remainder >= divisor {
-                remainder = remainder.checked_sub(divisor)?;
-                quotient.set_bit(index);
-            }
-        }
-        Some((quotient, remainder))
+        Ok(u128::from(q[0]) | (u128::from(q[1]) << 64))
     }
 }
 
 #[inline]
-fn u128_to_decimal(mut mag: u128, mut scale: u32) -> Option<Decimal> {
-    if mag == 0 {
-        return Some(Decimal::ZERO);
+const fn fits_decimal(mut mag: u128, mut scale: u32) -> bool {
+    if mag <= MAX_DECIMAL_MANTISSA && scale <= MAX_DECIMAL_SCALE {
+        return true;
+    }
+    const LIMIT_1E8: u128 = MAX_DECIMAL_MANTISSA * 100_000_000;
+    const LIMIT_1E4: u128 = MAX_DECIMAL_MANTISSA * 10_000;
+    while (scale > MAX_DECIMAL_SCALE || mag > LIMIT_1E8) && scale >= 8 {
+        if mag % 100_000_000 != 0 {
+            return false;
+        }
+        mag /= 100_000_000;
+        scale -= 8;
+    }
+    while (scale > MAX_DECIMAL_SCALE || mag > LIMIT_1E4) && scale >= 4 {
+        if mag % 10_000 != 0 {
+            return false;
+        }
+        mag /= 10_000;
+        scale -= 4;
     }
     while scale > MAX_DECIMAL_SCALE || mag > MAX_DECIMAL_MANTISSA {
         if scale == 0 || mag % 10 != 0 {
-            return None;
+            return false;
         }
         mag /= 10;
         scale -= 1;
     }
-    let lo = (mag & 0xFFFF_FFFF) as u32;
-    let mid = ((mag >> 32) & 0xFFFF_FFFF) as u32;
-    let hi = ((mag >> 64) & 0xFFFF_FFFF) as u32;
-    Some(Decimal::from_parts(lo, mid, hi, false, scale))
+    true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_rational_tiered_u128(
-    tiers: &[MarginTier],
-    lots_abs: u128,
-    mark_ticks: u128,
-    lot_size: u128,
-    contract_num: u128,
-    contract_den: u128,
-    cash_dp: u32,
-    cash_quantum: u128,
-    compute_mm: bool,
-) -> Result<Option<(i128, i128)>, RiskError> {
-    let Some(raw_num_quanta) = lots_abs
-        .checked_mul(mark_ticks)
-        .and_then(|v| v.checked_mul(lot_size))
-        .and_then(|v| v.checked_mul(contract_num))
-    else {
-        return Ok(None);
-    };
+#[derive(Debug, Clone, Copy)]
+struct CompiledOracleTier {
+    floor_quanta: u128,
+    im_rate_scaled: u128,
+    mm_rate_scaled: u128,
+}
 
+fn compile_oracle_tiers(
+    tiers: &[MarginTier],
+    cash_dp: u32,
+) -> Result<(Vec<CompiledOracleTier>, u128, u128, u128), RiskError> {
     let mut max_floor_scale = cash_dp;
     let mut max_rate_scale = 0_u32;
     for t in tiers {
@@ -239,107 +364,183 @@ fn eval_rational_tiered_u128(
     }
 
     let extra_floor_scale = max_floor_scale - cash_dp;
-    let Some(extra_pow) = 10_u128.checked_pow(extra_floor_scale) else {
-        return Ok(None);
-    };
-    let Some(raw_num) = raw_num_quanta.checked_mul(extra_pow) else {
+    let extra_floor_pow = 10_u128
+        .checked_pow(extra_floor_scale)
+        .ok_or(RiskError::ArithmeticOverflow)?;
+    let rate_scale_den = 10_u128
+        .checked_pow(max_rate_scale)
+        .ok_or(RiskError::ArithmeticOverflow)?;
+    let _den_scale = rate_scale_den
+        .checked_mul(extra_floor_pow)
+        .ok_or(RiskError::ArithmeticOverflow)?;
+
+    let mut compiled = Vec::with_capacity(tiers.len());
+    let mut prev_floor = 0_u128;
+    let mut max_rate_scaled = 0_u128;
+    for (idx, tier) in tiers.iter().enumerate() {
+        let f_pow = 10_u128
+            .checked_pow(max_floor_scale - tier.floor.scale())
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let floor_quanta = tier
+            .floor
+            .mantissa()
+            .unsigned_abs()
+            .checked_mul(f_pow)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        if idx > 0 && floor_quanta < prev_floor {
+            return Err(RiskError::MarginOracle(
+                "tier floors must be non-decreasing".to_string(),
+            ));
+        }
+        prev_floor = floor_quanta;
+
+        let im_r_pow = 10_u128
+            .checked_pow(max_rate_scale - tier.initial_rate.scale())
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let im_rate_scaled = tier
+            .initial_rate
+            .mantissa()
+            .unsigned_abs()
+            .checked_mul(im_r_pow)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+
+        let mm_r_pow = 10_u128
+            .checked_pow(max_rate_scale - tier.maintenance_rate.scale())
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let mm_rate_scaled = tier
+            .maintenance_rate
+            .mantissa()
+            .unsigned_abs()
+            .checked_mul(mm_r_pow)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+
+        max_rate_scaled = max_rate_scaled.max(im_rate_scaled).max(mm_rate_scaled);
+        compiled.push(CompiledOracleTier {
+            floor_quanta,
+            im_rate_scaled,
+            mm_rate_scaled,
+        });
+    }
+
+    Ok((compiled, rate_scale_den, extra_floor_pow, max_rate_scaled))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_compiled_u128(
+    tiers: &[CompiledOracleTier],
+    raw_num: u128,
+    contract_den: u128,
+    den_scale: u128,
+    cash_dp: u32,
+    cash_quantum: u128,
+    compute_mm: bool,
+) -> Result<Option<(i128, i128)>, RiskError> {
+    if tiers.is_empty() {
+        return Ok(Some((0, 0)));
+    }
+    let Some(common_den) = contract_den
+        .checked_mul(den_scale)
+        .and_then(|v| v.checked_mul(cash_quantum))
+    else {
         return Ok(None);
     };
 
     let mut sum_im_num = 0_u128;
     let mut sum_mm_num = 0_u128;
-    for (idx, tier) in tiers.iter().enumerate() {
-        let Some(f_pow) = 10_u128.checked_pow(max_floor_scale - tier.floor.scale()) else {
-            return Ok(None);
-        };
-        let Some(f_quanta) = tier.floor.mantissa().unsigned_abs().checked_mul(f_pow) else {
-            return Ok(None);
-        };
-        let Some(f_scaled) = f_quanta.checked_mul(contract_den) else {
-            return Ok(None);
-        };
-        if raw_num <= f_scaled {
-            break;
-        }
-        let slice_num = if let Some(next) = tiers.get(idx + 1) {
-            let Some(nf_pow) = 10_u128.checked_pow(max_floor_scale - next.floor.scale()) else {
+
+    if contract_den == 1 {
+        if tiers.len() == 1 && tiers[0].floor_quanta == 0 {
+            let Some(im_term) = raw_num.checked_mul(tiers[0].im_rate_scaled) else {
                 return Ok(None);
             };
-            let Some(nf_quanta) = next.floor.mantissa().unsigned_abs().checked_mul(nf_pow) else {
-                return Ok(None);
-            };
-            let Some(nf_scaled) = nf_quanta.checked_mul(contract_den) else {
-                return Ok(None);
-            };
-            if nf_scaled < f_scaled {
-                return Err(RiskError::MarginOracle(
-                    "tier floors must be non-decreasing".to_string(),
-                ));
-            }
-            if raw_num >= nf_scaled {
-                nf_scaled - f_scaled
-            } else {
-                raw_num - f_scaled
+            sum_im_num = im_term;
+            if compute_mm {
+                let Some(mm_term) = raw_num.checked_mul(tiers[0].mm_rate_scaled) else {
+                    return Ok(None);
+                };
+                sum_mm_num = mm_term;
             }
         } else {
-            raw_num - f_scaled
-        };
-
-        let Some(im_r_pow) = 10_u128.checked_pow(max_rate_scale - tier.initial_rate.scale()) else {
+            for (idx, tier) in tiers.iter().enumerate() {
+                if raw_num <= tier.floor_quanta {
+                    break;
+                }
+                let slice_num = match tiers.get(idx + 1) {
+                    Some(next) if raw_num >= next.floor_quanta => {
+                        next.floor_quanta - tier.floor_quanta
+                    }
+                    _ => raw_num - tier.floor_quanta,
+                };
+                let Some(im_term) = slice_num.checked_mul(tier.im_rate_scaled) else {
+                    return Ok(None);
+                };
+                let Some(next_im) = sum_im_num.checked_add(im_term) else {
+                    return Ok(None);
+                };
+                sum_im_num = next_im;
+                if compute_mm {
+                    let Some(mm_term) = slice_num.checked_mul(tier.mm_rate_scaled) else {
+                        return Ok(None);
+                    };
+                    let Some(next_mm) = sum_mm_num.checked_add(mm_term) else {
+                        return Ok(None);
+                    };
+                    sum_mm_num = next_mm;
+                }
+            }
+        }
+    } else if tiers.len() == 1 && tiers[0].floor_quanta == 0 {
+        let Some(im_term) = raw_num.checked_mul(tiers[0].im_rate_scaled) else {
             return Ok(None);
         };
-        let Some(im_r) = tier
-            .initial_rate
-            .mantissa()
-            .unsigned_abs()
-            .checked_mul(im_r_pow)
-        else {
-            return Ok(None);
-        };
-        let Some(im_term) = slice_num.checked_mul(im_r) else {
-            return Ok(None);
-        };
-        let Some(next_im) = sum_im_num.checked_add(im_term) else {
-            return Ok(None);
-        };
-        sum_im_num = next_im;
-
+        sum_im_num = im_term;
         if compute_mm {
-            let Some(mm_r_pow) =
-                10_u128.checked_pow(max_rate_scale - tier.maintenance_rate.scale())
-            else {
+            let Some(mm_term) = raw_num.checked_mul(tiers[0].mm_rate_scaled) else {
                 return Ok(None);
             };
-            let Some(mm_r) = tier
-                .maintenance_rate
-                .mantissa()
-                .unsigned_abs()
-                .checked_mul(mm_r_pow)
-            else {
+            sum_mm_num = mm_term;
+        }
+    } else {
+        let Some(mut floor_scaled) = tiers[0].floor_quanta.checked_mul(contract_den) else {
+            return Ok(None);
+        };
+        for (idx, tier) in tiers.iter().enumerate() {
+            if raw_num <= floor_scaled {
+                break;
+            }
+            let slice_num = if let Some(next) = tiers.get(idx + 1) {
+                let Some(next_scaled) = next.floor_quanta.checked_mul(contract_den) else {
+                    return Ok(None);
+                };
+                let slice = if raw_num >= next_scaled {
+                    next_scaled - floor_scaled
+                } else {
+                    raw_num - floor_scaled
+                };
+                floor_scaled = next_scaled;
+                slice
+            } else {
+                raw_num - floor_scaled
+            };
+            let Some(im_term) = slice_num.checked_mul(tier.im_rate_scaled) else {
                 return Ok(None);
             };
-            let Some(mm_term) = slice_num.checked_mul(mm_r) else {
+            let Some(next_im) = sum_im_num.checked_add(im_term) else {
                 return Ok(None);
             };
-            let Some(next_mm) = sum_mm_num.checked_add(mm_term) else {
-                return Ok(None);
-            };
-            sum_mm_num = next_mm;
+            sum_im_num = next_im;
+            if compute_mm {
+                let Some(mm_term) = slice_num.checked_mul(tier.mm_rate_scaled) else {
+                    return Ok(None);
+                };
+                let Some(next_mm) = sum_mm_num.checked_add(mm_term) else {
+                    return Ok(None);
+                };
+                sum_mm_num = next_mm;
+            }
         }
     }
-
-    let Some(den_exp) = max_rate_scale.checked_add(extra_floor_scale) else {
-        return Ok(None);
-    };
-    let Some(rate_scale_pow) = 10_u128.checked_pow(den_exp) else {
-        return Ok(None);
-    };
-    let Some(common_den) = contract_den
-        .checked_mul(rate_scale_pow)
-        .and_then(|v| v.checked_mul(cash_quantum))
-    else {
-        return Ok(None);
-    };
 
     let im_units = sum_im_num.div_ceil(common_den);
     let Some(im_quanta) = im_units.checked_mul(cash_quantum) else {
@@ -348,7 +549,7 @@ fn eval_rational_tiered_u128(
     let Ok(im_i128) = i128::try_from(im_quanta) else {
         return Ok(None);
     };
-    if u128_to_decimal(im_quanta, cash_dp).is_none() {
+    if !fits_decimal(im_quanta, cash_dp) {
         return Err(RiskError::ArithmeticOverflow);
     }
 
@@ -360,7 +561,7 @@ fn eval_rational_tiered_u128(
         let Ok(mm_val) = i128::try_from(mm_quanta) else {
             return Ok(None);
         };
-        if u128_to_decimal(mm_quanta, cash_dp).is_none() {
+        if !fits_decimal(mm_quanta, cash_dp) {
             return Err(RiskError::ArithmeticOverflow);
         }
         mm_val
@@ -371,158 +572,248 @@ fn eval_rational_tiered_u128(
     Ok(Some((im_i128, mm_i128)))
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_rational_tiered_wide(
-    tiers: &[MarginTier],
+fn quantize_split_quanta(
+    a_sum: u128,
+    b_rem: u128,
+    contract_den: u128,
+    d_scale: u128,
+    cash_dp: u32,
+    cash_quantum: u128,
+    rate_le_d_scale: bool,
+) -> Result<i128, RiskError> {
+    let q_a = a_sum / d_scale;
+    let r_a = a_sum % d_scale;
+    let extra = if r_a == 0 && b_rem == 0 {
+        0_u128
+    } else if contract_den == 1 {
+        1_u128
+    } else if rate_le_d_scale {
+        if let (Some(d_den), Some(rem_num)) = (
+            d_scale.checked_mul(contract_den),
+            r_a.checked_mul(contract_den)
+                .and_then(|v| v.checked_add(b_rem)),
+        ) {
+            if rem_num > d_den { 2 } else { 1 }
+        } else {
+            let d_den = U768::mul_u128(d_scale, contract_den);
+            let rem_num = U768::mul_u128(r_a, contract_den)
+                .checked_add(&U768::from_u128(b_rem))
+                .ok_or(RiskError::ArithmeticOverflow)?;
+            if rem_num > d_den { 2 } else { 1 }
+        }
+    } else {
+        let d_den = U768::mul_u128(d_scale, contract_den);
+        let rem_num = U768::mul_u128(r_a, contract_den)
+            .checked_add(&U768::from_u128(b_rem))
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        rem_num.div_ceil_to_u128(&d_den)?
+    };
+    let units = q_a
+        .checked_add(extra)
+        .ok_or(RiskError::ArithmeticOverflow)?;
+    let quanta = units
+        .checked_mul(cash_quantum)
+        .ok_or(RiskError::ArithmeticOverflow)?;
+    let val = i128::try_from(quanta).map_err(|_| RiskError::ArithmeticOverflow)?;
+    if !fits_decimal(quanta, cash_dp) {
+        return Err(RiskError::ArithmeticOverflow);
+    }
+    Ok(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_compiled_split(
+    tiers: &[CompiledOracleTier],
+    raw_num: u128,
+    contract_den: u128,
+    den_scale: u128,
+    max_rate_scaled: u128,
+    cash_dp: u32,
+    cash_quantum: u128,
+    compute_mm: bool,
+) -> Result<Option<(i128, i128)>, RiskError> {
+    if tiers.is_empty() {
+        return Ok(Some((0, 0)));
+    }
+    let Some(d_scale) = den_scale.checked_mul(cash_quantum) else {
+        return Ok(None);
+    };
+
+    let q_n = raw_num / contract_den;
+    let r_n = raw_num % contract_den;
+
+    let mut a_im = 0_u128;
+    let mut b_im = 0_u128;
+    let mut a_mm = 0_u128;
+    let mut b_mm = 0_u128;
+
+    for (idx, tier) in tiers.iter().enumerate() {
+        if q_n < tier.floor_quanta || (q_n == tier.floor_quanta && r_n == 0) {
+            break;
+        }
+        let upper = tiers
+            .get(idx + 1)
+            .map_or(u128::MAX, |next| next.floor_quanta);
+        let (slice_q, slice_r) = if q_n >= upper {
+            (upper - tier.floor_quanta, 0)
+        } else {
+            (q_n - tier.floor_quanta, r_n)
+        };
+
+        let Some(im_q_term) = slice_q.checked_mul(tier.im_rate_scaled) else {
+            return Ok(None);
+        };
+        let Some(next_a_im) = a_im.checked_add(im_q_term) else {
+            return Ok(None);
+        };
+        a_im = next_a_im;
+        if slice_r > 0 {
+            let Some(im_r_term) = slice_r.checked_mul(tier.im_rate_scaled) else {
+                return Ok(None);
+            };
+            b_im = im_r_term;
+        }
+
+        if compute_mm {
+            let Some(mm_q_term) = slice_q.checked_mul(tier.mm_rate_scaled) else {
+                return Ok(None);
+            };
+            let Some(next_a_mm) = a_mm.checked_add(mm_q_term) else {
+                return Ok(None);
+            };
+            a_mm = next_a_mm;
+            if slice_r > 0 {
+                let Some(mm_r_term) = slice_r.checked_mul(tier.mm_rate_scaled) else {
+                    return Ok(None);
+                };
+                b_mm = mm_r_term;
+            }
+        }
+    }
+
+    let rate_le_d_scale = max_rate_scaled <= d_scale;
+    let im = quantize_split_quanta(
+        a_im,
+        b_im,
+        contract_den,
+        d_scale,
+        cash_dp,
+        cash_quantum,
+        rate_le_d_scale,
+    )?;
+    let mm = if compute_mm {
+        quantize_split_quanta(
+            a_mm,
+            b_mm,
+            contract_den,
+            d_scale,
+            cash_dp,
+            cash_quantum,
+            rate_le_d_scale,
+        )?
+    } else {
+        0
+    };
+    Ok(Some((im, mm)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_compiled_wide(
+    tiers: &[CompiledOracleTier],
     lots_abs: u128,
     mark_ticks: u128,
     lot_size: u128,
     contract_num: u128,
     contract_den: u128,
+    extra_floor_pow: u128,
+    den_scale: u128,
     cash_dp: u32,
     cash_quantum: u128,
     compute_mm: bool,
 ) -> Result<(i128, i128), RiskError> {
-    let raw_num_quanta = U768::from_u128(lots_abs)
-        .checked_mul(U768::from_u128(mark_ticks))
-        .and_then(|v| v.checked_mul(U768::from_u128(lot_size)))
-        .and_then(|v| v.checked_mul(U768::from_u128(contract_num)))
-        .ok_or(RiskError::ArithmeticOverflow)?;
-
-    let mut max_floor_scale = cash_dp;
-    let mut max_rate_scale = 0_u32;
-    for t in tiers {
-        if t.floor.is_sign_negative()
-            || t.initial_rate.is_sign_negative()
-            || t.maintenance_rate.is_sign_negative()
-        {
-            return Err(RiskError::MarginOracle(
-                "negative tier floor or rate is not supported".to_string(),
-            ));
-        }
-        max_floor_scale = max_floor_scale.max(t.floor.scale());
-        max_rate_scale = max_rate_scale.max(t.initial_rate.scale().max(t.maintenance_rate.scale()));
+    if tiers.is_empty() {
+        return Ok((0, 0));
     }
-
-    let extra_floor_scale = max_floor_scale - cash_dp;
-    let extra_pow = U768::pow10(extra_floor_scale).ok_or(RiskError::ArithmeticOverflow)?;
-    let raw_num = raw_num_quanta
-        .checked_mul(extra_pow)
+    let mut raw_num = U768::mul_u128(lots_abs, mark_ticks)
+        .checked_mul_u128(lot_size)
+        .and_then(|v| v.checked_mul_u128(contract_num))
         .ok_or(RiskError::ArithmeticOverflow)?;
-    let den_u768 = U768::from_u128(contract_den);
+    if extra_floor_pow != 1 {
+        raw_num = raw_num
+            .checked_mul_u128(extra_floor_pow)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+    }
 
     let mut sum_im_num = U768::ZERO;
     let mut sum_mm_num = U768::ZERO;
+    let mut floor_scaled = if tiers[0].floor_quanta == 0 {
+        U768::ZERO
+    } else {
+        U768::mul_u128(tiers[0].floor_quanta, contract_den)
+    };
+
     for (idx, tier) in tiers.iter().enumerate() {
-        let f_pow = U768::pow10(max_floor_scale - tier.floor.scale())
-            .ok_or(RiskError::ArithmeticOverflow)?;
-        let f_scaled = U768::from_u128(tier.floor.mantissa().unsigned_abs())
-            .checked_mul(f_pow)
-            .and_then(|v| v.checked_mul(den_u768))
-            .ok_or(RiskError::ArithmeticOverflow)?;
-        if raw_num <= f_scaled {
+        if raw_num <= floor_scaled {
             break;
         }
         let slice_num = if let Some(next) = tiers.get(idx + 1) {
-            let nf_pow = U768::pow10(max_floor_scale - next.floor.scale())
-                .ok_or(RiskError::ArithmeticOverflow)?;
-            let nf_scaled = U768::from_u128(next.floor.mantissa().unsigned_abs())
-                .checked_mul(nf_pow)
-                .and_then(|v| v.checked_mul(den_u768))
-                .ok_or(RiskError::ArithmeticOverflow)?;
-            if nf_scaled < f_scaled {
-                return Err(RiskError::MarginOracle(
-                    "tier floors must be non-decreasing".to_string(),
-                ));
-            }
-            if raw_num >= nf_scaled {
-                nf_scaled
-                    .checked_sub(f_scaled)
+            let next_scaled = U768::mul_u128(next.floor_quanta, contract_den);
+            let slice = if raw_num >= next_scaled {
+                next_scaled
+                    .checked_sub(&floor_scaled)
                     .ok_or(RiskError::ArithmeticOverflow)?
             } else {
                 raw_num
-                    .checked_sub(f_scaled)
+                    .checked_sub(&floor_scaled)
                     .ok_or(RiskError::ArithmeticOverflow)?
-            }
+            };
+            floor_scaled = next_scaled;
+            slice
         } else {
             raw_num
-                .checked_sub(f_scaled)
+                .checked_sub(&floor_scaled)
                 .ok_or(RiskError::ArithmeticOverflow)?
         };
 
-        let im_r_pow = U768::pow10(max_rate_scale - tier.initial_rate.scale())
-            .ok_or(RiskError::ArithmeticOverflow)?;
-        let im_r = U768::from_u128(tier.initial_rate.mantissa().unsigned_abs())
-            .checked_mul(im_r_pow)
-            .ok_or(RiskError::ArithmeticOverflow)?;
         let im_term = slice_num
-            .checked_mul(im_r)
+            .checked_mul_u128(tier.im_rate_scaled)
             .ok_or(RiskError::ArithmeticOverflow)?;
         sum_im_num = sum_im_num
-            .checked_add(im_term)
+            .checked_add(&im_term)
             .ok_or(RiskError::ArithmeticOverflow)?;
 
         if compute_mm {
-            let mm_r_pow = U768::pow10(max_rate_scale - tier.maintenance_rate.scale())
-                .ok_or(RiskError::ArithmeticOverflow)?;
-            let mm_r = U768::from_u128(tier.maintenance_rate.mantissa().unsigned_abs())
-                .checked_mul(mm_r_pow)
-                .ok_or(RiskError::ArithmeticOverflow)?;
             let mm_term = slice_num
-                .checked_mul(mm_r)
+                .checked_mul_u128(tier.mm_rate_scaled)
                 .ok_or(RiskError::ArithmeticOverflow)?;
             sum_mm_num = sum_mm_num
-                .checked_add(mm_term)
+                .checked_add(&mm_term)
                 .ok_or(RiskError::ArithmeticOverflow)?;
         }
     }
 
-    let den_exp = max_rate_scale
-        .checked_add(extra_floor_scale)
-        .ok_or(RiskError::ArithmeticOverflow)?;
-    let rate_scale_pow = U768::pow10(den_exp).ok_or(RiskError::ArithmeticOverflow)?;
-    let cq_u768 = U768::from_u128(cash_quantum);
-    let common_den = den_u768
-        .checked_mul(rate_scale_pow)
-        .and_then(|v| v.checked_mul(cq_u768))
+    let common_den = U768::mul_u128(contract_den, den_scale)
+        .checked_mul_u128(cash_quantum)
         .ok_or(RiskError::ArithmeticOverflow)?;
 
-    let (q_im, r_im) = sum_im_num
-        .div_rem(common_den)
-        .ok_or(RiskError::ArithmeticOverflow)?;
-    let im_units = if r_im.is_zero() {
-        q_im
-    } else {
-        q_im.checked_add(U768::from_u128(1))
-            .ok_or(RiskError::ArithmeticOverflow)?
-    };
+    let im_units = sum_im_num.div_ceil_to_u128(&common_den)?;
     let im_quanta = im_units
-        .checked_mul(cq_u768)
-        .ok_or(RiskError::ArithmeticOverflow)?
-        .to_u128()
+        .checked_mul(cash_quantum)
         .ok_or(RiskError::ArithmeticOverflow)?;
     let im_i128 = i128::try_from(im_quanta).map_err(|_| RiskError::ArithmeticOverflow)?;
-    if u128_to_decimal(im_quanta, cash_dp).is_none() {
+    if !fits_decimal(im_quanta, cash_dp) {
         return Err(RiskError::ArithmeticOverflow);
     }
 
     let mm_i128 = if compute_mm {
-        let (q_mm, r_mm) = sum_mm_num
-            .div_rem(common_den)
-            .ok_or(RiskError::ArithmeticOverflow)?;
-        let mm_units = if r_mm.is_zero() {
-            q_mm
-        } else {
-            q_mm.checked_add(U768::from_u128(1))
-                .ok_or(RiskError::ArithmeticOverflow)?
-        };
+        let mm_units = sum_mm_num.div_ceil_to_u128(&common_den)?;
         let mm_quanta = mm_units
-            .checked_mul(cq_u768)
-            .ok_or(RiskError::ArithmeticOverflow)?
-            .to_u128()
+            .checked_mul(cash_quantum)
             .ok_or(RiskError::ArithmeticOverflow)?;
         let mm_val = i128::try_from(mm_quanta).map_err(|_| RiskError::ArithmeticOverflow)?;
-        if u128_to_decimal(mm_quanta, cash_dp).is_none() {
+        if !fits_decimal(mm_quanta, cash_dp) {
             return Err(RiskError::ArithmeticOverflow);
         }
         mm_val
@@ -535,37 +826,69 @@ fn eval_rational_tiered_wide(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_rational_tiered(
-    tiers: &[MarginTier],
+fn eval_compiled_tiered(
+    tiers: &[CompiledOracleTier],
     lots_abs: u128,
     mark_ticks: u128,
     lot_size: u128,
     contract_num: u128,
     contract_den: u128,
+    extra_floor_pow: u128,
+    rate_scale_den: u128,
+    max_rate_scaled: u128,
     cash_dp: u32,
     cash_quantum: u128,
     compute_mm: bool,
 ) -> Result<(i128, i128), RiskError> {
-    if let Some(res) = eval_rational_tiered_u128(
-        tiers,
-        lots_abs,
-        mark_ticks,
-        lot_size,
-        contract_num,
-        contract_den,
-        cash_dp,
-        cash_quantum,
-        compute_mm,
-    )? {
-        return Ok(res);
+    let den_scale = if extra_floor_pow == 1 {
+        rate_scale_den
+    } else {
+        rate_scale_den * extra_floor_pow
+    };
+    if let Some(raw_num_quanta) = lots_abs
+        .checked_mul(mark_ticks)
+        .and_then(|v| v.checked_mul(lot_size))
+        .and_then(|v| v.checked_mul(contract_num))
+        && let Some(raw_num) = if extra_floor_pow == 1 {
+            Some(raw_num_quanta)
+        } else {
+            raw_num_quanta.checked_mul(extra_floor_pow)
+        }
+    {
+        if let Some(res) = eval_compiled_u128(
+            tiers,
+            raw_num,
+            contract_den,
+            den_scale,
+            cash_dp,
+            cash_quantum,
+            compute_mm,
+        )? {
+            return Ok(res);
+        }
+        if let Some(res) = eval_compiled_split(
+            tiers,
+            raw_num,
+            contract_den,
+            den_scale,
+            max_rate_scaled,
+            cash_dp,
+            cash_quantum,
+            compute_mm,
+        )? {
+            return Ok(res);
+        }
     }
-    eval_rational_tiered_wide(
+
+    eval_compiled_wide(
         tiers,
         lots_abs,
         mark_ticks,
         lot_size,
         contract_num,
         contract_den,
+        extra_floor_pow,
+        den_scale,
         cash_dp,
         cash_quantum,
         compute_mm,
@@ -582,39 +905,67 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OracleSlotEntry {
+    generation: u64,
+    key: u64,
+    slot: usize,
+}
+
 #[derive(Debug, Clone)]
 struct OracleSlotMap {
-    entries: Vec<Option<(u64, usize)>>,
+    entries: Vec<OracleSlotEntry>,
     len: usize,
+    generation: u64,
 }
 
 impl OracleSlotMap {
     fn with_capacity(expected_items: usize) -> Self {
         let cap = expected_items.max(16).saturating_mul(4).next_power_of_two();
         Self {
-            entries: vec![None; cap],
+            entries: vec![
+                OracleSlotEntry {
+                    generation: 0,
+                    key: 0,
+                    slot: 0,
+                };
+                cap
+            ],
             len: 0,
+            generation: 1,
         }
     }
 
     #[inline]
     fn clear(&mut self) {
         if self.len > 0 {
-            self.entries.fill(None);
             self.len = 0;
+            self.generation = self.generation.wrapping_add(1);
+            if self.generation == 0 {
+                self.entries.fill(OracleSlotEntry {
+                    generation: 0,
+                    key: 0,
+                    slot: 0,
+                });
+                self.generation = 1;
+            }
         }
     }
 
     #[inline]
     fn get(&self, key: u64) -> Option<usize> {
         let mask = self.entries.len() - 1;
+        let gen_stamp = self.generation;
         let mut idx = (splitmix64(key) as usize) & mask;
         loop {
-            match self.entries[idx] {
-                Some((k, val)) if k == key => return Some(val),
-                Some(_) => idx = (idx + 1) & mask,
-                None => return None,
+            let entry = self.entries[idx];
+            if entry.generation != gen_stamp {
+                return None;
             }
+            if entry.key == key {
+                return Some(entry.slot);
+            }
+            idx = (idx + 1) & mask;
         }
     }
 
@@ -622,14 +973,24 @@ impl OracleSlotMap {
     fn grow_and_rehash(&mut self) {
         let new_cap = (self.entries.len() * 2).max(64);
         let mask = new_cap - 1;
-        let mut new_entries = vec![None; new_cap];
-        for item in self.entries.iter().flatten() {
-            let (k, v) = *item;
-            let mut idx = (splitmix64(k) as usize) & mask;
-            while new_entries[idx].is_some() {
+        let gen_stamp = self.generation;
+        let mut new_entries = vec![
+            OracleSlotEntry {
+                generation: 0,
+                key: 0,
+                slot: 0,
+            };
+            new_cap
+        ];
+        for entry in &self.entries {
+            if entry.generation != gen_stamp {
+                continue;
+            }
+            let mut idx = (splitmix64(entry.key) as usize) & mask;
+            while new_entries[idx].generation == gen_stamp {
                 idx = (idx + 1) & mask;
             }
-            new_entries[idx] = Some((k, v));
+            new_entries[idx] = *entry;
         }
         self.entries = new_entries;
     }
@@ -640,20 +1001,24 @@ impl OracleSlotMap {
             self.grow_and_rehash();
         }
         let mask = self.entries.len() - 1;
+        let gen_stamp = self.generation;
         let mut idx = (splitmix64(key) as usize) & mask;
         loop {
-            match &mut self.entries[idx] {
-                Some((k, val)) if *k == key => {
-                    *val = slot;
-                    return;
-                }
-                Some(_) => idx = (idx + 1) & mask,
-                slot_ref @ None => {
-                    *slot_ref = Some((key, slot));
-                    self.len += 1;
-                    return;
-                }
+            let entry = &mut self.entries[idx];
+            if entry.generation != gen_stamp {
+                *entry = OracleSlotEntry {
+                    generation: gen_stamp,
+                    key,
+                    slot,
+                };
+                self.len += 1;
+                return;
             }
+            if entry.key == key {
+                entry.slot = slot;
+                return;
+            }
+            idx = (idx + 1) & mask;
         }
     }
 }
@@ -704,6 +1069,10 @@ impl core::fmt::Debug for LineSpec {
 #[derive(Debug)]
 pub struct MarginRsOracle {
     rule: TieredLinearIm,
+    compiled_tiers: Vec<CompiledOracleTier>,
+    rate_scale_den: u128,
+    extra_floor_pow: u128,
+    max_rate_scaled: u128,
     cash_dp: u32,
     cash_quantum: u128,
     semantics: FillSubsetSemantics,
@@ -714,6 +1083,10 @@ impl Clone for MarginRsOracle {
     fn clone(&self) -> Self {
         Self {
             rule: self.rule.clone(),
+            compiled_tiers: self.compiled_tiers.clone(),
+            rate_scale_den: self.rate_scale_den,
+            extra_floor_pow: self.extra_floor_pow,
+            max_rate_scaled: self.max_rate_scaled,
             cash_dp: self.cash_dp,
             cash_quantum: self.cash_quantum,
             semantics: self.semantics,
@@ -786,9 +1159,15 @@ impl MarginRsOracle {
             mr_tiers,
         )
         .map_err(|e| RiskError::MarginOracle(e.to_string()))?;
+        let (compiled_tiers, rate_scale_den, extra_floor_pow, max_rate_scaled) =
+            compile_oracle_tiers(rule.tiers(), cash_dp)?;
 
         Ok(Self {
             rule,
+            compiled_tiers,
+            rate_scale_den,
+            extra_floor_pow,
+            max_rate_scaled,
             cash_dp,
             cash_quantum,
             semantics,
@@ -821,13 +1200,16 @@ impl MarginRsOracle {
         if lots_abs > MAX_DECIMAL_MANTISSA || spec.mark > MAX_DECIMAL_MANTISSA {
             return Err(RiskError::ArithmeticOverflow);
         }
-        eval_rational_tiered(
-            self.rule.tiers(),
+        eval_compiled_tiered(
+            &self.compiled_tiers,
             lots_abs,
             spec.mark,
             spec.lot_size,
             spec.num,
             spec.den,
+            self.extra_floor_pow,
+            self.rate_scale_den,
+            self.max_rate_scaled,
             self.cash_dp,
             self.cash_quantum,
             compute_mm,
