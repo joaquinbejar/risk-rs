@@ -85,6 +85,7 @@ fn main() {
             qty: 25,
             current_position: 500,
             open_orders: 4,
+            resting_reducing: 0,
         };
         let _ = black_box(dense_gate.evaluate(black_box(&input)));
     });
@@ -100,6 +101,7 @@ fn main() {
             qty: 25,
             current_position: 500,
             open_orders: 4,
+            resting_reducing: 0,
         };
         let _ = black_box(sparse_gate.evaluate(black_box(&input)));
     });
@@ -111,6 +113,7 @@ fn main() {
         qty: 500,
         current_position: 49_800,
         open_orders: 2,
+        resting_reducing: 0,
     };
     let s3 = measure("evaluate_reject_position_limit", || {
         let _ = black_box(reject_gate.evaluate(black_box(&reject_input)));
@@ -124,6 +127,7 @@ fn main() {
         qty: 100,
         current_position: 500,
         open_orders: 2,
+        resting_reducing: 0,
     };
     let increasing = OrderCheckInput {
         instrument_id: 7,
@@ -131,6 +135,7 @@ fn main() {
         qty: 100,
         current_position: 500,
         open_orders: 2,
+        resting_reducing: 0,
     };
     let mut toggle = false;
     let s4 = measure("evaluate_reduce_only", || {
@@ -147,6 +152,7 @@ fn main() {
         qty: 25,
         current_position: 500,
         open_orders: 4,
+        resting_reducing: 0,
     };
     let s5 = measure("evaluate_kill_switch_halted", || {
         let _ = black_box(halt_gate.evaluate(black_box(&halt_input)));

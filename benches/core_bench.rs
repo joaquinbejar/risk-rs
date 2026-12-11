@@ -32,6 +32,7 @@ fn bench_evaluate_approve_dense_1024(c: &mut Criterion) {
                 qty: 25,
                 current_position: 500,
                 open_orders: 4,
+                resting_reducing: 0,
             };
             black_box(gate.evaluate(black_box(&input)))
         });
@@ -51,6 +52,7 @@ fn bench_evaluate_approve_sparse_1024(c: &mut Criterion) {
                 qty: 25,
                 current_position: 500,
                 open_orders: 4,
+                resting_reducing: 0,
             };
             black_box(gate.evaluate(black_box(&input)))
         });
@@ -65,6 +67,7 @@ fn bench_evaluate_reject_position_limit(c: &mut Criterion) {
         qty: 500,
         current_position: 49_800,
         open_orders: 2,
+        resting_reducing: 0,
     };
     c.bench_function("evaluate_reject_position_limit", |b| {
         b.iter(|| black_box(gate.evaluate(black_box(&input))));
@@ -80,6 +83,7 @@ fn bench_evaluate_reduce_only(c: &mut Criterion) {
         qty: 100,
         current_position: 500,
         open_orders: 2,
+        resting_reducing: 0,
     };
     let increasing = OrderCheckInput {
         instrument_id: 7,
@@ -87,6 +91,7 @@ fn bench_evaluate_reduce_only(c: &mut Criterion) {
         qty: 100,
         current_position: 500,
         open_orders: 2,
+        resting_reducing: 0,
     };
     let mut toggle = false;
     c.bench_function("evaluate_reduce_only", |b| {
@@ -107,6 +112,7 @@ fn bench_evaluate_kill_switch_halted(c: &mut Criterion) {
         qty: 25,
         current_position: 500,
         open_orders: 4,
+        resting_reducing: 0,
     };
     c.bench_function("evaluate_kill_switch_halted", |b| {
         b.iter(|| black_box(gate.evaluate(black_box(&input))));

@@ -1,6 +1,6 @@
 [package]
 name = "risk-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -10,11 +10,23 @@ repository = "https://github.com/joaquinbejar/risk-rs"
 readme = "README.md"
 keywords = ["finance", "risk", "trading", "exchange", "pre-trade"]
 categories = ["finance"]
+exclude = ["alloc-tests"]
+
+[features]
+default = []
+serde = ["dep:serde"]
+decimal = ["dep:rust_decimal"]
+margin = ["decimal", "dep:margin-rs"]
 
 [dependencies]
+margin-rs = { version = "0.3", optional = true }
+rust_decimal = { version = "1", default-features = false, features = ["std", "maths"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+thiserror = "2"
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }
+proptest = "1"
 
 [[bench]]
 name = "core_bench"
