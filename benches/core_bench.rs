@@ -1941,6 +1941,16 @@ fn bench_v02_hot_paths(c: &mut Criterion) {
         });
     });
 
+    bench_incremental_resting_index(
+        c,
+        &tiers,
+        &prop_fee,
+        &pos_100_10k,
+        &rest_100_10k,
+        &pos_1000_100k,
+        &rest_1000_100k,
+    );
+
     // DenseScenarioCache S = 15 (20 legs, 20 orders).
     let ds_cfg = DenseScenarioConfig {
         cash_dp: 8,
@@ -2320,3 +2330,453 @@ criterion_group!(
     bench_v02_hot_paths,
 );
 criterion_main!(benches);
+
+fn build_single_line_orders(
+    r_line: usize,
+    alternating_sides: bool,
+    fee_model: &dyn FeeModel,
+) -> Vec<RestingOrderExposure> {
+    (0..r_line)
+        .map(|k| {
+            let side = if alternating_sides && (k % 2 == 1) {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            resting_order_with_fee(
+                0,
+                side,
+                5,
+                100 + (k as u128),
+                100,
+                FeeTreatment::RestingFeesIncluded,
+                fee_model,
+            )
+        })
+        .collect()
+}
+
+fn line_resting_losses_at_mark(
+    orders: &[RestingOrderExposure],
+    inst: InstrumentId,
+    mark: u128,
+    fee_model: &dyn FeeModel,
+) -> (i128, i128) {
+    let mut frag_sum = 0_i128;
+    let mut raw_pos_sum = 0_i128;
+    for ord in orders {
+        if ord.instrument_id != inst {
+            continue;
+        }
+        let (fl, rl, _, _, _) = compute_order_risk_terms(
+            ord.instrument_id,
+            ord.kind,
+            ord.side,
+            ord.qty_lots,
+            ord.limit_price_ticks,
+            mark,
+            mark,
+            ord.lot_size,
+            ord.contract_num,
+            ord.contract_den,
+            1,
+            FeeTreatment::RestingFeesIncluded,
+            fee_model,
+        )
+        .unwrap();
+        frag_sum += fl;
+        if rl > 0 {
+            raw_pos_sum += rl;
+        }
+    }
+    (frag_sum, raw_pos_sum)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_flow_e_round_trip_mark_move(
+    tiers: &LinearTierTable,
+    prop_fee: &ProportionalFeeModel,
+    pos: &[PositionEntry],
+    rest: &[RestingOrderExposure],
+    frag_100: i128,
+    raw_100: i128,
+    frag_101: i128,
+    raw_101: i128,
+) {
+    let cand_at_100 = perp_order(0, Side::Buy, 5, 100);
+    let cand_at_102 = perp_order(0, Side::Buy, 5, 102);
+
+    let mut fresh_100 = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    fresh_100.rebuild(pos, rest, 1);
+    let expected_100 = fresh_100
+        .evaluate_candidate_versioned(1_000_000_000, pos, rest, 1, &cand_at_100, prop_fee, None)
+        .unwrap();
+    let expected_102 = fresh_100
+        .evaluate_candidate_versioned(1_000_000_000, pos, rest, 1, &cand_at_102, prop_fee, None)
+        .unwrap();
+
+    let mut cache = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache.rebuild(pos, rest, 1);
+    cache
+        .on_mark_with_losses(InstrumentId(0), 101, 101, frag_101, raw_101)
+        .unwrap();
+    let overlay_100 = cache
+        .evaluate_candidate_versioned(1_000_000_000, pos, rest, 1, &cand_at_100, prop_fee, None)
+        .unwrap();
+    assert_eq!(overlay_100, expected_100);
+    let overlay_102 = cache
+        .evaluate_candidate_versioned(1_000_000_000, pos, rest, 1, &cand_at_102, prop_fee, None)
+        .unwrap();
+    assert_eq!(overlay_102, expected_102);
+
+    // Mirrored round-trip 101 -> 100 via on_mark_with_losses.
+    cache
+        .on_mark_with_losses(InstrumentId(0), 100, 100, frag_100, raw_100)
+        .unwrap();
+    let rt_mirrored = cache
+        .evaluate_candidate_versioned(1_000_000_000, pos, rest, 1, &cand_at_100, prop_fee, None)
+        .unwrap();
+    assert_eq!(rt_mirrored, expected_100);
+
+    // Unmirrored host slice return to 100 after on_mark_with_losses(101) (#120).
+    cache
+        .on_mark_with_losses(InstrumentId(0), 101, 101, frag_101, raw_101)
+        .unwrap();
+    let rt_unmirrored = cache
+        .evaluate_candidate_versioned(1_000_000_000, pos, rest, 2, &cand_at_100, prop_fee, None)
+        .unwrap();
+    assert_eq!(rt_unmirrored, expected_100);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_incremental_resting_index(
+    c: &mut Criterion,
+    tiers: &LinearTierTable,
+    prop_fee: &ProportionalFeeModel,
+    pos_100_10k: &[PositionEntry],
+    rest_100_10k: &[RestingOrderExposure],
+    pos_1000_100k: &[PositionEntry],
+    rest_1000_100k: &[RestingOrderExposure],
+) {
+    // 1) Issue #119 (R7P-01 / R11): FIFO oldest-order remove_order on R_line = 1_000 & 10_000
+    //    (remove tail + re-apply at head keeps true FIFO tail on every iteration), plus LIFO head comparison.
+    let single_pos = [perp_pos(0, 10, 100)];
+    for &(r_line, label) in &[
+        (1_000_usize, "incremental_cache_remove_order_fifo_1000r"),
+        (10_000_usize, "incremental_cache_remove_order_fifo_10000r"),
+    ] {
+        let orders = build_single_line_orders(r_line, false, prop_fee);
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache.reserve_resting_capacity(r_line + 1);
+        cache.rebuild(&single_pos, &orders, 1);
+        let mut idx = 0_usize;
+        c.bench_function(label, |b| {
+            b.iter(|| {
+                let ord = &orders[idx];
+                idx += 1;
+                if idx == r_line {
+                    idx = 0;
+                }
+                cache.remove_order(black_box(ord)).unwrap();
+                cache.apply_order(black_box(ord)).unwrap();
+            });
+        });
+    }
+
+    {
+        let r_line = 10_000_usize;
+        let orders = build_single_line_orders(r_line, false, prop_fee);
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache.reserve_resting_capacity(r_line + 1);
+        cache.rebuild(&single_pos, &orders, 1);
+        let head_ord = &orders[r_line - 1];
+        c.bench_function("incremental_cache_remove_order_lifo_10000r", |b| {
+            b.iter(|| {
+                cache.remove_order(black_box(head_ord)).unwrap();
+                cache.apply_order(black_box(head_ord)).unwrap();
+            });
+        });
+    }
+
+    // 2) Issue #119 (R7P-01 / R11): FIFO oldest-order on_fill on R_line = 1_000 & 10_000
+    //    (alternating Buy/Sell full fill at FIFO tail + re-apply at head keeps q_lots in {10, 15}).
+    for &(r_line, label) in &[
+        (1_000_usize, "incremental_cache_on_fill_fifo_1000r"),
+        (10_000_usize, "incremental_cache_on_fill_fifo_10000r"),
+    ] {
+        let orders = build_single_line_orders(r_line, true, prop_fee);
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache.reserve_resting_capacity(r_line + 1);
+        cache.rebuild(&single_pos, &orders, 1);
+        let mut idx = 0_usize;
+        c.bench_function(label, |b| {
+            b.iter(|| {
+                let ord = &orders[idx];
+                idx += 1;
+                if idx == r_line {
+                    idx = 0;
+                }
+                cache.on_fill(black_box(ord), None, 5).unwrap();
+                cache.apply_order(black_box(ord)).unwrap();
+            });
+        });
+    }
+
+    // 3) Issue #119 (R7P-02 / #120): Flow E overlay after on_mark_with_losses & live mark ticks
+    //    with R_line = 100 across (P=100, R=10_000) and (P=1_000, R=100_000).
+    let (frag_10k_100, raw_10k_100) =
+        line_resting_losses_at_mark(rest_100_10k, InstrumentId(0), 100, prop_fee);
+    let (frag_10k_101, raw_10k_101) =
+        line_resting_losses_at_mark(rest_100_10k, InstrumentId(0), 101, prop_fee);
+    verify_flow_e_round_trip_mark_move(
+        tiers,
+        prop_fee,
+        pos_100_10k,
+        rest_100_10k,
+        frag_10k_100,
+        raw_10k_100,
+        frag_10k_101,
+        raw_10k_101,
+    );
+
+    let (frag_100k_100, raw_100k_100) =
+        line_resting_losses_at_mark(rest_1000_100k, InstrumentId(0), 100, prop_fee);
+    let (frag_100k_101, raw_100k_101) =
+        line_resting_losses_at_mark(rest_1000_100k, InstrumentId(0), 101, prop_fee);
+    verify_flow_e_round_trip_mark_move(
+        tiers,
+        prop_fee,
+        pos_1000_100k,
+        rest_1000_100k,
+        frag_100k_100,
+        raw_100k_100,
+        frag_100k_101,
+        raw_100k_101,
+    );
+
+    let cand_100 = perp_order(0, Side::Buy, 5, 100);
+    let cand_102 = perp_order(0, Side::Buy, 5, 102);
+
+    for &(label_after, label_live, pos, rest, frag_100, raw_100, frag_101, raw_101) in &[
+        (
+            "incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_100p_10000r",
+            "incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_100p_10000r",
+            pos_100_10k,
+            rest_100_10k,
+            frag_10k_100,
+            raw_10k_100,
+            frag_10k_101,
+            raw_10k_101,
+        ),
+        (
+            "incremental_cache_evaluate_versioned_diff_mark_flow_e_after_on_mark_1000p_100000r",
+            "incremental_cache_evaluate_versioned_diff_mark_flow_e_live_on_mark_1000p_100000r",
+            pos_1000_100k,
+            rest_1000_100k,
+            frag_100k_100,
+            raw_100k_100,
+            frag_100k_101,
+            raw_100k_101,
+        ),
+    ] {
+        let mut cache_after = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_after.rebuild(pos, rest, 1);
+        cache_after
+            .on_mark_with_losses(InstrumentId(0), 101, 101, frag_101, raw_101)
+            .unwrap();
+        let mut flip_after = false;
+        c.bench_function(label_after, |b| {
+            b.iter(|| {
+                flip_after = !flip_after;
+                let cand = if flip_after { &cand_100 } else { &cand_102 };
+                black_box(
+                    cache_after
+                        .evaluate_candidate_versioned(
+                            1_000_000_000,
+                            pos,
+                            rest,
+                            1,
+                            black_box(cand),
+                            prop_fee,
+                            None,
+                        )
+                        .unwrap(),
+                )
+            });
+        });
+
+        let mut cache_live = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_live.rebuild(pos, rest, 1);
+        let mut flip_live = false;
+        c.bench_function(label_live, |b| {
+            b.iter(|| {
+                flip_live = !flip_live;
+                if flip_live {
+                    cache_live
+                        .on_mark_with_losses(InstrumentId(0), 101, 101, frag_101, raw_101)
+                        .unwrap();
+                    black_box(
+                        cache_live
+                            .evaluate_candidate_versioned(
+                                1_000_000_000,
+                                pos,
+                                rest,
+                                1,
+                                black_box(&cand_100),
+                                prop_fee,
+                                None,
+                            )
+                            .unwrap(),
+                    )
+                } else {
+                    cache_live
+                        .on_mark_with_losses(InstrumentId(0), 100, 100, frag_100, raw_100)
+                        .unwrap();
+                    black_box(
+                        cache_live
+                            .evaluate_candidate_versioned(
+                                1_000_000_000,
+                                pos,
+                                rest,
+                                1,
+                                black_box(&cand_102),
+                                prop_fee,
+                                None,
+                            )
+                            .unwrap(),
+                    )
+                }
+            });
+        });
+    }
+
+    // 4) Issue #118 / #119 (R7P-03): apply_order beyond initial rebuild size with reserve_resting_capacity.
+    let pos_100: Vec<PositionEntry> = (0..100_u64).map(|id| perp_pos(id, 10, 100)).collect();
+    let rest_1k: Vec<RestingOrderExposure> = (0..1_000)
+        .map(|k| {
+            resting_order_with_fee(
+                (k % 100) as u64,
+                Side::Buy,
+                5,
+                100 + ((k / 100) as u128),
+                100,
+                FeeTreatment::RestingFeesIncluded,
+                prop_fee,
+            )
+        })
+        .collect();
+    let extra_9k: Vec<RestingOrderExposure> = (0..9_000)
+        .map(|k| {
+            resting_order_with_fee(
+                (k % 100) as u64,
+                Side::Buy,
+                5,
+                200 + ((k / 100) as u128),
+                100,
+                FeeTreatment::RestingFeesIncluded,
+                prop_fee,
+            )
+        })
+        .collect();
+
+    {
+        let mut cache_steady = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_steady.reserve_resting_capacity(10_000);
+        cache_steady.rebuild(&pos_100, &rest_1k, 1);
+        for ord in &extra_9k[..8_000] {
+            cache_steady.apply_order(ord).unwrap();
+        }
+        let mut idx = 0_usize;
+        c.bench_function(
+            "incremental_cache_apply_remove_order_presized_beyond_rebuild_1k_to_9k",
+            |b| {
+                b.iter(|| {
+                    let ord = &extra_9k[8_000 + idx];
+                    idx += 1;
+                    if idx == 1_000 {
+                        idx = 0;
+                    }
+                    cache_steady.apply_order(black_box(ord)).unwrap();
+                    cache_steady.remove_order(black_box(ord)).unwrap();
+                });
+            },
+        );
+    }
+
+    {
+        let mut cache_burst = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_burst.reserve_resting_capacity(10_000);
+        c.bench_function(
+            "incremental_cache_apply_order_burst_9k_presized_beyond_rebuild_1k",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        cache_burst.rebuild(&pos_100, &rest_1k, 1);
+                        let t0 = std::time::Instant::now();
+                        for ord in &extra_9k {
+                            cache_burst.apply_order(black_box(ord)).unwrap();
+                        }
+                        total += t0.elapsed();
+                        black_box(&cache_burst);
+                    }
+                    total
+                });
+            },
+        );
+    }
+}
