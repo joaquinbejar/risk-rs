@@ -1,8 +1,9 @@
-//! Regression tests for Round-10 `AdmissionGate` token & clone-cache fixes:
+//! Regression tests for Round-10 & Round-11 `AdmissionGate` token & clone-cache fixes:
 //! - #92 (R6-01): `HoldToken` separates 64-bit `gate_id` from pure history-only `raw_token`,
 //!   eliminating XOR-tag cross-gate collisions for any gate IDs or mint counts.
-//! - #110 (R6-02): Pure history-only `raw_token` enables deterministic journal replay across
-//!   gates with differing `gate_id` via `rollback_replayed_token` / `rebind_token`.
+//! - #110 (R6-02 & R7-03): Pure history-only `raw_token` + durable `ReplayToken` bound to
+//!   `AdmissionGateConfig::logical_gate_id` prevent first-hold cross-gate rollback collisions
+//!   while enabling deterministic cross-process journal replay via `rollback_replay_token`.
 //! - #108 (R6P-04): `AdmissionGate::clone` and `clone_with_cap` preserve rule cache tag-table
 //!   size (`rule_cache_capacity`) and compiled body-pool capacities (`rule_cache_body_capacity`),
 //!   preventing standby failover cache thrashing and heap reallocations.
@@ -13,7 +14,7 @@ use std::time::Instant;
 use risk_rs::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig, HoldToken,
     InstrumentId, InstrumentKind, LinearTierTable, NewOrderInput, OrderId, PositionEntry,
-    PrivilegedOrigin, RejectReason, RiskContext, RiskError, ScopeAggregateThresholds,
+    PrivilegedOrigin, RejectReason, ReplayToken, RiskContext, RiskError, ScopeAggregateThresholds,
     ScopeExposureView, ScopeKey, ScopeLimits, Side, StrategyId, TimestampNs, UnderlyingId, VenueId,
     ZeroFeeModel,
 };
@@ -607,4 +608,609 @@ fn issue108_standby_clone_and_clone_with_cap_preserve_rule_cache_and_body_pool_c
         dt_standby <= dt_primary * 3 + 10_000_000,
         "standby rule cache thrashing after clone: primary={dt_primary}ns, standby={dt_standby}ns"
     );
+}
+
+#[test]
+fn issue110_r7_03_logical_gate_id_rejects_cross_gate_replay_and_raw_rollback() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let host = TestHost::with_collateral_all(1_000, &[1]);
+    let ord = perp(1, Side::Buy, 1, 100, 100);
+
+    let cfg_a = AdmissionGateConfig::default().with_logical_gate_id(10);
+    let cfg_b = AdmissionGateConfig::default().with_logical_gate_id(20);
+    assert_eq!(cfg_a.logical_gate_id, Some(10));
+    assert_eq!(cfg_b.logical_gate_id, Some(20));
+
+    let mut gate_a = AdmissionGate::new(cfg_a, tiers.clone()).unwrap().0;
+    let mut gate_b = AdmissionGate::new(cfg_b, tiers.clone()).unwrap().0;
+    let mut gate_unbound = AdmissionGate::new(AdmissionGateConfig::default(), tiers)
+        .unwrap()
+        .0;
+
+    let hold_a = gate_a
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_b = gate_b
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_unbound = gate_unbound
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+
+    // First hold on every gate starts at raw_token = (1 << 24) | 0 == 0x100_0000.
+    let raw_a = hold_a.raw_token();
+    assert_eq!(raw_a, 1_u64 << 24);
+    assert_eq!(hold_b.raw_token(), raw_a);
+    assert_eq!(hold_unbound.raw_token(), raw_a);
+
+    let tok_a = hold_a.replay_token();
+    let tok_b = hold_b.replay_token();
+    let tok_unbound = hold_unbound.replay_token();
+    assert_eq!(tok_a, ReplayToken::from_parts(Some(10), raw_a));
+    assert_eq!(tok_b, ReplayToken::from_parts(Some(20), raw_a));
+    assert_eq!(tok_unbound, ReplayToken::from_parts(None, raw_a));
+    assert_eq!(tok_a.logical_gate_id(), Some(10));
+    assert_eq!(tok_a.raw_token(), raw_a);
+
+    // Gate A's ReplayToken is IMMEDIATELY rejected by Gate B and by an unbound gate.
+    assert!(!gate_b.rollback_replay_token(tok_a));
+    assert!(!gate_unbound.rollback_replay_token(tok_a));
+    assert!(!gate_b.rollback_replay_token(tok_unbound));
+
+    // Unbound raw rollback is REFUSED on any gate configured with logical_gate_id = Some(_).
+    assert!(!gate_b.rollback_replayed_token(raw_a));
+    assert!(!gate_b.rollback_replayed_token(hold_b.raw_token()));
+    assert!(!gate_a.rollback_replayed_token(raw_a));
+
+    // Gate B's own hold remains untouched and commits cleanly!
+    gate_b.try_commit(hold_b, OrderId(1)).unwrap();
+
+    // Gate A's process-local HoldToken still works on Gate A even when logical_gate_id is set.
+    let tok_a_local = hold_a.token();
+    std::mem::forget(hold_a);
+    assert!(gate_a.rollback_token(tok_a_local));
+    assert!(!gate_a.rollback_replay_token(tok_a));
+
+    // Clean up unbound hold.
+    gate_unbound.rollback(hold_unbound);
+}
+
+#[cfg(feature = "serde")]
+fn replay_token_json_roundtrip(token: ReplayToken) -> ReplayToken {
+    use serde::de::{self, IntoDeserializer, MapAccess, Visitor};
+    use serde::ser::{self, SerializeStruct};
+    use serde::{Deserialize, Serialize};
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct JsonErr(String);
+    impl fmt::Display for JsonErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for JsonErr {}
+    impl ser::Error for JsonErr {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+    impl de::Error for JsonErr {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct JsonValSer;
+    struct JsonStruct {
+        out: String,
+        first: bool,
+    }
+    struct UnreachSer;
+
+    impl ser::SerializeSeq for UnreachSer {
+        type Ok = String;
+        type Error = JsonErr;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), JsonErr> {
+            Err(JsonErr("unexpected seq".into()))
+        }
+        fn end(self) -> Result<String, JsonErr> {
+            Err(JsonErr("unexpected seq".into()))
+        }
+    }
+    impl ser::SerializeTuple for UnreachSer {
+        type Ok = String;
+        type Error = JsonErr;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), JsonErr> {
+            Err(JsonErr("unexpected tuple".into()))
+        }
+        fn end(self) -> Result<String, JsonErr> {
+            Err(JsonErr("unexpected tuple".into()))
+        }
+    }
+    impl ser::SerializeTupleStruct for UnreachSer {
+        type Ok = String;
+        type Error = JsonErr;
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), JsonErr> {
+            Err(JsonErr("unexpected tuple struct".into()))
+        }
+        fn end(self) -> Result<String, JsonErr> {
+            Err(JsonErr("unexpected tuple struct".into()))
+        }
+    }
+    impl ser::SerializeTupleVariant for UnreachSer {
+        type Ok = String;
+        type Error = JsonErr;
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), JsonErr> {
+            Err(JsonErr("unexpected tuple variant".into()))
+        }
+        fn end(self) -> Result<String, JsonErr> {
+            Err(JsonErr("unexpected tuple variant".into()))
+        }
+    }
+    impl ser::SerializeMap for UnreachSer {
+        type Ok = String;
+        type Error = JsonErr;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), JsonErr> {
+            Err(JsonErr("unexpected map".into()))
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, _: &T) -> Result<(), JsonErr> {
+            Err(JsonErr("unexpected map".into()))
+        }
+        fn end(self) -> Result<String, JsonErr> {
+            Err(JsonErr("unexpected map".into()))
+        }
+    }
+    impl ser::SerializeStructVariant for UnreachSer {
+        type Ok = String;
+        type Error = JsonErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), JsonErr> {
+            Err(JsonErr("unexpected struct variant".into()))
+        }
+        fn end(self) -> Result<String, JsonErr> {
+            Err(JsonErr("unexpected struct variant".into()))
+        }
+    }
+    impl ser::Serializer for JsonValSer {
+        type Ok = String;
+        type Error = JsonErr;
+        type SerializeSeq = UnreachSer;
+        type SerializeTuple = UnreachSer;
+        type SerializeTupleStruct = UnreachSer;
+        type SerializeTupleVariant = UnreachSer;
+        type SerializeMap = UnreachSer;
+        type SerializeStruct = JsonStruct;
+        type SerializeStructVariant = UnreachSer;
+
+        fn serialize_bool(self, v: bool) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_i8(self, v: i8) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_i16(self, v: i16) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_i32(self, v: i32) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_i64(self, v: i64) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_u8(self, v: u8) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_u16(self, v: u16) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_u32(self, v: u32) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_u64(self, v: u64) -> Result<String, JsonErr> {
+            Ok(v.to_string())
+        }
+        fn serialize_f32(self, _: f32) -> Result<String, JsonErr> {
+            Err(JsonErr("unsupported f32".into()))
+        }
+        fn serialize_f64(self, _: f64) -> Result<String, JsonErr> {
+            Err(JsonErr("unsupported f64".into()))
+        }
+        fn serialize_char(self, c: char) -> Result<String, JsonErr> {
+            Ok(format!("\"{c}\""))
+        }
+        fn serialize_str(self, v: &str) -> Result<String, JsonErr> {
+            Ok(format!("\"{v}\""))
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<String, JsonErr> {
+            Err(JsonErr("unsupported bytes".into()))
+        }
+        fn serialize_none(self) -> Result<String, JsonErr> {
+            Ok("null".to_owned())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<String, JsonErr> {
+            v.serialize(Self)
+        }
+        fn serialize_unit(self) -> Result<String, JsonErr> {
+            Ok("null".to_owned())
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<String, JsonErr> {
+            Ok("null".to_owned())
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            variant: &'static str,
+        ) -> Result<String, JsonErr> {
+            Ok(format!("\"{variant}\""))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            v: &T,
+        ) -> Result<String, JsonErr> {
+            v.serialize(Self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<String, JsonErr> {
+            Err(JsonErr("unsupported newtype variant".into()))
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<UnreachSer, JsonErr> {
+            Err(JsonErr("unsupported seq".into()))
+        }
+        fn serialize_tuple(self, _: usize) -> Result<UnreachSer, JsonErr> {
+            Err(JsonErr("unsupported tuple".into()))
+        }
+        fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<UnreachSer, JsonErr> {
+            Err(JsonErr("unsupported tuple struct".into()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<UnreachSer, JsonErr> {
+            Err(JsonErr("unsupported tuple variant".into()))
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<UnreachSer, JsonErr> {
+            Err(JsonErr("unsupported map".into()))
+        }
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<JsonStruct, JsonErr> {
+            Ok(JsonStruct {
+                out: String::from("{"),
+                first: true,
+            })
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<UnreachSer, JsonErr> {
+            Err(JsonErr("unsupported struct variant".into()))
+        }
+    }
+    impl SerializeStruct for JsonStruct {
+        type Ok = String;
+        type Error = JsonErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), JsonErr> {
+            if !self.first {
+                self.out.push(',');
+            }
+            self.first = false;
+            self.out.push('"');
+            self.out.push_str(key);
+            self.out.push_str("\":");
+            let rendered = value.serialize(JsonValSer)?;
+            self.out.push_str(&rendered);
+            Ok(())
+        }
+        fn end(mut self) -> Result<String, JsonErr> {
+            self.out.push('}');
+            Ok(self.out)
+        }
+    }
+
+    struct JsonDe<'a> {
+        input: &'a str,
+    }
+    impl<'a> JsonDe<'a> {
+        fn skip_ws(&mut self) {
+            self.input = self.input.trim_start();
+        }
+        fn expect_char(&mut self, expected: char) -> Result<(), JsonErr> {
+            self.skip_ws();
+            if self.input.starts_with(expected) {
+                self.input = &self.input[expected.len_utf8()..];
+                Ok(())
+            } else {
+                Err(JsonErr(format!(
+                    "expected '{expected}' in '{}'",
+                    self.input
+                )))
+            }
+        }
+        fn parse_str(&mut self) -> Result<&'a str, JsonErr> {
+            self.expect_char('"')?;
+            let end = self
+                .input
+                .find('"')
+                .ok_or_else(|| JsonErr("unterminated string".into()))?;
+            let s = &self.input[..end];
+            self.input = &self.input[end + 1..];
+            Ok(s)
+        }
+        fn parse_u64(&mut self) -> Result<u64, JsonErr> {
+            self.skip_ws();
+            let len = self
+                .input
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(self.input.len());
+            if len == 0 {
+                return Err(JsonErr(format!("expected u64 in '{}'", self.input)));
+            }
+            let num: u64 = self.input[..len]
+                .parse()
+                .map_err(|e| JsonErr(format!("invalid u64: {e}")))?;
+            self.input = &self.input[len..];
+            Ok(num)
+        }
+    }
+
+    struct JsonMap<'a, 'b> {
+        de: &'b mut JsonDe<'a>,
+        first: bool,
+    }
+    impl<'de> MapAccess<'de> for JsonMap<'de, '_> {
+        type Error = JsonErr;
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, JsonErr> {
+            self.de.skip_ws();
+            if self.de.input.starts_with('}') {
+                return Ok(None);
+            }
+            if !self.first {
+                self.de.expect_char(',')?;
+            }
+            self.first = false;
+            let key = self.de.parse_str()?;
+            self.de.expect_char(':')?;
+            seed.deserialize(key.into_deserializer()).map(Some)
+        }
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, JsonErr> {
+            seed.deserialize(&mut *self.de)
+        }
+    }
+
+    impl<'de> de::Deserializer<'de> for &mut JsonDe<'de> {
+        type Error = JsonErr;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, JsonErr> {
+            Err(JsonErr("unexpected any".into()))
+        }
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonErr> {
+            self.skip_ws();
+            if let Some(rest) = self.input.strip_prefix("null") {
+                self.input = rest;
+                visitor.visit_none()
+            } else {
+                visitor.visit_some(self)
+            }
+        }
+        fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonErr> {
+            visitor.visit_u64(self.parse_u64()?)
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            _: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, JsonErr> {
+            self.expect_char('{')?;
+            let val = visitor.visit_map(JsonMap {
+                de: self,
+                first: true,
+            })?;
+            self.expect_char('}')?;
+            Ok(val)
+        }
+        fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonErr> {
+            visitor.visit_borrowed_str(self.parse_str()?)
+        }
+        fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonErr> {
+            self.skip_ws();
+            if let Some(rest) = self.input.strip_prefix("null") {
+                self.input = rest;
+            } else if self.input.starts_with('"') {
+                let _ = self.parse_str()?;
+            } else {
+                let _ = self.parse_u64()?;
+            }
+            visitor.visit_unit()
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u128 f32 f64 char str string
+            bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map enum
+        }
+    }
+
+    let json = token.serialize(JsonValSer).unwrap();
+    let expected = format!(
+        "{{\"logical_gate_id\":{},\"raw_token\":{}}}",
+        token
+            .logical_gate_id()
+            .map_or_else(|| "null".to_owned(), |id| id.to_string()),
+        token.raw_token()
+    );
+    assert_eq!(json, expected);
+
+    let mut de = JsonDe { input: &json };
+    let decoded = ReplayToken::deserialize(&mut de).unwrap();
+    assert!(de.input.trim().is_empty());
+    decoded
+}
+
+#[test]
+fn issue110_r7_03_same_logical_gate_id_replays_deterministically_across_processes() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let host = TestHost::with_collateral_all(200, &[1]);
+    let ord_exhaust = perp(1, Side::Buy, 10, 105, 100); // IM = 100, loss = 50 -> 150
+    let ord_small = perp(1, Side::Buy, 6, 100, 100); // IM = 60 -> rejects while ord_exhaust pending
+
+    let cfg = AdmissionGateConfig::default().with_logical_gate_id(10);
+    let (mut primary, cap_p) = AdmissionGate::new(cfg, tiers.clone()).unwrap();
+    let cap_p = cap_p.unwrap();
+
+    // Spin unrelated gates so replica receives a strictly different process-local gate_id.
+    for _ in 0..9 {
+        let _ = AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone()).unwrap();
+    }
+    let mut replica = AdmissionGate::new(cfg, tiers).unwrap().0;
+    assert_ne!(primary.gate_id(), replica.gate_id());
+
+    // Clone and clone_with_cap preserve logical_gate_id in config.
+    let mut standby_plain = primary.clone();
+    let (mut standby_cap, _cap_clone) = primary.clone_with_cap(&cap_p).unwrap();
+
+    let hold_p = primary
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord_exhaust,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_r = replica
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord_exhaust,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_sp = standby_plain
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord_exhaust,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_sc = standby_cap
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord_exhaust,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+
+    let tok_p = hold_p.replay_token();
+    let tok_r = hold_r.replay_token();
+    assert_eq!(tok_p, tok_r);
+    assert_eq!(tok_p, hold_sp.replay_token());
+    assert_eq!(tok_p, hold_sc.replay_token());
+    assert_eq!(tok_p.logical_gate_id(), Some(10));
+
+    #[cfg(feature = "serde")]
+    let tok_replayed = replay_token_json_roundtrip(tok_p);
+    #[cfg(not(feature = "serde"))]
+    let tok_replayed = tok_p;
+    assert_eq!(tok_replayed, tok_p);
+
+    // Primary's process-local HoldToken is rejected by replica, while ReplayToken succeeds!
+    assert!(!replica.rollback_token(hold_p.token()));
+    assert_eq!(replica.account_reserved(AccountId(1)), (50, 0));
+
+    std::mem::forget(hold_r);
+    assert!(replica.rollback_replay_token(tok_replayed));
+    assert!(!replica.rollback_replay_token(tok_replayed));
+    assert_eq!(replica.account_reserved(AccountId(1)), (0, 0));
+
+    // Also verify standby clones settle cleanly via tok_replayed.
+    std::mem::forget(hold_sp);
+    std::mem::forget(hold_sc);
+    assert!(standby_plain.rollback_replay_token(tok_replayed));
+    assert!(standby_cap.rollback_replay_token(tok_replayed));
+
+    // Follow-up order on replica commits Ok!
+    let follow_r = replica
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord_small,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(2),
+        )
+        .unwrap();
+    replica.try_commit(follow_r, OrderId(2)).unwrap();
+
+    // Clean up primary's unsettled hold via its own ReplayToken.
+    std::mem::forget(hold_p);
+    assert!(primary.rollback_replay_token(tok_p));
 }

@@ -1503,6 +1503,7 @@ fn issue_25_admission_config_and_core_types_serialize_cleanly() {
         cash_quantum: 10,
         enable_privileged_cap: true,
         initial_order_capacity: 512,
+        logical_gate_id: None,
     };
     cfg.serialize(CheckSer).unwrap();
 
