@@ -485,6 +485,68 @@ mod tests {
             .collect();
         mat_scrambled.push(mat_asc[511]);
 
+        // Issue #166 (N15-P01): 0 allocations for on_mark_with_losses after distinct quotes on a
+        // positioned line across Tier 1 (bulk memset), Tier 2 (dense sequential arena reset), and
+        // Tier 3 (multi-line preorder unlink).
+        let mk_m2_ord = |inst: u64, mark: u128| RestingOrderExposure {
+            instrument_id: InstrumentId(inst),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 90,
+            mark_price_ticks: mark,
+            index_price_ticks: mark,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+        let pos_m2_2 = PositionEntry {
+            instrument_id: InstrumentId(2),
+            ..host.pos[0]
+        };
+        let mut cache_m2_bulk = IncrementalAccountCache::new(
+            AccountId(83),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_m2_bulk.reserve_resting_capacity_with_mark_pairs(256, 256);
+        let m2_base_1 = [mk_m2_ord(1, 100)];
+        cache_m2_bulk.rebuild(&host.pos, &m2_base_1, 1);
+
+        let mut cache_m2_seq = IncrementalAccountCache::new(
+            AccountId(84),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_m2_seq.reserve_resting_capacity_with_mark_pairs(256, 2_048);
+        cache_m2_seq.rebuild(&host.pos, &m2_base_1, 1);
+
+        let mut cache_m2_multiline = IncrementalAccountCache::new(
+            AccountId(85),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_m2_multiline.reserve_resting_capacity_with_mark_pairs(512, 512);
+        let m2_base_2 = [mk_m2_ord(1, 100), mk_m2_ord(2, 200)];
+        cache_m2_multiline.rebuild(&[host.pos[0], pos_m2_2], &m2_base_2, 1);
+        let m2_quotes_1: Vec<RestingOrderExposure> =
+            (101..165_u128).map(|m| mk_m2_ord(1, m)).collect();
+        let m2_quotes_2: Vec<RestingOrderExposure> =
+            (201..233_u128).map(|m| mk_m2_ord(2, m)).collect();
+        let m2_quotes_1b: Vec<RestingOrderExposure> =
+            (165..229_u128).map(|m| mk_m2_ord(1, m)).collect();
+
         let _ = BTreeMap::<u64, u64>::new();
 
         let start = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -842,6 +904,44 @@ mod tests {
         cache_n14_mat.remove_order(&mat_desc[0]).unwrap();
         cache_n14_mat.rebuild(&[], &mat_scrambled, 3);
         cache_n14_mat.remove_order(&mat_asc[511]).unwrap();
+
+        // Issue #166 (N15-P01): 0 allocations for on_mark_with_losses freeing AVL trees on
+        // positioned lines (Tier 1 bulk memset, Tier 2 dense sequential reset, Tier 3 multi-line).
+        for ord in &m2_quotes_1 {
+            cache_m2_bulk.apply_order(ord).unwrap();
+        }
+        cache_m2_bulk
+            .on_mark_with_losses(InstrumentId(1), 100, 100, 0, 0)
+            .unwrap();
+        for ord in &m2_quotes_1b {
+            cache_m2_bulk.apply_order(ord).unwrap();
+        }
+        cache_m2_bulk
+            .on_mark_with_losses(InstrumentId(1), 100, 100, 0, 0)
+            .unwrap();
+
+        for ord in &m2_quotes_1[..32] {
+            cache_m2_seq.apply_order(ord).unwrap();
+        }
+        cache_m2_seq
+            .on_mark_with_losses(InstrumentId(1), 100, 100, 0, 0)
+            .unwrap();
+
+        for ord in &m2_quotes_1 {
+            cache_m2_multiline.apply_order(ord).unwrap();
+        }
+        for ord in &m2_quotes_2 {
+            cache_m2_multiline.apply_order(ord).unwrap();
+        }
+        cache_m2_multiline
+            .on_mark_with_losses(InstrumentId(1), 100, 100, 0, 0)
+            .unwrap();
+        cache_m2_multiline.remove_order(&m2_quotes_2[10]).unwrap();
+        cache_m2_multiline.apply_order(&m2_quotes_1b[0]).unwrap();
+        cache_m2_multiline.apply_order(&m2_quotes_1b[1]).unwrap();
+        cache_m2_multiline
+            .on_mark_with_losses(InstrumentId(2), 200, 200, 0, 0)
+            .unwrap();
 
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
         adm_scoped.rollback(active_bg_hold);

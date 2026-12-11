@@ -4257,11 +4257,17 @@ fn issue155_r13_01_q6_trending_anchor_cancel_and_q1b_falling_burst() {
         );
     }
 
-    // 2) Q1b (R14-03 strict guard): apply a fresh B = 10,000 falling-mark burst BEFORE EVERY
-    //    anchor cancel across 20 rounds and assert on the max single anchor cancel latency
+    // 2) Q1b (R14-03 & R15-P02 strict host-independent guard): apply a fresh B = 100,000
+    //    falling-mark burst BEFORE EVERY anchor cancel across 5 release rounds (2 in debug) and
+    //    assert on both the absolute max single anchor cancel latency (< 50_000 ns) and a
+    //    host-independent bound relative to the measured mean per-apply cost of that same burst
     //    (both positioned and position-less).
-    let b_q1b = 10_000_usize;
-    let rounds = 20_usize;
+    let b_q1b = 100_000_usize;
+    let rounds = if cfg!(debug_assertions) {
+        2_usize
+    } else {
+        5_usize
+    };
     let q1b_anchor = make_resting(0, Side::Buy, 1, 60, 10_000_000, ft, &ZeroFeeModel);
     let pos_q1b = [perp_pos(0, 5, 9_000_000)];
 
@@ -4277,13 +4283,16 @@ fn issue155_r13_01_q6_trending_anchor_cancel_and_q1b_falling_burst() {
         let mut all_falling = Vec::with_capacity(b_q1b * rounds);
         let mut mark = 9_000_000_u128;
         let mut cancel_ns_samples = Vec::with_capacity(rounds);
+        let mut total_apply_ns = 0_u128;
         for _ in 0..rounds {
+            let t_apply = Instant::now();
             for _ in 0..b_q1b {
                 let ord = make_resting(0, Side::Buy, 1, 60, mark, ft, &ZeroFeeModel);
                 mark -= 1;
                 cache.apply_order(&ord).unwrap();
                 all_falling.push(ord);
             }
+            total_apply_ns += t_apply.elapsed().as_nanos();
             let t_cancel = Instant::now();
             cache.remove_order(&q1b_anchor).unwrap();
             cancel_ns_samples.push(t_cancel.elapsed().as_nanos());
@@ -4292,14 +4301,23 @@ fn issue155_r13_01_q6_trending_anchor_cancel_and_q1b_falling_burst() {
         cancel_ns_samples.sort_unstable();
         let median_cancel_ns = cancel_ns_samples[rounds / 2];
         let max_cancel_ns = *cancel_ns_samples.last().unwrap();
+        let mean_apply_ns = (total_apply_ns / ((b_q1b * rounds) as u128)).max(1);
         eprintln!(
-            "R14-03 Q1b strict (positioned={positioned}, B={b_q1b}, rounds={rounds}): median_cancel={median_cancel_ns} ns, max_cancel={max_cancel_ns} ns"
+            "R15-P02 Q1b strict (positioned={positioned}, B={b_q1b}, rounds={rounds}): median_cancel={median_cancel_ns} ns, max_cancel={max_cancel_ns} ns, mean_apply={mean_apply_ns} ns (ratio={}x)",
+            max_cancel_ns / mean_apply_ns
         );
         #[cfg(not(debug_assertions))]
-        assert!(
-            max_cancel_ns < 50_000,
-            "Q1b max single anchor cancel (positioned={positioned}) took {max_cancel_ns} ns (expected << 100_000 ns)"
-        );
+        {
+            assert!(
+                max_cancel_ns < 50_000,
+                "Q1b max single anchor cancel (positioned={positioned}) took {max_cancel_ns} ns (expected << 100_000 ns)"
+            );
+            let rel_bound = mean_apply_ns.saturating_mul(200).max(5_000);
+            assert!(
+                max_cancel_ns < rel_bound,
+                "Q1b max single anchor cancel (positioned={positioned}) took {max_cancel_ns} ns >= {rel_bound} ns (mean_apply={mean_apply_ns} ns)"
+            );
+        }
 
         // Cancel anchor once more and verify exact parity against fresh rebuild of all falling orders.
         cache.remove_order(&q1b_anchor).unwrap();

@@ -1497,6 +1497,7 @@ struct LineTable {
     posless_top_count: Vec<u64>,
     posless_total_orders: Vec<u64>,
     posless_heap_root: Vec<u32>,
+    posless_heap_nodes: Vec<u32>,
     free_slots: Vec<usize>,
     map: InstSlotMap,
 }
@@ -1516,6 +1517,7 @@ impl LineTable {
             posless_top_count: Vec::with_capacity(cap),
             posless_total_orders: Vec::with_capacity(cap),
             posless_heap_root: Vec::with_capacity(cap),
+            posless_heap_nodes: Vec::with_capacity(cap),
             free_slots: Vec::with_capacity(cap.min(64)),
             map: InstSlotMap::with_capacity(cap),
         }
@@ -1549,6 +1551,7 @@ impl LineTable {
         self.posless_top_count.clear();
         self.posless_total_orders.clear();
         self.posless_heap_root.clear();
+        self.posless_heap_nodes.clear();
         self.free_slots.clear();
     }
 
@@ -1607,6 +1610,7 @@ impl LineTable {
             self.posless_top_count[free] = 0;
             self.posless_total_orders[free] = 0;
             self.posless_heap_root[free] = EMPTY_NODE;
+            self.posless_heap_nodes[free] = 0;
             free
         } else {
             let idx = self.slab.len();
@@ -1625,6 +1629,7 @@ impl LineTable {
             self.posless_top_count.push(0);
             self.posless_total_orders.push(0);
             self.posless_heap_root.push(EMPTY_NODE);
+            self.posless_heap_nodes.push(0);
             idx
         };
         self.active_lines.push(idx as u32);
@@ -1658,6 +1663,7 @@ impl LineTable {
             self.posless_top_count[idx] = 0;
             self.posless_total_orders[idx] = 0;
             self.posless_heap_root[idx] = EMPTY_NODE;
+            self.posless_heap_nodes[idx] = 0;
             self.free_slots.push(idx);
         }
     }
@@ -1753,7 +1759,10 @@ struct LineOverlayMemo {
 /// 2-node intrusive `64 B` balanced AVL tree over `mark_pair_arena` (consuming **2 `MarkPairNode`s**
 /// for that line, and collapsing back in `O(1)`), with **worst-case `O(log D)`** insert,
 /// arbitrary delete, and top-mark removal regardless of trending/anchor patterns or position
-/// closes. On a mixed-mark line from [`Self::rebuild`] (`0 < top_count < total`), removing the
+/// closes. Note that this `O(log D)` intrusive `64 B` AVL constant factor (`Z5P` / `M3`) applies
+/// to positioned lines carrying multiple distinct `(mark, index)` pairs just as it does to
+/// position-less lines, trading a modest mean constant factor for worst-case `O(log D)` bounds
+/// and `O(1)` position closes. On a mixed-mark line from [`Self::rebuild`] (`0 < top_count < total`), removing the
 /// unique top-mark order on a positioned (`pos_count > 0 || q_lots != 0`) line defers
 /// materialization in `O(1)` (`top_count = 0`, `0` `MarkPairNode`s allocated) until transitioning
 /// to position-less; removing/replacing the unique top-mark order on a position-less mixed-mark
@@ -1772,7 +1781,10 @@ struct LineOverlayMemo {
 /// `~73.1–74.9 ms` cold unreserved (`100k`: `~1.48 ms` reserved monotonic, `~1.73–1.74 ms`
 /// scrambled, `~4.45–4.56 ms` unreserved); preallocate via [`Self::reserve_resting_capacity`] or
 /// [`Self::reserve_resting_capacity_with_mark_pairs`] whenever first-top-cancel tail latency
-/// matters.
+/// matters. Calling [`Self::on_mark_with_losses`] on a line frees its mark-pair AVL tree in
+/// `free_line_mark_heap` (whole-arena bulk `memset` or dense sequential arena reset when that
+/// line owns all active mark-pair nodes, or single-pass `O(D_line)` preorder unlink in multi-line
+/// books — amortized `O(1)` per distinct pair placed since the previous sync).
 ///
 /// Note on multi-line mark-pair sizing: `max_distinct_mark_pairs` bounds total live distinct
 /// `(mark, index)` pairs **summed across all instrument lines**, including the 2 `MarkPairNode`s
@@ -2684,12 +2696,13 @@ impl IncrementalAccountCache {
         }
         self.mark_pair_buckets[bucket_idx] = node_idx;
         self.mark_pair_distinct_len = self.mark_pair_distinct_len.saturating_add(1);
+        self.lines.posless_heap_nodes[line_idx as usize] =
+            self.lines.posless_heap_nodes[line_idx as usize].saturating_add(1);
         Some(node_idx)
     }
 
     #[inline]
-    fn unlink_mark_pair_node(&mut self, node_idx: u32) {
-        let node = self.mark_pair_arena[node_idx as usize];
+    fn unlink_mark_pair_node_loaded(&mut self, node_idx: u32, node: MarkPairNode) {
         let b_prev = node.bucket_prev;
         let b_next = node.bucket_next;
         if b_prev == EMPTY_NODE {
@@ -2702,8 +2715,17 @@ impl IncrementalAccountCache {
         if b_next != EMPTY_NODE {
             self.mark_pair_arena[b_next as usize].bucket_prev = b_prev;
         }
+        let line_idx = node.line_idx() as usize;
+        self.lines.posless_heap_nodes[line_idx] =
+            self.lines.posless_heap_nodes[line_idx].saturating_sub(1);
         self.mark_pair_distinct_len = self.mark_pair_distinct_len.saturating_sub(1);
         self.free_mark_pair_node(node_idx);
+    }
+
+    #[inline]
+    fn unlink_mark_pair_node(&mut self, node_idx: u32) {
+        let node = self.mark_pair_arena[node_idx as usize];
+        self.unlink_mark_pair_node_loaded(node_idx, node);
     }
 
     #[inline]
@@ -3030,28 +3052,73 @@ impl IncrementalAccountCache {
 
     #[inline]
     fn free_line_mark_heap(&mut self, line_idx: usize) {
-        let mut cur = self.lines.posless_heap_root[line_idx];
-        if cur == EMPTY_NODE {
+        let root = self.lines.posless_heap_root[line_idx];
+        let line_nodes = self.lines.posless_heap_nodes[line_idx] as usize;
+        if root == EMPTY_NODE {
+            debug_assert_eq!(line_nodes, 0);
             return;
         }
         self.lines.posless_heap_root[line_idx] = EMPTY_NODE;
-        while cur != EMPTY_NODE {
-            let left = self.mark_pair_arena[cur as usize].avl_left;
-            if left != EMPTY_NODE {
-                self.mark_pair_arena[cur as usize].avl_left = EMPTY_NODE;
-                cur = left;
-                continue;
-            }
-            let right = self.mark_pair_arena[cur as usize].avl_right;
-            if right != EMPTY_NODE {
-                self.mark_pair_arena[cur as usize].avl_right = EMPTY_NODE;
-                cur = right;
-                continue;
-            }
-            let parent = self.mark_pair_arena[cur as usize].avl_parent;
-            self.unlink_mark_pair_node(cur);
-            cur = parent;
+
+        // Tier 1: whole-arena bulk memset reset when this line owns all live mark-pair nodes
+        // and the bucket table is sufficiently populated (`line_nodes * 16 >= buckets.len()`).
+        if line_nodes == self.mark_pair_distinct_len
+            && line_nodes.saturating_mul(16) >= self.mark_pair_buckets.len()
+        {
+            self.mark_pair_buckets.fill(EMPTY_NODE);
+            self.mark_pair_arena.clear();
+            self.mark_pair_free_head = EMPTY_NODE;
+            self.mark_pair_distinct_len = 0;
+            self.lines.posless_heap_nodes[line_idx] = 0;
+            return;
         }
+
+        // Tier 2: dense sequential arena clear when this line owns all live mark-pair nodes
+        // in a large pre-reserved bucket table and the arena has <= 2x live nodes.
+        if line_nodes == self.mark_pair_distinct_len
+            && self.mark_pair_arena.len() <= line_nodes.saturating_mul(2)
+        {
+            if !self.mark_pair_buckets.is_empty() {
+                let mask = self.mark_pair_buckets.len() - 1;
+                for node in &self.mark_pair_arena {
+                    if node.count != 0 && node.bucket_prev == EMPTY_NODE {
+                        let h = Self::mark_pair_hash(node.line_idx(), node.mark, node.index);
+                        self.mark_pair_buckets[(h as usize) & mask] = EMPTY_NODE;
+                    }
+                }
+            }
+            self.mark_pair_arena.clear();
+            self.mark_pair_free_head = EMPTY_NODE;
+            self.mark_pair_distinct_len = 0;
+            self.lines.posless_heap_nodes[line_idx] = 0;
+            return;
+        }
+
+        // Tier 3: general multi-line / sparse single-visit preorder unlink using `avl_parent`
+        // as an intrusive stack pointer for deferred right subtrees.
+        let mut stack_top = EMPTY_NODE;
+        let mut cur = root;
+        while cur != EMPTY_NODE {
+            let node = self.mark_pair_arena[cur as usize];
+            self.unlink_mark_pair_node_loaded(cur, node);
+            let left = node.avl_left;
+            let right = node.avl_right;
+            if left != EMPTY_NODE {
+                if right != EMPTY_NODE {
+                    self.mark_pair_arena[right as usize].avl_parent = stack_top;
+                    stack_top = right;
+                }
+                cur = left;
+            } else if right != EMPTY_NODE {
+                cur = right;
+            } else if stack_top != EMPTY_NODE {
+                cur = stack_top;
+                stack_top = self.mark_pair_arena[cur as usize].avl_parent;
+            } else {
+                cur = EMPTY_NODE;
+            }
+        }
+        debug_assert_eq!(self.lines.posless_heap_nodes[line_idx], 0);
     }
 
     #[inline]
@@ -5257,9 +5324,13 @@ impl IncrementalAccountCache {
     /// counted toward `reserved_mark_pair_capacity` summed across all lines (`0` heap allocations
     /// when `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes`, e.g. `1_024` for up to `512`
     /// lines or `>= 1_200` for `600` lines; allocates if live pairs across all lines exceed
-    /// `reserved_mark_pair_capacity`), with subsequent inserts running in worst-case `O(log D)` and
-    /// position closes staying `O(1)`. On a mixed-mark rebuilt line (`0 < top_count < total`),
-    /// lazy top-mark tracking remains `O(1)` until the unique top is removed.
+    /// `reserved_mark_pair_capacity`), with subsequent inserts/removals running in worst-case
+    /// `O(log D)` and position closes staying `O(1)`. Note that the `O(log D)` intrusive `64 B` AVL
+    /// constant factor (`Z5P` / `M3`) applies to positioned lines carrying multiple distinct
+    /// `(mark, index)` pairs just as it does to position-less lines, trading a modest mean constant
+    /// factor for worst-case `O(log D)` bounds and `O(1)` position closes. On a mixed-mark rebuilt
+    /// line (`0 < top_count < total`), lazy top-mark tracking remains `O(1)` until the unique top is
+    /// removed.
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
@@ -5333,7 +5404,10 @@ impl IncrementalAccountCache {
     ///   caches), while all subsequent removals/fills on that line run in `O(1)`.
     /// - On a clean/uniform line, removing an order runs in `O(1)` (or worst-case `O(log D)` when an
     ///   intrusive `64 B` balanced AVL tree is active, collapsing back to `O(1)` when down to 1
-    ///   pair). On a mixed-mark line built by [`Self::rebuild`] (`0 < top_count < total`), removing
+    ///   pair; the `O(log D)` intrusive `64 B` AVL constant factor applies to positioned lines
+    ///   carrying multiple distinct `(mark, index)` pairs just as it does to position-less lines,
+    ///   trading a modest mean constant factor for worst-case `O(log D)` bounds and `O(1)` position
+    ///   closes). On a mixed-mark line built by [`Self::rebuild`] (`0 < top_count < total`), removing
     ///   the unique top-mark order on a positioned (`pos_count > 0 || q_lots != 0`) line defers
     ///   materialization in `O(1)` (`top_count = 0`) until [`Self::remove_position`] / transition to
     ///   position-less; removing it on a position-less line runs a one-off bottom-up balanced AVL
@@ -5859,7 +5933,10 @@ impl IncrementalAccountCache {
     ///   heap allocations when [`Self::reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized, whereas unreserved `1M`
     ///   first materialization measures `~73.1–74.9 ms` vs `~36.6–38.4 ms` reserved monotonic /
-    ///   `~50.8–53.2 ms` reserved scrambled), and (when
+    ///   `~50.8–53.2 ms` reserved scrambled; the `O(log D)` intrusive `64 B` AVL constant factor
+    ///   applies to positioned lines carrying multiple distinct `(mark, index)` pairs just as it does
+    ///   to position-less lines, trading a modest mean constant factor for worst-case `O(log D)`
+    ///   bounds and `O(1)` position closes), and (when
     ///   `!orders_stale && !resting_marks_dirty`) updates the line mark to the lexicographic
     ///   maximum across those live resting orders, or marks `orders_stale = true` if a dirty line
     ///   holds mixed or off-mark resting orders.
@@ -5975,11 +6052,18 @@ impl IncrementalAccountCache {
     /// [`Self::rebuild`]). Calling it on a clean/stale position-less line with mixed resting marks
     /// fails closed with [`RiskError::InvalidInput`].
     ///
-    /// Note on dirty-line shape-fallback complexity: marking a line dirty does not pre-build shape
-    /// chains; the first dirty-line shape-fallback lookup (`remove_order` / `on_fill`) per line per
-    /// rebuild pays a one-off `O(R_line)` scan (`0` heap allocations when
-    /// [`Self::reserve_resting_capacity`] is sized; allocates on unreserved caches), while all
-    /// subsequent lookups on that line are `O(1)`.
+    /// Note on dirty-line shape-fallback and mark-pair free complexity:
+    /// - Marking a line dirty does not pre-build shape chains; the first dirty-line shape-fallback
+    ///   lookup (`remove_order` / `on_fill`) per line per rebuild pays a one-off `O(R_line)` scan
+    ///   (`0` heap allocations when [`Self::reserve_resting_capacity`] is sized; allocates on
+    ///   unreserved caches), while all subsequent lookups on that line are `O(1)`.
+    /// - If the line has accumulated a mark-pair AVL tree (`D_line` distinct `(mark, index)` pairs
+    ///   placed since the previous sync, including positioned lines carrying multiple distinct
+    ///   quote marks), `on_mark_with_losses` frees that line's tree in `free_line_mark_heap` with
+    ///   `0` heap allocations: a bulk `memset` reset (`O(buckets)`) or dense sequential arena reset
+    ///   (`O(D_line)`) when the line owns all active mark-pair nodes, or a single-pass `O(D_line)`
+    ///   intrusive preorder unlink in multi-line books — amortized `O(1)` per distinct pair placed
+    ///   since the previous sync.
     ///
     /// Updates `tracked_positions_hash` incrementally when `pos_count == 1` and preserves
     /// [`Self::evaluate_candidate_versioned`]'s tracked state version.
@@ -8676,11 +8760,13 @@ mod tests {
         assert_eq!(cache.lines.posless_total_orders[line_idx], exp_total);
         if expected.is_empty() {
             assert_eq!(root, EMPTY_NODE);
+            assert_eq!(cache.lines.posless_heap_nodes[line_idx], 0);
             assert_eq!(cache.lines.posless_top_count[line_idx], 0);
             return;
         }
         if expected.len() == 1 {
             assert_eq!(root, EMPTY_NODE);
+            assert_eq!(cache.lines.posless_heap_nodes[line_idx], 0);
             let (&top_pair, &top_cnt) = expected.iter().next_back().unwrap();
             assert_eq!(cache.lines.posless_top_pair[line_idx], top_pair);
             assert_eq!(cache.lines.posless_top_count[line_idx], top_cnt);
@@ -8691,6 +8777,17 @@ mod tests {
         let (_, tree_nodes, tree_sum, max_key, max_cnt) =
             validate_avl_subtree(cache, line_u32, root, EMPTY_NODE, None, None);
         assert_eq!(tree_nodes, expected.len());
+        assert_eq!(
+            cache.lines.posless_heap_nodes[line_idx] as usize,
+            tree_nodes
+        );
+        let sum_nodes: usize = cache
+            .lines
+            .posless_heap_nodes
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        assert_eq!(sum_nodes, cache.mark_pair_distinct_len);
         assert_eq!(tree_sum, exp_total);
         let (&exp_top_pair, &exp_top_cnt) = expected.iter().next_back().unwrap();
         assert_eq!(max_key, exp_top_pair);
@@ -9504,5 +9601,215 @@ mod tests {
             &cache,
             cache.lines.posless_heap_root[line_idx],
         );
+    }
+
+    #[test]
+    fn issue166_three_tier_free_line_mark_heap_and_line_remove_invariants() {
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let mk_pos = |inst: u64| PositionEntry {
+            instrument_id: InstrumentId(inst),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            position_lots: 5,
+            basis_quanta: 500,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+        };
+        let mk_ord = |inst: u64, mark: u128| RestingOrderExposure {
+            instrument_id: InstrumentId(inst),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 90,
+            mark_price_ticks: mark,
+            index_price_ticks: mark,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+        let check_sync = |cache: &IncrementalAccountCache| {
+            let sum: usize = cache
+                .lines
+                .posless_heap_nodes
+                .iter()
+                .map(|&n| n as usize)
+                .sum();
+            assert_eq!(sum, cache.mark_pair_distinct_len);
+        };
+
+        // Tier 1: Single-line bulk memset reset (`line_nodes == mark_pair_distinct_len` and
+        // `line_nodes * 16 >= mark_pair_buckets.len()`).
+        {
+            let mut cache = IncrementalAccountCache::new(
+                AccountId(1),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::Adr0014,
+                tiers.clone(),
+            )
+            .unwrap();
+            cache.rebuild(&[mk_pos(0)], &[mk_ord(0, 100)], 1);
+            for m in 101..164_u128 {
+                cache.apply_order(&mk_ord(0, m)).unwrap();
+            }
+            let l0 = cache.lines.get_idx(InstrumentId(0)).unwrap();
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 64);
+            assert_eq!(cache.mark_pair_distinct_len, 64);
+            assert!(
+                (cache.lines.posless_heap_nodes[l0] as usize) * 16 >= cache.mark_pair_buckets.len()
+            );
+            check_sync(&cache);
+
+            cache
+                .on_mark_with_losses(InstrumentId(0), 100, 100, 0, 0)
+                .unwrap();
+            assert_eq!(cache.lines.posless_heap_root[l0], EMPTY_NODE);
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 0);
+            assert_eq!(cache.mark_pair_distinct_len, 0);
+            assert_eq!(cache.mark_pair_arena.len(), 0);
+            assert_eq!(cache.mark_pair_free_head, EMPTY_NODE);
+            assert!(cache.mark_pair_buckets.iter().all(|&b| b == EMPTY_NODE));
+            check_sync(&cache);
+        }
+
+        // Tier 2: Single-line reserved dense sequential reset (`mark_pair_buckets.len() >> 16 * line_nodes`
+        // and `mark_pair_arena.len() <= 2 * line_nodes`).
+        {
+            let mut cache = IncrementalAccountCache::new(
+                AccountId(2),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::Adr0014,
+                tiers.clone(),
+            )
+            .unwrap();
+            cache.reserve_resting_capacity_with_mark_pairs(4_096, 4_096);
+            cache.rebuild(&[mk_pos(0)], &[mk_ord(0, 100)], 1);
+            for m in 101..132_u128 {
+                cache.apply_order(&mk_ord(0, m)).unwrap();
+            }
+            let l0 = cache.lines.get_idx(InstrumentId(0)).unwrap();
+            let n0 = cache.lines.posless_heap_nodes[l0] as usize;
+            assert_eq!(n0, 32);
+            assert_eq!(cache.mark_pair_distinct_len, 32);
+            assert!(n0 * 16 < cache.mark_pair_buckets.len());
+            assert!(cache.mark_pair_arena.len() <= n0 * 2);
+            check_sync(&cache);
+
+            cache
+                .on_mark_with_losses(InstrumentId(0), 100, 100, 0, 0)
+                .unwrap();
+            assert_eq!(cache.lines.posless_heap_root[l0], EMPTY_NODE);
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 0);
+            assert_eq!(cache.mark_pair_distinct_len, 0);
+            assert_eq!(cache.mark_pair_arena.len(), 0);
+            assert_eq!(cache.mark_pair_free_head, EMPTY_NODE);
+            assert!(cache.mark_pair_buckets.iter().all(|&b| b == EMPTY_NODE));
+            check_sync(&cache);
+        }
+
+        // Tier 3: Multi-line partial free (freeing Line A leaves Line B's AVL tree,
+        // `posless_heap_nodes[B]`, and `mark_pair_buckets` lookup 100% intact across cancels/inserts)
+        // plus sparse arena fallback and `LineTable::remove` when deleting a line.
+        {
+            let mut cache = IncrementalAccountCache::new(
+                AccountId(3),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::Adr0014,
+                tiers,
+            )
+            .unwrap();
+            cache.rebuild(
+                &[mk_pos(0), mk_pos(1)],
+                &[mk_ord(0, 100), mk_ord(1, 200)],
+                1,
+            );
+            let mut expected_b = std::collections::BTreeMap::<(u128, u128), u64>::new();
+            expected_b.insert((200, 200), 1);
+
+            for m in 101..140_u128 {
+                cache.apply_order(&mk_ord(0, m)).unwrap();
+            }
+            for m in 201..235_u128 {
+                cache.apply_order(&mk_ord(1, m)).unwrap();
+                *expected_b.entry((m, m)).or_insert(0) += 1;
+            }
+            let l0 = cache.lines.get_idx(InstrumentId(0)).unwrap();
+            let l1 = cache.lines.get_idx(InstrumentId(1)).unwrap();
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 40);
+            assert_eq!(cache.lines.posless_heap_nodes[l1], 35);
+            assert_eq!(cache.mark_pair_distinct_len, 75);
+            check_sync(&cache);
+
+            // Free Line 0 via on_mark_with_losses (Tier 3 preorder unlink).
+            cache
+                .on_mark_with_losses(InstrumentId(0), 100, 100, 0, 0)
+                .unwrap();
+            assert_eq!(cache.lines.posless_heap_root[l0], EMPTY_NODE);
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 0);
+            assert_eq!(cache.mark_pair_distinct_len, 35);
+            check_sync(&cache);
+            validate_line_avl_state(&cache, l1, &expected_b);
+
+            // Verify Line 1's mark_pair_buckets & AVL remain 100% intact across cancels and inserts.
+            for m in [205_u128, 220, 234, 200] {
+                cache.remove_order(&mk_ord(1, m)).unwrap();
+                expected_b.remove(&(m, m));
+                validate_line_avl_state(&cache, l1, &expected_b);
+            }
+            for m in [250_u128, 199, 221] {
+                cache.apply_order(&mk_ord(1, m)).unwrap();
+                *expected_b.entry((m, m)).or_insert(0) += 1;
+                validate_line_avl_state(&cache, l1, &expected_b);
+            }
+
+            // Re-insert distinct marks on Line 0, then cancel all Line 0 orders and close its
+            // position completely (triggers `LineTable::remove` and slot reuse).
+            for m in 101..115_u128 {
+                cache.apply_order(&mk_ord(0, m)).unwrap();
+            }
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 15);
+            check_sync(&cache);
+            for m in 101..115_u128 {
+                cache.remove_order(&mk_ord(0, m)).unwrap();
+            }
+            for _ in 0..40 {
+                cache.remove_order(&mk_ord(0, 100)).unwrap();
+            }
+            cache.remove_position(InstrumentId(0)).unwrap();
+            assert!(cache.lines.get_idx(InstrumentId(0)).is_none());
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 0);
+            validate_line_avl_state(&cache, l1, &expected_b);
+            check_sync(&cache);
+
+            // Re-open InstrumentId(0) to exercise `free_slots` reuse in `LineTable`.
+            cache.on_position_entry(&mk_pos(0)).unwrap();
+            let l0_reused = cache.lines.get_idx(InstrumentId(0)).unwrap();
+            assert_eq!(l0_reused, l0);
+            assert_eq!(cache.lines.posless_heap_nodes[l0_reused], 0);
+            cache.remove_position(InstrumentId(0)).unwrap();
+
+            // Now Line 1 is the only line with mark-pair nodes, while arena.len() > 2 * line_nodes
+            // (sparse arena after freeing Line 0's 40 nodes earlier). Freeing Line 1 exercises
+            // Tier 3 single-line sparse fallback cleanly back to 0!
+            cache.reserve_resting_capacity_with_mark_pairs(4_096, 4_096);
+            assert!(
+                cache.mark_pair_arena.len()
+                    > (cache.lines.posless_heap_nodes[l1] as usize).saturating_mul(2)
+            );
+            cache
+                .on_mark_with_losses(InstrumentId(1), 200, 200, 0, 0)
+                .unwrap();
+            assert_eq!(cache.lines.posless_heap_root[l1], EMPTY_NODE);
+            assert_eq!(cache.lines.posless_heap_nodes[l1], 0);
+            assert_eq!(cache.mark_pair_distinct_len, 0);
+            check_sync(&cache);
+        }
     }
 }
