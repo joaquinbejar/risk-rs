@@ -722,6 +722,121 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
         }
     }
 
+    // 8) Issue #64 (R4P-01): 16,384 distinct RiskContexts round-robin (no-limits and 6-level limits).
+    {
+        let contexts_16k: Vec<RiskContext> = (1..=16_384_u64)
+            .map(|s| RiskContext {
+                venue: VenueId(1),
+                account: AccountId(1),
+                strategy: StrategyId(s),
+                underlying: UnderlyingId(1),
+                instrument: InstrumentId(1),
+            })
+            .collect();
+
+        let mut adm_nolim =
+            AdmissionGate::new(AdmissionGateConfig::with_capacities(4_096), tiers.clone())
+                .unwrap()
+                .0;
+        adm_nolim.reserve_rule_cache_capacity(32_768);
+        adm_nolim.pre_register(AccountId(1), &contexts_16k[0].scope_chain());
+        for c_k in &contexts_16k {
+            adm_nolim.register_scope(ScopeKey::Strategy(c_k.strategy));
+        }
+        let mut idx_nolim = 0_usize;
+        c.bench_function("admission_reserve_rollback_16k_contexts_no_limits", |b| {
+            b.iter(|| {
+                let c_k = &contexts_16k[idx_nolim];
+                idx_nolim = (idx_nolim + 1) & 16_383;
+                let hold = adm_nolim
+                    .reserve(
+                        c_k,
+                        black_box(&ord),
+                        &host_1pos,
+                        &host_1pos,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm_nolim.rollback(hold);
+            });
+        });
+
+        let mut adm_6lvl =
+            AdmissionGate::new(AdmissionGateConfig::with_capacities(4_096), tiers.clone())
+                .unwrap()
+                .0;
+        adm_6lvl.reserve_rule_cache_capacity(32_768);
+        let lim_6 = ScopeLimits {
+            max_order_qty: Some(1_000),
+            max_order_notional: Some(10_u128.pow(12)),
+            aggregates: ScopeAggregateThresholds {
+                max_open_orders: Some(1_000_000),
+                max_position_abs: Some(1_000_000),
+                max_gross_notional: Some(10_u128.pow(15)),
+                max_net_notional: Some(10_u128.pow(15)),
+                max_leverage_bps: None,
+            },
+            ..ScopeLimits::default()
+        };
+        adm_6lvl
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Global, lim_6)
+            .unwrap();
+        adm_6lvl
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Venue(VenueId(1)), lim_6)
+            .unwrap();
+        adm_6lvl
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Account(AccountId(1)), lim_6)
+            .unwrap();
+        adm_6lvl
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Underlying(UnderlyingId(1)), lim_6)
+            .unwrap();
+        adm_6lvl
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Instrument(InstrumentId(1)), lim_6)
+            .unwrap();
+        adm_6lvl.pre_register(AccountId(1), &contexts_16k[0].scope_chain());
+        for c_k in &contexts_16k {
+            adm_6lvl
+                .hierarchy_mut()
+                .set_scope_limits(
+                    ScopeKey::Strategy(c_k.strategy),
+                    ScopeLimits {
+                        max_order_qty: Some(500),
+                        ..ScopeLimits::default()
+                    },
+                )
+                .unwrap();
+            adm_6lvl.register_scope(ScopeKey::Strategy(c_k.strategy));
+        }
+        let mut idx_6lvl = 0_usize;
+        c.bench_function("admission_reserve_rollback_16k_contexts", |b| {
+            b.iter(|| {
+                let c_k = &contexts_16k[idx_6lvl];
+                idx_6lvl = (idx_6lvl + 1) & 16_383;
+                let hold = adm_6lvl
+                    .reserve(
+                        c_k,
+                        black_box(&ord),
+                        &host_1pos,
+                        &host_1pos,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm_6lvl.rollback(hold);
+            });
+        });
+    }
+
     bench_admission_moving_marks(c, tiers);
 }
 
