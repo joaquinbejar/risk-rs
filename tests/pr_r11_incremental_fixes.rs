@@ -4169,3 +4169,157 @@ fn issue148_n13_01_multiline_600_uniform_plus_offmark_1200_pairs() {
         );
     }
 }
+
+#[test]
+fn issue155_r13_01_q6_trending_anchor_cancel_and_q1b_falling_burst() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::Adr0014;
+
+    // 1) Q6: K = 100,000 resting buys + higher anchor order, 400,000 falling-mark churn ops
+    //    (cancel old + place new at falling mark), then cancel the anchor.
+    //    Both position-less (O(log D) AVL) and positioned (O(1) deferred) must finish << 100 us
+    //    and match fresh rebuild parity.
+    let k_q6 = 100_000_usize;
+    let churn_ops = 400_000_usize;
+    let anchor = make_resting(0, Side::Buy, 1, 50, 10_000_000, ft, &ZeroFeeModel);
+    let base_q6: Vec<RestingOrderExposure> = (0..k_q6)
+        .map(|i| {
+            make_resting(
+                0,
+                Side::Buy,
+                1,
+                50 + ((i % 64) as u128),
+                5_000_000,
+                ft,
+                &ZeroFeeModel,
+            )
+        })
+        .collect();
+    let pos_q6 = [perp_pos(0, 10, 5_000_000)];
+
+    for positioned in [false, true] {
+        let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        cache.reserve_resting_capacity(k_q6 + churn_ops + 16);
+        let mut live = base_q6.clone();
+        if positioned {
+            cache.rebuild(&pos_q6, &live, 1);
+        } else {
+            cache.rebuild(&[], &live, 1);
+        }
+        cache.apply_order(&anchor).unwrap();
+
+        let mut cur_mark = 4_999_999_u128;
+        let mut cursor = 0_usize;
+        for step in 0..churn_ops {
+            cache.remove_order(&live[cursor]).unwrap();
+            let next_ord = make_resting(
+                0,
+                Side::Buy,
+                1,
+                50 + ((step % 64) as u128),
+                cur_mark,
+                ft,
+                &ZeroFeeModel,
+            );
+            cur_mark -= 1;
+            cache.apply_order(&next_ord).unwrap();
+            live[cursor] = next_ord;
+            cursor = (cursor + 1_009) % k_q6;
+        }
+
+        let t_anchor = Instant::now();
+        cache.remove_order(&anchor).unwrap();
+        let anchor_cancel_ns = t_anchor.elapsed().as_nanos();
+        eprintln!(
+            "R13-01 Q6 (positioned={positioned}, K={k_q6}, churn={churn_ops}): anchor_cancel={anchor_cancel_ns} ns"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            anchor_cancel_ns < 50_000,
+            "Q6 anchor cancel (positioned={positioned}) took {anchor_cancel_ns} ns (expected << 100_000 ns)"
+        );
+
+        let mut fresh = IncrementalAccountCache::new(AccountId(2), sem, ft, tiers.clone()).unwrap();
+        if positioned {
+            fresh.rebuild(&pos_q6, &live, 1);
+        } else {
+            fresh.rebuild(&[], &live, 1);
+        }
+        let cand = perp_cand(0, Side::Buy, 1, 60, 4_999_999);
+        assert_eq!(
+            cache
+                .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            fresh
+                .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                .unwrap()
+        );
+    }
+
+    // 2) Q1b: anchor quote on top + B = 10,000 falling distinct marks below + 20 rounds of top
+    //    cancel & re-place (both positioned and position-less).
+    let b_q1b = 10_000_usize;
+    let rounds = 20_usize;
+    let q1b_anchor = make_resting(0, Side::Buy, 1, 60, 10_000_000, ft, &ZeroFeeModel);
+    let q1b_falling: Vec<RestingOrderExposure> = (0..b_q1b)
+        .map(|i| {
+            make_resting(
+                0,
+                Side::Buy,
+                1,
+                60,
+                9_000_000 - (i as u128),
+                ft,
+                &ZeroFeeModel,
+            )
+        })
+        .collect();
+    let pos_q1b = [perp_pos(0, 5, 9_000_000)];
+
+    for positioned in [false, true] {
+        let mut cache = IncrementalAccountCache::new(AccountId(3), sem, ft, tiers.clone()).unwrap();
+        cache.reserve_resting_capacity(b_q1b + 16);
+        if positioned {
+            cache.rebuild(&pos_q1b, &[q1b_anchor], 1);
+        } else {
+            cache.rebuild(&[], &[q1b_anchor], 1);
+        }
+        for ord in &q1b_falling {
+            cache.apply_order(ord).unwrap();
+        }
+
+        let t_rounds = Instant::now();
+        for _ in 0..rounds {
+            cache.remove_order(&q1b_anchor).unwrap();
+            cache.apply_order(&q1b_anchor).unwrap();
+        }
+        let per_round_ns = t_rounds.elapsed().as_nanos() as f64 / (rounds as f64);
+        eprintln!(
+            "R13-01 Q1b (positioned={positioned}, B={b_q1b}): per_round_cancel_apply={per_round_ns:.1} ns"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            per_round_ns < 20_000.0,
+            "Q1b round (positioned={positioned}) took {per_round_ns:.1} ns (expected << 100_000 ns)"
+        );
+
+        // Cancel anchor once more and verify exact parity against fresh rebuild of `q1b_falling`.
+        cache.remove_order(&q1b_anchor).unwrap();
+        let mut fresh = IncrementalAccountCache::new(AccountId(4), sem, ft, tiers.clone()).unwrap();
+        if positioned {
+            fresh.rebuild(&pos_q1b, &q1b_falling, 1);
+        } else {
+            fresh.rebuild(&[], &q1b_falling, 1);
+        }
+        let cand = perp_cand(0, Side::Buy, 1, 60, 9_000_000);
+        assert_eq!(
+            cache
+                .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            fresh
+                .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                .unwrap()
+        );
+    }
+}
