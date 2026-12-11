@@ -6,9 +6,35 @@ use std::collections::BTreeMap;
 use crate::rate_limit::{OtrConfig, check_otr};
 use crate::traits::AccountExposureView;
 use crate::types::{
-    AccountId, AssetId, KillSwitchMode, NewOrderInput, ReferenceQuote, RejectReason, RiskError,
-    ScopeKey, Side, TimestampNs,
+    AccountId, AssetId, InstrumentId, KillSwitchMode, NewOrderInput, ReferenceQuote, RejectReason,
+    RiskError, ScopeKey, Side, TimestampNs,
 };
+
+#[cfg(feature = "serde")]
+pub(crate) mod map_as_vec {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S, K, V>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        K: Serialize,
+        V: Serialize,
+    {
+        serializer.collect_seq(map.iter())
+    }
+
+    pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    {
+        let entries = Vec::<(K, V)>::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
+}
 
 const BPS_SCALE: u128 = 10_000;
 
@@ -190,22 +216,77 @@ pub struct CompiledScopeRule {
     pub epoch: u64,
 }
 
+const SCOPE_DENSE_LIMIT: usize = 4_096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct ScopeOrderStats {
     open_orders: u32,
     order_messages: u64,
     fills: u64,
+    resting_buy_notional: u128,
+    resting_sell_notional: u128,
 }
 
-/// Admission-owned per-scope counter of live open orders and OTR telemetry (**I11**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct ScopeInstrumentExposure {
+    buy_lots: u64,
+    sell_lots: u64,
+    buy_notional: u128,
+    sell_notional: u128,
+}
+
+impl ScopeInstrumentExposure {
+    #[inline]
+    fn apply_add(&mut self, side: Side, lots: u64, notional: u128) {
+        match side {
+            Side::Buy => {
+                self.buy_lots = self.buy_lots.saturating_add(lots);
+                self.buy_notional = self.buy_notional.saturating_add(notional);
+            }
+            Side::Sell => {
+                self.sell_lots = self.sell_lots.saturating_add(lots);
+                self.sell_notional = self.sell_notional.saturating_add(notional);
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_sub(&mut self, side: Side, lots: u64, notional: u128) {
+        match side {
+            Side::Buy => {
+                self.buy_lots = self.buy_lots.saturating_sub(lots);
+                self.buy_notional = self.buy_notional.saturating_sub(notional);
+            }
+            Side::Sell => {
+                self.sell_lots = self.sell_lots.saturating_sub(lots);
+                self.sell_notional = self.sell_notional.saturating_sub(notional);
+            }
+        }
+    }
+}
+
+/// Admission-owned per-scope counter of live open orders, OTR telemetry, and
+/// resting order lot/notional exposure (**I11**).
 ///
-/// Stores zero shadow positions or notional books (those remain strictly in host
-/// [`ScopeExposureView`](crate::ScopeExposureView) per ADR 0002 §3).
+/// Uses `O(1)` dense contiguous storage for IDs `< 4_096` across all 6 scope tiers
+/// and falls back to `BTreeMap` for sparse IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScopeOrderLedger {
-    scopes: BTreeMap<ScopeKey, ScopeOrderStats>,
+    global: ScopeOrderStats,
+    venues: Vec<ScopeOrderStats>,
+    accounts: Vec<ScopeOrderStats>,
+    strategies: Vec<ScopeOrderStats>,
+    underlyings: Vec<ScopeOrderStats>,
+    instruments: Vec<ScopeOrderStats>,
+    #[cfg_attr(feature = "serde", serde(with = "map_as_vec"))]
+    sparse: BTreeMap<ScopeKey, ScopeOrderStats>,
+    global_inst: Vec<ScopeInstrumentExposure>,
+    instruments_inst: Vec<ScopeInstrumentExposure>,
+    #[cfg_attr(feature = "serde", serde(with = "map_as_vec"))]
+    inst_exposures: BTreeMap<(ScopeKey, InstrumentId), ScopeInstrumentExposure>,
 }
 
 impl ScopeOrderLedger {
@@ -213,29 +294,217 @@ impl ScopeOrderLedger {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            scopes: BTreeMap::new(),
+            global: ScopeOrderStats {
+                open_orders: 0,
+                order_messages: 0,
+                fills: 0,
+                resting_buy_notional: 0,
+                resting_sell_notional: 0,
+            },
+            venues: Vec::new(),
+            accounts: Vec::new(),
+            strategies: Vec::new(),
+            underlyings: Vec::new(),
+            instruments: Vec::new(),
+            sparse: BTreeMap::new(),
+            global_inst: Vec::new(),
+            instruments_inst: Vec::new(),
+            inst_exposures: BTreeMap::new(),
         }
+    }
+
+    #[inline]
+    fn get_stats(&self, scope: ScopeKey) -> Option<&ScopeOrderStats> {
+        let (vec_ref, raw_id) = match scope {
+            ScopeKey::Global => return Some(&self.global),
+            ScopeKey::Venue(v) => (&self.venues, v.0),
+            ScopeKey::Account(a) => (&self.accounts, a.0),
+            ScopeKey::Strategy(s) => (&self.strategies, s.0),
+            ScopeKey::Underlying(u) => (&self.underlyings, u.0),
+            ScopeKey::Instrument(i) => (&self.instruments, i.0),
+        };
+        if let Ok(idx) = usize::try_from(raw_id) {
+            if idx < SCOPE_DENSE_LIMIT {
+                return vec_ref.get(idx);
+            }
+        }
+        self.sparse.get(&scope)
+    }
+
+    #[inline]
+    fn stats_mut(&mut self, scope: ScopeKey) -> &mut ScopeOrderStats {
+        let (vec_ref, raw_id) = match scope {
+            ScopeKey::Global => return &mut self.global,
+            ScopeKey::Venue(v) => (&mut self.venues, v.0),
+            ScopeKey::Account(a) => (&mut self.accounts, a.0),
+            ScopeKey::Strategy(s) => (&mut self.strategies, s.0),
+            ScopeKey::Underlying(u) => (&mut self.underlyings, u.0),
+            ScopeKey::Instrument(i) => (&mut self.instruments, i.0),
+        };
+        if let Ok(idx) = usize::try_from(raw_id) {
+            if idx < SCOPE_DENSE_LIMIT {
+                if idx >= vec_ref.len() {
+                    vec_ref.resize(idx + 1, ScopeOrderStats::default());
+                }
+                return &mut vec_ref[idx];
+            }
+        }
+        self.sparse.entry(scope).or_default()
+    }
+
+    #[inline]
+    fn get_inst_exposure(
+        &self,
+        scope: ScopeKey,
+        instrument: InstrumentId,
+    ) -> Option<&ScopeInstrumentExposure> {
+        match scope {
+            ScopeKey::Global => {
+                if let Ok(idx) = usize::try_from(instrument.0) {
+                    if idx < SCOPE_DENSE_LIMIT {
+                        return self.global_inst.get(idx);
+                    }
+                }
+            }
+            ScopeKey::Instrument(id) if id == instrument => {
+                if let Ok(idx) = usize::try_from(id.0) {
+                    if idx < SCOPE_DENSE_LIMIT {
+                        return self.instruments_inst.get(idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.inst_exposures.get(&(scope, instrument))
+    }
+
+    #[inline]
+    fn inst_exposure_mut(
+        &mut self,
+        scope: ScopeKey,
+        instrument: InstrumentId,
+    ) -> &mut ScopeInstrumentExposure {
+        match scope {
+            ScopeKey::Global => {
+                if let Ok(idx) = usize::try_from(instrument.0) {
+                    if idx < SCOPE_DENSE_LIMIT {
+                        if idx >= self.global_inst.len() {
+                            self.global_inst
+                                .resize(idx + 1, ScopeInstrumentExposure::default());
+                        }
+                        return &mut self.global_inst[idx];
+                    }
+                }
+            }
+            ScopeKey::Instrument(id) if id == instrument => {
+                if let Ok(idx) = usize::try_from(id.0) {
+                    if idx < SCOPE_DENSE_LIMIT {
+                        if idx >= self.instruments_inst.len() {
+                            self.instruments_inst
+                                .resize(idx + 1, ScopeInstrumentExposure::default());
+                        }
+                        return &mut self.instruments_inst[idx];
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.inst_exposures.entry((scope, instrument)).or_default()
     }
 
     /// Pre-registers a scope entry so subsequent commits/fills perform zero heap allocations.
     pub fn register_scope(&mut self, scope: ScopeKey) {
-        self.scopes.entry(scope).or_default();
+        let _ = self.stats_mut(scope);
+        if let ScopeKey::Instrument(id) = scope {
+            let _ = self.inst_exposure_mut(scope, id);
+        }
+    }
+
+    /// Pre-registers a `(scope, instrument)` resting exposure entry so order-aware
+    /// commits/fills/releases perform zero heap allocations on hot paths.
+    pub fn register_scope_instrument(&mut self, scope: ScopeKey, instrument: InstrumentId) {
+        let _ = self.stats_mut(scope);
+        let _ = self.inst_exposure_mut(scope, instrument);
+    }
+
+    /// Pre-registers all 6 `(scope, instrument)` entries for a context chain.
+    pub fn register_scope_chain(&mut self, chain: &[ScopeKey; 6], instrument: InstrumentId) {
+        for &scope in chain {
+            self.register_scope_instrument(scope, instrument);
+        }
     }
 
     /// Returns current open order count in `scope`.
     #[inline]
     #[must_use]
     pub fn open_orders(&self, scope: ScopeKey) -> u32 {
-        self.scopes.get(&scope).map_or(0, |s| s.open_orders)
+        self.get_stats(scope).map_or(0, |s| s.open_orders)
     }
 
     /// Returns `(order_messages, fills)` in `scope` for OTR checks.
     #[inline]
     #[must_use]
     pub fn otr_stats(&self, scope: ScopeKey) -> (u64, u64) {
-        self.scopes
-            .get(&scope)
+        self.get_stats(scope)
             .map_or((0, 0), |s| (s.order_messages, s.fills))
+    }
+
+    /// Returns `(resting_buy_lots, resting_sell_lots)` for `(scope, instrument)`.
+    #[inline]
+    #[must_use]
+    pub fn resting_lots(&self, scope: ScopeKey, instrument: InstrumentId) -> (u64, u64) {
+        let Some(stats) = self.get_stats(scope) else {
+            return (0, 0);
+        };
+        if stats.open_orders == 0 {
+            return (0, 0);
+        }
+        self.get_inst_exposure(scope, instrument)
+            .map_or((0, 0), |e| (e.buy_lots, e.sell_lots))
+    }
+
+    /// Returns `(resting_buy_notional, resting_sell_notional)` for `(scope, instrument)`.
+    #[inline]
+    #[must_use]
+    pub fn resting_notionals(&self, scope: ScopeKey, instrument: InstrumentId) -> (u128, u128) {
+        let Some(stats) = self.get_stats(scope) else {
+            return (0, 0);
+        };
+        if stats.open_orders == 0 {
+            return (0, 0);
+        }
+        self.get_inst_exposure(scope, instrument)
+            .map_or((0, 0), |e| (e.buy_notional, e.sell_notional))
+    }
+
+    /// Returns total `(resting_buy_notional, resting_sell_notional)` across `scope`.
+    #[inline]
+    #[must_use]
+    pub fn scope_resting_notionals(&self, scope: ScopeKey) -> (u128, u128) {
+        self.get_stats(scope).map_or((0, 0), |s| {
+            (s.resting_buy_notional, s.resting_sell_notional)
+        })
+    }
+
+    /// Returns total resting gross notional (`buy_notional + sell_notional`, saturating) in `scope`.
+    #[inline]
+    #[must_use]
+    pub fn scope_resting_gross_notional(&self, scope: ScopeKey) -> u128 {
+        self.get_stats(scope).map_or(0, |s| {
+            s.resting_buy_notional
+                .saturating_add(s.resting_sell_notional)
+        })
+    }
+
+    /// Returns signed resting net notional (`buy_notional - sell_notional`, saturating) in `scope`.
+    #[inline]
+    #[must_use]
+    pub fn scope_resting_net_notional(&self, scope: ScopeKey) -> i128 {
+        self.get_stats(scope).map_or(0, |s| {
+            let buys = i128::try_from(s.resting_buy_notional).unwrap_or(i128::MAX);
+            let sells = i128::try_from(s.resting_sell_notional).unwrap_or(i128::MAX);
+            buys.saturating_sub(sells)
+        })
     }
 
     /// Evaluates whether adding a new open order violates `max_open_orders` or `otr` on `scope`.
@@ -248,8 +517,33 @@ impl ScopeOrderLedger {
         is_cancel: bool,
         is_reduce_only: bool,
     ) -> Result<(), RejectReason> {
-        let stats = self.scopes.get(&scope).copied().unwrap_or_default();
-        if !is_cancel && max_open_orders.is_some_and(|max| stats.open_orders >= max) {
+        self.check_scope_with_replace(
+            scope,
+            max_open_orders,
+            otr,
+            is_cancel,
+            is_reduce_only,
+            false,
+        )
+    }
+
+    /// Evaluates `max_open_orders` and `otr` on `scope`, skipping the open-order count
+    /// threshold when `replaces_existing` is `true` (resize/replace of a live order).
+    #[inline]
+    pub fn check_scope_with_replace(
+        &self,
+        scope: ScopeKey,
+        max_open_orders: Option<u32>,
+        otr: Option<&OtrConfig>,
+        is_cancel: bool,
+        is_reduce_only: bool,
+        replaces_existing: bool,
+    ) -> Result<(), RejectReason> {
+        let stats = self.get_stats(scope).copied().unwrap_or_default();
+        if !is_cancel
+            && !replaces_existing
+            && max_open_orders.is_some_and(|max| stats.open_orders >= max)
+        {
             return Err(RejectReason::MaxOpenOrdersExceeded);
         }
         if let Some(otr_cfg) = otr {
@@ -269,16 +563,90 @@ impl ScopeOrderLedger {
     /// Increments open orders and order messages across all scopes in `chain`.
     pub fn record_commit(&mut self, chain: &[ScopeKey; 6]) {
         for &scope in chain {
-            let entry = self.scopes.entry(scope).or_default();
+            let entry = self.stats_mut(scope);
             entry.open_orders = entry.open_orders.saturating_add(1);
             entry.order_messages = entry.order_messages.saturating_add(1);
+        }
+    }
+
+    /// Increments open orders, order messages, and resting lot/notional exposure across `chain`.
+    pub fn record_commit_order(
+        &mut self,
+        chain: &[ScopeKey; 6],
+        instrument: InstrumentId,
+        side: Side,
+        qty_lots: u64,
+        notional: u128,
+    ) {
+        for &scope in chain {
+            {
+                let entry = self.stats_mut(scope);
+                entry.open_orders = entry.open_orders.saturating_add(1);
+                entry.order_messages = entry.order_messages.saturating_add(1);
+                match side {
+                    Side::Buy => {
+                        entry.resting_buy_notional =
+                            entry.resting_buy_notional.saturating_add(notional);
+                    }
+                    Side::Sell => {
+                        entry.resting_sell_notional =
+                            entry.resting_sell_notional.saturating_add(notional);
+                    }
+                }
+            }
+            self.inst_exposure_mut(scope, instrument)
+                .apply_add(side, qty_lots, notional);
+        }
+    }
+
+    /// Updates resting lot/notional exposure across `chain` for an in-place order replace/resize
+    /// without changing `open_orders` or `order_messages`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_replace_order(
+        &mut self,
+        chain: &[ScopeKey; 6],
+        instrument: InstrumentId,
+        old_side: Side,
+        old_lots: u64,
+        old_notional: u128,
+        new_side: Side,
+        new_lots: u64,
+        new_notional: u128,
+    ) {
+        for &scope in chain {
+            {
+                let entry = self.stats_mut(scope);
+                match old_side {
+                    Side::Buy => {
+                        entry.resting_buy_notional =
+                            entry.resting_buy_notional.saturating_sub(old_notional);
+                    }
+                    Side::Sell => {
+                        entry.resting_sell_notional =
+                            entry.resting_sell_notional.saturating_sub(old_notional);
+                    }
+                }
+                match new_side {
+                    Side::Buy => {
+                        entry.resting_buy_notional =
+                            entry.resting_buy_notional.saturating_add(new_notional);
+                    }
+                    Side::Sell => {
+                        entry.resting_sell_notional =
+                            entry.resting_sell_notional.saturating_add(new_notional);
+                    }
+                }
+            }
+            let inst_exp = self.inst_exposure_mut(scope, instrument);
+            inst_exp.apply_sub(old_side, old_lots, old_notional);
+            inst_exp.apply_add(new_side, new_lots, new_notional);
         }
     }
 
     /// Records a message (e.g., replace/resize) without changing open order count.
     pub fn record_message(&mut self, chain: &[ScopeKey; 6]) {
         for &scope in chain {
-            let entry = self.scopes.entry(scope).or_default();
+            let entry = self.stats_mut(scope);
             entry.order_messages = entry.order_messages.saturating_add(1);
         }
     }
@@ -286,17 +654,79 @@ impl ScopeOrderLedger {
     /// Records a fill against all scopes in `chain`.
     pub fn record_fill(&mut self, chain: &[ScopeKey; 6]) {
         for &scope in chain {
-            let entry = self.scopes.entry(scope).or_default();
+            let entry = self.stats_mut(scope);
             entry.fills = entry.fills.saturating_add(1);
+        }
+    }
+
+    /// Records a fill across `chain` and reduces resting lot/notional exposure.
+    pub fn record_fill_order(
+        &mut self,
+        chain: &[ScopeKey; 6],
+        instrument: InstrumentId,
+        side: Side,
+        filled_lots: u64,
+        filled_notional: u128,
+    ) {
+        for &scope in chain {
+            {
+                let entry = self.stats_mut(scope);
+                entry.fills = entry.fills.saturating_add(1);
+                match side {
+                    Side::Buy => {
+                        entry.resting_buy_notional =
+                            entry.resting_buy_notional.saturating_sub(filled_notional);
+                    }
+                    Side::Sell => {
+                        entry.resting_sell_notional =
+                            entry.resting_sell_notional.saturating_sub(filled_notional);
+                    }
+                }
+            }
+            self.inst_exposure_mut(scope, instrument)
+                .apply_sub(side, filled_lots, filled_notional);
         }
     }
 
     /// Decrements open orders across all scopes in `chain` when an order reaches terminal state.
     pub fn record_release(&mut self, chain: &[ScopeKey; 6]) {
         for &scope in chain {
-            if let Some(entry) = self.scopes.get_mut(&scope) {
+            let entry = self.stats_mut(scope);
+            entry.open_orders = entry.open_orders.saturating_sub(1);
+        }
+    }
+
+    /// Decrements open orders and releases remaining resting lot/notional exposure across `chain`.
+    pub fn record_release_order(
+        &mut self,
+        chain: &[ScopeKey; 6],
+        instrument: InstrumentId,
+        side: Side,
+        remaining_lots: u64,
+        remaining_notional: u128,
+    ) {
+        for &scope in chain {
+            {
+                let entry = self.stats_mut(scope);
                 entry.open_orders = entry.open_orders.saturating_sub(1);
+                match side {
+                    Side::Buy => {
+                        entry.resting_buy_notional = entry
+                            .resting_buy_notional
+                            .saturating_sub(remaining_notional);
+                    }
+                    Side::Sell => {
+                        entry.resting_sell_notional = entry
+                            .resting_sell_notional
+                            .saturating_sub(remaining_notional);
+                    }
+                }
             }
+            self.inst_exposure_mut(scope, instrument).apply_sub(
+                side,
+                remaining_lots,
+                remaining_notional,
+            );
         }
     }
 
@@ -473,6 +903,7 @@ impl LuldBreaker {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BorrowTracker {
+    #[cfg_attr(feature = "serde", serde(with = "map_as_vec"))]
     allocations: BTreeMap<(AccountId, AssetId), u64>,
 }
 
@@ -527,14 +958,45 @@ impl BorrowTracker {
     }
 }
 
-/// Computes order notional `(qty * price * lot_size * contract_num) / contract_den` (ceiling).
+/// Returns the effective price in ticks used for order and scope notional checks.
+///
+/// For sell orders, returns `max(order.limit_price_ticks, reference_or_mark_price_ticks)`
+/// using `quote` reference price and `order.mark_price_ticks` so low-limit aggressive sells
+/// cannot bypass notional caps.
 #[inline]
-pub fn compute_order_notional(order: &NewOrderInput) -> Result<u128, RejectReason> {
+#[must_use]
+pub fn effective_order_notional_price(
+    order: &NewOrderInput,
+    quote: Option<&ReferenceQuote>,
+) -> u128 {
+    match order.side {
+        Side::Buy => order.limit_price_ticks,
+        Side::Sell => {
+            let ref_ticks = quote
+                .map_or(0, |q| q.mark_ticks.unwrap_or(q.index_ticks))
+                .max(order.mark_price_ticks);
+            order.limit_price_ticks.max(ref_ticks)
+        }
+    }
+}
+
+/// Computes order notional `(qty * price * lot_size * contract_num) / contract_den` (ceiling),
+/// using `quote` reference price + `order.mark_price_ticks` as a floor for sell orders.
+///
+/// # Errors
+/// Returns [`RejectReason::InvalidState`] if `contract_den == 0` or
+/// [`RejectReason::ArithmeticOverflow`] on `u128` overflow.
+#[inline]
+pub fn compute_order_notional_with_ref(
+    order: &NewOrderInput,
+    quote: Option<&ReferenceQuote>,
+) -> Result<u128, RejectReason> {
     if order.contract_den == 0 {
         return Err(RejectReason::InvalidState);
     }
+    let price = effective_order_notional_price(order, quote);
     let num = u128::from(order.qty_lots)
-        .checked_mul(order.limit_price_ticks)
+        .checked_mul(price)
         .and_then(|v| v.checked_mul(order.lot_size))
         .and_then(|v| v.checked_mul(order.contract_num))
         .ok_or(RejectReason::ArithmeticOverflow)?;
@@ -545,6 +1007,13 @@ pub fn compute_order_notional(order: &NewOrderInput) -> Result<u128, RejectReaso
     } else {
         q.checked_add(1).ok_or(RejectReason::ArithmeticOverflow)
     }
+}
+
+/// Computes order notional `(qty * price * lot_size * contract_num) / contract_den` (ceiling),
+/// flooring sell order price at `order.mark_price_ticks`.
+#[inline]
+pub fn compute_order_notional(order: &NewOrderInput) -> Result<u128, RejectReason> {
+    compute_order_notional_with_ref(order, None)
 }
 
 /// Convenience helper evaluating `max_position_abs` directly against [`AccountExposureView`].
