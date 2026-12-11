@@ -7,14 +7,13 @@
 //! per-account order/pending/line lists, `free_slots` slab allocators, and cached
 //! per-instrument line aggregates for `O(1)` incremental admission (**I10**).
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gate::{HierarchicalGate, is_per_instrument_reducing};
 use crate::incremental::{
     LinearTierTable, compute_order_risk_terms, per_lot_mark_delta_and_principal,
 };
-use crate::limits::{ScopeOrderLedger, compute_order_notional_with_ref};
+use crate::limits::{CompiledScopeRule, ScopeOrderLedger, compute_order_notional_with_ref};
 use crate::traits::{
     AccountExposureView, FeeModel, MarginOracle, MarginQuery, PriceSource, RestingOrderExposure,
     ScopeExposureView, quantize_fee_quanta,
@@ -22,8 +21,8 @@ use crate::traits::{
 use crate::types::{
     AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, KillSwitchMode,
     NewOrderInput, OptionBuybackPolicy, OrderId, OrderShape, PositionEntry, PrivilegedOrigin,
-    ReferenceQuote, RejectReason, RiskContext, RiskError, ScopeKey, SellFeeBound, Side,
-    StrictCashDefaultPolicy, TimestampNs,
+    ReferenceQuote, RejectReason, RiskContext, RiskError, ScopeKey, SellFeeBound, Side, StrategyId,
+    StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId,
 };
 
 const DENSE_LIMIT: usize = 4_096;
@@ -58,6 +57,17 @@ impl SlotKey for (u64, u64) {
     }
 }
 
+impl SlotKey for (u8, u64, u64) {
+    #[inline]
+    fn hash_u64(self) -> u64 {
+        mix_u64(
+            self.1
+                ^ mix_u64(self.2).rotate_left(17)
+                ^ u64::from(self.0).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        )
+    }
+}
+
 /// Deterministic open-addressing hash table (`K -> usize` slab index) with
 /// SplitMix64 mixing and tombstone-free backward-shift deletion.
 #[derive(Debug, Clone)]
@@ -89,10 +99,10 @@ impl<K: SlotKey> SlotHashTable<K> {
     }
 
     #[cold]
-    fn grow_and_rehash(&mut self) {
-        let new_cap = (self.entries.len() * 2).max(64);
-        let mask = new_cap - 1;
-        let mut new_entries = vec![None; new_cap];
+    fn rehash_to(&mut self, new_cap: usize) {
+        let cap = new_cap.max(64).next_power_of_two();
+        let mask = cap - 1;
+        let mut new_entries = vec![None; cap];
         for item in self.entries.iter().flatten() {
             let (k, v) = *item;
             let mut idx = (k.hash_u64() as usize) & mask;
@@ -102,6 +112,19 @@ impl<K: SlotKey> SlotHashTable<K> {
             new_entries[idx] = Some((k, v));
         }
         self.entries = new_entries;
+    }
+
+    #[cold]
+    fn grow_and_rehash(&mut self) {
+        let new_cap = (self.entries.len() * 2).max(64);
+        self.rehash_to(new_cap);
+    }
+
+    fn reserve(&mut self, total_expected: usize) {
+        let needed_cap = total_expected.max(16).saturating_mul(4).next_power_of_two();
+        if needed_cap > self.entries.len() {
+            self.rehash_to(needed_cap);
+        }
     }
 
     #[inline]
@@ -169,9 +192,13 @@ impl<K: SlotKey> SlotHashTable<K> {
 #[must_use = "AdmissionHold must be settled via commit(), try_commit(), or rollback()"]
 #[derive(Debug)]
 pub struct AdmissionHold {
+    gate_id: u64,
     token: u64,
+    pending_slot: usize,
     account: AccountId,
+    acct_slot: usize,
     instrument: InstrumentId,
+    line_slot: usize,
     scope_chain: [ScopeKey; 6],
     order: NewOrderInput,
     reserved_cash: i128,
@@ -192,6 +219,12 @@ pub struct AdmissionHold {
 }
 
 impl AdmissionHold {
+    /// Identifier of the [`AdmissionGate`] instance that issued this hold.
+    #[must_use]
+    pub const fn gate_id(&self) -> u64 {
+        self.gate_id
+    }
+
     /// Target instrument identifier covered by this hold.
     #[must_use]
     pub const fn instrument(&self) -> InstrumentId {
@@ -278,6 +311,27 @@ impl Default for AdmissionGateConfig {
 }
 
 impl AdmissionGateConfig {
+    /// Creates a default configuration pre-sized for `initial_order_capacity` concurrent
+    /// live orders, accounts, instrument lines, and pending holds (**I10**).
+    #[must_use]
+    pub const fn with_capacities(initial_order_capacity: usize) -> Self {
+        Self {
+            fill_subset_semantics: FillSubsetSemantics::WorstCaseFillSubset,
+            fee_treatment: FeeTreatment::RestingFeesIncluded,
+            option_buyback_policy: OptionBuybackPolicy::CollateralDelta,
+            cash_quantum: 1,
+            enable_privileged_cap: true,
+            initial_order_capacity,
+        }
+    }
+
+    /// Builder helper setting `initial_order_capacity` on this configuration.
+    #[must_use]
+    pub const fn with_initial_order_capacity(mut self, initial_order_capacity: usize) -> Self {
+        self.initial_order_capacity = initial_order_capacity;
+        self
+    }
+
     /// Validates static configuration invariants (rejecting `(AllOrdersFilled,
     /// RestingFeesIncluded)` and `cash_quantum == 0`).
     ///
@@ -302,11 +356,13 @@ impl AdmissionGateConfig {
     }
 }
 
-/// Internal live committed order tracked in an intrusive per-account doubly-linked list until `release`.
+/// Internal live committed order tracked in an intrusive per-line doubly-linked list until `release`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LiveOrder {
     order_id: OrderId,
     account: AccountId,
+    acct_slot: usize,
+    line_slot: usize,
     scope_chain: [ScopeKey; 6],
     order: NewOrderInput,
     remaining_lots: u64,
@@ -331,8 +387,8 @@ struct LiveOrder {
     pending_cancel: bool,
     pending_resize_head: Option<usize>,
     active: bool,
-    prev_in_acct: Option<usize>,
-    next_in_acct: Option<usize>,
+    prev_in_line: Option<usize>,
+    next_in_line: Option<usize>,
 }
 
 impl LiveOrder {
@@ -347,7 +403,9 @@ impl LiveOrder {
 struct PendingHold {
     token: u64,
     account: AccountId,
+    acct_slot: usize,
     instrument: InstrumentId,
+    line_slot: usize,
     kind: InstrumentKind,
     side: Side,
     qty_lots: u64,
@@ -380,26 +438,14 @@ struct PendingHold {
     delta_cash_sell: i128,
     mark_seq: u64,
     applied_scope_notional: u128,
+    inst_lots_slots: [usize; 6],
+    in_pending_scope_ledger: bool,
     active: bool,
-    prev_in_acct: Option<usize>,
-    next_in_acct: Option<usize>,
+    prev_in_line: Option<usize>,
+    next_in_line: Option<usize>,
     prev_resize_for_live: Option<usize>,
     next_resize_for_live: Option<usize>,
     linked_live_slot: Option<usize>,
-}
-
-impl PendingHold {
-    #[inline]
-    const fn scope_delta_lots(&self) -> (u64, u64) {
-        if self.replaces_order.is_none() {
-            match self.side {
-                Side::Buy => (self.qty_lots, 0),
-                Side::Sell => (0, self.qty_lots),
-            }
-        } else {
-            (self.delta_buys, self.delta_sells)
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -415,10 +461,22 @@ struct PendingScopeInstLots {
     sell_lots: u64,
 }
 
+#[inline]
+const fn scope_key_parts(scope: ScopeKey) -> (u8, u64) {
+    match scope {
+        ScopeKey::Global => (0, 0),
+        ScopeKey::Venue(v) => (1, v.0),
+        ScopeKey::Account(a) => (2, a.0),
+        ScopeKey::Strategy(s) => (3, s.0),
+        ScopeKey::Underlying(u) => (4, u.0),
+        ScopeKey::Instrument(i) => (5, i.0),
+    }
+}
+
 /// O(1) indexed ledger of active unsettled [`PendingHold`] contributions per scope and
-/// `(scope, instrument)`, mirroring `ScopeOrderLedger` dense `< 4_096` tables + `BTreeMap`
-/// fallback (retaining zeroed sparse entries once allocated for zero-alloc warm cycles).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// `(scope, instrument)`, mirroring `ScopeOrderLedger` dense `< 4_096` tables + `SlotHashTable`
+/// sparse slabs (zero `BTreeMap`, zero hot-path allocations once pre-registered).
+#[derive(Debug, Clone)]
 struct PendingScopeLedger {
     global: PendingScopeStats,
     venues: Vec<PendingScopeStats>,
@@ -426,30 +484,42 @@ struct PendingScopeLedger {
     strategies: Vec<PendingScopeStats>,
     underlyings: Vec<PendingScopeStats>,
     instruments: Vec<PendingScopeStats>,
-    sparse: BTreeMap<ScopeKey, PendingScopeStats>,
+    sparse_stats: Vec<PendingScopeStats>,
+    sparse_stats_map: SlotHashTable<(u64, u64)>,
     global_inst: Vec<PendingScopeInstLots>,
     instruments_inst: Vec<PendingScopeInstLots>,
-    inst_lots: BTreeMap<(ScopeKey, InstrumentId), PendingScopeInstLots>,
+    inst_lots_vec: Vec<PendingScopeInstLots>,
+    inst_lots_map: SlotHashTable<(u8, u64, u64)>,
 }
 
 impl PendingScopeLedger {
-    const fn new() -> Self {
+    fn with_capacity(sparse_scopes: usize, inst_lots_cap: usize) -> Self {
         Self {
-            global: PendingScopeStats {
-                open_orders: 0,
-                buy_notional: 0,
-                sell_notional: 0,
-            },
+            global: PendingScopeStats::default(),
             venues: Vec::new(),
             accounts: Vec::new(),
             strategies: Vec::new(),
             underlyings: Vec::new(),
             instruments: Vec::new(),
-            sparse: BTreeMap::new(),
+            sparse_stats: Vec::with_capacity(sparse_scopes),
+            sparse_stats_map: SlotHashTable::with_capacity(sparse_scopes),
             global_inst: Vec::new(),
             instruments_inst: Vec::new(),
-            inst_lots: BTreeMap::new(),
+            inst_lots_vec: Vec::with_capacity(inst_lots_cap),
+            inst_lots_map: SlotHashTable::with_capacity(inst_lots_cap),
         }
+    }
+
+    fn reserve(&mut self, additional_sparse_scopes: usize, additional_inst_lots: usize) {
+        self.sparse_stats.reserve(additional_sparse_scopes);
+        self.sparse_stats_map.reserve(
+            self.sparse_stats_map
+                .len
+                .saturating_add(additional_sparse_scopes),
+        );
+        self.inst_lots_vec.reserve(additional_inst_lots);
+        self.inst_lots_map
+            .reserve(self.inst_lots_map.len.saturating_add(additional_inst_lots));
     }
 
     #[inline]
@@ -467,7 +537,10 @@ impl PendingScopeLedger {
                 return vec_ref.get(idx);
             }
         }
-        self.sparse.get(&scope)
+        let (tag, id) = scope_key_parts(scope);
+        self.sparse_stats_map
+            .get((u64::from(tag), id))
+            .map(|slot| &self.sparse_stats[slot])
     }
 
     #[inline]
@@ -488,7 +561,17 @@ impl PendingScopeLedger {
                 return &mut vec_ref[idx];
             }
         }
-        self.sparse.entry(scope).or_default()
+        let (tag, id) = scope_key_parts(scope);
+        let key = (u64::from(tag), id);
+        let slot = if let Some(s) = self.sparse_stats_map.get(key) {
+            s
+        } else {
+            let s = self.sparse_stats.len();
+            self.sparse_stats.push(PendingScopeStats::default());
+            self.sparse_stats_map.insert(key, s);
+            s
+        };
+        &mut self.sparse_stats[slot]
     }
 
     #[inline]
@@ -514,7 +597,10 @@ impl PendingScopeLedger {
             }
             _ => {}
         }
-        self.inst_lots.get(&(scope, instrument))
+        let (tag, id) = scope_key_parts(scope);
+        self.inst_lots_map
+            .get((tag, id, instrument.0))
+            .map(|slot| &self.inst_lots_vec[slot])
     }
 
     #[inline]
@@ -548,7 +634,17 @@ impl PendingScopeLedger {
             }
             _ => {}
         }
-        self.inst_lots.entry((scope, instrument)).or_default()
+        let (tag, id) = scope_key_parts(scope);
+        let key = (tag, id, instrument.0);
+        let slot = if let Some(s) = self.inst_lots_map.get(key) {
+            s
+        } else {
+            let s = self.inst_lots_vec.len();
+            self.inst_lots_vec.push(PendingScopeInstLots::default());
+            self.inst_lots_map.insert(key, s);
+            s
+        };
+        &mut self.inst_lots_vec[slot]
     }
 
     fn register_scope(&mut self, scope: ScopeKey) {
@@ -592,9 +688,12 @@ impl PendingScopeLedger {
         delta_buys: u64,
         delta_sells: u64,
         extra_notional: u128,
-    ) {
-        for &scope in chain {
-            if delta_open > 0 || extra_notional > 0 {
+    ) -> [usize; 6] {
+        let mut slots = [usize::MAX; 6];
+        let update_stats = delta_open > 0 || extra_notional > 0;
+        let update_lots = delta_buys > 0 || delta_sells > 0;
+        for (i, &scope) in chain.iter().enumerate() {
+            if update_stats {
                 let s = self.stats_mut(scope);
                 s.open_orders = s.open_orders.saturating_add(delta_open);
                 match side {
@@ -602,12 +701,55 @@ impl PendingScopeLedger {
                     Side::Sell => s.sell_notional = s.sell_notional.saturating_add(extra_notional),
                 }
             }
-            if delta_buys > 0 || delta_sells > 0 {
-                let e = self.inst_lots_mut(scope, instrument);
+            if update_lots {
+                match scope {
+                    ScopeKey::Global => {
+                        if let Ok(idx) = usize::try_from(instrument.0) {
+                            if idx < DENSE_LIMIT {
+                                if idx >= self.global_inst.len() {
+                                    self.global_inst
+                                        .resize(idx + 1, PendingScopeInstLots::default());
+                                }
+                                let e = &mut self.global_inst[idx];
+                                e.buy_lots = e.buy_lots.saturating_add(delta_buys);
+                                e.sell_lots = e.sell_lots.saturating_add(delta_sells);
+                                continue;
+                            }
+                        }
+                    }
+                    ScopeKey::Instrument(id) if id == instrument => {
+                        if let Ok(idx) = usize::try_from(id.0) {
+                            if idx < DENSE_LIMIT {
+                                if idx >= self.instruments_inst.len() {
+                                    self.instruments_inst
+                                        .resize(idx + 1, PendingScopeInstLots::default());
+                                }
+                                let e = &mut self.instruments_inst[idx];
+                                e.buy_lots = e.buy_lots.saturating_add(delta_buys);
+                                e.sell_lots = e.sell_lots.saturating_add(delta_sells);
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let (tag, id) = scope_key_parts(scope);
+                let key = (tag, id, instrument.0);
+                let slot = if let Some(s) = self.inst_lots_map.get(key) {
+                    s
+                } else {
+                    let s = self.inst_lots_vec.len();
+                    self.inst_lots_vec.push(PendingScopeInstLots::default());
+                    self.inst_lots_map.insert(key, s);
+                    s
+                };
+                slots[i] = slot;
+                let e = &mut self.inst_lots_vec[slot];
                 e.buy_lots = e.buy_lots.saturating_add(delta_buys);
                 e.sell_lots = e.sell_lots.saturating_add(delta_sells);
             }
         }
+        slots
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -620,9 +762,12 @@ impl PendingScopeLedger {
         delta_buys: u64,
         delta_sells: u64,
         extra_notional: u128,
+        inst_lots_slots: &[usize; 6],
     ) {
-        for &scope in chain {
-            if delta_open > 0 || extra_notional > 0 {
+        let update_stats = delta_open > 0 || extra_notional > 0;
+        let update_lots = delta_buys > 0 || delta_sells > 0;
+        for (i, &scope) in chain.iter().enumerate() {
+            if update_stats {
                 let s = self.stats_mut(scope);
                 s.open_orders = s.open_orders.saturating_sub(delta_open);
                 match side {
@@ -630,10 +775,17 @@ impl PendingScopeLedger {
                     Side::Sell => s.sell_notional = s.sell_notional.saturating_sub(extra_notional),
                 }
             }
-            if delta_buys > 0 || delta_sells > 0 {
-                let e = self.inst_lots_mut(scope, instrument);
-                e.buy_lots = e.buy_lots.saturating_sub(delta_buys);
-                e.sell_lots = e.sell_lots.saturating_sub(delta_sells);
+            if update_lots {
+                let cached_slot = inst_lots_slots[i];
+                if cached_slot != usize::MAX {
+                    let e = &mut self.inst_lots_vec[cached_slot];
+                    e.buy_lots = e.buy_lots.saturating_sub(delta_buys);
+                    e.sell_lots = e.sell_lots.saturating_sub(delta_sells);
+                } else {
+                    let e = self.inst_lots_mut(scope, instrument);
+                    e.buy_lots = e.buy_lots.saturating_sub(delta_buys);
+                    e.sell_lots = e.sell_lots.saturating_sub(delta_sells);
+                }
             }
         }
     }
@@ -675,20 +827,21 @@ struct AccountAdmissionState {
     pending_reserved_base: u128,
     pending_spot_res_cash: i128,
     pending_open_orders: u32,
-    head_order: Option<usize>,
-    head_pending: Option<usize>,
     head_line: Option<usize>,
+    head_dirty_line: Option<usize>,
+    last_line: Option<(InstrumentId, usize)>,
     cached_total_req: i128,
     cached_total_valid: bool,
     non_zero_pos_count: usize,
     eval_gen: u64,
-    last_marks_epoch: u64,
+    last_positions_version: Option<u64>,
     active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct AcctLineState {
     account: AccountId,
+    acct_slot: usize,
     instrument_id: InstrumentId,
     kind: InstrumentKind,
     pos_lots: i64,
@@ -715,12 +868,22 @@ struct AcctLineState {
     pending_base: u128,
     cached_req: i128,
     cached_req_valid: bool,
+    pos_only_req: i128,
+    pos_only_req_valid: bool,
     last_seen_gen: u64,
     last_host_pos_mark: u128,
     last_host_pos_index: u128,
     last_mark_seq: u64,
+    head_order_in_line: Option<usize>,
+    head_pending_in_line: Option<usize>,
     prev_line: Option<usize>,
     next_line: Option<usize>,
+    prev_in_inst: Option<usize>,
+    next_in_inst: Option<usize>,
+    mark_dirty: bool,
+    prev_dirty_line: Option<usize>,
+    next_dirty_line: Option<usize>,
+    pre_registered: bool,
     active: bool,
 }
 
@@ -730,6 +893,34 @@ struct MarkEntry {
     index_price_ticks: u128,
     seq: u64,
     set: bool,
+    head_line_for_inst: Option<usize>,
+}
+
+const RULE_CACHE_SIZE: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedRuleEntry {
+    ctx: RiskContext,
+    rule: CompiledScopeRule,
+    is_noop: bool,
+    valid: bool,
+}
+
+impl Default for CachedRuleEntry {
+    fn default() -> Self {
+        Self {
+            ctx: RiskContext {
+                venue: VenueId(0),
+                account: AccountId(0),
+                strategy: StrategyId(0),
+                underlying: UnderlyingId(0),
+                instrument: InstrumentId(0),
+            },
+            rule: CompiledScopeRule::default(),
+            is_noop: false,
+            valid: false,
+        }
+    }
 }
 
 /// Computes `ceil(total * rem / init)` for non-negative `total`, `0 <= rem <= init`.
@@ -912,7 +1103,20 @@ pub trait AdmissionEngine {
 }
 
 /// Production transactional admission gate enforcing **I3**, **I4**, **I6**, **I7**, and **I10**.
-#[derive(Debug, Clone)]
+///
+/// # Zero-Allocation Hot Path (**I10**)
+///
+/// After construction (optionally sized via [`AdmissionGateConfig::with_capacities`] or
+/// [`AdmissionGate::reserve_order_capacity`]) and pre-registering accounts, instruments, and
+/// scope chains via [`AdmissionGate::pre_register`], [`AdmissionGate::pre_register_account_line`],
+/// and [`AdmissionGate::pre_register_instruments`], hot-path `reserve`, `resize`, `commit`,
+/// `try_commit`, `rollback`, `on_fill`, and `release` perform zero heap allocations while active
+/// orders/holds remain within pre-sized capacities.
+///
+/// Cloning an [`AdmissionGate`] preserves all committed orders, positions, marks, and limits,
+/// assigns a fresh monotonic `gate_id`, and clears any cloned in-flight pending holds so holds
+/// from the original gate can never settle or collide on the clone.
+#[derive(Debug)]
 pub struct AdmissionGate {
     gate_id: u64,
     config: AdmissionGateConfig,
@@ -922,21 +1126,97 @@ pub struct AdmissionGate {
     pending_scope_ledger: PendingScopeLedger,
     accounts: Vec<AccountAdmissionState>,
     account_map: SlotHashTable<u64>,
+    last_acct: Option<(AccountId, usize)>,
     live_orders: Vec<LiveOrder>,
     free_slots: Vec<usize>,
+    dense_order_slots: Vec<Option<usize>>,
     order_map: SlotHashTable<u64>,
     pending_holds: Vec<PendingHold>,
     free_pending_slots: Vec<usize>,
-    pending_token_map: SlotHashTable<u64>,
     active_pending_count: usize,
+    unflushed_pending_slot: Option<usize>,
     acct_lines: Vec<AcctLineState>,
     free_line_slots: Vec<usize>,
     line_map: SlotHashTable<(u64, u64)>,
     dense_marks: Vec<MarkEntry>,
-    sparse_marks: BTreeMap<InstrumentId, MarkEntry>,
-    marks_epoch: u64,
+    sparse_marks: Vec<MarkEntry>,
+    sparse_mark_map: SlotHashTable<u64>,
+    next_mark_seq: u64,
     next_token: u64,
     resting_scratch: Vec<RestingOrderExposure>,
+    rule_cache: Vec<CachedRuleEntry>,
+}
+
+impl Clone for AdmissionGate {
+    fn clone(&self) -> Self {
+        let gate_id = NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed);
+        let mut cloned = Self {
+            gate_id,
+            config: self.config,
+            tier_table: self.tier_table.clone(),
+            hierarchy: self.hierarchy.clone(),
+            scope_orders: self.scope_orders.clone(),
+            pending_scope_ledger: PendingScopeLedger::with_capacity(
+                self.pending_scope_ledger.sparse_stats.len().max(16),
+                self.pending_scope_ledger.inst_lots_vec.len().max(16),
+            ),
+            accounts: self.accounts.clone(),
+            account_map: self.account_map.clone(),
+            last_acct: self.last_acct,
+            live_orders: self.live_orders.clone(),
+            free_slots: self.free_slots.clone(),
+            dense_order_slots: self.dense_order_slots.clone(),
+            order_map: self.order_map.clone(),
+            pending_holds: Vec::with_capacity(self.pending_holds.capacity()),
+            free_pending_slots: Vec::with_capacity(self.free_pending_slots.capacity()),
+            active_pending_count: 0,
+            unflushed_pending_slot: None,
+            acct_lines: self.acct_lines.clone(),
+            free_line_slots: self.free_line_slots.clone(),
+            line_map: self.line_map.clone(),
+            dense_marks: self.dense_marks.clone(),
+            sparse_marks: self.sparse_marks.clone(),
+            sparse_mark_map: self.sparse_mark_map.clone(),
+            next_mark_seq: self.next_mark_seq,
+            next_token: 1,
+            resting_scratch: Vec::with_capacity(self.resting_scratch.capacity()),
+            rule_cache: self.rule_cache.clone(),
+        };
+        for acct in &mut cloned.accounts {
+            acct.pending_reserved_cash = 0;
+            acct.pending_reserved_base = 0;
+            acct.pending_spot_res_cash = 0;
+            acct.pending_open_orders = 0;
+            acct.cached_total_valid = false;
+        }
+        for ord in &mut cloned.live_orders {
+            ord.pending_resize_head = None;
+        }
+        for line_slot in 0..cloned.acct_lines.len() {
+            let (active, acct_slot) = {
+                let line = &mut cloned.acct_lines[line_slot];
+                if !line.active {
+                    continue;
+                }
+                line.pending_buys = 0;
+                line.pending_sells = 0;
+                line.pending_frag_loss = 0;
+                line.pending_raw_loss_pos = 0;
+                line.pending_cash_buy = 0;
+                line.pending_cash_sell = 0;
+                line.pending_order_count = 0;
+                line.pending_base = 0;
+                line.head_pending_in_line = None;
+                line.cached_req_valid = false;
+                line.pos_only_req_valid = false;
+                (line.active, line.acct_slot)
+            };
+            if active {
+                cloned.maybe_free_line(acct_slot, line_slot);
+            }
+        }
+        cloned
+    }
 }
 
 impl AdmissionGate {
@@ -948,6 +1228,25 @@ impl AdmissionGate {
         config: AdmissionGateConfig,
         tier_table: LinearTierTable,
     ) -> Result<(Self, Option<PrivilegedCap>), RiskError> {
+        let cap_orders = config.initial_order_capacity.max(16);
+        Self::with_capacities(
+            config, tier_table, cap_orders, cap_orders, cap_orders, cap_orders,
+        )
+    }
+
+    /// Creates an [`AdmissionGate`] with explicit pre-allocated capacities for accounts,
+    /// per-account instrument lines, live orders, and concurrent pending holds (**I10**).
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidConfig`] when `config.validate()` fails.
+    pub fn with_capacities(
+        config: AdmissionGateConfig,
+        tier_table: LinearTierTable,
+        accounts: usize,
+        lines: usize,
+        orders: usize,
+        pending_holds: usize,
+    ) -> Result<(Self, Option<PrivilegedCap>), RiskError> {
         config.validate()?;
         let gate_id = NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed);
         let cap = if config.enable_privileged_cap {
@@ -955,33 +1254,59 @@ impl AdmissionGate {
         } else {
             None
         };
-        let cap_orders = config.initial_order_capacity.max(16);
+        let cap_accts = accounts.max(16);
+        let cap_lines = lines.max(16);
+        let cap_orders = orders.max(config.initial_order_capacity).max(16);
+        let cap_pending = pending_holds.max(16);
         let gate = Self {
             gate_id,
             config,
             tier_table,
             hierarchy: HierarchicalGate::new(),
-            scope_orders: ScopeOrderLedger::new(),
-            pending_scope_ledger: PendingScopeLedger::new(),
-            accounts: Vec::with_capacity(cap_orders),
-            account_map: SlotHashTable::with_capacity(cap_orders),
+            scope_orders: ScopeOrderLedger::with_capacity(
+                cap_lines.max(cap_accts),
+                cap_lines.saturating_mul(2),
+            ),
+            pending_scope_ledger: PendingScopeLedger::with_capacity(
+                cap_lines.max(cap_accts),
+                cap_lines.saturating_mul(2),
+            ),
+            accounts: Vec::with_capacity(cap_accts),
+            account_map: SlotHashTable::with_capacity(cap_accts),
+            last_acct: None,
             live_orders: Vec::with_capacity(cap_orders),
             free_slots: Vec::with_capacity(cap_orders),
+            dense_order_slots: vec![None; DENSE_LIMIT],
             order_map: SlotHashTable::with_capacity(cap_orders),
-            pending_holds: Vec::with_capacity(cap_orders.min(256)),
-            free_pending_slots: Vec::with_capacity(cap_orders.min(256)),
-            pending_token_map: SlotHashTable::with_capacity(cap_orders.min(256)),
+            pending_holds: Vec::with_capacity(cap_pending),
+            free_pending_slots: Vec::with_capacity(cap_pending),
             active_pending_count: 0,
-            acct_lines: Vec::with_capacity(cap_orders),
-            free_line_slots: Vec::with_capacity(cap_orders),
-            line_map: SlotHashTable::with_capacity(cap_orders),
+            unflushed_pending_slot: None,
+            acct_lines: Vec::with_capacity(cap_lines),
+            free_line_slots: Vec::with_capacity(cap_lines),
+            line_map: SlotHashTable::with_capacity(cap_lines),
             dense_marks: vec![MarkEntry::default(); DENSE_LIMIT],
-            sparse_marks: BTreeMap::new(),
-            marks_epoch: 0,
+            sparse_marks: Vec::with_capacity(cap_lines),
+            sparse_mark_map: SlotHashTable::with_capacity(cap_lines),
+            next_mark_seq: 0,
             next_token: 1,
             resting_scratch: Vec::with_capacity(cap_orders.min(256)),
+            rule_cache: vec![CachedRuleEntry::default(); RULE_CACHE_SIZE],
         };
         Ok((gate, cap))
+    }
+
+    /// Pre-reserves capacity for at least `additional_orders` additional concurrent live orders
+    /// and pending holds so hot-path cycles remain zero-allocation (**I10**).
+    pub fn reserve_order_capacity(&mut self, additional_orders: usize) {
+        self.live_orders.reserve(additional_orders);
+        self.free_slots.reserve(additional_orders);
+        self.order_map
+            .reserve(self.order_map.len.saturating_add(additional_orders));
+        self.pending_holds.reserve(additional_orders);
+        self.free_pending_slots.reserve(additional_orders);
+        self.resting_scratch.reserve(additional_orders);
+        self.scope_orders.reserve_inst_exposures(additional_orders);
     }
 
     /// Returns this gate's unique identifier bound to its minted [`PrivilegedCap`].
@@ -1009,12 +1334,23 @@ impl AdmissionGate {
 
     #[inline]
     fn get_account_slot(&self, account: AccountId) -> Option<usize> {
+        if let Some((cached_id, slot)) = self.last_acct {
+            if cached_id == account {
+                return Some(slot);
+            }
+        }
         self.account_map.get(account.0)
     }
 
     #[inline]
     fn get_or_create_account_slot(&mut self, account: AccountId) -> usize {
+        if let Some((cached_id, slot)) = self.last_acct {
+            if cached_id == account {
+                return slot;
+            }
+        }
         if let Some(slot) = self.account_map.get(account.0) {
+            self.last_acct = Some((account, slot));
             return slot;
         }
         let slot = self.accounts.len();
@@ -1025,12 +1361,54 @@ impl AdmissionGate {
             ..AccountAdmissionState::default()
         });
         self.account_map.insert(account.0, slot);
+        self.last_acct = Some((account, slot));
         slot
+    }
+
+    #[inline]
+    fn get_line_slot_for_acct(&self, acct_slot: usize, instrument: InstrumentId) -> Option<usize> {
+        if let Some((cached_inst, ls)) = self.accounts[acct_slot].last_line {
+            if cached_inst == instrument {
+                return Some(ls);
+            }
+        }
+        let account = self.accounts[acct_slot].account;
+        self.line_map.get((account.0, instrument.0))
     }
 
     #[inline]
     fn get_line_slot(&self, account: AccountId, instrument: InstrumentId) -> Option<usize> {
         self.line_map.get((account.0, instrument.0))
+    }
+
+    #[inline]
+    fn get_or_create_mark_head_mut(&mut self, instrument: InstrumentId) -> &mut Option<usize> {
+        if let Ok(u) = usize::try_from(instrument.0) {
+            if u < DENSE_LIMIT {
+                return &mut self.dense_marks[u].head_line_for_inst;
+            }
+        }
+        let slot = if let Some(s) = self.sparse_mark_map.get(instrument.0) {
+            s
+        } else {
+            let s = self.sparse_marks.len();
+            self.sparse_marks.push(MarkEntry::default());
+            self.sparse_mark_map.insert(instrument.0, s);
+            s
+        };
+        &mut self.sparse_marks[slot].head_line_for_inst
+    }
+
+    #[inline]
+    fn get_mark_entry_mut(&mut self, instrument: InstrumentId) -> Option<&mut MarkEntry> {
+        if let Ok(u) = usize::try_from(instrument.0) {
+            if u < DENSE_LIMIT {
+                return Some(&mut self.dense_marks[u]);
+            }
+        }
+        self.sparse_mark_map
+            .get(instrument.0)
+            .map(|slot| &mut self.sparse_marks[slot])
     }
 
     #[inline]
@@ -1047,12 +1425,19 @@ impl AdmissionGate {
         contract_num: u128,
         contract_den: u128,
     ) -> usize {
+        if let Some((cached_inst, ls)) = self.accounts[acct_slot].last_line {
+            if cached_inst == instrument {
+                return ls;
+            }
+        }
         if let Some(slot) = self.line_map.get((account.0, instrument.0)) {
+            self.accounts[acct_slot].last_line = Some((instrument, slot));
             return slot;
         }
         let old_head = self.accounts[acct_slot].head_line;
         let line = AcctLineState {
             account,
+            acct_slot,
             instrument_id: instrument,
             kind,
             mark_price_ticks,
@@ -1077,34 +1462,130 @@ impl AdmissionGate {
             self.acct_lines[prev_h].prev_line = Some(slot);
         }
         self.accounts[acct_slot].head_line = Some(slot);
+        self.accounts[acct_slot].last_line = Some((instrument, slot));
         self.line_map.insert((account.0, instrument.0), slot);
+
+        // Subscribe this line to `instrument`'s intrusive mark-watcher list (#27 N2).
+        let old_inst_head = *self.get_or_create_mark_head_mut(instrument);
+        *self.get_or_create_mark_head_mut(instrument) = Some(slot);
+        self.acct_lines[slot].next_in_inst = old_inst_head;
+        if let Some(prev_ih) = old_inst_head {
+            self.acct_lines[prev_ih].prev_in_inst = Some(slot);
+        }
         slot
     }
 
     #[inline]
+    fn mark_line_dirty(&mut self, acct_slot: usize, line_slot: usize) {
+        if self.acct_lines[line_slot].mark_dirty {
+            return;
+        }
+        let old_head = self.accounts[acct_slot].head_dirty_line;
+        self.acct_lines[line_slot].mark_dirty = true;
+        self.acct_lines[line_slot].prev_dirty_line = None;
+        self.acct_lines[line_slot].next_dirty_line = old_head;
+        if let Some(h) = old_head {
+            self.acct_lines[h].prev_dirty_line = Some(line_slot);
+        }
+        self.accounts[acct_slot].head_dirty_line = Some(line_slot);
+        self.accounts[acct_slot].cached_total_valid = false;
+    }
+
+    #[inline]
+    fn clear_line_dirty(&mut self, acct_slot: usize, line_slot: usize) {
+        if !self.acct_lines[line_slot].mark_dirty {
+            return;
+        }
+        let prev = self.acct_lines[line_slot].prev_dirty_line;
+        let next = self.acct_lines[line_slot].next_dirty_line;
+        self.acct_lines[line_slot].mark_dirty = false;
+        self.acct_lines[line_slot].prev_dirty_line = None;
+        self.acct_lines[line_slot].next_dirty_line = None;
+        if let Some(p) = prev {
+            self.acct_lines[p].next_dirty_line = next;
+        } else {
+            self.accounts[acct_slot].head_dirty_line = next;
+        }
+        if let Some(n) = next {
+            self.acct_lines[n].prev_dirty_line = prev;
+        }
+    }
+
+    #[inline]
     fn maybe_free_line(&mut self, acct_slot: usize, line_slot: usize) {
-        let l = self.acct_lines[line_slot];
-        if !l.active
-            || l.pos_lots != 0
-            || l.live_order_count != 0
-            || l.pending_order_count != 0
-            || l.committed_base != 0
-            || l.pending_base != 0
+        let (
+            active,
+            pre_registered,
+            pos_lots,
+            live_cnt,
+            pend_cnt,
+            comm_base,
+            pend_base,
+            prev_line,
+            next_line,
+            prev_in_inst,
+            next_in_inst,
+            account,
+            inst,
+        ) = {
+            let l = &self.acct_lines[line_slot];
+            (
+                l.active,
+                l.pre_registered,
+                l.pos_lots,
+                l.live_order_count,
+                l.pending_order_count,
+                l.committed_base,
+                l.pending_base,
+                l.prev_line,
+                l.next_line,
+                l.prev_in_inst,
+                l.next_in_inst,
+                l.account,
+                l.instrument_id,
+            )
+        };
+        if !active
+            || pre_registered
+            || pos_lots != 0
+            || live_cnt != 0
+            || pend_cnt != 0
+            || comm_base != 0
+            || pend_base != 0
         {
             return;
         }
-        self.acct_lines[line_slot].active = false;
-        self.acct_lines[line_slot].prev_line = None;
-        self.acct_lines[line_slot].next_line = None;
-        if let Some(prev_s) = l.prev_line {
-            self.acct_lines[prev_s].next_line = l.next_line;
+        self.clear_line_dirty(acct_slot, line_slot);
+        {
+            let l_mut = &mut self.acct_lines[line_slot];
+            l_mut.active = false;
+            l_mut.prev_line = None;
+            l_mut.next_line = None;
+            l_mut.prev_in_inst = None;
+            l_mut.next_in_inst = None;
+            l_mut.head_order_in_line = None;
+            l_mut.head_pending_in_line = None;
+        }
+        if let Some(prev_s) = prev_line {
+            self.acct_lines[prev_s].next_line = next_line;
         } else {
-            self.accounts[acct_slot].head_line = l.next_line;
+            self.accounts[acct_slot].head_line = next_line;
         }
-        if let Some(next_s) = l.next_line {
-            self.acct_lines[next_s].prev_line = l.prev_line;
+        if let Some(next_s) = next_line {
+            self.acct_lines[next_s].prev_line = prev_line;
         }
-        self.line_map.remove((l.account.0, l.instrument_id.0));
+        if let Some(prev_i) = prev_in_inst {
+            self.acct_lines[prev_i].next_in_inst = next_in_inst;
+        } else if let Some(me) = self.get_mark_entry_mut(inst) {
+            me.head_line_for_inst = next_in_inst;
+        }
+        if let Some(next_i) = next_in_inst {
+            self.acct_lines[next_i].prev_in_inst = prev_in_inst;
+        }
+        if self.accounts[acct_slot].last_line == Some((inst, line_slot)) {
+            self.accounts[acct_slot].last_line = None;
+        }
+        self.line_map.remove((account.0, inst.0));
         self.free_line_slots.push(line_slot);
     }
 
@@ -1129,6 +1610,85 @@ impl AdmissionGate {
             .register_scope_chain(chain, instrument);
     }
 
+    /// Pre-registers `(account, instrument)` line state and mark watcher entry so subsequent
+    /// operations on that `(account, instrument)` perform zero heap allocations (**I10**, #53).
+    pub fn pre_register_account_line(&mut self, account: AccountId, instrument: InstrumentId) {
+        let acct_slot = self.get_or_create_account_slot(account);
+        let _ = self.get_or_create_mark_head_mut(instrument);
+        let line_slot = self.get_or_create_line_slot(
+            acct_slot,
+            account,
+            instrument,
+            InstrumentKind::LinearFutureOrPerp,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        self.acct_lines[line_slot].pre_registered = true;
+    }
+
+    /// Bulk-pre-registers `instruments` for `account` across account lines, mark entries,
+    /// committed `ScopeOrderLedger`, and `PendingScopeLedger` so subsequent cycles across
+    /// sparse instruments perform zero heap allocations (**I10**, #53).
+    pub fn pre_register_instruments(&mut self, account: AccountId, instruments: &[InstrumentId]) {
+        let acct_slot = self.get_or_create_account_slot(account);
+        if instruments.is_empty() {
+            self.scope_orders.register_scope(ScopeKey::Global);
+            self.scope_orders.register_scope(ScopeKey::Account(account));
+            self.pending_scope_ledger.register_scope(ScopeKey::Global);
+            self.pending_scope_ledger
+                .register_scope(ScopeKey::Account(account));
+            return;
+        }
+        let n = instruments.len();
+        self.acct_lines.reserve(n);
+        self.line_map.reserve(self.line_map.len.saturating_add(n));
+        self.sparse_marks.reserve(n);
+        self.sparse_mark_map
+            .reserve(self.sparse_mark_map.len.saturating_add(n));
+        self.scope_orders.reserve_sparse_scopes(0, 1, 0, 0, n);
+        self.scope_orders
+            .reserve_inst_exposures(n.saturating_mul(6));
+        self.pending_scope_ledger
+            .reserve(n.saturating_add(1), n.saturating_mul(6));
+
+        self.scope_orders.register_scope(ScopeKey::Global);
+        self.scope_orders.register_scope(ScopeKey::Account(account));
+        self.pending_scope_ledger.register_scope(ScopeKey::Global);
+        self.pending_scope_ledger
+            .register_scope(ScopeKey::Account(account));
+
+        for &inst in instruments {
+            let _ = self.get_or_create_mark_head_mut(inst);
+            let line_slot = self.get_or_create_line_slot(
+                acct_slot,
+                account,
+                inst,
+                InstrumentKind::LinearFutureOrPerp,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            self.acct_lines[line_slot].pre_registered = true;
+            self.scope_orders
+                .register_scope_instrument(ScopeKey::Global, inst);
+            self.scope_orders
+                .register_scope_instrument(ScopeKey::Account(account), inst);
+            self.scope_orders
+                .register_scope_instrument(ScopeKey::Instrument(inst), inst);
+            self.pending_scope_ledger
+                .register_scope_instrument(ScopeKey::Global, inst);
+            self.pending_scope_ledger
+                .register_scope_instrument(ScopeKey::Account(account), inst);
+            self.pending_scope_ledger
+                .register_scope_instrument(ScopeKey::Instrument(inst), inst);
+        }
+    }
+
     /// Pre-registers `(account, scope_chain)` entries so hot-path checks/commits do `0` allocs.
     pub fn pre_register(&mut self, account: AccountId, scope_chain: &[ScopeKey; 6]) {
         let _ = self.get_or_create_account_slot(account);
@@ -1140,9 +1700,7 @@ impl AdmissionGate {
         }
         if let Some(inst) = inst_opt {
             self.register_scope_chain(scope_chain, inst);
-            if usize::try_from(inst.0).is_ok_and(|u| u >= DENSE_LIMIT) {
-                self.sparse_marks.entry(inst).or_default();
-            }
+            self.pre_register_account_line(account, inst);
         } else {
             for &s in scope_chain {
                 self.register_scope(s);
@@ -1185,17 +1743,22 @@ impl AdmissionGate {
     }
 
     #[inline]
-    fn get_mark(&self, instrument: InstrumentId) -> Option<MarkEntry> {
+    fn get_mark(&self, instrument: InstrumentId) -> Option<&MarkEntry> {
         if let Ok(u) = usize::try_from(instrument.0) {
             if u < DENSE_LIMIT {
-                let entry = self.dense_marks[u];
+                let entry = &self.dense_marks[u];
                 return entry.set.then_some(entry);
             }
         }
-        self.sparse_marks
-            .get(&instrument)
-            .copied()
+        self.sparse_mark_map
+            .get(instrument.0)
+            .map(|slot| &self.sparse_marks[slot])
             .filter(|e| e.set)
+    }
+
+    #[inline]
+    fn get_mark_copy(&self, instrument: InstrumentId) -> Option<MarkEntry> {
+        self.get_mark(instrument).copied()
     }
 
     #[inline]
@@ -1205,7 +1768,7 @@ impl AdmissionGate {
         mark_price_ticks: u128,
         index_price_ticks: u128,
     ) -> u64 {
-        if let Ok(u) = usize::try_from(instrument.0) {
+        let (changed, seq, head_line) = if let Ok(u) = usize::try_from(instrument.0) {
             if u < DENSE_LIMIT {
                 let entry = &mut self.dense_marks[u];
                 if entry.set
@@ -1214,37 +1777,83 @@ impl AdmissionGate {
                 {
                     return entry.seq;
                 }
-                self.marks_epoch = self.marks_epoch.wrapping_add(1);
-                let seq = self.marks_epoch;
-                *entry = MarkEntry {
-                    mark_price_ticks,
-                    index_price_ticks,
-                    seq,
-                    set: true,
+                self.next_mark_seq = self.next_mark_seq.wrapping_add(1);
+                let seq = self.next_mark_seq;
+                entry.mark_price_ticks = mark_price_ticks;
+                entry.index_price_ticks = index_price_ticks;
+                entry.seq = seq;
+                entry.set = true;
+                (true, seq, entry.head_line_for_inst)
+            } else {
+                self.record_sparse_mark(instrument, mark_price_ticks, index_price_ticks)
+            }
+        } else {
+            self.record_sparse_mark(instrument, mark_price_ticks, index_price_ticks)
+        };
+
+        if changed {
+            let mut cursor = head_line;
+            while let Some(line_slot) = cursor {
+                let (next_in_inst, active, mark_dirty, non_empty, acct_slot) = {
+                    let l = &self.acct_lines[line_slot];
+                    let non_empty = l.pos_lots != 0
+                        || l.live_order_count != 0
+                        || l.pending_order_count != 0
+                        || l.committed_base != 0
+                        || l.pending_base != 0;
+                    (
+                        l.next_in_inst,
+                        l.active,
+                        l.mark_dirty,
+                        non_empty,
+                        l.acct_slot,
+                    )
                 };
-                return seq;
+                cursor = next_in_inst;
+                if active && !mark_dirty && non_empty {
+                    self.mark_line_dirty(acct_slot, line_slot);
+                }
             }
         }
-        if let Some(entry) = self.sparse_marks.get(&instrument).copied() {
+        seq
+    }
+
+    #[inline]
+    fn record_sparse_mark(
+        &mut self,
+        instrument: InstrumentId,
+        mark_price_ticks: u128,
+        index_price_ticks: u128,
+    ) -> (bool, u64, Option<usize>) {
+        if let Some(slot) = self.sparse_mark_map.get(instrument.0) {
+            let entry = &mut self.sparse_marks[slot];
             if entry.set
                 && entry.mark_price_ticks == mark_price_ticks
                 && entry.index_price_ticks == index_price_ticks
             {
-                return entry.seq;
+                return (false, entry.seq, None);
             }
-        }
-        self.marks_epoch = self.marks_epoch.wrapping_add(1);
-        let seq = self.marks_epoch;
-        self.sparse_marks.insert(
-            instrument,
-            MarkEntry {
+            self.next_mark_seq = self.next_mark_seq.wrapping_add(1);
+            let seq = self.next_mark_seq;
+            entry.mark_price_ticks = mark_price_ticks;
+            entry.index_price_ticks = index_price_ticks;
+            entry.seq = seq;
+            entry.set = true;
+            (true, seq, entry.head_line_for_inst)
+        } else {
+            self.next_mark_seq = self.next_mark_seq.wrapping_add(1);
+            let seq = self.next_mark_seq;
+            let slot = self.sparse_marks.len();
+            self.sparse_marks.push(MarkEntry {
                 mark_price_ticks,
                 index_price_ticks,
                 seq,
                 set: true,
-            },
-        );
-        seq
+                head_line_for_inst: None,
+            });
+            self.sparse_mark_map.insert(instrument.0, slot);
+            (true, seq, None)
+        }
     }
 
     /// Marks an existing resting order as `PendingCancel` while keeping **all** its
@@ -1325,7 +1934,33 @@ impl AdmissionGate {
 
     #[inline]
     fn find_slot(&self, order_id: OrderId) -> Option<usize> {
+        if let Ok(u) = usize::try_from(order_id.0) {
+            if u < DENSE_LIMIT {
+                return self.dense_order_slots[u];
+            }
+        }
         self.order_map.get(order_id.0)
+    }
+
+    #[inline]
+    fn insert_order_slot(&mut self, order_id: OrderId, slot: usize) {
+        if let Ok(u) = usize::try_from(order_id.0) {
+            if u < DENSE_LIMIT {
+                self.dense_order_slots[u] = Some(slot);
+                return;
+            }
+        }
+        self.order_map.insert(order_id.0, slot);
+    }
+
+    #[inline]
+    fn remove_order_slot(&mut self, order_id: OrderId) -> Option<usize> {
+        if let Ok(u) = usize::try_from(order_id.0) {
+            if u < DENSE_LIMIT {
+                return self.dense_order_slots[u].take();
+            }
+        }
+        self.order_map.remove(order_id.0)
     }
 
     #[inline]
@@ -1352,16 +1987,41 @@ impl AdmissionGate {
 
     /// Commits a settled [`AdmissionHold`] into resting state under `order_id`,
     /// returning `Err(RejectReason::InvalidState)` and rolling back `hold` if
-    /// `order_id` is already live (unless `hold` is an in-place resize of `order_id`).
+    /// `order_id` is already live (unless `hold` is an in-place resize of `order_id`),
+    /// if `hold` belongs to a different [`AdmissionGate`] (#46), or if the target order
+    /// of a resize is no longer active (#47).
     ///
     /// # Errors
-    /// Returns [`RejectReason::InvalidState`] on duplicate live `order_id` or missing
-    /// target order during an in-place resize.
+    /// Returns [`RejectReason::InvalidState`] on foreign gate hold, duplicate live
+    /// `order_id`, or missing/inactive target order during a resize.
     pub fn try_commit(
         &mut self,
         hold: AdmissionHold,
         order_id: OrderId,
     ) -> Result<(), RejectReason> {
+        if hold.gate_id != self.gate_id {
+            core::mem::forget(hold);
+            return Err(RejectReason::InvalidState);
+        }
+        let pslot = hold.pending_slot;
+        let is_valid_pending = self
+            .pending_holds
+            .get(pslot)
+            .is_some_and(|p| p.active && p.token == hold.token);
+        if !is_valid_pending {
+            core::mem::forget(hold);
+            return Err(RejectReason::InvalidState);
+        }
+        if let Some(target_id) = hold.replaces_order {
+            let linked_slot = self.pending_holds[pslot].linked_live_slot;
+            let target_ok = self
+                .find_slot(target_id)
+                .is_some_and(|s| self.live_orders[s].active && linked_slot == Some(s));
+            if !target_ok {
+                self.rollback(hold);
+                return Err(RejectReason::InvalidState);
+            }
+        }
         if hold.replaces_order != Some(order_id) && self.find_slot(order_id).is_some() {
             self.rollback(hold);
             return Err(RejectReason::InvalidState);
@@ -1432,6 +2092,7 @@ impl AdmissionGate {
     }
 
     /// Refreshes resting & pending order losses on `(acct_slot, line_slot)` when mark/index changed.
+    /// Walks only the intrusive lists on `line_slot` (`O(R_line)` instead of `O(R_account)`, #27).
     fn refresh_line_orders_for_mark(
         &mut self,
         acct_slot: usize,
@@ -1441,47 +2102,92 @@ impl AdmissionGate {
         new_mark_seq: u64,
         fee_model: &dyn FeeModel,
     ) -> Result<(), RejectReason> {
-        let inst = self.acct_lines[line_slot].instrument_id;
-        let line_cur = self.acct_lines[line_slot];
-        if line_cur.live_order_count == 0 && line_cur.pending_order_count == 0 {
-            self.acct_lines[line_slot].mark_price_ticks = new_mark;
-            self.acct_lines[line_slot].index_price_ticks = new_index;
-            self.acct_lines[line_slot].last_mark_seq = new_mark_seq;
-            self.acct_lines[line_slot].cached_req_valid = false;
+        let (inst, live_cnt, pend_cnt, head_order, head_pending) = {
+            let l = &self.acct_lines[line_slot];
+            (
+                l.instrument_id,
+                l.live_order_count,
+                l.pending_order_count,
+                l.head_order_in_line,
+                l.head_pending_in_line,
+            )
+        };
+        if live_cnt == 0 && pend_cnt == 0 {
+            {
+                let l = &mut self.acct_lines[line_slot];
+                l.mark_price_ticks = new_mark;
+                l.index_price_ticks = new_index;
+                l.last_mark_seq = new_mark_seq;
+                l.cached_req_valid = false;
+                l.pos_only_req_valid = false;
+            }
             self.accounts[acct_slot].cached_total_valid = false;
+            self.clear_line_dirty(acct_slot, line_slot);
             return Ok(());
         }
 
         let mut rest_frag = 0_i128;
         let mut rest_raw_pos = 0_i128;
-        let mut cursor = self.accounts[acct_slot].head_order;
+        let mut cursor = head_order;
         while let Some(slot) = cursor {
-            let ord = self.live_orders[slot];
-            cursor = ord.next_in_acct;
-            if !ord.active
-                || ord.order.instrument_id != inst
-                || ord.order.kind == InstrumentKind::Spot
-            {
-                continue;
-            }
-            let (d_lot, frag, raw) = if ord.order.mark_price_ticks == new_mark
-                && ord.order.index_price_ticks == new_index
-            {
-                (ord.d_lot, ord.frag_loss_quanta, ord.raw_loss_quanta)
-            } else {
-                let (d_lot, frag, raw) = self.recompute_order_loss_at_mark(
-                    inst,
+            let (
+                next_in_line,
+                active,
+                kind,
+                side,
+                remaining_lots,
+                limit_price_ticks,
+                cur_mark,
+                cur_index,
+                lot_size,
+                contract_num,
+                contract_den,
+                per_lot_fee_slack,
+                sell_fee_bound,
+                old_d_lot,
+                old_frag,
+                old_raw,
+            ) = {
+                let ord = &self.live_orders[slot];
+                (
+                    ord.next_in_line,
+                    ord.active,
                     ord.order.kind,
                     ord.order.side,
                     ord.remaining_lots,
                     ord.order.limit_price_ticks,
-                    new_mark,
-                    new_index,
+                    ord.order.mark_price_ticks,
+                    ord.order.index_price_ticks,
                     ord.order.lot_size,
                     ord.order.contract_num,
                     ord.order.contract_den,
                     ord.per_lot_fee_slack,
                     ord.sell_fee_bound,
+                    ord.d_lot,
+                    ord.frag_loss_quanta,
+                    ord.raw_loss_quanta,
+                )
+            };
+            cursor = next_in_line;
+            if !active || kind == InstrumentKind::Spot {
+                continue;
+            }
+            let (d_lot, frag, raw) = if cur_mark == new_mark && cur_index == new_index {
+                (old_d_lot, old_frag, old_raw)
+            } else {
+                let (d_lot, frag, raw) = self.recompute_order_loss_at_mark(
+                    inst,
+                    kind,
+                    side,
+                    remaining_lots,
+                    limit_price_ticks,
+                    new_mark,
+                    new_index,
+                    lot_size,
+                    contract_num,
+                    contract_den,
+                    per_lot_fee_slack,
+                    sell_fee_bound,
                     fee_model,
                 )?;
                 let mut_ord = &mut self.live_orders[slot];
@@ -1510,44 +2216,86 @@ impl AdmissionGate {
         // Refresh pending holds on this instrument (for non-resize holds; resize delta stays bounded).
         let mut pend_frag = 0_i128;
         let mut pend_raw_pos = 0_i128;
-        let mut pcursor = self.accounts[acct_slot].head_pending;
+        let mut pcursor = head_pending;
         while let Some(pslot) = pcursor {
-            let ph = self.pending_holds[pslot];
-            pcursor = ph.next_in_acct;
-            if !ph.active || ph.instrument != inst || ph.kind == InstrumentKind::Spot {
+            let (
+                next_in_line,
+                active,
+                kind,
+                side,
+                qty_lots,
+                limit_price_ticks,
+                cur_mark,
+                cur_index,
+                lot_size,
+                contract_num,
+                contract_den,
+                per_lot_fee_slack,
+                sell_fee_bound,
+                old_d_lot,
+                old_frag,
+                old_raw,
+                is_new,
+                delta_frag,
+                delta_raw,
+            ) = {
+                let ph = &self.pending_holds[pslot];
+                (
+                    ph.next_in_line,
+                    ph.active,
+                    ph.kind,
+                    ph.side,
+                    ph.qty_lots,
+                    ph.limit_price_ticks,
+                    ph.mark_price_ticks,
+                    ph.index_price_ticks,
+                    ph.lot_size,
+                    ph.contract_num,
+                    ph.contract_den,
+                    ph.per_lot_fee_slack,
+                    ph.sell_fee_bound,
+                    ph.d_lot,
+                    ph.frag_loss_quanta,
+                    ph.raw_loss_quanta,
+                    ph.replaces_order.is_none(),
+                    ph.delta_frag_loss,
+                    ph.delta_raw_loss_pos,
+                )
+            };
+            pcursor = next_in_line;
+            if !active || kind == InstrumentKind::Spot {
                 continue;
             }
-            if ph.replaces_order.is_none() {
-                let (d_lot, frag, raw) =
-                    if ph.mark_price_ticks == new_mark && ph.index_price_ticks == new_index {
-                        (ph.d_lot, ph.frag_loss_quanta, ph.raw_loss_quanta)
-                    } else {
-                        let (d_lot, frag, raw) = self.recompute_order_loss_at_mark(
-                            inst,
-                            ph.kind,
-                            ph.side,
-                            ph.qty_lots,
-                            ph.limit_price_ticks,
-                            new_mark,
-                            new_index,
-                            ph.lot_size,
-                            ph.contract_num,
-                            ph.contract_den,
-                            ph.per_lot_fee_slack,
-                            ph.sell_fee_bound,
-                            fee_model,
-                        )?;
-                        let mut_ph = &mut self.pending_holds[pslot];
-                        mut_ph.d_lot = d_lot;
-                        mut_ph.frag_loss_quanta = frag;
-                        mut_ph.raw_loss_quanta = raw;
-                        mut_ph.delta_frag_loss = frag;
-                        mut_ph.delta_raw_loss_pos = raw.max(0);
-                        mut_ph.mark_price_ticks = new_mark;
-                        mut_ph.index_price_ticks = new_index;
-                        mut_ph.mark_seq = new_mark_seq;
-                        (d_lot, frag, raw)
-                    };
+            if is_new {
+                let (d_lot, frag, raw) = if cur_mark == new_mark && cur_index == new_index {
+                    (old_d_lot, old_frag, old_raw)
+                } else {
+                    let (d_lot, frag, raw) = self.recompute_order_loss_at_mark(
+                        inst,
+                        kind,
+                        side,
+                        qty_lots,
+                        limit_price_ticks,
+                        new_mark,
+                        new_index,
+                        lot_size,
+                        contract_num,
+                        contract_den,
+                        per_lot_fee_slack,
+                        sell_fee_bound,
+                        fee_model,
+                    )?;
+                    let mut_ph = &mut self.pending_holds[pslot];
+                    mut_ph.d_lot = d_lot;
+                    mut_ph.frag_loss_quanta = frag;
+                    mut_ph.raw_loss_quanta = raw;
+                    mut_ph.delta_frag_loss = frag;
+                    mut_ph.delta_raw_loss_pos = raw.max(0);
+                    mut_ph.mark_price_ticks = new_mark;
+                    mut_ph.index_price_ticks = new_index;
+                    mut_ph.mark_seq = new_mark_seq;
+                    (d_lot, frag, raw)
+                };
                 let _ = d_lot;
                 pend_frag = pend_frag
                     .checked_add(frag)
@@ -1557,27 +2305,32 @@ impl AdmissionGate {
                     .ok_or(RejectReason::ArithmeticOverflow)?;
             } else {
                 pend_frag = pend_frag
-                    .checked_add(ph.delta_frag_loss)
+                    .checked_add(delta_frag)
                     .ok_or(RejectReason::ArithmeticOverflow)?;
                 pend_raw_pos = pend_raw_pos
-                    .checked_add(ph.delta_raw_loss_pos)
+                    .checked_add(delta_raw)
                     .ok_or(RejectReason::ArithmeticOverflow)?;
             }
         }
 
-        let line = &mut self.acct_lines[line_slot];
-        line.resting_frag_loss = rest_frag;
-        line.resting_raw_loss_pos = rest_raw_pos;
-        line.pending_frag_loss = pend_frag;
-        line.pending_raw_loss_pos = pend_raw_pos;
-        line.mark_price_ticks = new_mark;
-        line.index_price_ticks = new_index;
-        line.last_mark_seq = new_mark_seq;
-        line.cached_req_valid = false;
+        {
+            let line = &mut self.acct_lines[line_slot];
+            line.resting_frag_loss = rest_frag;
+            line.resting_raw_loss_pos = rest_raw_pos;
+            line.pending_frag_loss = pend_frag;
+            line.pending_raw_loss_pos = pend_raw_pos;
+            line.mark_price_ticks = new_mark;
+            line.index_price_ticks = new_index;
+            line.last_mark_seq = new_mark_seq;
+            line.cached_req_valid = false;
+            line.pos_only_req_valid = false;
+        }
         self.accounts[acct_slot].cached_total_valid = false;
+        self.clear_line_dirty(acct_slot, line_slot);
         Ok(())
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn compute_line_req_from_parts(
         &self,
@@ -1604,36 +2357,50 @@ impl AdmissionGate {
                 if q_lots == 0 && buys == 0 && sells == 0 && frag_loss == 0 && raw_loss_pos == 0 {
                     return Ok(0);
                 }
-                let (im_q, _) = if q_lots == 0 {
-                    (0, 0)
-                } else {
-                    self.tier_table
-                        .margin_for_lots(q, mark_price_ticks, lot_size, contract_num, contract_den)
-                        .map_err(|_| RejectReason::ArithmeticOverflow)?
-                };
-                let im_b = if buys == 0 {
-                    im_q
-                } else {
+                let worst_im = if q_lots >= 0 && buys > 0 && sells == 0 {
                     let qb = q
                         .checked_add(i128::from(buys))
                         .ok_or(RejectReason::ArithmeticOverflow)?;
                     self.tier_table
-                        .margin_for_lots(qb, mark_price_ticks, lot_size, contract_num, contract_den)
+                        .im_for_lots(qb, mark_price_ticks, lot_size, contract_num, contract_den)
                         .map_err(|_| RejectReason::ArithmeticOverflow)?
-                        .0
-                };
-                let im_s = if sells == 0 {
-                    im_q
-                } else {
+                } else if q_lots <= 0 && sells > 0 && buys == 0 {
                     let qs = q
                         .checked_sub(i128::from(sells))
                         .ok_or(RejectReason::ArithmeticOverflow)?;
                     self.tier_table
-                        .margin_for_lots(qs, mark_price_ticks, lot_size, contract_num, contract_den)
+                        .im_for_lots(qs, mark_price_ticks, lot_size, contract_num, contract_den)
                         .map_err(|_| RejectReason::ArithmeticOverflow)?
-                        .0
+                } else {
+                    let im_q = if q_lots == 0 {
+                        0
+                    } else {
+                        self.tier_table
+                            .im_for_lots(q, mark_price_ticks, lot_size, contract_num, contract_den)
+                            .map_err(|_| RejectReason::ArithmeticOverflow)?
+                    };
+                    let im_b = if buys == 0 {
+                        im_q
+                    } else {
+                        let qb = q
+                            .checked_add(i128::from(buys))
+                            .ok_or(RejectReason::ArithmeticOverflow)?;
+                        self.tier_table
+                            .im_for_lots(qb, mark_price_ticks, lot_size, contract_num, contract_den)
+                            .map_err(|_| RejectReason::ArithmeticOverflow)?
+                    };
+                    let im_s = if sells == 0 {
+                        im_q
+                    } else {
+                        let qs = q
+                            .checked_sub(i128::from(sells))
+                            .ok_or(RejectReason::ArithmeticOverflow)?;
+                        self.tier_table
+                            .im_for_lots(qs, mark_price_ticks, lot_size, contract_num, contract_den)
+                            .map_err(|_| RejectReason::ArithmeticOverflow)?
+                    };
+                    im_q.max(im_b).max(im_s)
                 };
-                let worst_im = im_q.max(im_b).max(im_s);
                 let loss = match self.config.fee_treatment {
                     FeeTreatment::RestingFeesIncluded => frag_loss,
                     FeeTreatment::Adr0014 => raw_loss_pos,
@@ -1649,9 +2416,9 @@ impl AdmissionGate {
                     .checked_add(i128::from(buys))
                     .and_then(|v| v.checked_sub(i128::from(sells)))
                     .ok_or(RejectReason::ArithmeticOverflow)?;
-                let (im_net, _) = self
+                let im_net = self
                     .tier_table
-                    .margin_for_lots(
+                    .im_for_lots(
                         net_lots,
                         mark_price_ticks,
                         lot_size,
@@ -1689,6 +2456,9 @@ impl AdmissionGate {
 
     #[inline]
     fn compute_stored_line_req(&self, line: &AcctLineState) -> Result<i128, RejectReason> {
+        if line.live_order_count == 0 && line.pending_order_count == 0 && line.pos_only_req_valid {
+            return Ok(line.pos_only_req);
+        }
         let buys = line
             .resting_buys
             .checked_add(line.pending_buys)
@@ -1730,20 +2500,36 @@ impl AdmissionGate {
         )
     }
 
+    #[inline]
     fn update_line_cached_req(&mut self, acct_slot: usize, line_slot: usize) {
-        let line = self.acct_lines[line_slot];
-        if !line.active {
+        let (active, prev_valid, prev_req, is_pos_only, pos_only_valid, pos_only_req) = {
+            let l = &self.acct_lines[line_slot];
+            (
+                l.active,
+                l.cached_req_valid,
+                l.cached_req,
+                l.live_order_count == 0 && l.pending_order_count == 0,
+                l.pos_only_req_valid,
+                l.pos_only_req,
+            )
+        };
+        if !active {
             return;
         }
-        let Ok(new_req) = self.compute_stored_line_req(&line) else {
-            self.acct_lines[line_slot].cached_req_valid = false;
-            self.accounts[acct_slot].cached_total_valid = false;
-            return;
+        let new_req = if is_pos_only && pos_only_valid {
+            pos_only_req
+        } else {
+            let Ok(r) = self.compute_stored_line_req(&self.acct_lines[line_slot]) else {
+                self.acct_lines[line_slot].cached_req_valid = false;
+                self.accounts[acct_slot].cached_total_valid = false;
+                return;
+            };
+            r
         };
-        if line.cached_req_valid && self.accounts[acct_slot].cached_total_valid {
+        if prev_valid && self.accounts[acct_slot].cached_total_valid {
             if let Some(updated_total) = self.accounts[acct_slot]
                 .cached_total_req
-                .checked_sub(line.cached_req)
+                .checked_sub(prev_req)
                 .and_then(|v| v.checked_add(new_req))
             {
                 self.accounts[acct_slot].cached_total_req = updated_total;
@@ -1753,10 +2539,16 @@ impl AdmissionGate {
         } else {
             self.accounts[acct_slot].cached_total_valid = false;
         }
-        self.acct_lines[line_slot].cached_req = new_req;
-        self.acct_lines[line_slot].cached_req_valid = true;
+        let l_mut = &mut self.acct_lines[line_slot];
+        l_mut.cached_req = new_req;
+        l_mut.cached_req_valid = true;
+        if is_pos_only && !pos_only_valid {
+            l_mut.pos_only_req = new_req;
+            l_mut.pos_only_req_valid = true;
+        }
     }
 
+    #[inline]
     fn ensure_account_total_valid(&mut self, acct_slot: usize) -> Result<i128, RejectReason> {
         if self.accounts[acct_slot].cached_total_valid {
             return Ok(self.accounts[acct_slot].cached_total_req);
@@ -1764,15 +2556,24 @@ impl AdmissionGate {
         let mut total = 0_i128;
         let mut cursor = self.accounts[acct_slot].head_line;
         while let Some(line_slot) = cursor {
-            let line = self.acct_lines[line_slot];
-            cursor = line.next_line;
-            if !line.active || line.kind == InstrumentKind::Spot {
+            let (next_line, active, kind, cached_valid, cached_req) = {
+                let l = &self.acct_lines[line_slot];
+                (
+                    l.next_line,
+                    l.active,
+                    l.kind,
+                    l.cached_req_valid,
+                    l.cached_req,
+                )
+            };
+            cursor = next_line;
+            if !active || kind == InstrumentKind::Spot {
                 continue;
             }
-            let req = if line.cached_req_valid {
-                line.cached_req
+            let req = if cached_valid {
+                cached_req
             } else {
-                let r = self.compute_stored_line_req(&line)?;
+                let r = self.compute_stored_line_req(&self.acct_lines[line_slot])?;
                 self.acct_lines[line_slot].cached_req = r;
                 self.acct_lines[line_slot].cached_req_valid = true;
                 r
@@ -1786,6 +2587,45 @@ impl AdmissionGate {
         Ok(total)
     }
 
+    /// Flushes only the instrument lines on `acct_slot` whose mark changed since last evaluation (#27 N2).
+    fn flush_dirty_lines(
+        &mut self,
+        acct_slot: usize,
+        fee_model: &dyn FeeModel,
+    ) -> Result<(), RejectReason> {
+        while let Some(line_slot) = self.accounts[acct_slot].head_dirty_line {
+            self.clear_line_dirty(acct_slot, line_slot);
+            if !self.acct_lines[line_slot].active {
+                continue;
+            }
+            let inst = self.acct_lines[line_slot].instrument_id;
+            if let Some(me) = self.get_mark_copy(inst) {
+                let needs_refresh = {
+                    let l = &self.acct_lines[line_slot];
+                    l.mark_price_ticks != me.mark_price_ticks
+                        || l.index_price_ticks != me.index_price_ticks
+                        || l.last_mark_seq != me.seq
+                };
+                if needs_refresh {
+                    if let Err(e) = self.refresh_line_orders_for_mark(
+                        acct_slot,
+                        line_slot,
+                        me.mark_price_ticks,
+                        me.index_price_ticks,
+                        me.seq,
+                        fee_model,
+                    ) {
+                        self.mark_line_dirty(acct_slot, line_slot);
+                        return Err(e);
+                    }
+                    self.update_line_cached_req(acct_slot, line_slot);
+                }
+            }
+            self.maybe_free_line(acct_slot, line_slot);
+        }
+        Ok(())
+    }
+
     /// Synchronizes `positions` and any changed instrument marks into `acct_slot`'s lines.
     #[allow(clippy::too_many_arguments)]
     fn sync_account_lines(
@@ -1794,6 +2634,7 @@ impl AdmissionGate {
         account: AccountId,
         positions: &[PositionEntry],
         cand_inst: InstrumentId,
+        cand_line_slot_opt: Option<usize>,
         cand_mark: u128,
         cand_index: u128,
         cand_mark_seq: u64,
@@ -1815,29 +2656,76 @@ impl AdmissionGate {
             {
                 return Err(RejectReason::InvalidState);
             }
-            let line_slot = self.get_or_create_line_slot(
-                acct_slot,
-                account,
-                pos.instrument_id,
-                pos.kind,
-                pos.mark_price_ticks,
-                pos.index_price_ticks,
-                pos.lot_size,
-                pos.contract_num,
-                pos.contract_den,
-            );
-            let prev_line = self.acct_lines[line_slot];
-            let already_seen = prev_line.last_seen_gen == eval_gen;
-            self.acct_lines[line_slot].last_seen_gen = eval_gen;
+            let line_slot = if pos.instrument_id == cand_inst {
+                if let Some(ls) = cand_line_slot_opt {
+                    ls
+                } else {
+                    self.get_or_create_line_slot(
+                        acct_slot,
+                        account,
+                        pos.instrument_id,
+                        pos.kind,
+                        pos.mark_price_ticks,
+                        pos.index_price_ticks,
+                        pos.lot_size,
+                        pos.contract_num,
+                        pos.contract_den,
+                    )
+                }
+            } else {
+                self.get_or_create_line_slot(
+                    acct_slot,
+                    account,
+                    pos.instrument_id,
+                    pos.kind,
+                    pos.mark_price_ticks,
+                    pos.index_price_ticks,
+                    pos.lot_size,
+                    pos.contract_num,
+                    pos.contract_den,
+                )
+            };
+            let (
+                prev_seen_gen,
+                prev_host_mark,
+                prev_host_index,
+                prev_mark,
+                prev_index,
+                prev_seq,
+                prev_pos_lots,
+                prev_kind,
+                prev_lot_size,
+                prev_contract_num,
+                prev_contract_den,
+                prev_cached_valid,
+            ) = {
+                let l = &mut self.acct_lines[line_slot];
+                let out = (
+                    l.last_seen_gen,
+                    l.last_host_pos_mark,
+                    l.last_host_pos_index,
+                    l.mark_price_ticks,
+                    l.index_price_ticks,
+                    l.last_mark_seq,
+                    l.pos_lots,
+                    l.kind,
+                    l.lot_size,
+                    l.contract_num,
+                    l.contract_den,
+                    l.cached_req_valid,
+                );
+                l.last_seen_gen = eval_gen;
+                out
+            };
 
-            if pos.position_lots != 0 && !already_seen {
+            if pos.position_lots != 0 && prev_seen_gen != eval_gen {
                 visited_non_zero += 1;
             }
 
             let (eff_mark, eff_index, eff_seq) = if pos.instrument_id == cand_inst {
                 (cand_mark, cand_index, cand_mark_seq)
-            } else if pos.mark_price_ticks != prev_line.last_host_pos_mark
-                || pos.index_price_ticks != prev_line.last_host_pos_index
+            } else if pos.mark_price_ticks != prev_host_mark
+                || pos.index_price_ticks != prev_host_index
             {
                 let seq = self.record_mark(
                     pos.instrument_id,
@@ -1846,49 +2734,47 @@ impl AdmissionGate {
                 );
                 (pos.mark_price_ticks, pos.index_price_ticks, seq)
             } else if let Some(me) = self.get_mark(pos.instrument_id) {
-                if me.seq >= prev_line.last_mark_seq {
+                if me.seq >= prev_seq {
                     (me.mark_price_ticks, me.index_price_ticks, me.seq)
                 } else {
-                    (
-                        pos.mark_price_ticks,
-                        pos.index_price_ticks,
-                        prev_line.last_mark_seq,
-                    )
+                    (pos.mark_price_ticks, pos.index_price_ticks, prev_seq)
                 }
             } else {
-                (
-                    pos.mark_price_ticks,
-                    pos.index_price_ticks,
-                    prev_line.last_mark_seq,
-                )
+                (pos.mark_price_ticks, pos.index_price_ticks, prev_seq)
             };
 
-            self.acct_lines[line_slot].last_host_pos_mark = pos.mark_price_ticks;
-            self.acct_lines[line_slot].last_host_pos_index = pos.index_price_ticks;
+            {
+                let l = &mut self.acct_lines[line_slot];
+                if l.last_host_pos_mark != pos.mark_price_ticks
+                    || l.last_host_pos_index != pos.index_price_ticks
+                {
+                    l.last_host_pos_mark = pos.mark_price_ticks;
+                    l.last_host_pos_index = pos.index_price_ticks;
+                }
+            }
 
-            if prev_line.pos_lots == 0 && pos.position_lots != 0 {
+            if prev_pos_lots == 0 && pos.position_lots != 0 {
                 self.accounts[acct_slot].non_zero_pos_count += 1;
-            } else if prev_line.pos_lots != 0 && pos.position_lots == 0 {
+            } else if prev_pos_lots != 0 && pos.position_lots == 0 {
                 self.accounts[acct_slot].non_zero_pos_count = self.accounts[acct_slot]
                     .non_zero_pos_count
                     .saturating_sub(1);
             }
 
-            let mark_changed = eff_mark != prev_line.mark_price_ticks
-                || eff_index != prev_line.index_price_ticks
-                || eff_seq != prev_line.last_mark_seq;
-            let specs_changed = prev_line.pos_lots != pos.position_lots
-                || prev_line.kind != pos.kind
-                || prev_line.lot_size != pos.lot_size
-                || prev_line.contract_num != pos.contract_num
-                || prev_line.contract_den != pos.contract_den;
+            let mark_changed =
+                eff_mark != prev_mark || eff_index != prev_index || eff_seq != prev_seq;
+            let specs_changed = prev_pos_lots != pos.position_lots
+                || prev_kind != pos.kind
+                || prev_lot_size != pos.lot_size
+                || prev_contract_num != pos.contract_num
+                || prev_contract_den != pos.contract_den;
 
             if mark_changed {
                 self.refresh_line_orders_for_mark(
                     acct_slot, line_slot, eff_mark, eff_index, eff_seq, fee_model,
                 )?;
             }
-            if specs_changed || mark_changed || !self.acct_lines[line_slot].cached_req_valid {
+            if specs_changed || mark_changed || !prev_cached_valid {
                 let line_mut = &mut self.acct_lines[line_slot];
                 line_mut.pos_lots = pos.position_lots;
                 line_mut.kind = pos.kind;
@@ -1898,49 +2784,42 @@ impl AdmissionGate {
                 line_mut.mark_price_ticks = eff_mark;
                 line_mut.index_price_ticks = eff_index;
                 line_mut.last_mark_seq = eff_seq;
+                if specs_changed || mark_changed {
+                    line_mut.pos_only_req_valid = false;
+                }
                 self.update_line_cached_req(acct_slot, line_slot);
             }
         }
 
-        // Only walk account's line list when a position was dropped or marks_epoch changed.
-        let need_line_sweep = visited_non_zero != self.accounts[acct_slot].non_zero_pos_count
-            || self.accounts[acct_slot].last_marks_epoch != self.marks_epoch;
-        if need_line_sweep {
+        // Only walk account's line list when a position was dropped from host's slice.
+        if visited_non_zero != self.accounts[acct_slot].non_zero_pos_count {
             let mut cursor = self.accounts[acct_slot].head_line;
             while let Some(line_slot) = cursor {
-                let line = self.acct_lines[line_slot];
-                cursor = line.next_line;
-                if !line.active || line.kind == InstrumentKind::Spot {
+                let (next_line, active, kind, pos_lots, seen_gen) = {
+                    let l = &self.acct_lines[line_slot];
+                    (l.next_line, l.active, l.kind, l.pos_lots, l.last_seen_gen)
+                };
+                cursor = next_line;
+                if !active || kind == InstrumentKind::Spot {
                     continue;
                 }
-                if line.pos_lots != 0 && line.last_seen_gen != eval_gen {
+                if pos_lots != 0 && seen_gen != eval_gen {
                     self.acct_lines[line_slot].pos_lots = 0;
+                    self.acct_lines[line_slot].pos_only_req_valid = false;
                     self.accounts[acct_slot].non_zero_pos_count = self.accounts[acct_slot]
                         .non_zero_pos_count
                         .saturating_sub(1);
                     self.acct_lines[line_slot].cached_req_valid = false;
                     self.accounts[acct_slot].cached_total_valid = false;
-                }
-                if let Some(me) = self.get_mark(line.instrument_id) {
-                    if me.seq > self.acct_lines[line_slot].last_mark_seq
-                        || me.mark_price_ticks != self.acct_lines[line_slot].mark_price_ticks
-                    {
-                        self.refresh_line_orders_for_mark(
-                            acct_slot,
-                            line_slot,
-                            me.mark_price_ticks,
-                            me.index_price_ticks,
-                            me.seq,
-                            fee_model,
-                        )?;
-                    }
-                }
-                if !self.acct_lines[line_slot].cached_req_valid {
                     self.update_line_cached_req(acct_slot, line_slot);
+                    self.maybe_free_line(acct_slot, line_slot);
                 }
-                self.maybe_free_line(acct_slot, line_slot);
             }
-            self.accounts[acct_slot].last_marks_epoch = self.marks_epoch;
+        }
+
+        // Flush only dirty lines subscribed to marks that actually changed (#27 N2).
+        if self.accounts[acct_slot].head_dirty_line.is_some() {
+            self.flush_dirty_lines(acct_slot, fee_model)?;
         }
 
         Ok(())
@@ -1961,12 +2840,12 @@ impl AdmissionGate {
         self.resting_scratch.clear();
 
         // Ensure marks from positions are reflected in dense/sparse marks for non-cand instruments.
+        let account = self.accounts[acct_slot].account;
         for pos in positions {
             if pos.instrument_id != cand_inst {
-                let line_opt =
-                    self.get_line_slot(self.accounts[acct_slot].account, pos.instrument_id);
+                let line_opt = self.get_line_slot(account, pos.instrument_id);
                 let host_changed = line_opt.is_none_or(|ls| {
-                    let l = self.acct_lines[ls];
+                    let l = &self.acct_lines[ls];
                     pos.mark_price_ticks != l.last_host_pos_mark
                         || pos.index_price_ticks != l.last_host_pos_index
                 });
@@ -1980,163 +2859,274 @@ impl AdmissionGate {
             }
         }
 
-        let mut cursor = self.accounts[acct_slot].head_order;
-        while let Some(slot) = cursor {
-            let ord = self.live_orders[slot];
-            cursor = ord.next_in_acct;
-            if !ord.active || skip_order == Some(ord.order_id) {
-                continue;
-            }
-            let (eff_mark, eff_index, eff_seq) = if ord.order.instrument_id == cand_inst {
-                (cand_mark, cand_index, cand_mark_seq)
-            } else if let Some(me) = self.get_mark(ord.order.instrument_id) {
-                if me.seq >= ord.mark_seq {
-                    (me.mark_price_ticks, me.index_price_ticks, me.seq)
-                } else {
-                    (
-                        ord.order.mark_price_ticks,
-                        ord.order.index_price_ticks,
-                        ord.mark_seq,
-                    )
-                }
-            } else {
+        let mut lcursor = self.accounts[acct_slot].head_line;
+        while let Some(line_slot) = lcursor {
+            let (next_line, line_active, line_inst, head_order, head_pending) = {
+                let l = &self.acct_lines[line_slot];
                 (
-                    ord.order.mark_price_ticks,
-                    ord.order.index_price_ticks,
-                    ord.mark_seq,
+                    l.next_line,
+                    l.active,
+                    l.instrument_id,
+                    l.head_order_in_line,
+                    l.head_pending_in_line,
                 )
             };
-
-            let (frag_loss, raw_loss) = if eff_mark == ord.order.mark_price_ticks
-                && eff_index == ord.order.index_price_ticks
-            {
-                (ord.frag_loss_quanta, ord.raw_loss_quanta)
-            } else {
-                let (d_lot, frag, raw) = self.recompute_order_loss_at_mark(
-                    ord.order.instrument_id,
-                    ord.order.kind,
-                    ord.order.side,
-                    ord.remaining_lots,
-                    ord.order.limit_price_ticks,
-                    eff_mark,
-                    eff_index,
-                    ord.order.lot_size,
-                    ord.order.contract_num,
-                    ord.order.contract_den,
-                    ord.per_lot_fee_slack,
-                    ord.sell_fee_bound,
-                    fee_model,
-                )?;
-                let mut_ord = &mut self.live_orders[slot];
-                mut_ord.d_lot = d_lot;
-                mut_ord.frag_loss_quanta = frag;
-                mut_ord.raw_loss_quanta = raw;
-                mut_ord.order.mark_price_ticks = eff_mark;
-                mut_ord.order.index_price_ticks = eff_index;
-                mut_ord.mark_seq = eff_seq;
-                (frag, raw)
-            };
-
-            self.resting_scratch.push(RestingOrderExposure {
-                instrument_id: ord.order.instrument_id,
-                kind: ord.order.kind,
-                side: ord.order.side,
-                qty_lots: ord.remaining_lots,
-                limit_price_ticks: ord.order.limit_price_ticks,
-                mark_price_ticks: eff_mark,
-                index_price_ticks: eff_index,
-                lot_size: ord.order.lot_size,
-                contract_num: ord.order.contract_num,
-                contract_den: ord.order.contract_den,
-                tick_size: ord.order.tick_size,
-                frag_loss_quanta: frag_loss,
-                raw_loss_quanta: raw_loss,
-                res_excluded: ord.res_excluded,
-                res_quanta: ord.reserved_cash,
-            });
-        }
-
-        // Also include unsettled pending holds for this account!
-        let mut pcursor = self.accounts[acct_slot].head_pending;
-        while let Some(pslot) = pcursor {
-            let ph = self.pending_holds[pslot];
-            pcursor = ph.next_in_acct;
-            if !ph.active {
+            lcursor = next_line;
+            if !line_active {
                 continue;
             }
-            if ph.replaces_order.is_none() {
-                let (eff_mark, eff_index) = if ph.instrument == cand_inst {
-                    (cand_mark, cand_index)
-                } else if let Some(me) = self.get_mark(ph.instrument) {
-                    if me.seq >= ph.mark_seq {
-                        (me.mark_price_ticks, me.index_price_ticks)
+            let me_opt = if line_inst == cand_inst {
+                None
+            } else {
+                self.get_mark_copy(line_inst)
+            };
+
+            let mut cursor = head_order;
+            while let Some(slot) = cursor {
+                let (
+                    next_in_line,
+                    active,
+                    order_id,
+                    kind,
+                    side,
+                    remaining_lots,
+                    limit_price_ticks,
+                    cur_mark,
+                    cur_index,
+                    lot_size,
+                    contract_num,
+                    contract_den,
+                    tick_size,
+                    per_lot_fee_slack,
+                    sell_fee_bound,
+                    old_frag,
+                    old_raw,
+                    ord_mark_seq,
+                    res_excluded,
+                    reserved_cash,
+                ) = {
+                    let ord = &self.live_orders[slot];
+                    (
+                        ord.next_in_line,
+                        ord.active,
+                        ord.order_id,
+                        ord.order.kind,
+                        ord.order.side,
+                        ord.remaining_lots,
+                        ord.order.limit_price_ticks,
+                        ord.order.mark_price_ticks,
+                        ord.order.index_price_ticks,
+                        ord.order.lot_size,
+                        ord.order.contract_num,
+                        ord.order.contract_den,
+                        ord.order.tick_size,
+                        ord.per_lot_fee_slack,
+                        ord.sell_fee_bound,
+                        ord.frag_loss_quanta,
+                        ord.raw_loss_quanta,
+                        ord.mark_seq,
+                        ord.res_excluded,
+                        ord.reserved_cash,
+                    )
+                };
+                cursor = next_in_line;
+                if !active || skip_order == Some(order_id) {
+                    continue;
+                }
+                let (eff_mark, eff_index, eff_seq) = if line_inst == cand_inst {
+                    (cand_mark, cand_index, cand_mark_seq)
+                } else if let Some(me) = me_opt {
+                    if me.seq >= ord_mark_seq {
+                        (me.mark_price_ticks, me.index_price_ticks, me.seq)
                     } else {
-                        (ph.mark_price_ticks, ph.index_price_ticks)
+                        (cur_mark, cur_index, ord_mark_seq)
                     }
                 } else {
-                    (ph.mark_price_ticks, ph.index_price_ticks)
+                    (cur_mark, cur_index, ord_mark_seq)
                 };
-                let (frag_loss, raw_loss) =
-                    if eff_mark == ph.mark_price_ticks && eff_index == ph.index_price_ticks {
-                        (ph.frag_loss_quanta, ph.raw_loss_quanta)
+
+                let (frag_loss, raw_loss) = if eff_mark == cur_mark && eff_index == cur_index {
+                    (old_frag, old_raw)
+                } else {
+                    let (d_lot, frag, raw) = self.recompute_order_loss_at_mark(
+                        line_inst,
+                        kind,
+                        side,
+                        remaining_lots,
+                        limit_price_ticks,
+                        eff_mark,
+                        eff_index,
+                        lot_size,
+                        contract_num,
+                        contract_den,
+                        per_lot_fee_slack,
+                        sell_fee_bound,
+                        fee_model,
+                    )?;
+                    let mut_ord = &mut self.live_orders[slot];
+                    mut_ord.d_lot = d_lot;
+                    mut_ord.frag_loss_quanta = frag;
+                    mut_ord.raw_loss_quanta = raw;
+                    mut_ord.order.mark_price_ticks = eff_mark;
+                    mut_ord.order.index_price_ticks = eff_index;
+                    mut_ord.mark_seq = eff_seq;
+                    (frag, raw)
+                };
+
+                self.resting_scratch.push(RestingOrderExposure {
+                    instrument_id: line_inst,
+                    kind,
+                    side,
+                    qty_lots: remaining_lots,
+                    limit_price_ticks,
+                    mark_price_ticks: eff_mark,
+                    index_price_ticks: eff_index,
+                    lot_size,
+                    contract_num,
+                    contract_den,
+                    tick_size,
+                    frag_loss_quanta: frag_loss,
+                    raw_loss_quanta: raw_loss,
+                    res_excluded,
+                    res_quanta: reserved_cash,
+                });
+            }
+
+            let mut pcursor = head_pending;
+            while let Some(pslot) = pcursor {
+                let (
+                    next_in_line,
+                    active,
+                    is_new,
+                    kind,
+                    side,
+                    qty_lots,
+                    limit_price_ticks,
+                    cur_mark,
+                    cur_index,
+                    lot_size,
+                    contract_num,
+                    contract_den,
+                    tick_size,
+                    per_lot_fee_slack,
+                    sell_fee_bound,
+                    old_frag,
+                    old_raw,
+                    ph_mark_seq,
+                    res_excluded,
+                    res_quanta,
+                    delta_buys,
+                    delta_sells,
+                    delta_frag_loss,
+                    delta_raw_loss_pos,
+                    delta_spot_res_cash,
+                ) = {
+                    let ph = &self.pending_holds[pslot];
+                    (
+                        ph.next_in_line,
+                        ph.active,
+                        ph.replaces_order.is_none(),
+                        ph.kind,
+                        ph.side,
+                        ph.qty_lots,
+                        ph.limit_price_ticks,
+                        ph.mark_price_ticks,
+                        ph.index_price_ticks,
+                        ph.lot_size,
+                        ph.contract_num,
+                        ph.contract_den,
+                        ph.tick_size,
+                        ph.per_lot_fee_slack,
+                        ph.sell_fee_bound,
+                        ph.frag_loss_quanta,
+                        ph.raw_loss_quanta,
+                        ph.mark_seq,
+                        ph.res_excluded,
+                        ph.res_quanta,
+                        ph.delta_buys,
+                        ph.delta_sells,
+                        ph.delta_frag_loss,
+                        ph.delta_raw_loss_pos,
+                        ph.delta_spot_res_cash,
+                    )
+                };
+                pcursor = next_in_line;
+                if !active {
+                    continue;
+                }
+                if is_new {
+                    let (eff_mark, eff_index) = if line_inst == cand_inst {
+                        (cand_mark, cand_index)
+                    } else if let Some(me) = me_opt {
+                        if me.seq >= ph_mark_seq {
+                            (me.mark_price_ticks, me.index_price_ticks)
+                        } else {
+                            (cur_mark, cur_index)
+                        }
+                    } else {
+                        (cur_mark, cur_index)
+                    };
+                    let (frag_loss, raw_loss) = if eff_mark == cur_mark && eff_index == cur_index {
+                        (old_frag, old_raw)
                     } else {
                         let (_, frag, raw) = self.recompute_order_loss_at_mark(
-                            ph.instrument,
-                            ph.kind,
-                            ph.side,
-                            ph.qty_lots,
-                            ph.limit_price_ticks,
+                            line_inst,
+                            kind,
+                            side,
+                            qty_lots,
+                            limit_price_ticks,
                             eff_mark,
                             eff_index,
-                            ph.lot_size,
-                            ph.contract_num,
-                            ph.contract_den,
-                            ph.per_lot_fee_slack,
-                            ph.sell_fee_bound,
+                            lot_size,
+                            contract_num,
+                            contract_den,
+                            per_lot_fee_slack,
+                            sell_fee_bound,
                             fee_model,
                         )?;
                         (frag, raw)
                     };
-                self.resting_scratch.push(RestingOrderExposure {
-                    instrument_id: ph.instrument,
-                    kind: ph.kind,
-                    side: ph.side,
-                    qty_lots: ph.qty_lots,
-                    limit_price_ticks: ph.limit_price_ticks,
-                    mark_price_ticks: eff_mark,
-                    index_price_ticks: eff_index,
-                    lot_size: ph.lot_size,
-                    contract_num: ph.contract_num,
-                    contract_den: ph.contract_den,
-                    tick_size: ph.tick_size,
-                    frag_loss_quanta: frag_loss,
-                    raw_loss_quanta: raw_loss,
-                    res_excluded: ph.res_excluded,
-                    res_quanta: ph.res_quanta,
-                });
-            } else if ph.delta_buys > 0
-                || ph.delta_sells > 0
-                || ph.delta_frag_loss > 0
-                || ph.delta_raw_loss_pos > 0
-            {
-                let delta_lots = ph.delta_buys.max(ph.delta_sells);
-                self.resting_scratch.push(RestingOrderExposure {
-                    instrument_id: ph.instrument,
-                    kind: ph.kind,
-                    side: ph.side,
-                    qty_lots: delta_lots,
-                    limit_price_ticks: ph.limit_price_ticks,
-                    mark_price_ticks: ph.mark_price_ticks,
-                    index_price_ticks: ph.index_price_ticks,
-                    lot_size: ph.lot_size,
-                    contract_num: ph.contract_num,
-                    contract_den: ph.contract_den,
-                    tick_size: ph.tick_size,
-                    frag_loss_quanta: ph.delta_frag_loss,
-                    raw_loss_quanta: ph.delta_raw_loss_pos,
-                    res_excluded: ph.res_excluded,
-                    res_quanta: ph.delta_spot_res_cash,
-                });
+                    self.resting_scratch.push(RestingOrderExposure {
+                        instrument_id: line_inst,
+                        kind,
+                        side,
+                        qty_lots,
+                        limit_price_ticks,
+                        mark_price_ticks: eff_mark,
+                        index_price_ticks: eff_index,
+                        lot_size,
+                        contract_num,
+                        contract_den,
+                        tick_size,
+                        frag_loss_quanta: frag_loss,
+                        raw_loss_quanta: raw_loss,
+                        res_excluded,
+                        res_quanta,
+                    });
+                } else if delta_buys > 0
+                    || delta_sells > 0
+                    || delta_frag_loss > 0
+                    || delta_raw_loss_pos > 0
+                {
+                    let delta_lots = delta_buys.max(delta_sells);
+                    self.resting_scratch.push(RestingOrderExposure {
+                        instrument_id: line_inst,
+                        kind,
+                        side,
+                        qty_lots: delta_lots,
+                        limit_price_ticks,
+                        mark_price_ticks: cur_mark,
+                        index_price_ticks: cur_index,
+                        lot_size,
+                        contract_num,
+                        contract_den,
+                        tick_size,
+                        frag_loss_quanta: delta_frag_loss,
+                        raw_loss_quanta: delta_raw_loss_pos,
+                        res_excluded,
+                        res_quanta: delta_spot_res_cash,
+                    });
+                }
             }
         }
 
@@ -2147,28 +3137,29 @@ impl AdmissionGate {
     /// unsettled `pending_holds` when `pending_holds` is non-empty.
     #[allow(clippy::too_many_arguments)]
     fn check_pending_scope_aggregates(
-        &self,
-        rule: &crate::limits::CompiledScopeRule,
+        pending_scope_ledger: &PendingScopeLedger,
+        scope_orders: &ScopeOrderLedger,
+        live_orders: &[LiveOrder],
+        rule: &CompiledScopeRule,
         ctx: &RiskContext,
         order: &NewOrderInput,
         scope_exposure: &dyn ScopeExposureView,
         quote: Option<&ReferenceQuote>,
-        replaces_order: Option<OrderId>,
+        old_slot_opt: Option<usize>,
     ) -> Result<(), RejectReason> {
         let order_notional = compute_order_notional_with_ref(order, quote)?;
-        let replaces_existing = replaces_order.is_some();
+        let replaces_existing = old_slot_opt.is_some();
 
         for &(scope_key, ref thr, _) in rule.aggregates.as_slice() {
             let (pend_open, pend_buy_notional, pend_sell_notional) =
-                self.pending_scope_ledger.scope_totals(scope_key);
-            let (pend_inst_buys, pend_inst_sells) = self
-                .pending_scope_ledger
-                .inst_lots(scope_key, order.instrument_id);
+                pending_scope_ledger.scope_totals(scope_key);
+            let (pend_inst_buys, pend_inst_sells) =
+                pending_scope_ledger.inst_lots(scope_key, order.instrument_id);
 
             if !order.is_cancel
                 && !replaces_existing
                 && thr.max_open_orders.is_some_and(|max| {
-                    self.scope_orders
+                    scope_orders
                         .open_orders(scope_key)
                         .saturating_add(pend_open)
                         >= max
@@ -2177,10 +3168,9 @@ impl AdmissionGate {
                 return Err(RejectReason::MaxOpenOrdersExceeded);
             }
 
-            let old_live_opt = replaces_order.and_then(|old_id| {
-                self.find_slot(old_id)
-                    .map(|s| self.live_orders[s])
-                    .filter(|o| o.active && o.scope_chain.contains(&scope_key))
+            let old_live_opt = old_slot_opt.and_then(|s| {
+                let o = &live_orders[s];
+                (o.active && o.scope_chain.contains(&scope_key)).then_some(o)
             });
 
             let mut cached_scope_red: Option<bool> = None;
@@ -2188,9 +3178,8 @@ impl AdmissionGate {
                 let s_pos = scope_exposure
                     .scope_position_lots(scope_key, order.instrument_id)
                     .map_err(|_| RejectReason::InvalidState)?;
-                let (mut rest_b, mut rest_s) = self
-                    .scope_orders
-                    .resting_lots(scope_key, order.instrument_id);
+                let (mut rest_b, mut rest_s) =
+                    scope_orders.resting_lots(scope_key, order.instrument_id);
                 if let Some(old_o) = old_live_opt {
                     if old_o.order.instrument_id == order.instrument_id {
                         match old_o.order.side {
@@ -2242,8 +3231,7 @@ impl AdmissionGate {
                 let cur_gross = scope_exposure
                     .scope_gross_notional(scope_key)
                     .map_err(|_| RejectReason::InvalidState)?;
-                let (mut rest_buy, mut rest_sell) =
-                    self.scope_orders.scope_resting_notionals(scope_key);
+                let (mut rest_buy, mut rest_sell) = scope_orders.scope_resting_notionals(scope_key);
                 if let Some(old_o) = old_live_opt {
                     match old_o.order.side {
                         Side::Buy => rest_buy = rest_buy.saturating_sub(old_o.remaining_notional),
@@ -2313,8 +3301,7 @@ impl AdmissionGate {
                 let cur_net = scope_exposure
                     .scope_net_notional(scope_key)
                     .map_err(|_| RejectReason::InvalidState)?;
-                let (mut rest_buy, mut rest_sell) =
-                    self.scope_orders.scope_resting_notionals(scope_key);
+                let (mut rest_buy, mut rest_sell) = scope_orders.scope_resting_notionals(scope_key);
                 if let Some(old_o) = old_live_opt {
                     match old_o.order.side {
                         Side::Buy => rest_buy = rest_buy.saturating_sub(old_o.remaining_notional),
@@ -2375,8 +3362,9 @@ impl AdmissionGate {
         now: TimestampNs,
         is_privileged: bool,
         replaces_order: Option<OrderId>,
+        positions_version: Option<u64>,
     ) -> Result<AdmissionHold, RejectReason> {
-        if ctx.instrument != order.instrument_id {
+        if order.is_cancel || ctx.instrument != order.instrument_id {
             return Err(RejectReason::InvalidState);
         }
         if order.qty_lots == 0 {
@@ -2391,9 +3379,21 @@ impl AdmissionGate {
             return Err(RejectReason::InvalidState);
         }
 
-        let positions = account_exposure
-            .open_positions(ctx.account)
-            .map_err(|_| RejectReason::InvalidState)?;
+        let existing_acct_slot = self.get_account_slot(ctx.account);
+        let can_skip_positions_read = oracle.is_none()
+            && positions_version.is_some_and(|ver| {
+                existing_acct_slot
+                    .is_some_and(|s| self.accounts[s].last_positions_version == Some(ver))
+            });
+        let positions_opt = if can_skip_positions_read {
+            None
+        } else {
+            Some(
+                account_exposure
+                    .open_positions(ctx.account)
+                    .map_err(|_| RejectReason::InvalidState)?,
+            )
+        };
         let collateral = account_exposure
             .collateral_quanta(ctx.account)
             .map_err(|_| RejectReason::InvalidState)?;
@@ -2409,27 +3409,33 @@ impl AdmissionGate {
             order.mark_price_ticks,
             order.index_price_ticks,
         );
-        let acct_slot = self.get_or_create_account_slot(ctx.account);
+        let acct_slot = match existing_acct_slot {
+            Some(s) => s,
+            None => self.get_or_create_account_slot(ctx.account),
+        };
 
-        let (old_order_opt, old_slot_opt) = if let Some(old_id) = replaces_order {
+        let old_slot_opt = if let Some(old_id) = replaces_order {
             let Some(old_slot) = self.find_slot(old_id) else {
                 return Err(RejectReason::InvalidState);
             };
-            let old = self.live_orders[old_slot];
+            let old = &self.live_orders[old_slot];
             if !old.active || old.has_pending_resize() {
                 return Err(RejectReason::InvalidState);
             }
-            (Some(old), Some(old_slot))
+            Some(old_slot)
         } else {
-            (None, None)
+            None
         };
 
-        // Compute existing spot-buy reservation (committed + pending, excluding `old_order_opt` if Spot Buy).
-        let old_spot_res = old_order_opt
-            .filter(|o| {
-                o.res_excluded && o.order.kind == InstrumentKind::Spot && o.order.side == Side::Buy
-            })
-            .map_or(0, |o| o.reserved_cash);
+        // Compute existing spot-buy reservation (committed + pending, excluding replaced live order if Spot Buy).
+        let old_spot_res = old_slot_opt.map_or(0, |s| {
+            let o = &self.live_orders[s];
+            if o.res_excluded && o.order.kind == InstrumentKind::Spot && o.order.side == Side::Buy {
+                o.reserved_cash
+            } else {
+                0
+            }
+        });
         let existing_res = self.accounts[acct_slot]
             .spot_res_cash
             .checked_add(self.accounts[acct_slot].pending_spot_res_cash)
@@ -2437,7 +3443,7 @@ impl AdmissionGate {
             .ok_or(RejectReason::ArithmeticOverflow)?;
 
         // Compute resting reducing lots for `order.instrument_id` in O(1) from AcctLineState!
-        let cand_line_slot_opt = self.get_line_slot(ctx.account, order.instrument_id);
+        let mut cand_line_slot_opt = self.get_line_slot_for_acct(acct_slot, order.instrument_id);
         let (line_buys_with_pending, line_sells_with_pending) = if let Some(ls) = cand_line_slot_opt
         {
             let l = &self.acct_lines[ls];
@@ -2449,7 +3455,8 @@ impl AdmissionGate {
                 .resting_sells
                 .checked_add(l.pending_sells)
                 .ok_or(RejectReason::ArithmeticOverflow)?;
-            if let Some(old) = old_order_opt {
+            if let Some(old_slot) = old_slot_opt {
+                let old = &self.live_orders[old_slot];
                 if old.order.instrument_id == order.instrument_id {
                     match old.order.side {
                         Side::Buy => b = b.saturating_sub(old.remaining_lots),
@@ -2470,13 +3477,24 @@ impl AdmissionGate {
             0
         };
 
-        let rule = self.hierarchy.compile_rule(ctx);
+        let rule_idx = self.get_or_compile_rule(ctx);
+        let rule_kill_switch = self.rule_cache[rule_idx].rule.scalar.kill_switch;
+        let rule_is_noop = self.rule_cache[rule_idx].is_noop;
+        let rule_has_aggregates = !self.rule_cache[rule_idx]
+            .rule
+            .aggregates
+            .as_slice()
+            .is_empty();
 
-        if !is_privileged {
+        if !is_privileged && !rule_is_noop {
             if let Some(scope_view) = scope_exposure {
-                let verdict = self.hierarchy.evaluate_compiled(
-                    &rule,
+                let replaced_info = old_slot_opt.map(|s| {
+                    let o = &self.live_orders[s];
+                    (o.order.side, o.remaining_lots, o.remaining_notional)
+                });
+                let verdict = self.hierarchy.evaluate_compiled_with_replaced(
                     ctx,
+                    &self.rule_cache[rule_idx].rule,
                     order,
                     i128::from(cur_pos),
                     resting_reducing,
@@ -2484,19 +3502,23 @@ impl AdmissionGate {
                     &self.scope_orders,
                     quote,
                     now,
-                    replaces_order.is_some(),
+                    replaced_info,
                 );
                 if let crate::types::RiskVerdict::Rejected(reason) = verdict {
                     return Err(reason);
                 }
-                if self.active_pending_count > 0 && !rule.aggregates.as_slice().is_empty() {
-                    self.check_pending_scope_aggregates(
-                        &rule,
+                if self.active_pending_count > 0 && rule_has_aggregates {
+                    self.flush_unflushed_pending_to_scope_ledger();
+                    Self::check_pending_scope_aggregates(
+                        &self.pending_scope_ledger,
+                        &self.scope_orders,
+                        &self.live_orders,
+                        &self.rule_cache[rule_idx].rule,
                         ctx,
                         order,
                         scope_view,
                         quote,
-                        replaces_order,
+                        old_slot_opt,
                     )?;
                 }
             }
@@ -2528,26 +3550,15 @@ impl AdmissionGate {
             self.config.fee_treatment,
             fee_model,
         )?;
-        let (d_lot, _) = per_lot_mark_delta_and_principal(
-            order.side,
-            order.limit_price_ticks,
-            order.mark_price_ticks,
-            order.lot_size,
-            order.contract_num,
-            order.contract_den,
-            self.config.cash_quantum,
-        )
-        .map_err(|_| RejectReason::ArithmeticOverflow)?;
-        let sell_fee_bound = fee_model.sell_fee_bound(order.instrument_id);
+        let d_lot = cand_raw_loss / i128::from(order.qty_lots);
+        let sell_fee_bound = if order.side == Side::Sell && order.kind != InstrumentKind::Spot {
+            fee_model.sell_fee_bound(order.instrument_id)
+        } else {
+            SellFeeBound::NonIncreasing
+        };
         let per_lot_fee_slack = match self.config.fee_treatment {
             FeeTreatment::RestingFeesIncluded => {
-                let fee_ind = fee_model
-                    .max_fee_per_lot_index_independent(
-                        order.instrument_id,
-                        order.side,
-                        order.limit_price_ticks,
-                    )
-                    .map_err(|_| RejectReason::InvalidState)?;
+                let fee_ind = cand_fee_term / i128::from(order.qty_lots);
                 match (order.side, sell_fee_bound) {
                     (Side::Buy, _) | (Side::Sell, SellFeeBound::NonIncreasing) => fee_ind,
                     (Side::Sell, SellFeeBound::BoundedByNotionalDelta) => {
@@ -2571,7 +3582,7 @@ impl AdmissionGate {
                 let exempt = match policy {
                     StrictCashDefaultPolicy::AllowPrivilegedOnly => is_privileged,
                     StrictCashDefaultPolicy::AllowInReduceOnly => {
-                        is_privileged || rule.scalar.kill_switch == KillSwitchMode::ReduceOnly
+                        is_privileged || rule_kill_switch == KillSwitchMode::ReduceOnly
                     }
                     StrictCashDefaultPolicy::DenyAlways => false,
                 };
@@ -2618,16 +3629,20 @@ impl AdmissionGate {
             let base_avail = account_exposure
                 .base_quanta(ctx.account, order.instrument_id.0)
                 .map_err(|_| RejectReason::InvalidState)?;
-            let old_base = old_order_opt
-                .filter(|o| {
-                    o.order.kind == InstrumentKind::Spot
-                        && o.order.side == Side::Sell
-                        && o.order.instrument_id == order.instrument_id
-                })
-                .map_or(0, |o| o.reserved_base);
+            let old_base = old_slot_opt.map_or(0, |s| {
+                let o = &self.live_orders[s];
+                if o.order.kind == InstrumentKind::Spot
+                    && o.order.side == Side::Sell
+                    && o.order.instrument_id == order.instrument_id
+                {
+                    o.reserved_base
+                } else {
+                    0
+                }
+            });
             let already_res = cand_line_slot_opt
                 .map_or(0, |ls| {
-                    let l = self.acct_lines[ls];
+                    let l = &self.acct_lines[ls];
                     l.committed_base.saturating_add(l.pending_base)
                 })
                 .saturating_sub(old_base);
@@ -2660,6 +3675,8 @@ impl AdmissionGate {
                 .ok_or(RejectReason::ArithmeticOverflow)?;
 
             if let Some(oracle_impl) = oracle {
+                let positions = positions_opt.unwrap_or(&[]);
+                self.accounts[acct_slot].last_positions_version = None;
                 self.collect_resting_with_oracle(
                     acct_slot,
                     positions,
@@ -2758,25 +3775,46 @@ impl AdmissionGate {
                     false
                 };
 
-                self.sync_account_lines(
-                    acct_slot,
-                    ctx.account,
-                    positions,
-                    order.instrument_id,
-                    order.mark_price_ticks,
-                    order.index_price_ticks,
-                    cand_mark_seq,
-                    fee_model,
-                )?;
+                if let Some(positions) = positions_opt {
+                    self.sync_account_lines(
+                        acct_slot,
+                        ctx.account,
+                        positions,
+                        order.instrument_id,
+                        cand_line_slot_opt,
+                        order.mark_price_ticks,
+                        order.index_price_ticks,
+                        cand_mark_seq,
+                        fee_model,
+                    )?;
+                    self.accounts[acct_slot].last_positions_version = positions_version;
+                    cand_line_slot_opt = cand_line_slot_opt
+                        .filter(|&ls| {
+                            let l = &self.acct_lines[ls];
+                            l.active
+                                && l.account == ctx.account
+                                && l.instrument_id == order.instrument_id
+                        })
+                        .or_else(|| self.get_line_slot(ctx.account, order.instrument_id));
+                } else if self.accounts[acct_slot].head_dirty_line.is_some() {
+                    self.flush_dirty_lines(acct_slot, fee_model)?;
+                    cand_line_slot_opt = cand_line_slot_opt.filter(|&ls| {
+                        let l = &self.acct_lines[ls];
+                        l.active
+                            && l.account == ctx.account
+                            && l.instrument_id == order.instrument_id
+                    });
+                }
 
                 if !exempt_additive {
                     let (cand_req_total, new_line_req) = self.eval_additive_candidate_req(
                         acct_slot,
+                        cand_line_slot_opt,
                         order,
                         cand_mark_seq,
                         cand_frag_loss,
                         cand_raw_loss,
-                        old_order_opt.as_ref(),
+                        old_slot_opt,
                         fee_model,
                     )?;
                     if avail_after_res < cand_req_total {
@@ -2798,7 +3836,10 @@ impl AdmissionGate {
         }
 
         // Validate that recording the pending hold & later commit will never overflow.
-        let cand_cash_move = if !is_spot_buy && !is_spot_sell {
+        let cand_cash_move = if !is_spot_buy
+            && !is_spot_sell
+            && self.config.fill_subset_semantics == FillSubsetSemantics::AllOrdersFilled
+        {
             order_cash_signed_cq(
                 self.config.cash_quantum,
                 order.side,
@@ -2823,11 +3864,51 @@ impl AdmissionGate {
             delta_raw_loss_pos,
             delta_cash_buy,
             delta_cash_sell,
-        ) = if let Some(old) = old_order_opt {
+        ) = if let Some(old_slot) = old_slot_opt {
+            let (
+                old_reserved_cash,
+                old_reserved_base,
+                old_kind,
+                old_side,
+                old_rem_lots,
+                old_limit_ticks,
+                old_mark_ticks,
+                old_index_ticks,
+                old_lot_size,
+                old_contract_num,
+                old_contract_den,
+                old_per_lot_slack,
+                old_sell_bound,
+                old_d_lot,
+                old_frag,
+                old_raw,
+                old_cash_net,
+            ) = {
+                let o = &self.live_orders[old_slot];
+                (
+                    o.reserved_cash,
+                    o.reserved_base,
+                    o.order.kind,
+                    o.order.side,
+                    o.remaining_lots,
+                    o.order.limit_price_ticks,
+                    o.order.mark_price_ticks,
+                    o.order.index_price_ticks,
+                    o.order.lot_size,
+                    o.order.contract_num,
+                    o.order.contract_den,
+                    o.per_lot_fee_slack,
+                    o.sell_fee_bound,
+                    o.d_lot,
+                    o.frag_loss_quanta,
+                    o.raw_loss_quanta,
+                    o.cash_net_quanta,
+                )
+            };
             let d_cash = reserved_cash
-                .checked_sub(old.reserved_cash)
+                .checked_sub(old_reserved_cash)
                 .map_or(0, |v| v.max(0));
-            let d_base = reserved_base.saturating_sub(old.reserved_base);
+            let d_base = reserved_base.saturating_sub(old_reserved_base);
             let d_spot = if is_spot_buy {
                 reserved_cash
                     .checked_sub(old_spot_res)
@@ -2838,36 +3919,36 @@ impl AdmissionGate {
             if is_spot_buy || is_spot_sell {
                 (0, d_cash, d_base, d_spot, 0, 0, 0, 0, 0, 0)
             } else {
-                let (_, old_frag_at_cur, old_raw_at_cur) = if old.order.mark_price_ticks
+                let (_, old_frag_at_cur, old_raw_at_cur) = if old_mark_ticks
                     == order.mark_price_ticks
-                    && old.order.index_price_ticks == order.index_price_ticks
+                    && old_index_ticks == order.index_price_ticks
                 {
-                    (old.d_lot, old.frag_loss_quanta, old.raw_loss_quanta)
+                    (old_d_lot, old_frag, old_raw)
                 } else {
                     self.recompute_order_loss_at_mark(
-                        old.order.instrument_id,
-                        old.order.kind,
-                        old.order.side,
-                        old.remaining_lots,
-                        old.order.limit_price_ticks,
+                        order.instrument_id,
+                        old_kind,
+                        old_side,
+                        old_rem_lots,
+                        old_limit_ticks,
                         order.mark_price_ticks,
                         order.index_price_ticks,
-                        old.order.lot_size,
-                        old.order.contract_num,
-                        old.order.contract_den,
-                        old.per_lot_fee_slack,
-                        old.sell_fee_bound,
+                        old_lot_size,
+                        old_contract_num,
+                        old_contract_den,
+                        old_per_lot_slack,
+                        old_sell_bound,
                         fee_model,
                     )?
                 };
-                if order.side == old.order.side {
+                if order.side == old_side {
                     let db = if order.side == Side::Buy {
-                        order.qty_lots.saturating_sub(old.remaining_lots)
+                        order.qty_lots.saturating_sub(old_rem_lots)
                     } else {
                         0
                     };
                     let ds = if order.side == Side::Sell {
-                        order.qty_lots.saturating_sub(old.remaining_lots)
+                        order.qty_lots.saturating_sub(old_rem_lots)
                     } else {
                         0
                     };
@@ -2882,11 +3963,11 @@ impl AdmissionGate {
                         == FillSubsetSemantics::AllOrdersFilled
                     {
                         let diff = cand_cash_move
-                            .checked_sub(old.cash_net_quanta)
+                            .checked_sub(old_cash_net)
                             .ok_or(RejectReason::ArithmeticOverflow)?;
                         match order.side {
                             Side::Buy => (
-                                if order.qty_lots > old.remaining_lots {
+                                if order.qty_lots > old_rem_lots {
                                     diff
                                 } else {
                                     diff.min(0)
@@ -2895,7 +3976,7 @@ impl AdmissionGate {
                             ),
                             Side::Sell => (
                                 0,
-                                if order.qty_lots > old.remaining_lots {
+                                if order.qty_lots > old_rem_lots {
                                     diff
                                 } else {
                                     diff.min(0)
@@ -2994,17 +4075,20 @@ impl AdmissionGate {
                 .ok_or(RejectReason::ArithmeticOverflow)?;
         }
 
-        let line_slot = self.get_or_create_line_slot(
-            acct_slot,
-            ctx.account,
-            order.instrument_id,
-            order.kind,
-            order.mark_price_ticks,
-            order.index_price_ticks,
-            order.lot_size,
-            order.contract_num,
-            order.contract_den,
-        );
+        let line_slot = match cand_line_slot_opt {
+            Some(ls) => ls,
+            None => self.get_or_create_line_slot(
+                acct_slot,
+                ctx.account,
+                order.instrument_id,
+                order.kind,
+                order.mark_price_ticks,
+                order.index_price_ticks,
+                order.lot_size,
+                order.contract_num,
+                order.contract_den,
+            ),
+        };
         {
             let l = &self.acct_lines[line_slot];
             let _ = l
@@ -3103,7 +4187,9 @@ impl AdmissionGate {
         let extra_not = if replaces_order.is_none() {
             order_notional
         } else {
-            old_order_opt.map_or(0, |o| order_notional.saturating_sub(o.remaining_notional))
+            old_slot_opt.map_or(0, |s| {
+                order_notional.saturating_sub(self.live_orders[s].remaining_notional)
+            })
         };
         let (scope_delta_buys, scope_delta_sells) = if replaces_order.is_none() {
             match order.side {
@@ -3113,12 +4199,14 @@ impl AdmissionGate {
         } else {
             (delta_buys, delta_sells)
         };
-        let old_phead = self.accounts[acct_slot].head_pending;
+        let old_phead = self.acct_lines[line_slot].head_pending_in_line;
         let old_rhead = old_slot_opt.and_then(|s| self.live_orders[s].pending_resize_head);
         let pending = PendingHold {
             token,
             account: ctx.account,
+            acct_slot,
             instrument: order.instrument_id,
+            line_slot,
             kind: order.kind,
             side: order.side,
             qty_lots: order.qty_lots,
@@ -3151,40 +4239,52 @@ impl AdmissionGate {
             delta_cash_sell,
             mark_seq: cand_mark_seq,
             applied_scope_notional: extra_not,
+            inst_lots_slots: [usize::MAX; 6],
+            in_pending_scope_ledger: false,
             active: true,
-            prev_in_acct: None,
-            next_in_acct: old_phead,
+            prev_in_line: None,
+            next_in_line: old_phead,
             prev_resize_for_live: None,
             next_resize_for_live: old_rhead,
             linked_live_slot: old_slot_opt,
         };
         let pslot = self.alloc_pending_slot(pending);
         if let Some(prev_ph) = old_phead {
-            self.pending_holds[prev_ph].prev_in_acct = Some(pslot);
+            self.pending_holds[prev_ph].prev_in_line = Some(pslot);
         }
-        self.accounts[acct_slot].head_pending = Some(pslot);
+        self.acct_lines[line_slot].head_pending_in_line = Some(pslot);
         if let Some(old_slot) = old_slot_opt {
             if let Some(prev_r) = old_rhead {
                 self.pending_holds[prev_r].prev_resize_for_live = Some(pslot);
             }
             self.live_orders[old_slot].pending_resize_head = Some(pslot);
         }
-        self.pending_scope_ledger.add_pending(
-            &scope_chain,
-            order.instrument_id,
-            order.side,
-            delta_open_orders,
-            scope_delta_buys,
-            scope_delta_sells,
-            extra_not,
-        );
-        self.pending_token_map.insert(token, pslot);
+        if self.active_pending_count == 0 {
+            self.unflushed_pending_slot = Some(pslot);
+        } else {
+            self.flush_unflushed_pending_to_scope_ledger();
+            let inst_lots_slots = self.pending_scope_ledger.add_pending(
+                &scope_chain,
+                order.instrument_id,
+                order.side,
+                delta_open_orders,
+                scope_delta_buys,
+                scope_delta_sells,
+                extra_not,
+            );
+            self.pending_holds[pslot].inst_lots_slots = inst_lots_slots;
+            self.pending_holds[pslot].in_pending_scope_ledger = true;
+        }
         self.active_pending_count += 1;
 
         Ok(AdmissionHold {
+            gate_id: self.gate_id,
             token,
+            pending_slot: pslot,
             account: ctx.account,
+            acct_slot,
             instrument: order.instrument_id,
+            line_slot,
             scope_chain,
             order: *order,
             reserved_cash,
@@ -3209,16 +4309,14 @@ impl AdmissionGate {
     fn eval_additive_candidate_req(
         &mut self,
         acct_slot: usize,
+        line_slot_opt: Option<usize>,
         cand: &NewOrderInput,
         cand_mark_seq: u64,
         cand_frag_loss: i128,
         cand_raw_loss: i128,
-        old_order_opt: Option<&LiveOrder>,
+        old_slot_opt: Option<usize>,
         fee_model: &dyn FeeModel,
     ) -> Result<(i128, i128), RejectReason> {
-        let account = self.accounts[acct_slot].account;
-        let line_slot_opt = self.get_line_slot(account, cand.instrument_id);
-
         let (
             q_lots,
             old_line_req,
@@ -3229,52 +4327,97 @@ impl AdmissionGate {
             mut cash_buy,
             mut cash_sell,
         ) = if let Some(ls) = line_slot_opt {
-            let line = self.acct_lines[ls];
-            if line.mark_price_ticks != cand.mark_price_ticks
-                || line.index_price_ticks != cand.index_price_ticks
-                || line.last_mark_seq != cand_mark_seq
-            {
-                self.refresh_line_orders_for_mark(
-                    acct_slot,
-                    ls,
-                    cand.mark_price_ticks,
-                    cand.index_price_ticks,
-                    cand_mark_seq,
-                    fee_model,
-                )?;
-                self.update_line_cached_req(acct_slot, ls);
-            }
-            let l = self.acct_lines[ls];
-            let l_req = if l.cached_req_valid {
-                l.cached_req
-            } else {
-                let r = self.compute_stored_line_req(&l)?;
-                self.acct_lines[ls].cached_req = r;
-                self.acct_lines[ls].cached_req_valid = true;
-                r
+            let (is_idle, line_mark, line_index, line_seq) = {
+                let l = &self.acct_lines[ls];
+                (
+                    l.live_order_count == 0 && l.pending_order_count == 0 && l.pos_lots == 0,
+                    l.mark_price_ticks,
+                    l.index_price_ticks,
+                    l.last_mark_seq,
+                )
             };
-            (
-                l.pos_lots,
-                l_req,
-                l.resting_buys
-                    .checked_add(l.pending_buys)
-                    .ok_or(RejectReason::ArithmeticOverflow)?,
-                l.resting_sells
-                    .checked_add(l.pending_sells)
-                    .ok_or(RejectReason::ArithmeticOverflow)?,
-                l.resting_frag_loss
-                    .checked_add(l.pending_frag_loss)
-                    .ok_or(RejectReason::ArithmeticOverflow)?,
-                l.resting_raw_loss_pos
-                    .checked_add(l.pending_raw_loss_pos)
-                    .ok_or(RejectReason::ArithmeticOverflow)?,
-                l.resting_cash_buy
-                    .checked_add(l.pending_cash_buy)
-                    .ok_or(RejectReason::ArithmeticOverflow)?,
-                l.resting_cash_sell
-                    .checked_add(l.pending_cash_sell)
-                    .ok_or(RejectReason::ArithmeticOverflow)?,
-            )
+            if is_idle {
+                (0, 0, 0, 0, 0, 0, 0, 0)
+            } else {
+                if line_mark != cand.mark_price_ticks
+                    || line_index != cand.index_price_ticks
+                    || line_seq != cand_mark_seq
+                {
+                    self.refresh_line_orders_for_mark(
+                        acct_slot,
+                        ls,
+                        cand.mark_price_ticks,
+                        cand.index_price_ticks,
+                        cand_mark_seq,
+                        fee_model,
+                    )?;
+                    self.update_line_cached_req(acct_slot, ls);
+                }
+                let (
+                    pos_lots,
+                    cached_valid,
+                    cached_req,
+                    r_buys,
+                    p_buys,
+                    r_sells,
+                    p_sells,
+                    r_frag,
+                    p_frag,
+                    r_raw,
+                    p_raw,
+                    r_cb,
+                    p_cb,
+                    r_cs,
+                    p_cs,
+                ) = {
+                    let l = &self.acct_lines[ls];
+                    (
+                        l.pos_lots,
+                        l.cached_req_valid,
+                        l.cached_req,
+                        l.resting_buys,
+                        l.pending_buys,
+                        l.resting_sells,
+                        l.pending_sells,
+                        l.resting_frag_loss,
+                        l.pending_frag_loss,
+                        l.resting_raw_loss_pos,
+                        l.pending_raw_loss_pos,
+                        l.resting_cash_buy,
+                        l.pending_cash_buy,
+                        l.resting_cash_sell,
+                        l.pending_cash_sell,
+                    )
+                };
+                let l_req = if cached_valid {
+                    cached_req
+                } else {
+                    let r = self.compute_stored_line_req(&self.acct_lines[ls])?;
+                    self.acct_lines[ls].cached_req = r;
+                    self.acct_lines[ls].cached_req_valid = true;
+                    r
+                };
+                (
+                    pos_lots,
+                    l_req,
+                    r_buys
+                        .checked_add(p_buys)
+                        .ok_or(RejectReason::ArithmeticOverflow)?,
+                    r_sells
+                        .checked_add(p_sells)
+                        .ok_or(RejectReason::ArithmeticOverflow)?,
+                    r_frag
+                        .checked_add(p_frag)
+                        .ok_or(RejectReason::ArithmeticOverflow)?,
+                    r_raw
+                        .checked_add(p_raw)
+                        .ok_or(RejectReason::ArithmeticOverflow)?,
+                    r_cb.checked_add(p_cb)
+                        .ok_or(RejectReason::ArithmeticOverflow)?,
+                    r_cs.checked_add(p_cs)
+                        .ok_or(RejectReason::ArithmeticOverflow)?,
+                )
+            }
         } else {
             (0, 0, 0, 0, 0, 0, 0, 0)
         };
@@ -3282,14 +4425,11 @@ impl AdmissionGate {
         // Refresh total_before in case refresh_line_orders_for_mark updated cached_total_req.
         let total_before = self.ensure_account_total_valid(acct_slot)?;
 
-        if let Some(old) = old_order_opt {
-            if old.order.instrument_id == cand.instrument_id
-                && old.order.kind != InstrumentKind::Spot
+        if let Some(old_slot) = old_slot_opt {
+            let cur_old = &self.live_orders[old_slot];
+            if cur_old.order.instrument_id == cand.instrument_id
+                && cur_old.order.kind != InstrumentKind::Spot
             {
-                // `old` was refreshed above if line existed, so read current live_orders entry.
-                let cur_old = self
-                    .find_slot(old.order_id)
-                    .map_or(*old, |s| self.live_orders[s]);
                 match cur_old.order.side {
                     Side::Buy => buys = buys.saturating_sub(cur_old.remaining_lots),
                     Side::Sell => sells = sells.saturating_sub(cur_old.remaining_lots),
@@ -3381,157 +4521,280 @@ impl AdmissionGate {
         Ok((total_after, new_line_req))
     }
 
-    fn settle_pending_hold(&mut self, token: u64, is_rollback: bool) -> Option<PendingHold> {
-        let pslot = self.pending_token_map.remove(token)?;
-        let ph = self.pending_holds[pslot];
-        if !ph.active {
-            return None;
+    #[cold]
+    fn flush_unflushed_pending_to_scope_ledger(&mut self) {
+        let Some(pslot) = self.unflushed_pending_slot.take() else {
+            return;
+        };
+        let (
+            active,
+            in_ledger,
+            scope_chain,
+            instrument,
+            side,
+            delta_open,
+            qty_lots,
+            replaces_order,
+            delta_buys,
+            delta_sells,
+            applied_notional,
+        ) = {
+            let ph = &self.pending_holds[pslot];
+            (
+                ph.active,
+                ph.in_pending_scope_ledger,
+                ph.scope_chain,
+                ph.instrument,
+                ph.side,
+                ph.delta_open_orders,
+                ph.qty_lots,
+                ph.replaces_order,
+                ph.delta_buys,
+                ph.delta_sells,
+                ph.applied_scope_notional,
+            )
+        };
+        if !active || in_ledger {
+            return;
         }
-        let (scope_buys, scope_sells) = ph.scope_delta_lots();
-        self.pending_scope_ledger.sub_pending(
-            &ph.scope_chain,
-            ph.instrument,
-            ph.side,
-            ph.delta_open_orders,
+        let (scope_buys, scope_sells) = if replaces_order.is_none() {
+            match side {
+                Side::Buy => (qty_lots, 0),
+                Side::Sell => (0, qty_lots),
+            }
+        } else {
+            (delta_buys, delta_sells)
+        };
+        let inst_lots_slots = self.pending_scope_ledger.add_pending(
+            &scope_chain,
+            instrument,
+            side,
+            delta_open,
             scope_buys,
             scope_sells,
-            ph.applied_scope_notional,
+            applied_notional,
         );
-        if let Some(live_slot) = ph.linked_live_slot {
-            if let Some(prev_r) = ph.prev_resize_for_live {
-                self.pending_holds[prev_r].next_resize_for_live = ph.next_resize_for_live;
+        self.pending_holds[pslot].inst_lots_slots = inst_lots_slots;
+        self.pending_holds[pslot].in_pending_scope_ledger = true;
+    }
+
+    #[inline]
+    fn settle_pending_hold(
+        &mut self,
+        pslot: usize,
+        token: u64,
+        recompute_cache: bool,
+        allow_free_line: bool,
+    ) -> bool {
+        let Some(ph_ref) = self.pending_holds.get(pslot) else {
+            return false;
+        };
+        if !ph_ref.active || ph_ref.token != token {
+            return false;
+        }
+        let (
+            acct_slot,
+            line_slot,
+            instrument,
+            side,
+            qty_lots,
+            replaces_order,
+            delta_open_orders,
+            delta_reserved_cash,
+            delta_reserved_base,
+            delta_spot_res_cash,
+            delta_buys,
+            delta_sells,
+            delta_frag_loss,
+            delta_raw_loss_pos,
+            delta_cash_buy,
+            delta_cash_sell,
+            applied_scope_notional,
+            inst_lots_slots,
+            in_ledger,
+            prev_in_line,
+            next_in_line,
+            prev_resize_for_live,
+            next_resize_for_live,
+            linked_live_slot,
+            scope_chain,
+        ) = (
+            ph_ref.acct_slot,
+            ph_ref.line_slot,
+            ph_ref.instrument,
+            ph_ref.side,
+            ph_ref.qty_lots,
+            ph_ref.replaces_order,
+            ph_ref.delta_open_orders,
+            ph_ref.delta_reserved_cash,
+            ph_ref.delta_reserved_base,
+            ph_ref.delta_spot_res_cash,
+            ph_ref.delta_buys,
+            ph_ref.delta_sells,
+            ph_ref.delta_frag_loss,
+            ph_ref.delta_raw_loss_pos,
+            ph_ref.delta_cash_buy,
+            ph_ref.delta_cash_sell,
+            ph_ref.applied_scope_notional,
+            ph_ref.inst_lots_slots,
+            ph_ref.in_pending_scope_ledger,
+            ph_ref.prev_in_line,
+            ph_ref.next_in_line,
+            ph_ref.prev_resize_for_live,
+            ph_ref.next_resize_for_live,
+            ph_ref.linked_live_slot,
+            ph_ref.scope_chain,
+        );
+        if in_ledger {
+            let (scope_buys, scope_sells) = if replaces_order.is_none() {
+                match side {
+                    Side::Buy => (qty_lots, 0),
+                    Side::Sell => (0, qty_lots),
+                }
             } else {
-                self.live_orders[live_slot].pending_resize_head = ph.next_resize_for_live;
+                (delta_buys, delta_sells)
+            };
+            self.pending_scope_ledger.sub_pending(
+                &scope_chain,
+                instrument,
+                side,
+                delta_open_orders,
+                scope_buys,
+                scope_sells,
+                applied_scope_notional,
+                &inst_lots_slots,
+            );
+        } else if self.unflushed_pending_slot == Some(pslot) {
+            self.unflushed_pending_slot = None;
+        }
+        if let Some(live_slot) = linked_live_slot {
+            if let Some(prev_r) = prev_resize_for_live {
+                self.pending_holds[prev_r].next_resize_for_live = next_resize_for_live;
+            } else {
+                self.live_orders[live_slot].pending_resize_head = next_resize_for_live;
             }
-            if let Some(next_r) = ph.next_resize_for_live {
-                self.pending_holds[next_r].prev_resize_for_live = ph.prev_resize_for_live;
+            if let Some(next_r) = next_resize_for_live {
+                self.pending_holds[next_r].prev_resize_for_live = prev_resize_for_live;
             }
         }
         {
             let p = &mut self.pending_holds[pslot];
             p.active = false;
-            p.prev_in_acct = None;
-            p.next_in_acct = None;
+            p.in_pending_scope_ledger = false;
+            p.prev_in_line = None;
+            p.next_in_line = None;
             p.applied_scope_notional = 0;
             p.prev_resize_for_live = None;
             p.next_resize_for_live = None;
             p.linked_live_slot = None;
         }
 
-        if let Some(acct_slot) = self.get_account_slot(ph.account) {
-            if let Some(prev_s) = ph.prev_in_acct {
-                self.pending_holds[prev_s].next_in_acct = ph.next_in_acct;
-            } else {
-                self.accounts[acct_slot].head_pending = ph.next_in_acct;
-            }
-            if let Some(next_s) = ph.next_in_acct {
-                self.pending_holds[next_s].prev_in_acct = ph.prev_in_acct;
-            }
+        if let Some(prev_s) = prev_in_line {
+            self.pending_holds[prev_s].next_in_line = next_in_line;
+        } else {
+            self.acct_lines[line_slot].head_pending_in_line = next_in_line;
+        }
+        if let Some(next_s) = next_in_line {
+            self.pending_holds[next_s].prev_in_line = prev_in_line;
+        }
 
-            {
-                let acct = &mut self.accounts[acct_slot];
-                acct.pending_reserved_cash -= ph.delta_reserved_cash;
-                acct.pending_reserved_base -= ph.delta_reserved_base;
-                acct.pending_spot_res_cash -= ph.delta_spot_res_cash;
-                acct.pending_open_orders = acct
-                    .pending_open_orders
-                    .saturating_sub(ph.delta_open_orders);
-            }
+        {
+            let acct = &mut self.accounts[acct_slot];
+            acct.pending_reserved_cash -= delta_reserved_cash;
+            acct.pending_reserved_base -= delta_reserved_base;
+            acct.pending_spot_res_cash -= delta_spot_res_cash;
+            acct.pending_open_orders = acct.pending_open_orders.saturating_sub(delta_open_orders);
+        }
 
-            if let Some(line_slot) = self.get_line_slot(ph.account, ph.instrument) {
-                {
-                    let l = &mut self.acct_lines[line_slot];
-                    l.pending_buys -= ph.delta_buys;
-                    l.pending_sells -= ph.delta_sells;
-                    l.pending_frag_loss -= ph.delta_frag_loss;
-                    l.pending_raw_loss_pos -= ph.delta_raw_loss_pos;
-                    l.pending_cash_buy -= ph.delta_cash_buy;
-                    l.pending_cash_sell -= ph.delta_cash_sell;
-                    l.pending_base -= ph.delta_reserved_base;
-                    l.pending_order_count = l.pending_order_count.saturating_sub(1);
-                }
-                if is_rollback {
-                    self.update_line_cached_req(acct_slot, line_slot);
-                    self.maybe_free_line(acct_slot, line_slot);
-                }
-            }
+        {
+            let l = &mut self.acct_lines[line_slot];
+            l.pending_buys -= delta_buys;
+            l.pending_sells -= delta_sells;
+            l.pending_frag_loss -= delta_frag_loss;
+            l.pending_raw_loss_pos -= delta_raw_loss_pos;
+            l.pending_cash_buy -= delta_cash_buy;
+            l.pending_cash_sell -= delta_cash_sell;
+            l.pending_base -= delta_reserved_base;
+            l.pending_order_count = l.pending_order_count.saturating_sub(1);
+        }
+        if recompute_cache {
+            self.update_line_cached_req(acct_slot, line_slot);
+        }
+        if allow_free_line {
+            self.maybe_free_line(acct_slot, line_slot);
         }
 
         self.free_pending_slots.push(pslot);
         self.active_pending_count = self.active_pending_count.saturating_sub(1);
-        Some(ph)
+        true
     }
 
-    fn apply_live_order_to_line(
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_live_order_to_line_slot(
         &mut self,
         acct_slot: usize,
-        account: AccountId,
-        ord: &LiveOrder,
+        line_slot: usize,
+        kind: InstrumentKind,
+        side: Side,
+        remaining_lots: u64,
+        reserved_base: u128,
+        frag_loss_quanta: i128,
+        raw_loss_quanta: i128,
+        cash_net_quanta: i128,
+        mark_price_ticks: u128,
+        index_price_ticks: u128,
+        lot_size: u128,
+        contract_num: u128,
+        contract_den: u128,
+        mark_seq: u64,
         add: bool,
         update_cache: bool,
         allow_free: bool,
     ) {
-        let line_slot = if add {
-            self.get_or_create_line_slot(
-                acct_slot,
-                account,
-                ord.order.instrument_id,
-                ord.order.kind,
-                ord.order.mark_price_ticks,
-                ord.order.index_price_ticks,
-                ord.order.lot_size,
-                ord.order.contract_num,
-                ord.order.contract_den,
-            )
-        } else if let Some(ls) = self.get_line_slot(account, ord.order.instrument_id) {
-            ls
-        } else {
-            return;
-        };
-
-        let is_non_spot = ord.order.kind != InstrumentKind::Spot;
+        let is_non_spot = kind != InstrumentKind::Spot;
         {
             let l = &mut self.acct_lines[line_slot];
             if add {
                 l.live_order_count = l.live_order_count.saturating_add(1);
-                l.committed_base += ord.reserved_base;
+                l.committed_base += reserved_base;
                 if is_non_spot {
-                    match ord.order.side {
+                    match side {
                         Side::Buy => {
-                            l.resting_buys += ord.remaining_lots;
-                            l.resting_cash_buy += ord.cash_net_quanta;
+                            l.resting_buys += remaining_lots;
+                            l.resting_cash_buy += cash_net_quanta;
                         }
                         Side::Sell => {
-                            l.resting_sells += ord.remaining_lots;
-                            l.resting_cash_sell += ord.cash_net_quanta;
+                            l.resting_sells += remaining_lots;
+                            l.resting_cash_sell += cash_net_quanta;
                         }
                     }
-                    l.resting_frag_loss += ord.frag_loss_quanta;
-                    l.resting_raw_loss_pos += ord.raw_loss_quanta.max(0);
+                    l.resting_frag_loss += frag_loss_quanta;
+                    l.resting_raw_loss_pos += raw_loss_quanta.max(0);
                 }
-                l.kind = ord.order.kind;
-                l.mark_price_ticks = ord.order.mark_price_ticks;
-                l.index_price_ticks = ord.order.index_price_ticks;
-                l.lot_size = ord.order.lot_size;
-                l.contract_num = ord.order.contract_num;
-                l.contract_den = ord.order.contract_den;
-                l.last_mark_seq = ord.mark_seq;
+                l.kind = kind;
+                l.mark_price_ticks = mark_price_ticks;
+                l.index_price_ticks = index_price_ticks;
+                l.lot_size = lot_size;
+                l.contract_num = contract_num;
+                l.contract_den = contract_den;
+                l.last_mark_seq = mark_seq;
             } else {
                 l.live_order_count = l.live_order_count.saturating_sub(1);
-                l.committed_base = l.committed_base.saturating_sub(ord.reserved_base);
+                l.committed_base = l.committed_base.saturating_sub(reserved_base);
                 if is_non_spot {
-                    match ord.order.side {
+                    match side {
                         Side::Buy => {
-                            l.resting_buys = l.resting_buys.saturating_sub(ord.remaining_lots);
-                            l.resting_cash_buy -= ord.cash_net_quanta;
+                            l.resting_buys = l.resting_buys.saturating_sub(remaining_lots);
+                            l.resting_cash_buy -= cash_net_quanta;
                         }
                         Side::Sell => {
-                            l.resting_sells = l.resting_sells.saturating_sub(ord.remaining_lots);
-                            l.resting_cash_sell -= ord.cash_net_quanta;
+                            l.resting_sells = l.resting_sells.saturating_sub(remaining_lots);
+                            l.resting_cash_sell -= cash_net_quanta;
                         }
                     }
-                    l.resting_frag_loss -= ord.frag_loss_quanta;
-                    l.resting_raw_loss_pos -= ord.raw_loss_quanta.max(0);
+                    l.resting_frag_loss -= frag_loss_quanta;
+                    l.resting_raw_loss_pos -= raw_loss_quanta.max(0);
                 }
             }
         }
@@ -3541,6 +4804,74 @@ impl AdmissionGate {
         if !add && allow_free {
             self.maybe_free_line(acct_slot, line_slot);
         }
+    }
+
+    #[inline]
+    fn ctx_cache_slot(ctx: &RiskContext) -> usize {
+        let h = mix_u64(
+            ctx.venue.0
+                ^ mix_u64(ctx.account.0).rotate_left(13)
+                ^ mix_u64(ctx.strategy.0).rotate_left(29)
+                ^ mix_u64(ctx.underlying.0).rotate_left(41)
+                ^ mix_u64(ctx.instrument.0).rotate_left(53),
+        );
+        (h as usize) & (RULE_CACHE_SIZE - 1)
+    }
+
+    #[inline]
+    fn get_or_compile_rule(&mut self, ctx: &RiskContext) -> usize {
+        let idx = Self::ctx_cache_slot(ctx);
+        let epoch = self.hierarchy.config_epoch();
+        let entry = &mut self.rule_cache[idx];
+        if !(entry.valid && entry.ctx == *ctx && entry.rule.epoch == epoch) {
+            let compiled = self.hierarchy.compile_rule(ctx);
+            let is_noop = compiled.scalar.kill_switch == KillSwitchMode::Active
+                && !compiled.scalar.restricted
+                && compiled.scalar.max_order_qty.is_none()
+                && compiled.scalar.max_order_notional.is_none()
+                && compiled.scalar.price_band_bps.is_none()
+                && compiled.scalar.max_md_age_ns.is_none()
+                && compiled.aggregates.as_slice().is_empty();
+            entry.ctx = *ctx;
+            entry.rule = compiled;
+            entry.is_noop = is_noop;
+            entry.valid = true;
+        }
+        idx
+    }
+
+    /// Reserves collateral/limits for a candidate new order, skipping the host
+    /// `open_positions` sweep when `positions_version` matches the account's last
+    /// synchronized version (**I10**, #27).
+    ///
+    /// # Errors
+    /// Returns [`RejectReason`] when risk, collateral, or input invariants reject the order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_with_positions_version(
+        &mut self,
+        ctx: &RiskContext,
+        order: &NewOrderInput,
+        account_exposure: &dyn AccountExposureView,
+        scope_exposure: &dyn ScopeExposureView,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        positions_version: u64,
+    ) -> Result<AdmissionHold, RejectReason> {
+        self.evaluate_and_build_hold(
+            ctx,
+            order,
+            account_exposure,
+            Some(scope_exposure),
+            fee_model,
+            oracle,
+            quote,
+            now,
+            false,
+            None,
+            Some(positions_version),
+        )
     }
 }
 
@@ -3567,6 +4898,7 @@ impl AdmissionEngine for AdmissionGate {
             now,
             false,
             None,
+            None,
         )
     }
 
@@ -3586,19 +4918,27 @@ impl AdmissionEngine for AdmissionGate {
         let Some(slot) = self.find_slot(order_id) else {
             return Err(RejectReason::InvalidState);
         };
-        let live = self.live_orders[slot];
-        if !live.active
-            || live.has_pending_resize()
-            || ctx.account != live.account
-            || ctx.instrument != live.order.instrument_id
-            || old.side != live.order.side
-            || old.qty_lots != live.remaining_lots
-            || old.limit_price_ticks != live.order.limit_price_ticks
+        let (prev, live_active, has_pending_resize, live_acct, live_rem_lots) = {
+            let live = &self.live_orders[slot];
+            (
+                live.order,
+                live.active,
+                live.has_pending_resize(),
+                live.account,
+                live.remaining_lots,
+            )
+        };
+        if !live_active
+            || has_pending_resize
+            || ctx.account != live_acct
+            || ctx.instrument != prev.instrument_id
+            || old.side != prev.side
+            || old.qty_lots != live_rem_lots
+            || old.limit_price_ticks != prev.limit_price_ticks
             || new_shape.qty_lots == 0
         {
             return Err(RejectReason::InvalidState);
         }
-        let prev = live.order;
         let positions = account_exposure
             .open_positions(ctx.account)
             .map_err(|_| RejectReason::InvalidState)?;
@@ -3639,26 +4979,54 @@ impl AdmissionEngine for AdmissionGate {
             now,
             false,
             Some(order_id),
+            None,
         )?;
         self.scope_orders.record_message(&ctx.scope_chain());
         Ok(hold)
     }
 
     fn commit(&mut self, hold: AdmissionHold, order_id: OrderId) {
-        let same_mark_unchanged = hold.replaces_order.is_none()
-            && self.find_slot(order_id).is_none()
-            && self
-                .get_line_slot(hold.account, hold.instrument)
-                .is_some_and(|ls| {
-                    let l = &self.acct_lines[ls];
-                    l.last_mark_seq == hold.mark_seq && l.cached_req_valid
-                });
-        let _ = self.settle_pending_hold(hold.token, !same_mark_unchanged);
+        if hold.gate_id != self.gate_id {
+            core::mem::forget(hold);
+            return;
+        }
+        let pslot = hold.pending_slot;
+        let is_valid_pending = self
+            .pending_holds
+            .get(pslot)
+            .is_some_and(|p| p.active && p.token == hold.token);
+        if !is_valid_pending {
+            core::mem::forget(hold);
+            return;
+        }
+        if let Some(old_id) = hold.replaces_order {
+            let linked_slot = self.pending_holds[pslot].linked_live_slot;
+            let target_ok = self
+                .find_slot(old_id)
+                .is_some_and(|s| self.live_orders[s].active && linked_slot == Some(s));
+            if !target_ok {
+                self.rollback(hold);
+                return;
+            }
+        }
+
+        let same_mark_unchanged =
+            hold.replaces_order.is_none() && self.find_slot(order_id).is_none() && {
+                let l = &self.acct_lines[hold.line_slot];
+                l.active
+                    && l.account == hold.account
+                    && l.instrument_id == hold.instrument
+                    && l.last_mark_seq == hold.mark_seq
+                    && l.cached_req_valid
+            };
+        let _ = self.settle_pending_hold(pslot, hold.token, !same_mark_unchanged, false);
 
         let is_spot_buy = hold.res_excluded
             && hold.order.kind == InstrumentKind::Spot
             && hold.order.side == Side::Buy;
-        let cash_net_quanta = if hold.order.kind != InstrumentKind::Spot {
+        let cash_net_quanta = if hold.order.kind != InstrumentKind::Spot
+            && self.config.fill_subset_semantics == FillSubsetSemantics::AllOrdersFilled
+        {
             order_cash_signed_cq(
                 self.config.cash_quantum,
                 hold.order.side,
@@ -3676,39 +5044,99 @@ impl AdmissionEngine for AdmissionGate {
         if let Some(old_id) = hold.replaces_order {
             if old_id == order_id {
                 if let Some(slot) = self.find_slot(old_id) {
-                    let prev_ord = self.live_orders[slot];
-                    if prev_ord.active {
-                        let acct_slot = self.get_or_create_account_slot(hold.account);
-                        self.apply_live_order_to_line(
-                            acct_slot,
-                            hold.account,
-                            &prev_ord,
+                    let (
+                        prev_active,
+                        prev_acct_slot,
+                        prev_line_slot,
+                        prev_side,
+                        prev_rem_lots,
+                        prev_rem_notional,
+                        prev_reserved_cash,
+                        prev_reserved_base,
+                        prev_frag,
+                        prev_raw,
+                        prev_cash_net,
+                        prev_res_excluded,
+                        prev_kind,
+                        prev_mark,
+                        prev_index,
+                        prev_lot_size,
+                        prev_contract_num,
+                        prev_contract_den,
+                        prev_mark_seq,
+                        prev_in_line,
+                        next_in_line,
+                    ) = {
+                        let o = &self.live_orders[slot];
+                        (
+                            o.active,
+                            o.acct_slot,
+                            o.line_slot,
+                            o.order.side,
+                            o.remaining_lots,
+                            o.remaining_notional,
+                            o.reserved_cash,
+                            o.reserved_base,
+                            o.frag_loss_quanta,
+                            o.raw_loss_quanta,
+                            o.cash_net_quanta,
+                            o.res_excluded,
+                            o.order.kind,
+                            o.order.mark_price_ticks,
+                            o.order.index_price_ticks,
+                            o.order.lot_size,
+                            o.order.contract_num,
+                            o.order.contract_den,
+                            o.mark_seq,
+                            o.prev_in_line,
+                            o.next_in_line,
+                        )
+                    };
+                    if prev_active {
+                        self.apply_live_order_to_line_slot(
+                            prev_acct_slot,
+                            prev_line_slot,
+                            prev_kind,
+                            prev_side,
+                            prev_rem_lots,
+                            prev_reserved_base,
+                            prev_frag,
+                            prev_raw,
+                            prev_cash_net,
+                            prev_mark,
+                            prev_index,
+                            prev_lot_size,
+                            prev_contract_num,
+                            prev_contract_den,
+                            prev_mark_seq,
                             false,
                             false,
                             false,
                         );
 
-                        let prev_spot = if prev_ord.res_excluded
-                            && prev_ord.order.kind == InstrumentKind::Spot
-                            && prev_ord.order.side == Side::Buy
+                        let prev_spot = if prev_res_excluded
+                            && prev_kind == InstrumentKind::Spot
+                            && prev_side == Side::Buy
                         {
-                            prev_ord.reserved_cash
+                            prev_reserved_cash
                         } else {
                             0
                         };
                         let new_spot = if is_spot_buy { hold.reserved_cash } else { 0 };
                         {
-                            let acct = &mut self.accounts[acct_slot];
+                            let acct = &mut self.accounts[prev_acct_slot];
                             acct.reserved_cash =
-                                acct.reserved_cash - prev_ord.reserved_cash + hold.reserved_cash;
+                                acct.reserved_cash - prev_reserved_cash + hold.reserved_cash;
                             acct.reserved_base =
-                                acct.reserved_base - prev_ord.reserved_base + hold.reserved_base;
+                                acct.reserved_base - prev_reserved_base + hold.reserved_base;
                             acct.spot_res_cash = acct.spot_res_cash - prev_spot + new_spot;
                         }
 
-                        let new_ord = LiveOrder {
+                        self.live_orders[slot] = LiveOrder {
                             order_id,
                             account: hold.account,
+                            acct_slot: prev_acct_slot,
+                            line_slot: prev_line_slot,
                             scope_chain: hold.scope_chain,
                             order: hold.order,
                             remaining_lots: hold.order.qty_lots,
@@ -3733,14 +5161,25 @@ impl AdmissionEngine for AdmissionGate {
                             pending_cancel: false,
                             pending_resize_head: None,
                             active: true,
-                            prev_in_acct: prev_ord.prev_in_acct,
-                            next_in_acct: prev_ord.next_in_acct,
+                            prev_in_line,
+                            next_in_line,
                         };
-                        self.live_orders[slot] = new_ord;
-                        self.apply_live_order_to_line(
-                            acct_slot,
-                            hold.account,
-                            &new_ord,
+                        self.apply_live_order_to_line_slot(
+                            prev_acct_slot,
+                            prev_line_slot,
+                            hold.order.kind,
+                            hold.order.side,
+                            hold.order.qty_lots,
+                            hold.reserved_base,
+                            hold.frag_loss_quanta,
+                            hold.raw_loss_quanta,
+                            cash_net_quanta,
+                            hold.order.mark_price_ticks,
+                            hold.order.index_price_ticks,
+                            hold.order.lot_size,
+                            hold.order.contract_num,
+                            hold.order.contract_den,
+                            hold.mark_seq,
                             true,
                             true,
                             false,
@@ -3748,9 +5187,9 @@ impl AdmissionEngine for AdmissionGate {
                         self.scope_orders.record_replace_order(
                             &hold.scope_chain,
                             hold.instrument,
-                            prev_ord.order.side,
-                            prev_ord.remaining_lots,
-                            prev_ord.remaining_notional,
+                            prev_side,
+                            prev_rem_lots,
+                            prev_rem_notional,
                             hold.order.side,
                             hold.order.qty_lots,
                             hold.order_notional,
@@ -3770,11 +5209,31 @@ impl AdmissionEngine for AdmissionGate {
             self.release(order_id);
         }
 
-        let acct_slot = self.get_or_create_account_slot(hold.account);
-        let old_head = self.accounts[acct_slot].head_order;
+        let acct_slot = hold.acct_slot;
+        let line_slot = if self.acct_lines[hold.line_slot].active
+            && self.acct_lines[hold.line_slot].account == hold.account
+            && self.acct_lines[hold.line_slot].instrument_id == hold.instrument
+        {
+            hold.line_slot
+        } else {
+            self.get_or_create_line_slot(
+                acct_slot,
+                hold.account,
+                hold.instrument,
+                hold.order.kind,
+                hold.order.mark_price_ticks,
+                hold.order.index_price_ticks,
+                hold.order.lot_size,
+                hold.order.contract_num,
+                hold.order.contract_den,
+            )
+        };
+        let old_head = self.acct_lines[line_slot].head_order_in_line;
         let entry = LiveOrder {
             order_id,
             account: hold.account,
+            acct_slot,
+            line_slot,
             scope_chain: hold.scope_chain,
             order: hold.order,
             remaining_lots: hold.order.qty_lots,
@@ -3799,13 +5258,14 @@ impl AdmissionEngine for AdmissionGate {
             pending_cancel: false,
             pending_resize_head: None,
             active: true,
-            prev_in_acct: None,
-            next_in_acct: old_head,
+            prev_in_line: None,
+            next_in_line: old_head,
         };
         let slot = self.alloc_order_slot(entry);
         if let Some(prev_head) = old_head {
-            self.live_orders[prev_head].prev_in_acct = Some(slot);
+            self.live_orders[prev_head].prev_in_line = Some(slot);
         }
+        self.acct_lines[line_slot].head_order_in_line = Some(slot);
         {
             let acct = &mut self.accounts[acct_slot];
             acct.reserved_cash += hold.reserved_cash;
@@ -3813,12 +5273,23 @@ impl AdmissionEngine for AdmissionGate {
             if is_spot_buy {
                 acct.spot_res_cash += hold.reserved_cash;
             }
-            acct.head_order = Some(slot);
         }
-        self.apply_live_order_to_line(
+        self.apply_live_order_to_line_slot(
             acct_slot,
-            hold.account,
-            &entry,
+            line_slot,
+            hold.order.kind,
+            hold.order.side,
+            hold.order.qty_lots,
+            hold.reserved_base,
+            hold.frag_loss_quanta,
+            hold.raw_loss_quanta,
+            cash_net_quanta,
+            hold.order.mark_price_ticks,
+            hold.order.index_price_ticks,
+            hold.order.lot_size,
+            hold.order.contract_num,
+            hold.order.contract_den,
+            hold.mark_seq,
             true,
             !same_mark_unchanged,
             false,
@@ -3830,12 +5301,14 @@ impl AdmissionEngine for AdmissionGate {
             hold.order.qty_lots,
             hold.order_notional,
         );
-        self.order_map.insert(order_id.0, slot);
+        self.insert_order_slot(order_id, slot);
         core::mem::forget(hold);
     }
 
     fn rollback(&mut self, hold: AdmissionHold) {
-        let _ = self.settle_pending_hold(hold.token, true);
+        if hold.gate_id == self.gate_id {
+            let _ = self.settle_pending_hold(hold.pending_slot, hold.token, true, true);
+        }
         core::mem::forget(hold);
     }
 
@@ -3849,44 +5322,94 @@ impl AdmissionEngine for AdmissionGate {
         let Some(slot) = self.find_slot(order_id) else {
             return;
         };
-        let prev_ord = self.live_orders[slot];
-        if !prev_ord.active {
+        let (active, remaining_lots) = {
+            let o = &self.live_orders[slot];
+            (o.active, o.remaining_lots)
+        };
+        if !active {
             return;
         }
-        let filled = filled_lots.min(prev_ord.remaining_lots);
+        let filled = filled_lots.min(remaining_lots);
         if filled == 0 {
-            self.live_orders[slot].booked_cash_and_fees = prev_ord
+            let ord = &mut self.live_orders[slot];
+            ord.booked_cash_and_fees = ord
                 .booked_cash_and_fees
                 .saturating_add(fill_cash_quanta)
                 .saturating_add(fee_quanta);
-            self.scope_orders.record_fill_order(
-                &prev_ord.scope_chain,
-                prev_ord.order.instrument_id,
-                prev_ord.order.side,
-                0,
-                0,
-            );
             return;
         }
 
-        let new_remaining = prev_ord.remaining_lots - filled;
-        let new_remaining_notional = scale_order_notional(
-            prev_ord.initial_order_notional,
-            new_remaining,
-            prev_ord.initial_qty_lots,
-        );
-        let filled_notional = prev_ord
-            .remaining_notional
-            .saturating_sub(new_remaining_notional);
+        let (
+            acct_slot,
+            line_slot,
+            scope_chain,
+            instrument_id,
+            kind,
+            side,
+            limit_price_ticks,
+            mark_price_ticks,
+            index_price_ticks,
+            lot_size,
+            contract_num,
+            contract_den,
+            mark_seq,
+            initial_qty_lots,
+            initial_order_notional,
+            remaining_notional,
+            prev_reserved_cash,
+            prev_reserved_base,
+            per_lot_reserved_cash,
+            d_lot,
+            per_lot_frag_loss,
+            initial_fee_reserve,
+            prev_frag,
+            prev_raw,
+            prev_cash_net,
+            res_excluded,
+            booked_cash_and_fees,
+        ) = {
+            let o = &self.live_orders[slot];
+            (
+                o.acct_slot,
+                o.line_slot,
+                o.scope_chain,
+                o.order.instrument_id,
+                o.order.kind,
+                o.order.side,
+                o.order.limit_price_ticks,
+                o.order.mark_price_ticks,
+                o.order.index_price_ticks,
+                o.order.lot_size,
+                o.order.contract_num,
+                o.order.contract_den,
+                o.mark_seq,
+                o.initial_qty_lots,
+                o.initial_order_notional,
+                o.remaining_notional,
+                o.reserved_cash,
+                o.reserved_base,
+                o.per_lot_reserved_cash,
+                o.d_lot,
+                o.per_lot_frag_loss,
+                o.initial_fee_reserve,
+                o.frag_loss_quanta,
+                o.raw_loss_quanta,
+                o.cash_net_quanta,
+                o.res_excluded,
+                o.booked_cash_and_fees,
+            )
+        };
 
-        let is_spot_buy = prev_ord.res_excluded
-            && prev_ord.order.kind == InstrumentKind::Spot
-            && prev_ord.order.side == Side::Buy;
-        let is_spot_sell =
-            prev_ord.order.kind == InstrumentKind::Spot && prev_ord.order.side == Side::Sell;
+        let new_remaining = remaining_lots - filled;
+        let new_remaining_notional =
+            scale_order_notional(initial_order_notional, new_remaining, initial_qty_lots);
+        let filled_notional = remaining_notional.saturating_sub(new_remaining_notional);
+
+        let is_spot_buy = res_excluded && kind == InstrumentKind::Spot && side == Side::Buy;
+        let is_spot_sell = kind == InstrumentKind::Spot && side == Side::Sell;
 
         let new_reserved_base = if is_spot_sell {
-            u128::from(new_remaining).saturating_mul(prev_ord.order.lot_size)
+            u128::from(new_remaining).saturating_mul(lot_size)
         } else {
             0
         };
@@ -3894,67 +5417,77 @@ impl AdmissionEngine for AdmissionGate {
         let (new_reserved_cash, new_frag_loss, new_raw_loss, new_cash_net) = if new_remaining == 0 {
             (0, 0, 0, 0)
         } else if is_spot_buy {
-            let r = i128::from(new_remaining).saturating_mul(prev_ord.per_lot_reserved_cash);
+            let r = i128::from(new_remaining).saturating_mul(per_lot_reserved_cash);
             (r, 0, 0, 0)
         } else if is_spot_sell {
             (0, 0, 0, 0)
         } else {
-            let raw = i128::from(new_remaining).saturating_mul(prev_ord.d_lot);
+            let raw = i128::from(new_remaining).saturating_mul(d_lot);
             let (res, frag) = match self.config.fee_treatment {
                 FeeTreatment::RestingFeesIncluded => (
-                    i128::from(new_remaining).saturating_mul(prev_ord.per_lot_reserved_cash),
-                    i128::from(new_remaining).saturating_mul(prev_ord.per_lot_frag_loss),
+                    i128::from(new_remaining).saturating_mul(per_lot_reserved_cash),
+                    i128::from(new_remaining).saturating_mul(per_lot_frag_loss),
                 ),
                 FeeTreatment::Adr0014 => {
                     let loss_pos = raw.max(0);
-                    let fee_res = ceil_scale_i128(
-                        prev_ord.initial_fee_reserve,
-                        new_remaining,
-                        prev_ord.initial_qty_lots,
-                    )
-                    .unwrap_or(prev_ord.initial_fee_reserve);
+                    let fee_res =
+                        ceil_scale_i128(initial_fee_reserve, new_remaining, initial_qty_lots)
+                            .unwrap_or(initial_fee_reserve);
                     (loss_pos.saturating_add(fee_res), loss_pos)
                 }
             };
-            let cash_net = order_cash_signed_cq(
-                self.config.cash_quantum,
-                prev_ord.order.side,
-                new_remaining,
-                prev_ord.order.limit_price_ticks,
-                prev_ord.order.lot_size,
-                prev_ord.order.contract_num,
-                prev_ord.order.contract_den,
-            )
-            .unwrap_or(0);
+            let cash_net =
+                if self.config.fill_subset_semantics == FillSubsetSemantics::AllOrdersFilled {
+                    order_cash_signed_cq(
+                        self.config.cash_quantum,
+                        side,
+                        new_remaining,
+                        limit_price_ticks,
+                        lot_size,
+                        contract_num,
+                        contract_den,
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
             (res, frag, raw, cash_net)
         };
 
-        if let Some(acct_slot) = self.get_account_slot(prev_ord.account) {
-            self.apply_live_order_to_line(
-                acct_slot,
-                prev_ord.account,
-                &prev_ord,
-                false,
-                false,
-                false,
-            );
-            {
-                let acct = &mut self.accounts[acct_slot];
-                acct.reserved_cash =
-                    acct.reserved_cash - prev_ord.reserved_cash + new_reserved_cash;
-                acct.reserved_base =
-                    acct.reserved_base - prev_ord.reserved_base + new_reserved_base;
-                if is_spot_buy {
-                    acct.spot_res_cash =
-                        acct.spot_res_cash - prev_ord.reserved_cash + new_reserved_cash;
-                }
+        self.apply_live_order_to_line_slot(
+            acct_slot,
+            line_slot,
+            kind,
+            side,
+            remaining_lots,
+            prev_reserved_base,
+            prev_frag,
+            prev_raw,
+            prev_cash_net,
+            mark_price_ticks,
+            index_price_ticks,
+            lot_size,
+            contract_num,
+            contract_den,
+            mark_seq,
+            false,
+            false,
+            false,
+        );
+        {
+            let acct = &mut self.accounts[acct_slot];
+            acct.reserved_cash = acct.reserved_cash - prev_reserved_cash + new_reserved_cash;
+            acct.reserved_base = acct.reserved_base - prev_reserved_base + new_reserved_base;
+            if is_spot_buy {
+                acct.spot_res_cash = acct.spot_res_cash - prev_reserved_cash + new_reserved_cash;
             }
+        }
+        {
             let ord = &mut self.live_orders[slot];
             ord.remaining_lots = new_remaining;
             ord.order.qty_lots = new_remaining;
             ord.remaining_notional = new_remaining_notional;
-            ord.booked_cash_and_fees = prev_ord
-                .booked_cash_and_fees
+            ord.booked_cash_and_fees = booked_cash_and_fees
                 .saturating_add(fill_cash_quanta)
                 .saturating_add(fee_quanta);
             ord.reserved_cash = new_reserved_cash;
@@ -3962,68 +5495,151 @@ impl AdmissionEngine for AdmissionGate {
             ord.frag_loss_quanta = new_frag_loss;
             ord.raw_loss_quanta = new_raw_loss;
             ord.cash_net_quanta = new_cash_net;
-            let updated_ord = *ord;
-            self.apply_live_order_to_line(
-                acct_slot,
-                updated_ord.account,
-                &updated_ord,
-                true,
-                true,
-                false,
-            );
-            let mut rcursor = self.live_orders[slot].pending_resize_head;
-            while let Some(pslot) = rcursor {
-                let ph = self.pending_holds[pslot];
-                rcursor = ph.next_resize_for_live;
-                if !ph.active {
-                    continue;
-                }
-                let new_extra = ph.order_notional.saturating_sub(new_remaining_notional);
-                let old_applied = ph.applied_scope_notional;
+        }
+        self.apply_live_order_to_line_slot(
+            acct_slot,
+            line_slot,
+            kind,
+            side,
+            new_remaining,
+            new_reserved_base,
+            new_frag_loss,
+            new_raw_loss,
+            new_cash_net,
+            mark_price_ticks,
+            index_price_ticks,
+            lot_size,
+            contract_num,
+            contract_den,
+            mark_seq,
+            true,
+            true,
+            false,
+        );
+        let mut rcursor = self.live_orders[slot].pending_resize_head;
+        while let Some(pslot) = rcursor {
+            let (next_r, ph_active, ph_in_ledger, ph_notional, old_applied, ph_side, ph_chain) = {
+                let ph = &self.pending_holds[pslot];
+                (
+                    ph.next_resize_for_live,
+                    ph.active,
+                    ph.in_pending_scope_ledger,
+                    ph.order_notional,
+                    ph.applied_scope_notional,
+                    ph.side,
+                    ph.scope_chain,
+                )
+            };
+            rcursor = next_r;
+            if !ph_active {
+                continue;
+            }
+            let new_extra = ph_notional.saturating_sub(new_remaining_notional);
+            if ph_in_ledger {
                 if new_extra > old_applied {
                     self.pending_scope_ledger.add_notional(
-                        &ph.scope_chain,
-                        ph.side,
+                        &ph_chain,
+                        ph_side,
                         new_extra - old_applied,
                     );
                 } else if new_extra < old_applied {
                     self.pending_scope_ledger.sub_notional(
-                        &ph.scope_chain,
-                        ph.side,
+                        &ph_chain,
+                        ph_side,
                         old_applied - new_extra,
                     );
                 }
-                self.pending_holds[pslot].applied_scope_notional = new_extra;
             }
+            self.pending_holds[pslot].applied_scope_notional = new_extra;
         }
 
         self.scope_orders.record_fill_order(
-            &prev_ord.scope_chain,
-            prev_ord.order.instrument_id,
-            prev_ord.order.side,
+            &scope_chain,
+            instrument_id,
+            side,
             filled,
             filled_notional,
         );
     }
 
     fn release(&mut self, order_id: OrderId) {
-        let Some(slot) = self.find_slot(order_id) else {
+        let Some(slot) = self.remove_order_slot(order_id) else {
             return;
         };
-        let prev_ord = self.live_orders[slot];
-        if !prev_ord.active {
+        let (
+            active,
+            acct_slot,
+            line_slot,
+            scope_chain,
+            instrument_id,
+            kind,
+            side,
+            remaining_lots,
+            remaining_notional,
+            reserved_cash,
+            reserved_base,
+            frag_loss_quanta,
+            raw_loss_quanta,
+            cash_net_quanta,
+            res_excluded,
+            mark_price_ticks,
+            index_price_ticks,
+            lot_size,
+            contract_num,
+            contract_den,
+            mark_seq,
+            pending_resize_head,
+            prev_in_line,
+            next_in_line,
+        ) = {
+            let o = &self.live_orders[slot];
+            (
+                o.active,
+                o.acct_slot,
+                o.line_slot,
+                o.scope_chain,
+                o.order.instrument_id,
+                o.order.kind,
+                o.order.side,
+                o.remaining_lots,
+                o.remaining_notional,
+                o.reserved_cash,
+                o.reserved_base,
+                o.frag_loss_quanta,
+                o.raw_loss_quanta,
+                o.cash_net_quanta,
+                o.res_excluded,
+                o.order.mark_price_ticks,
+                o.order.index_price_ticks,
+                o.order.lot_size,
+                o.order.contract_num,
+                o.order.contract_den,
+                o.mark_seq,
+                o.pending_resize_head,
+                o.prev_in_line,
+                o.next_in_line,
+            )
+        };
+        if !active {
             return;
         }
-        let mut rcursor = prev_ord.pending_resize_head;
+        let mut rcursor = pending_resize_head;
         while let Some(pslot) = rcursor {
-            let ph = self.pending_holds[pslot];
-            rcursor = ph.next_resize_for_live;
-            if ph.active && ph.applied_scope_notional > 0 {
-                self.pending_scope_ledger.sub_notional(
-                    &ph.scope_chain,
-                    ph.side,
+            let (next_r, ph_active, ph_in_ledger, ph_applied, ph_side, ph_chain) = {
+                let ph = &self.pending_holds[pslot];
+                (
+                    ph.next_resize_for_live,
+                    ph.active,
+                    ph.in_pending_scope_ledger,
                     ph.applied_scope_notional,
-                );
+                    ph.side,
+                    ph.scope_chain,
+                )
+            };
+            rcursor = next_r;
+            if ph_active && ph_in_ledger && ph_applied > 0 {
+                self.pending_scope_ledger
+                    .sub_notional(&ph_chain, ph_side, ph_applied);
             }
             let p = &mut self.pending_holds[pslot];
             p.applied_scope_notional = 0;
@@ -4040,47 +5656,55 @@ impl AdmissionEngine for AdmissionGate {
             ord.frag_loss_quanta = 0;
             ord.raw_loss_quanta = 0;
             ord.cash_net_quanta = 0;
-            ord.prev_in_acct = None;
-            ord.next_in_acct = None;
+            ord.prev_in_line = None;
+            ord.next_in_line = None;
         }
 
-        if let Some(prev_s) = prev_ord.prev_in_acct {
-            self.live_orders[prev_s].next_in_acct = prev_ord.next_in_acct;
-        } else if let Some(acct_slot) = self.get_account_slot(prev_ord.account) {
-            self.accounts[acct_slot].head_order = prev_ord.next_in_acct;
+        if let Some(prev_s) = prev_in_line {
+            self.live_orders[prev_s].next_in_line = next_in_line;
+        } else {
+            self.acct_lines[line_slot].head_order_in_line = next_in_line;
         }
-        if let Some(next_s) = prev_ord.next_in_acct {
-            self.live_orders[next_s].prev_in_acct = prev_ord.prev_in_acct;
+        if let Some(next_s) = next_in_line {
+            self.live_orders[next_s].prev_in_line = prev_in_line;
         }
 
-        if let Some(acct_slot) = self.get_account_slot(prev_ord.account) {
-            self.apply_live_order_to_line(
-                acct_slot,
-                prev_ord.account,
-                &prev_ord,
-                false,
-                true,
-                true,
-            );
+        self.apply_live_order_to_line_slot(
+            acct_slot,
+            line_slot,
+            kind,
+            side,
+            remaining_lots,
+            reserved_base,
+            frag_loss_quanta,
+            raw_loss_quanta,
+            cash_net_quanta,
+            mark_price_ticks,
+            index_price_ticks,
+            lot_size,
+            contract_num,
+            contract_den,
+            mark_seq,
+            false,
+            true,
+            true,
+        );
+        {
             let acct = &mut self.accounts[acct_slot];
-            acct.reserved_cash -= prev_ord.reserved_cash;
-            acct.reserved_base -= prev_ord.reserved_base;
-            if prev_ord.res_excluded
-                && prev_ord.order.kind == InstrumentKind::Spot
-                && prev_ord.order.side == Side::Buy
-            {
-                acct.spot_res_cash -= prev_ord.reserved_cash;
+            acct.reserved_cash -= reserved_cash;
+            acct.reserved_base -= reserved_base;
+            if res_excluded && kind == InstrumentKind::Spot && side == Side::Buy {
+                acct.spot_res_cash -= reserved_cash;
             }
         }
 
         self.scope_orders.record_release_order(
-            &prev_ord.scope_chain,
-            prev_ord.order.instrument_id,
-            prev_ord.order.side,
-            prev_ord.remaining_lots,
-            prev_ord.remaining_notional,
+            &scope_chain,
+            instrument_id,
+            side,
+            remaining_lots,
+            remaining_notional,
         );
-        self.order_map.remove(order_id.0);
         self.free_slots.push(slot);
     }
 
@@ -4125,6 +5749,7 @@ impl AdmissionEngine for AdmissionGate {
             None,
             TimestampNs(0),
             true,
+            None,
             None,
         )
     }

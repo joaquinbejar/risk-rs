@@ -219,6 +219,77 @@ mod tests {
                 TimestampNs(1),
             )
             .unwrap();
+
+        // Issue #53: 64 pre-registered sparse instruments (id >= 1_000_000), rolling window of 64 orders,
+        // and AdmissionGateConfig::with_capacities + reserve_order_capacity.
+        let (mut adm_sparse_64, _) = AdmissionGate::new(
+            AdmissionGateConfig::with_capacities(256),
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        adm_sparse_64.reserve_order_capacity(64);
+        let sparse_acct = AccountId(1_000_001);
+        adm_sparse_64.register_scope(ScopeKey::Venue(VenueId(1)));
+        adm_sparse_64.register_scope(ScopeKey::Strategy(StrategyId(1)));
+        adm_sparse_64.register_scope(ScopeKey::Underlying(UnderlyingId(1)));
+        let sparse_insts: Vec<InstrumentId> =
+            (0..64_u64).map(|i| InstrumentId(1_000_000 + i)).collect();
+        adm_sparse_64.pre_register_instruments(sparse_acct, &sparse_insts);
+        let sparse_positions: Vec<PositionEntry> = sparse_insts
+            .iter()
+            .map(|&inst| PositionEntry {
+                instrument_id: inst,
+                kind: InstrumentKind::LinearFutureOrPerp,
+                position_lots: 2,
+                basis_quanta: 200,
+                mark_price_ticks: 100,
+                index_price_ticks: 100,
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                tick_size: 1,
+            })
+            .collect();
+        struct Sparse64Host {
+            pos: Vec<PositionEntry>,
+        }
+        impl AccountExposureView for Sparse64Host {
+            fn cash_quanta(&self, _: AccountId) -> Result<i128, RiskError> {
+                Ok(10_000_000)
+            }
+            fn collateral_quanta(&self, _: AccountId) -> Result<i128, RiskError> {
+                Ok(10_000_000)
+            }
+            fn base_quanta(&self, _: AccountId, _: u64) -> Result<i128, RiskError> {
+                Ok(10_000_000)
+            }
+            fn position_lots(&self, _: AccountId, _: InstrumentId) -> Result<i64, RiskError> {
+                Ok(2)
+            }
+            fn basis_quanta(&self, _: AccountId, _: InstrumentId) -> Result<i128, RiskError> {
+                Ok(200)
+            }
+            fn open_positions(&self, _: AccountId) -> Result<&[PositionEntry], RiskError> {
+                Ok(&self.pos)
+            }
+        }
+        impl ScopeExposureView for Sparse64Host {
+            fn scope_position_lots(&self, _: ScopeKey, _: InstrumentId) -> Result<i64, RiskError> {
+                Ok(2)
+            }
+            fn scope_gross_notional(&self, _: ScopeKey) -> Result<i128, RiskError> {
+                Ok(12_800)
+            }
+            fn scope_net_notional(&self, _: ScopeKey) -> Result<i128, RiskError> {
+                Ok(12_800)
+            }
+            fn scope_equity_quanta(&self, _: ScopeKey) -> Result<Option<i128>, RiskError> {
+                Ok(Some(10_000_000))
+            }
+        }
+        let sparse_host = Sparse64Host {
+            pos: sparse_positions,
+        };
         let _ = BTreeMap::<u64, u64>::new();
 
         let start = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -365,6 +436,47 @@ mod tests {
                 adm_scoped.on_fill(oid, 3, 0, 0);
                 adm_scoped.release(oid);
             }
+        }
+
+        // Issue #53: zero allocations across 64 pre-registered sparse instruments (id >= 1_000_000)
+        // with rolling windows of 64 live orders, mark updates, partial fills, and positions_version.
+        for k in 0..256_u64 {
+            let inst = sparse_insts[(k as usize) & 63];
+            let c_sp = RiskContext {
+                venue: VenueId(1),
+                account: sparse_acct,
+                strategy: StrategyId(1),
+                underlying: UnderlyingId(1),
+                instrument: inst,
+            };
+            let o_sp = NewOrderInput {
+                instrument_id: inst,
+                mark_price_ticks: 100 + u128::from(k & 1),
+                index_price_ticks: 100 + u128::from(k & 1),
+                ..ord
+            };
+            let oid = OrderId(5_000_000 + k);
+            let h = adm_sparse_64
+                .reserve_with_positions_version(
+                    &c_sp,
+                    &o_sp,
+                    &sparse_host,
+                    &sparse_host,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(10 + k),
+                    1,
+                )
+                .unwrap();
+            adm_sparse_64.commit(h, oid);
+            adm_sparse_64.on_fill(oid, 1, 0, 0);
+            if k >= 64 {
+                adm_sparse_64.release(OrderId(5_000_000 + k - 64));
+            }
+        }
+        for k in (256 - 64)..256_u64 {
+            adm_sparse_64.release(OrderId(5_000_000 + k));
         }
 
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
