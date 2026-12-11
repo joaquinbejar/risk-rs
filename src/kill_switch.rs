@@ -86,6 +86,8 @@ struct ExactRejectWindow {
     total: u64,
 }
 
+const LAZY_REJECT_WINDOW_PREALLOC_CAP: usize = 1_024;
+
 impl ExactRejectWindow {
     const fn new() -> Self {
         Self {
@@ -93,9 +95,44 @@ impl ExactRejectWindow {
             total: 0,
         }
     }
+
+    fn trim_to(&mut self, max_total: u64) {
+        while self.total > max_total {
+            let excess = self.total - max_total;
+            let Some(front) = self.runs.front_mut() else {
+                self.total = 0;
+                break;
+            };
+            let front_count = u64::from(front.count);
+            if front_count <= excess {
+                self.total -= front_count;
+                self.runs.pop_front();
+            } else if let Ok(drop_count) = u32::try_from(excess) {
+                front.count -= drop_count;
+                self.total -= excess;
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 /// Stateful deterministic real-time monitor decoupled from `AccountHealth` (Claude R9).
+///
+/// # Reject Window Complexity & Allocation
+///
+/// When `reject_burst_limit >= Some(2)` and `reject_burst_window_ns > 0`, [`RiskMonitor::on_reject`]
+/// tracks an exact sliding window using one 16-byte run per distinct active timestamp, taking
+/// `O(min(distinct_timestamps, limit))` memory (at most `limit` entries).
+///
+/// - [`RiskMonitor::new`] is `const` and performs no heap allocation; the first [`RiskMonitor::on_reject`]
+///   lazily reserves `min(limit, 1_024)` run slots in a single allocation and grows only if more
+///   than `1_024` distinct timestamps are concurrently active within the window.
+/// - [`RiskMonitor::with_preallocated_reject_window`] and [`RiskMonitor::reserve_reject_window`]
+///   allow pre-sizing up to `limit` run slots upfront to avoid hot-path allocations.
+/// - [`RiskMonitor::on_reject`] is `O(1)` amortized, with a one-off `O(limit)` expiry cost
+///   (`O(min(distinct_timestamps, limit))` pops) on the first call after a quiet period exceeding
+///   `reject_burst_window_ns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RiskMonitor {
@@ -126,6 +163,45 @@ impl RiskMonitor {
             reject_window: ExactRejectWindow::new(),
             last_heartbeat: now,
             current_mode: KillSwitchMode::Active,
+        }
+    }
+
+    /// Initializes a new [`RiskMonitor`] at `now` with `initial_equity`, pre-reserving up to
+    /// `max_prealloc_runs` distinct-timestamp run slots in the sliding reject window.
+    ///
+    /// When `config.reject_burst_limit >= Some(2)` and `config.reject_burst_window_ns > 0`,
+    /// this reserves `min(limit, max_prealloc_runs)` entries upfront in one allocation. When the
+    /// sliding window is disabled (`None`, `<= Some(1)`, or `reject_burst_window_ns == 0`), no
+    /// reject-window allocation is performed.
+    #[must_use]
+    pub fn with_preallocated_reject_window(
+        config: RiskMonitorConfig,
+        initial_equity: i128,
+        now: TimestampNs,
+        max_prealloc_runs: usize,
+    ) -> Self {
+        let mut monitor = Self::new(config, initial_equity, now);
+        monitor.reserve_reject_window(max_prealloc_runs);
+        monitor
+    }
+
+    /// Pre-reserves capacity for at least `additional` additional distinct-timestamp runs in the
+    /// exact sliding reject window, capped at `reject_burst_limit - current_runs`.
+    ///
+    /// This is a no-op when `reject_burst_limit` is `None` or `<= Some(1)`, when
+    /// `reject_burst_window_ns == 0`, or when `additional == 0`.
+    pub fn reserve_reject_window(&mut self, additional: usize) {
+        let Some(limit) = self.config.reject_burst_limit else {
+            return;
+        };
+        if limit < 2 || self.config.reject_burst_window_ns == 0 || additional == 0 {
+            return;
+        }
+        let limit_runs = usize::try_from(limit).unwrap_or(usize::MAX);
+        let remaining = limit_runs.saturating_sub(self.reject_window.runs.len());
+        let reserve_count = additional.min(remaining);
+        if reserve_count > 0 {
+            self.reject_window.runs.reserve(reserve_count);
         }
     }
 
@@ -207,6 +283,20 @@ impl RiskMonitor {
     /// the current reject. When `reject_burst_window_ns == 0`, only rejects at the same
     /// effective timestamp are counted together. When `reject_burst_limit <= Some(1)`,
     /// the first reject immediately trips [`KillSwitchMode::Halted`].
+    ///
+    /// # Complexity & Allocation
+    ///
+    /// When `reject_burst_limit >= Some(2)` and `reject_burst_window_ns > 0`, the window
+    /// stores one 16-byte run per distinct active timestamp, using
+    /// `O(min(distinct_timestamps, limit))` memory. On the first lazy allocation (when the
+    /// window capacity is still `0`), it reserves `min(limit, 1_024)` run slots upfront in one
+    /// allocation instead of incremental doubling; pre-size via
+    /// [`RiskMonitor::with_preallocated_reject_window`] or [`RiskMonitor::reserve_reject_window`]
+    /// to eliminate even that initial allocation on the hot path.
+    ///
+    /// Amortized runtime is `O(1)` per call, with a one-off `O(limit)` expiry pass
+    /// (`O(min(distinct_timestamps, limit))` pops) on the first call after a quiet period
+    /// exceeding `reject_burst_window_ns`.
     pub fn on_reject(&mut self, now: TimestampNs) -> Vec<RiskAction> {
         let mut actions = Vec::new();
         let Some(limit) = self.config.reject_burst_limit else {
@@ -252,36 +342,33 @@ impl RiskMonitor {
             }
         }
 
-        match self.reject_window.runs.back_mut() {
+        let limit_u64 = u64::from(limit);
+        let coalesced = match self.reject_window.runs.back_mut() {
             Some(back) if back.ts == effective_now && back.count < u32::MAX => {
                 back.count += 1;
+                self.reject_window.total += 1;
+                true
             }
-            _ => {
-                self.reject_window.runs.push_back(RejectRun {
-                    ts: effective_now,
-                    count: 1,
-                });
+            _ => false,
+        };
+        if !coalesced {
+            if self.reject_window.runs.capacity() == 0 {
+                let prealloc = usize::try_from(limit)
+                    .unwrap_or(usize::MAX)
+                    .min(LAZY_REJECT_WINDOW_PREALLOC_CAP);
+                self.reject_window.runs.reserve(prealloc);
             }
+            // Keep `runs.len() <= limit` before pushing so a preallocated window of
+            // `limit` slots never transiently grows to `limit + 1`.
+            self.reject_window.trim_to(limit_u64 - 1);
+            self.reject_window.runs.push_back(RejectRun {
+                ts: effective_now,
+                count: 1,
+            });
+            self.reject_window.total += 1;
         }
-        self.reject_window.total += 1;
 
-        let limit_u64 = u64::from(limit);
-        while self.reject_window.total > limit_u64 {
-            let excess = self.reject_window.total - limit_u64;
-            let Some(front) = self.reject_window.runs.front_mut() else {
-                break;
-            };
-            let front_count = u64::from(front.count);
-            if front_count <= excess {
-                self.reject_window.total -= front_count;
-                self.reject_window.runs.pop_front();
-            } else if let Ok(drop_count) = u32::try_from(excess) {
-                front.count -= drop_count;
-                self.reject_window.total -= excess;
-            } else {
-                break;
-            }
-        }
+        self.reject_window.trim_to(limit_u64);
 
         if self.reject_window.total >= limit_u64 {
             self.trip_mode(KillSwitchMode::Halted, "REJECT_BURST", &mut actions);
