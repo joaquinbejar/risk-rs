@@ -10,7 +10,7 @@ use margin_rs::initial_margin::RuleId;
 use margin_rs::rules::{MarginTier, TieredLinearIm};
 
 use crate::incremental::{IncrementalAccountCache, LinearMarginTier};
-use crate::traits::{MarginOracle, MarginQuery, MarginResult, quantize_fee_quanta};
+use crate::traits::{MarginOracle, MarginQuery, MarginResult};
 use crate::types::{
     FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, RiskError, Side,
 };
@@ -183,21 +183,6 @@ impl U768 {
         }
         Some((quotient, remainder))
     }
-
-    fn div_rem_u64(self, divisor: u64) -> Option<(Self, u64)> {
-        if divisor == 0 {
-            return None;
-        }
-        let d = u128::from(divisor);
-        let mut out = [0_u64; U768_LIMBS];
-        let mut rem = 0_u128;
-        for i in (0..U768_LIMBS).rev() {
-            let cur = (rem << 64) | u128::from(self.0[i]);
-            out[i] = (cur / d) as u64;
-            rem = cur % d;
-        }
-        Some((Self(out), rem as u64))
-    }
 }
 
 #[inline]
@@ -218,167 +203,109 @@ fn u128_to_decimal(mut mag: u128, mut scale: u32) -> Option<Decimal> {
     Some(Decimal::from_parts(lo, mid, hi, false, scale))
 }
 
-fn u768_to_decimal(mut mag: U768, mut scale: u32) -> Option<Decimal> {
-    if mag.is_zero() {
-        return Some(Decimal::ZERO);
-    }
-    loop {
-        if scale <= MAX_DECIMAL_SCALE && mag.to_u128().is_some_and(|m| m <= MAX_DECIMAL_MANTISSA) {
-            break;
-        }
-        if scale == 0 {
-            return None;
-        }
-        let (q, r) = mag.div_rem_u64(10)?;
-        if r != 0 {
-            return None;
-        }
-        mag = q;
-        scale -= 1;
-    }
-    let m = mag.to_u128()?;
-    let lo = (m & 0xFFFF_FFFF) as u32;
-    let mid = ((m >> 32) & 0xFFFF_FFFF) as u32;
-    let hi = ((m >> 64) & 0xFFFF_FFFF) as u32;
-    Some(Decimal::from_parts(lo, mid, hi, false, scale))
-}
-
-#[inline]
-fn round_u128_to_decimal(
-    sum: u128,
-    common: u32,
-    target_scale: u32,
-) -> Result<Option<Decimal>, RiskError> {
-    if sum == 0 {
-        return Ok(Some(Decimal::ZERO));
-    }
-    let q = if common >= target_scale {
-        let Some(div) = 10_u128.checked_pow(common - target_scale) else {
-            return Ok(None);
-        };
-        let q = sum / div;
-        let r = sum % div;
-        if r != 0 {
-            let Some(next) = q.checked_add(1) else {
-                return Ok(None);
-            };
-            next
-        } else {
-            q
-        }
-    } else {
-        let Some(mul) = 10_u128.checked_pow(target_scale - common) else {
-            return Ok(None);
-        };
-        let Some(q) = sum.checked_mul(mul) else {
-            return Ok(None);
-        };
-        q
-    };
-    u128_to_decimal(q, target_scale)
-        .map(Some)
-        .ok_or(RiskError::ArithmeticOverflow)
-}
-
-fn round_u768_to_decimal(sum: U768, common: u32, target_scale: u32) -> Result<Decimal, RiskError> {
-    if sum.is_zero() {
-        return Ok(Decimal::ZERO);
-    }
-    let q = if common >= target_scale {
-        let div = U768::pow10(common - target_scale).ok_or(RiskError::ArithmeticOverflow)?;
-        let (q, r) = sum.div_rem(div).ok_or(RiskError::ArithmeticOverflow)?;
-        if r.is_zero() {
-            q
-        } else {
-            q.checked_add(U768::from_u128(1))
-                .ok_or(RiskError::ArithmeticOverflow)?
-        }
-    } else {
-        let mul = U768::pow10(target_scale - common).ok_or(RiskError::ArithmeticOverflow)?;
-        sum.checked_mul(mul).ok_or(RiskError::ArithmeticOverflow)?
-    };
-    u768_to_decimal(q, target_scale).ok_or(RiskError::ArithmeticOverflow)
-}
-
-fn eval_decimal_tiered_u128(
+#[allow(clippy::too_many_arguments)]
+fn eval_rational_tiered_u128(
     tiers: &[MarginTier],
-    contracts_abs: Decimal,
-    mult: Decimal,
-    mark: Decimal,
-    scale: u32,
+    lots_abs: u128,
+    mark_ticks: u128,
+    lot_size: u128,
+    contract_num: u128,
+    contract_den: u128,
+    cash_dp: u32,
+    cash_quantum: u128,
     compute_mm: bool,
-) -> Result<Option<(Decimal, Decimal)>, RiskError> {
-    let m0 = contracts_abs.mantissa().unsigned_abs();
-    let m1 = mult.mantissa().unsigned_abs();
-    let m2 = mark.mantissa().unsigned_abs();
-    let Some(notional_mag) = m0.checked_mul(m1).and_then(|v| v.checked_mul(m2)) else {
+) -> Result<Option<(i128, i128)>, RiskError> {
+    let Some(raw_num_quanta) = lots_abs
+        .checked_mul(mark_ticks)
+        .and_then(|v| v.checked_mul(lot_size))
+        .and_then(|v| v.checked_mul(contract_num))
+    else {
         return Ok(None);
     };
-    let notional_scale = contracts_abs.scale() + mult.scale() + mark.scale();
-    let mut max_floor_scale = 0_u32;
+
+    let mut max_floor_scale = cash_dp;
     let mut max_rate_scale = 0_u32;
     for t in tiers {
+        if t.floor.is_sign_negative()
+            || t.initial_rate.is_sign_negative()
+            || t.maintenance_rate.is_sign_negative()
+        {
+            return Err(RiskError::MarginOracle(
+                "negative tier floor or rate is not supported".to_string(),
+            ));
+        }
         max_floor_scale = max_floor_scale.max(t.floor.scale());
         max_rate_scale = max_rate_scale.max(t.initial_rate.scale().max(t.maintenance_rate.scale()));
     }
-    let common_notional_scale = notional_scale.max(max_floor_scale);
-    let Some(n_mul) = 10_u128.checked_pow(common_notional_scale - notional_scale) else {
+
+    let extra_floor_scale = max_floor_scale - cash_dp;
+    let Some(extra_pow) = 10_u128.checked_pow(extra_floor_scale) else {
         return Ok(None);
     };
-    let Some(notional_aligned) = notional_mag.checked_mul(n_mul) else {
+    let Some(raw_num) = raw_num_quanta.checked_mul(extra_pow) else {
         return Ok(None);
     };
 
-    let mut sum_im = 0_u128;
-    let mut sum_mm = 0_u128;
+    let mut sum_im_num = 0_u128;
+    let mut sum_mm_num = 0_u128;
     for (idx, tier) in tiers.iter().enumerate() {
-        let Some(f_mul) = 10_u128.checked_pow(common_notional_scale - tier.floor.scale()) else {
+        let Some(f_pow) = 10_u128.checked_pow(max_floor_scale - tier.floor.scale()) else {
             return Ok(None);
         };
-        let Some(f_aligned) = tier.floor.mantissa().unsigned_abs().checked_mul(f_mul) else {
+        let Some(f_quanta) = tier.floor.mantissa().unsigned_abs().checked_mul(f_pow) else {
             return Ok(None);
         };
-        if notional_aligned <= f_aligned {
+        let Some(f_scaled) = f_quanta.checked_mul(contract_den) else {
+            return Ok(None);
+        };
+        if raw_num <= f_scaled {
             break;
         }
-        let slice = if let Some(next) = tiers.get(idx + 1) {
-            let Some(nf_mul) = 10_u128.checked_pow(common_notional_scale - next.floor.scale())
-            else {
+        let slice_num = if let Some(next) = tiers.get(idx + 1) {
+            let Some(nf_pow) = 10_u128.checked_pow(max_floor_scale - next.floor.scale()) else {
                 return Ok(None);
             };
-            let Some(nf_aligned) = next.floor.mantissa().unsigned_abs().checked_mul(nf_mul) else {
+            let Some(nf_quanta) = next.floor.mantissa().unsigned_abs().checked_mul(nf_pow) else {
                 return Ok(None);
             };
-            if notional_aligned >= nf_aligned {
-                nf_aligned - f_aligned
+            let Some(nf_scaled) = nf_quanta.checked_mul(contract_den) else {
+                return Ok(None);
+            };
+            if nf_scaled < f_scaled {
+                return Err(RiskError::MarginOracle(
+                    "tier floors must be non-decreasing".to_string(),
+                ));
+            }
+            if raw_num >= nf_scaled {
+                nf_scaled - f_scaled
             } else {
-                notional_aligned - f_aligned
+                raw_num - f_scaled
             }
         } else {
-            notional_aligned - f_aligned
+            raw_num - f_scaled
         };
 
-        let Some(im_r_mul) = 10_u128.checked_pow(max_rate_scale - tier.initial_rate.scale()) else {
+        let Some(im_r_pow) = 10_u128.checked_pow(max_rate_scale - tier.initial_rate.scale()) else {
             return Ok(None);
         };
         let Some(im_r) = tier
             .initial_rate
             .mantissa()
             .unsigned_abs()
-            .checked_mul(im_r_mul)
+            .checked_mul(im_r_pow)
         else {
             return Ok(None);
         };
-        let Some(im_term) = slice.checked_mul(im_r) else {
+        let Some(im_term) = slice_num.checked_mul(im_r) else {
             return Ok(None);
         };
-        let Some(next_im) = sum_im.checked_add(im_term) else {
+        let Some(next_im) = sum_im_num.checked_add(im_term) else {
             return Ok(None);
         };
-        sum_im = next_im;
+        sum_im_num = next_im;
 
         if compute_mm {
-            let Some(mm_r_mul) =
+            let Some(mm_r_pow) =
                 10_u128.checked_pow(max_rate_scale - tier.maintenance_rate.scale())
             else {
                 return Ok(None);
@@ -387,185 +314,262 @@ fn eval_decimal_tiered_u128(
                 .maintenance_rate
                 .mantissa()
                 .unsigned_abs()
-                .checked_mul(mm_r_mul)
+                .checked_mul(mm_r_pow)
             else {
                 return Ok(None);
             };
-            let Some(mm_term) = slice.checked_mul(mm_r) else {
+            let Some(mm_term) = slice_num.checked_mul(mm_r) else {
                 return Ok(None);
             };
-            let Some(next_mm) = sum_mm.checked_add(mm_term) else {
+            let Some(next_mm) = sum_mm_num.checked_add(mm_term) else {
                 return Ok(None);
             };
-            sum_mm = next_mm;
+            sum_mm_num = next_mm;
         }
     }
 
-    let Some(common) = common_notional_scale.checked_add(max_rate_scale) else {
+    let Some(den_exp) = max_rate_scale.checked_add(extra_floor_scale) else {
         return Ok(None);
     };
-    let Some(im_dec) = round_u128_to_decimal(sum_im, common, scale)? else {
+    let Some(rate_scale_pow) = 10_u128.checked_pow(den_exp) else {
         return Ok(None);
     };
-    let mm_dec = if compute_mm {
-        let Some(mm) = round_u128_to_decimal(sum_mm, common, scale)? else {
+    let Some(common_den) = contract_den
+        .checked_mul(rate_scale_pow)
+        .and_then(|v| v.checked_mul(cash_quantum))
+    else {
+        return Ok(None);
+    };
+
+    let im_units = sum_im_num.div_ceil(common_den);
+    let Some(im_quanta) = im_units.checked_mul(cash_quantum) else {
+        return Ok(None);
+    };
+    let Ok(im_i128) = i128::try_from(im_quanta) else {
+        return Ok(None);
+    };
+    if u128_to_decimal(im_quanta, cash_dp).is_none() {
+        return Err(RiskError::ArithmeticOverflow);
+    }
+
+    let mm_i128 = if compute_mm {
+        let mm_units = sum_mm_num.div_ceil(common_den);
+        let Some(mm_quanta) = mm_units.checked_mul(cash_quantum) else {
             return Ok(None);
         };
-        mm
+        let Ok(mm_val) = i128::try_from(mm_quanta) else {
+            return Ok(None);
+        };
+        if u128_to_decimal(mm_quanta, cash_dp).is_none() {
+            return Err(RiskError::ArithmeticOverflow);
+        }
+        mm_val
     } else {
-        Decimal::ZERO
+        0
     };
-    Ok(Some((im_dec, mm_dec)))
+
+    Ok(Some((im_i128, mm_i128)))
 }
 
-fn eval_decimal_tiered_wide(
+#[allow(clippy::too_many_arguments)]
+fn eval_rational_tiered_wide(
     tiers: &[MarginTier],
-    contracts_abs: Decimal,
-    mult: Decimal,
-    mark: Decimal,
-    scale: u32,
+    lots_abs: u128,
+    mark_ticks: u128,
+    lot_size: u128,
+    contract_num: u128,
+    contract_den: u128,
+    cash_dp: u32,
+    cash_quantum: u128,
     compute_mm: bool,
-) -> Result<(Decimal, Decimal), RiskError> {
-    let m0 = U768::from_u128(contracts_abs.mantissa().unsigned_abs());
-    let m1 = U768::from_u128(mult.mantissa().unsigned_abs());
-    let m2 = U768::from_u128(mark.mantissa().unsigned_abs());
-    let notional_mag = m0
-        .checked_mul(m1)
-        .and_then(|v| v.checked_mul(m2))
+) -> Result<(i128, i128), RiskError> {
+    let raw_num_quanta = U768::from_u128(lots_abs)
+        .checked_mul(U768::from_u128(mark_ticks))
+        .and_then(|v| v.checked_mul(U768::from_u128(lot_size)))
+        .and_then(|v| v.checked_mul(U768::from_u128(contract_num)))
         .ok_or(RiskError::ArithmeticOverflow)?;
-    let notional_scale = contracts_abs.scale() + mult.scale() + mark.scale();
-    let mut max_floor_scale = 0_u32;
+
+    let mut max_floor_scale = cash_dp;
     let mut max_rate_scale = 0_u32;
     for t in tiers {
+        if t.floor.is_sign_negative()
+            || t.initial_rate.is_sign_negative()
+            || t.maintenance_rate.is_sign_negative()
+        {
+            return Err(RiskError::MarginOracle(
+                "negative tier floor or rate is not supported".to_string(),
+            ));
+        }
         max_floor_scale = max_floor_scale.max(t.floor.scale());
         max_rate_scale = max_rate_scale.max(t.initial_rate.scale().max(t.maintenance_rate.scale()));
     }
-    let common_notional_scale = notional_scale.max(max_floor_scale);
-    let n_mul =
-        U768::pow10(common_notional_scale - notional_scale).ok_or(RiskError::ArithmeticOverflow)?;
-    let notional_aligned = notional_mag
-        .checked_mul(n_mul)
-        .ok_or(RiskError::ArithmeticOverflow)?;
 
-    let mut sum_im = U768::ZERO;
-    let mut sum_mm = U768::ZERO;
+    let extra_floor_scale = max_floor_scale - cash_dp;
+    let extra_pow = U768::pow10(extra_floor_scale).ok_or(RiskError::ArithmeticOverflow)?;
+    let raw_num = raw_num_quanta
+        .checked_mul(extra_pow)
+        .ok_or(RiskError::ArithmeticOverflow)?;
+    let den_u768 = U768::from_u128(contract_den);
+
+    let mut sum_im_num = U768::ZERO;
+    let mut sum_mm_num = U768::ZERO;
     for (idx, tier) in tiers.iter().enumerate() {
-        let f_mul = U768::pow10(common_notional_scale - tier.floor.scale())
+        let f_pow = U768::pow10(max_floor_scale - tier.floor.scale())
             .ok_or(RiskError::ArithmeticOverflow)?;
-        let f_aligned = U768::from_u128(tier.floor.mantissa().unsigned_abs())
-            .checked_mul(f_mul)
+        let f_scaled = U768::from_u128(tier.floor.mantissa().unsigned_abs())
+            .checked_mul(f_pow)
+            .and_then(|v| v.checked_mul(den_u768))
             .ok_or(RiskError::ArithmeticOverflow)?;
-        if notional_aligned <= f_aligned {
+        if raw_num <= f_scaled {
             break;
         }
-        let slice = if let Some(next) = tiers.get(idx + 1) {
-            let nf_mul = U768::pow10(common_notional_scale - next.floor.scale())
+        let slice_num = if let Some(next) = tiers.get(idx + 1) {
+            let nf_pow = U768::pow10(max_floor_scale - next.floor.scale())
                 .ok_or(RiskError::ArithmeticOverflow)?;
-            let nf_aligned = U768::from_u128(next.floor.mantissa().unsigned_abs())
-                .checked_mul(nf_mul)
+            let nf_scaled = U768::from_u128(next.floor.mantissa().unsigned_abs())
+                .checked_mul(nf_pow)
+                .and_then(|v| v.checked_mul(den_u768))
                 .ok_or(RiskError::ArithmeticOverflow)?;
-            if notional_aligned >= nf_aligned {
-                nf_aligned
-                    .checked_sub(f_aligned)
+            if nf_scaled < f_scaled {
+                return Err(RiskError::MarginOracle(
+                    "tier floors must be non-decreasing".to_string(),
+                ));
+            }
+            if raw_num >= nf_scaled {
+                nf_scaled
+                    .checked_sub(f_scaled)
                     .ok_or(RiskError::ArithmeticOverflow)?
             } else {
-                notional_aligned
-                    .checked_sub(f_aligned)
+                raw_num
+                    .checked_sub(f_scaled)
                     .ok_or(RiskError::ArithmeticOverflow)?
             }
         } else {
-            notional_aligned
-                .checked_sub(f_aligned)
+            raw_num
+                .checked_sub(f_scaled)
                 .ok_or(RiskError::ArithmeticOverflow)?
         };
 
-        let im_r_mul = U768::pow10(max_rate_scale - tier.initial_rate.scale())
+        let im_r_pow = U768::pow10(max_rate_scale - tier.initial_rate.scale())
             .ok_or(RiskError::ArithmeticOverflow)?;
         let im_r = U768::from_u128(tier.initial_rate.mantissa().unsigned_abs())
-            .checked_mul(im_r_mul)
+            .checked_mul(im_r_pow)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        let im_term = slice
+        let im_term = slice_num
             .checked_mul(im_r)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        sum_im = sum_im
+        sum_im_num = sum_im_num
             .checked_add(im_term)
             .ok_or(RiskError::ArithmeticOverflow)?;
 
         if compute_mm {
-            let mm_r_mul = U768::pow10(max_rate_scale - tier.maintenance_rate.scale())
+            let mm_r_pow = U768::pow10(max_rate_scale - tier.maintenance_rate.scale())
                 .ok_or(RiskError::ArithmeticOverflow)?;
             let mm_r = U768::from_u128(tier.maintenance_rate.mantissa().unsigned_abs())
-                .checked_mul(mm_r_mul)
+                .checked_mul(mm_r_pow)
                 .ok_or(RiskError::ArithmeticOverflow)?;
-            let mm_term = slice
+            let mm_term = slice_num
                 .checked_mul(mm_r)
                 .ok_or(RiskError::ArithmeticOverflow)?;
-            sum_mm = sum_mm
+            sum_mm_num = sum_mm_num
                 .checked_add(mm_term)
                 .ok_or(RiskError::ArithmeticOverflow)?;
         }
     }
 
-    let common = common_notional_scale
-        .checked_add(max_rate_scale)
+    let den_exp = max_rate_scale
+        .checked_add(extra_floor_scale)
         .ok_or(RiskError::ArithmeticOverflow)?;
-    let im_dec = round_u768_to_decimal(sum_im, common, scale)?;
-    let mm_dec = if compute_mm {
-        round_u768_to_decimal(sum_mm, common, scale)?
+    let rate_scale_pow = U768::pow10(den_exp).ok_or(RiskError::ArithmeticOverflow)?;
+    let cq_u768 = U768::from_u128(cash_quantum);
+    let common_den = den_u768
+        .checked_mul(rate_scale_pow)
+        .and_then(|v| v.checked_mul(cq_u768))
+        .ok_or(RiskError::ArithmeticOverflow)?;
+
+    let (q_im, r_im) = sum_im_num
+        .div_rem(common_den)
+        .ok_or(RiskError::ArithmeticOverflow)?;
+    let im_units = if r_im.is_zero() {
+        q_im
     } else {
-        Decimal::ZERO
+        q_im.checked_add(U768::from_u128(1))
+            .ok_or(RiskError::ArithmeticOverflow)?
     };
-    Ok((im_dec, mm_dec))
+    let im_quanta = im_units
+        .checked_mul(cq_u768)
+        .ok_or(RiskError::ArithmeticOverflow)?
+        .to_u128()
+        .ok_or(RiskError::ArithmeticOverflow)?;
+    let im_i128 = i128::try_from(im_quanta).map_err(|_| RiskError::ArithmeticOverflow)?;
+    if u128_to_decimal(im_quanta, cash_dp).is_none() {
+        return Err(RiskError::ArithmeticOverflow);
+    }
+
+    let mm_i128 = if compute_mm {
+        let (q_mm, r_mm) = sum_mm_num
+            .div_rem(common_den)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let mm_units = if r_mm.is_zero() {
+            q_mm
+        } else {
+            q_mm.checked_add(U768::from_u128(1))
+                .ok_or(RiskError::ArithmeticOverflow)?
+        };
+        let mm_quanta = mm_units
+            .checked_mul(cq_u768)
+            .ok_or(RiskError::ArithmeticOverflow)?
+            .to_u128()
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let mm_val = i128::try_from(mm_quanta).map_err(|_| RiskError::ArithmeticOverflow)?;
+        if u128_to_decimal(mm_quanta, cash_dp).is_none() {
+            return Err(RiskError::ArithmeticOverflow);
+        }
+        mm_val
+    } else {
+        0
+    };
+
+    Ok((im_i128, mm_i128))
 }
 
 #[inline]
-fn eval_decimal_tiered(
+#[allow(clippy::too_many_arguments)]
+fn eval_rational_tiered(
     tiers: &[MarginTier],
-    contracts_abs: Decimal,
-    mult: Decimal,
-    mark: Decimal,
-    scale: u32,
+    lots_abs: u128,
+    mark_ticks: u128,
+    lot_size: u128,
+    contract_num: u128,
+    contract_den: u128,
+    cash_dp: u32,
+    cash_quantum: u128,
     compute_mm: bool,
-) -> Result<(Decimal, Decimal), RiskError> {
-    if contracts_abs.is_zero() || mult.is_zero() || mark.is_zero() {
-        return Ok((Decimal::ZERO, Decimal::ZERO));
-    }
-    if let Some(res) =
-        eval_decimal_tiered_u128(tiers, contracts_abs, mult, mark, scale, compute_mm)?
-    {
+) -> Result<(i128, i128), RiskError> {
+    if let Some(res) = eval_rational_tiered_u128(
+        tiers,
+        lots_abs,
+        mark_ticks,
+        lot_size,
+        contract_num,
+        contract_den,
+        cash_dp,
+        cash_quantum,
+        compute_mm,
+    )? {
         return Ok(res);
     }
-    eval_decimal_tiered_wide(tiers, contracts_abs, mult, mark, scale, compute_mm)
-}
-
-fn decimal_to_quanta(value: Decimal, cash_dp: u32) -> Result<i128, RiskError> {
-    let scale = value.scale();
-    if scale > cash_dp {
-        let mut rescaled = value;
-        rescaled.rescale(cash_dp);
-        return Ok(rescaled.mantissa());
-    }
-    let diff = cash_dp - scale;
-    let factor = 10_i128
-        .checked_pow(diff)
-        .ok_or(RiskError::ArithmeticOverflow)?;
-    value
-        .mantissa()
-        .checked_mul(factor)
-        .ok_or(RiskError::ArithmeticOverflow)
-}
-
-#[inline]
-fn ceil_to_quantum(value: i128, cash_quantum: u128) -> Result<i128, RiskError> {
-    if cash_quantum == 1 || value == 0 {
-        return Ok(value);
-    }
-    if value < 0 {
-        return Err(RiskError::MarginOracle(
-            "negative margin requirement cannot be quantized".to_string(),
-        ));
-    }
-    quantize_fee_quanta(value as u128, 1, cash_quantum, true)
+    eval_rational_tiered_wide(
+        tiers,
+        lots_abs,
+        mark_ticks,
+        lot_size,
+        contract_num,
+        contract_den,
+        cash_dp,
+        cash_quantum,
+        compute_mm,
+    )
 }
 
 #[inline]
@@ -798,77 +802,6 @@ impl MarginRsOracle {
         self.cash_quantum
     }
 
-    fn compute_contracts_mult_mark(
-        &self,
-        lots: i128,
-        mark_ticks: u128,
-        lot_size: u128,
-        contract_num: u128,
-        contract_den: u128,
-    ) -> Result<(Decimal, Decimal, Decimal), RiskError> {
-        if lot_size == 0 || contract_num == 0 || contract_den == 0 {
-            return Err(RiskError::InvalidInput(
-                "lot_size, contract_num, and contract_den must be positive",
-            ));
-        }
-        let scale = lot_size
-            .checked_mul(contract_num)
-            .ok_or(RiskError::ArithmeticOverflow)?;
-        if scale % contract_den == 0 {
-            let exact_mult = scale / contract_den;
-            let mult_i128 =
-                i128::try_from(exact_mult).map_err(|_| RiskError::ArithmeticOverflow)?;
-            let mark_i128 =
-                i128::try_from(mark_ticks).map_err(|_| RiskError::ArithmeticOverflow)?;
-            Ok((
-                Decimal::try_from_i128_with_scale(lots, 0)
-                    .map_err(|_| RiskError::ArithmeticOverflow)?,
-                Decimal::try_from_i128_with_scale(mult_i128, 0)
-                    .map_err(|_| RiskError::ArithmeticOverflow)?,
-                Decimal::try_from_i128_with_scale(mark_i128, self.cash_dp)
-                    .map_err(|_| RiskError::ArithmeticOverflow)?,
-            ))
-        } else if let Some(raw_num) = lots
-            .unsigned_abs()
-            .checked_mul(mark_ticks)
-            .and_then(|v| v.checked_mul(scale))
-            .filter(|&r| r % contract_den == 0)
-        {
-            let exact_notional = raw_num / contract_den;
-            let notional_i128 =
-                i128::try_from(exact_notional).map_err(|_| RiskError::ArithmeticOverflow)?;
-            let sign = if lots < 0 { -1_i128 } else { 1_i128 };
-            Ok((
-                Decimal::try_from_i128_with_scale(sign, 0)
-                    .map_err(|_| RiskError::ArithmeticOverflow)?,
-                Decimal::ONE,
-                Decimal::try_from_i128_with_scale(notional_i128, self.cash_dp)
-                    .map_err(|_| RiskError::ArithmeticOverflow)?,
-            ))
-        } else {
-            let m_i128 = i128::try_from(scale).map_err(|_| RiskError::ArithmeticOverflow)?;
-            let den_i128 =
-                i128::try_from(contract_den).map_err(|_| RiskError::ArithmeticOverflow)?;
-            let num_dec = Decimal::try_from_i128_with_scale(m_i128, 0)
-                .map_err(|_| RiskError::ArithmeticOverflow)?;
-            let den_dec = Decimal::try_from_i128_with_scale(den_i128, 0)
-                .map_err(|_| RiskError::ArithmeticOverflow)?;
-            let mult = num_dec
-                .checked_div(den_dec)
-                .ok_or(RiskError::ArithmeticOverflow)?;
-            let mark_i128 =
-                i128::try_from(mark_ticks).map_err(|_| RiskError::ArithmeticOverflow)?;
-            let mark = Decimal::try_from_i128_with_scale(mark_i128, self.cash_dp)
-                .map_err(|_| RiskError::ArithmeticOverflow)?;
-            Ok((
-                Decimal::try_from_i128_with_scale(lots, 0)
-                    .map_err(|_| RiskError::ArithmeticOverflow)?,
-                mult,
-                mark,
-            ))
-        }
-    }
-
     #[inline]
     fn eval_line_margin(
         &self,
@@ -876,28 +809,29 @@ impl MarginRsOracle {
         spec: &LineSpec,
         compute_mm: bool,
     ) -> Result<(i128, i128), RiskError> {
+        if spec.lot_size == 0 || spec.num == 0 || spec.den == 0 {
+            return Err(RiskError::InvalidInput(
+                "lot_size, contract_num, and contract_den must be positive",
+            ));
+        }
         if lots == 0 || spec.mark == 0 {
             return Ok((0, 0));
         }
-        let (contracts, mult, mark) =
-            self.compute_contracts_mult_mark(lots, spec.mark, spec.lot_size, spec.num, spec.den)?;
-        let (im_dec, mm_dec) = eval_decimal_tiered(
+        let lots_abs = lots.unsigned_abs();
+        if lots_abs > MAX_DECIMAL_MANTISSA || spec.mark > MAX_DECIMAL_MANTISSA {
+            return Err(RiskError::ArithmeticOverflow);
+        }
+        eval_rational_tiered(
             self.rule.tiers(),
-            contracts.abs(),
-            mult,
-            mark,
-            self.rule.scale(),
+            lots_abs,
+            spec.mark,
+            spec.lot_size,
+            spec.num,
+            spec.den,
+            self.cash_dp,
+            self.cash_quantum,
             compute_mm,
-        )?;
-        let im_raw = decimal_to_quanta(im_dec, self.cash_dp)?;
-        let im = ceil_to_quantum(im_raw, self.cash_quantum)?;
-        let mm = if compute_mm {
-            let mm_raw = decimal_to_quanta(mm_dec, self.cash_dp)?;
-            ceil_to_quantum(mm_raw, self.cash_quantum)?
-        } else {
-            0
-        };
-        Ok((im, mm))
+        )
     }
 }
 

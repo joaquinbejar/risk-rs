@@ -3293,6 +3293,8 @@ pub struct DenseScenarioCache {
     config: DenseScenarioConfig,
     /// Flat row-major scenario PnL buffer: length = `num_scenarios` for portfolio sums `R_s`.
     portfolio_r_s: Vec<i128>,
+    /// Pre-allocated scratch buffer of length `num_scenarios` for atomic `evaluate_portfolio_b`.
+    scratch_r_s: Vec<i128>,
     d_adm: i128,
     short_option_floor: i128,
     linear_floor: i128,
@@ -3309,6 +3311,7 @@ impl DenseScenarioCache {
         Ok(Self {
             config,
             portfolio_r_s: vec![0; s],
+            scratch_r_s: vec![0; s],
             d_adm: 0,
             short_option_floor: 0,
             linear_floor: 0,
@@ -3658,11 +3661,14 @@ impl DenseScenarioCache {
     /// Evaluates portfolio `B(P, O)` over explicit leg/order scenario vectors and checks
     /// the `< 2^96` partial-sum domain bound.
     ///
+    /// Atomically updates the cached slab, `d_adm`, and floors only after all validations
+    /// and arithmetic succeed; on any error the cached state remains unchanged.
+    ///
     /// Each slice in `leg_losses_by_scenario` and `order_losses_by_scenario` has stride `S`.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] on stride mismatch or [`RiskError::ArithmeticOverflow`]
-    /// if scenario values violate `< 2^96` bound.
+    /// if scenario values violate `< 2^96` bound or `i128` addition overflows.
     pub fn evaluate_portfolio_b(
         &mut self,
         leg_losses_by_scenario: &[i128],
@@ -3677,10 +3683,10 @@ impl DenseScenarioCache {
                 "scenario vector length must be a multiple of num_scenarios stride S",
             ));
         }
-        self.portfolio_r_s.fill(0);
+        self.scratch_r_s.fill(0);
 
         for leg_chunk in leg_losses_by_scenario.chunks_exact(s) {
-            for (dst, &val) in self.portfolio_r_s.iter_mut().zip(leg_chunk.iter()) {
+            for (dst, &val) in self.scratch_r_s.iter_mut().zip(leg_chunk.iter()) {
                 if val.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
                     return Err(RiskError::ArithmeticOverflow);
                 }
@@ -3692,7 +3698,7 @@ impl DenseScenarioCache {
         }
 
         for ord_chunk in order_losses_by_scenario.chunks_exact(s) {
-            for (dst, &val) in self.portfolio_r_s.iter_mut().zip(ord_chunk.iter()) {
+            for (dst, &val) in self.scratch_r_s.iter_mut().zip(ord_chunk.iter()) {
                 if val > 0 {
                     *dst = dst.checked_add(val).ok_or(RiskError::ArithmeticOverflow)?;
                     if dst.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
@@ -3709,10 +3715,22 @@ impl DenseScenarioCache {
             }
         }
 
+        let max_r = self
+            .scratch_r_s
+            .iter()
+            .copied()
+            .fold(0_i128, |acc, r| if r > acc { r } else { acc });
+        let base = if d_adm > max_r { d_adm } else { max_r };
+        let result_b = base
+            .checked_add(short_option_floor)
+            .and_then(|v| v.checked_add(linear_floor))
+            .ok_or(RiskError::ArithmeticOverflow)?;
+
+        core::mem::swap(&mut self.portfolio_r_s, &mut self.scratch_r_s);
         self.d_adm = d_adm;
         self.short_option_floor = short_option_floor;
         self.linear_floor = linear_floor;
-        self.current_b()
+        Ok(result_b)
     }
 
     /// Evaluates the XM3-13b portfolio risk-reducing condition (ADR 0003 §3.3):
