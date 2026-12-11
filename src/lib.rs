@@ -27,6 +27,7 @@ pub mod types;
 
 pub use admission::{
     AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, HoldToken, PrivilegedCap,
+    ReplayToken,
 };
 #[cfg(feature = "analytics")]
 pub use analytics::{

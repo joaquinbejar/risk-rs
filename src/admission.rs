@@ -183,15 +183,17 @@ impl<K: SlotKey> SlotHashTable<K> {
     }
 }
 
-/// Gate-bound, replay-compatible recovery token returned by [`AdmissionHold::token`].
+/// Process-local, gate-bound recovery token returned by [`AdmissionHold::token`].
 ///
-/// Pairs the issuing [`AdmissionGate::gate_id`] with a pure history-only
+/// Pairs the issuing process-local [`AdmissionGate::gate_id`] with a pure history-only
 /// `raw_token` encoding `(slot_gen << 24) | pslot`. Keeping `gate_id` in its own
 /// 64-bit field prevents cross-gate token collisions across any gate IDs or mint
-/// counts (#92), while keeping `raw_token` deterministic for journal replay via
-/// [`AdmissionGate::rollback_replayed_token`] or [`AdmissionGate::rebind_token`] (#110).
+/// counts (#92).
+///
+/// `HoldToken` is strictly process-local and non-persistent (`gate_id` is assigned from
+/// a process-global counter); for durable journals and cross-process replay, use
+/// [`ReplayToken`] returned by [`AdmissionHold::replay_token`] (#110).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HoldToken {
     gate_id: u64,
     raw_token: u64,
@@ -217,6 +219,47 @@ impl HoldToken {
     }
 }
 
+/// Durable, deterministically replayable recovery token returned by
+/// [`AdmissionHold::replay_token`].
+///
+/// Pairs an optional host-supplied [`AdmissionGateConfig::logical_gate_id`] with the
+/// pure history-only `raw_token` encoding `(slot_gen << 24) | pslot`. Unlike
+/// process-local [`HoldToken`], `ReplayToken` carries no process-global counter and
+/// supports serialization for deterministic cross-process journal replay via
+/// [`AdmissionGate::rollback_replay_token`] (#110).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReplayToken {
+    logical_gate_id: Option<u64>,
+    raw_token: u64,
+}
+
+impl ReplayToken {
+    /// Constructs a [`ReplayToken`] from an optional logical gate identifier and raw
+    /// slot-generation token.
+    #[must_use]
+    pub const fn from_parts(logical_gate_id: Option<u64>, raw_token: u64) -> Self {
+        Self {
+            logical_gate_id,
+            raw_token,
+        }
+    }
+
+    /// Optional deterministic logical gate identifier configured on the issuing
+    /// [`AdmissionGate`].
+    #[must_use]
+    pub const fn logical_gate_id(self) -> Option<u64> {
+        self.logical_gate_id
+    }
+
+    /// Pure history-only `(slot_gen << 24) | pslot` raw token without process-local
+    /// `gate_id` mixing.
+    #[must_use]
+    pub const fn raw_token(self) -> u64 {
+        self.raw_token
+    }
+}
+
 /// Move-only linear reservation token returned by `reserve`, `resize`, or
 /// `evaluate_privileged`.
 ///
@@ -227,6 +270,7 @@ impl HoldToken {
 #[derive(Debug)]
 pub struct AdmissionHold {
     gate_id: u64,
+    logical_gate_id: Option<u64>,
     token: u64,
     pending_slot: usize,
     account: AccountId,
@@ -279,7 +323,7 @@ impl AdmissionHold {
         self.is_resize
     }
 
-    /// Gate-bound recovery token identifier for [`AdmissionGate::rollback_token`].
+    /// Gate-bound process-local recovery token identifier for [`AdmissionGate::rollback_token`].
     #[must_use]
     pub const fn token(&self) -> HoldToken {
         HoldToken {
@@ -288,9 +332,22 @@ impl AdmissionHold {
         }
     }
 
-    /// Pure history-only `(slot_gen << 24) | pslot` raw token for deterministic
-    /// journal replay via [`AdmissionGate::rollback_replayed_token`] or
+    /// Durable, deterministically replayable recovery token for
+    /// [`AdmissionGate::rollback_replay_token`] (#110).
+    #[must_use]
+    pub const fn replay_token(&self) -> ReplayToken {
+        ReplayToken {
+            logical_gate_id: self.logical_gate_id,
+            raw_token: self.token,
+        }
+    }
+
+    /// Pure history-only `(slot_gen << 24) | pslot` raw token for unbound single-gate
+    /// replica replay via [`AdmissionGate::rollback_replayed_token`] or
     /// [`AdmissionGate::rebind_token`].
+    ///
+    /// Multi-gate hosts should configure [`AdmissionGateConfig::logical_gate_id`] and
+    /// use [`AdmissionHold::replay_token`] instead (#110).
     #[must_use]
     pub const fn raw_token(&self) -> u64 {
         self.token
@@ -337,6 +394,14 @@ pub struct AdmissionGateConfig {
     pub enable_privileged_cap: bool,
     /// Initial capacity reserved for concurrent live orders (avoids hot-path allocations).
     pub initial_order_capacity: usize,
+    /// Optional host-supplied deterministic logical gate identifier for cross-process
+    /// journal replay via [`ReplayToken`] (#110).
+    ///
+    /// When `Some(id)`, [`AdmissionHold::replay_token`] stamps `Some(id)` and
+    /// [`AdmissionGate::rollback_replay_token`] verifies it before settling, while
+    /// unbound [`AdmissionGate::rollback_replayed_token`] returns `false`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub logical_gate_id: Option<u64>,
 }
 
 impl Default for AdmissionGateConfig {
@@ -348,6 +413,7 @@ impl Default for AdmissionGateConfig {
             cash_quantum: 1,
             enable_privileged_cap: true,
             initial_order_capacity: 256,
+            logical_gate_id: None,
         }
     }
 }
@@ -364,6 +430,7 @@ impl AdmissionGateConfig {
             cash_quantum: 1,
             enable_privileged_cap: true,
             initial_order_capacity,
+            logical_gate_id: None,
         }
     }
 
@@ -371,6 +438,13 @@ impl AdmissionGateConfig {
     #[must_use]
     pub const fn with_initial_order_capacity(mut self, initial_order_capacity: usize) -> Self {
         self.initial_order_capacity = initial_order_capacity;
+        self
+    }
+
+    /// Builder helper setting an explicit deterministic `logical_gate_id` on this configuration.
+    #[must_use]
+    pub const fn with_logical_gate_id(mut self, logical_gate_id: u64) -> Self {
+        self.logical_gate_id = Some(logical_gate_id);
         self
     }
 
@@ -2477,9 +2551,9 @@ impl AdmissionGate {
     }
 
     /// Rolls back an unsettled pending hold on this [`AdmissionGate`] identified by its
-    /// [`HoldToken`], returning `true` if a matching active pending hold on this gate
-    /// was found and settled (`O(1)` via self-locating gate-bound token; **I10**: 0 heap
-    /// allocations, #70, #78, #92, #94, #110).
+    /// process-local [`HoldToken`], returning `true` if a matching active pending hold on
+    /// this gate was found and settled (`O(1)` via self-locating gate-bound token;
+    /// **I10**: 0 heap allocations, #70, #78, #92, #94, #110).
     ///
     /// Returns `false` immediately without touching local holds when `token.gate_id()`
     /// does not match `self.gate_id()`.
@@ -2487,18 +2561,41 @@ impl AdmissionGate {
         if token.gate_id != self.gate_id {
             return false;
         }
-        self.rollback_replayed_token(token.raw_token)
+        self.rollback_raw_token_inner(token.raw_token)
     }
 
-    /// Rolls back an unsettled pending hold on this [`AdmissionGate`] using a pure
-    /// history-only `raw_token` (`(slot_gen << 24) | pslot`), regardless of which
-    /// `gate_id` originally minted it during primary execution (#110).
+    /// Rolls back an unsettled pending hold on this [`AdmissionGate`] identified by its
+    /// durable [`ReplayToken`], returning `true` if a matching active pending hold on this
+    /// gate was found and settled (`O(1)`, zero heap allocations, #110).
     ///
-    /// Returns `true` if a matching active pending hold was found and settled (`O(1)`,
-    /// zero heap allocations). Use [`AdmissionGate::rollback_token`] for cross-gate-safe
-    /// live recovery and [`AdmissionGate::rollback_replayed_token`] (or
-    /// [`AdmissionGate::rebind_token`]) for deterministic journal replay on a replica gate.
+    /// Checks `token.logical_gate_id() == self.config.logical_gate_id` **first** before
+    /// inspecting any pending slot, returning `false` immediately on logical gate mismatch.
+    pub fn rollback_replay_token(&mut self, token: ReplayToken) -> bool {
+        if token.logical_gate_id != self.config.logical_gate_id {
+            return false;
+        }
+        self.rollback_raw_token_inner(token.raw_token)
+    }
+
+    /// Rolls back an unsettled pending hold on an **unbound single-gate replica** using a
+    /// pure history-only `raw_token` (`(slot_gen << 24) | pslot`) (#110).
+    ///
+    /// Returns `false` immediately whenever [`AdmissionGateConfig::logical_gate_id`] is
+    /// `Some(_)`, refusing unbound raw rollback on logically bound gates.
+    ///
+    /// This method and [`AdmissionGate::rebind_token`] are solely for unbound single-gate
+    /// replicas (`logical_gate_id == None`); multi-gate hosts should configure
+    /// [`AdmissionGateConfig::logical_gate_id`] and use [`ReplayToken`] with
+    /// [`AdmissionGate::rollback_replay_token`].
     pub fn rollback_replayed_token(&mut self, raw_token: u64) -> bool {
+        if self.config.logical_gate_id.is_some() {
+            return false;
+        }
+        self.rollback_raw_token_inner(raw_token)
+    }
+
+    #[inline]
+    fn rollback_raw_token_inner(&mut self, raw_token: u64) -> bool {
         let pslot = (raw_token & 0x00FF_FFFF) as usize;
         if !self
             .pending_holds
@@ -2510,8 +2607,12 @@ impl AdmissionGate {
         self.settle_pending_hold(pslot, raw_token, true, true)
     }
 
-    /// Binds a replayed `raw_token` to this gate's `gate_id` so it can be passed to
-    /// [`AdmissionGate::rollback_token`] (#110).
+    /// Binds an unbound replayed `raw_token` to this gate's process-local `gate_id` so it
+    /// can be passed to [`AdmissionGate::rollback_token`] (#110).
+    ///
+    /// Intended solely for unbound single-gate replicas (`logical_gate_id == None`);
+    /// multi-gate hosts should configure [`AdmissionGateConfig::logical_gate_id`] and use
+    /// [`ReplayToken`] with [`AdmissionGate::rollback_replay_token`].
     #[must_use]
     pub const fn rebind_token(&self, raw_token: u64) -> HoldToken {
         HoldToken::from_parts(self.gate_id, raw_token)
@@ -4813,6 +4914,7 @@ impl AdmissionGate {
 
         Ok(AdmissionHold {
             gate_id: self.gate_id,
+            logical_gate_id: self.config.logical_gate_id,
             token,
             pending_slot: pslot,
             account: ctx.account,
