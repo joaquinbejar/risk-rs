@@ -1365,6 +1365,16 @@ impl LineTable {
     }
 
     #[inline]
+    fn get_idx(&self, inst: InstrumentId) -> Option<usize> {
+        self.map.get(inst.0)
+    }
+
+    #[inline]
+    fn get_by_idx(&self, idx: usize) -> &LineAggregate {
+        &self.slab[idx].line
+    }
+
+    #[inline]
     fn get_mut(&mut self, inst: InstrumentId) -> Option<&mut LineAggregate> {
         let idx = self.map.get(inst.0)?;
         Some(&mut self.slab[idx].line)
@@ -1414,12 +1424,35 @@ struct LineRestingPatch {
     frag_loss_sum: i128,
     raw_loss_pos_sum: i128,
     rest_entry_hash: u64,
+    buy_limit_min: Option<u128>,
+    buy_limit_max: Option<u128>,
+    sell_limit_min: Option<u128>,
+    sell_limit_max: Option<u128>,
+    buy_qty_sample: u64,
+    sell_qty_sample: u64,
 }
 
 enum LineRestingScan {
     Matched(LineRestingPatch),
     Mismatch,
     Overflow,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverlayMemo {
+    mutation_epoch: u64,
+    instrument_id: InstrumentId,
+    mark_price_ticks: u128,
+    index_price_ticks: u128,
+    fee_fingerprint: u64,
+    has_resting_orders: bool,
+    buy_limit_min: Option<u128>,
+    buy_limit_max: Option<u128>,
+    sell_limit_min: Option<u128>,
+    sell_limit_max: Option<u128>,
+    buy_qty_sample: u64,
+    sell_qty_sample: u64,
+    overlaid_line: LineAggregate,
 }
 
 /// Per-account exact fixed-point incremental evaluator (ADR 0003 §4.A).
@@ -1445,6 +1478,8 @@ pub struct IncrementalAccountCache {
     tracked_resting_hash: u64,
     fallback_resting_scratch: Vec<RestingOrderExposure>,
     stats: CacheStats,
+    cache_mutation_epoch: u64,
+    overlay_memo: Option<OverlayMemo>,
 }
 
 #[inline]
@@ -1517,6 +1552,8 @@ impl IncrementalAccountCache {
             tracked_resting_hash: 0,
             fallback_resting_scratch: Vec::with_capacity(64),
             stats: CacheStats::default(),
+            cache_mutation_epoch: 0,
+            overlay_memo: None,
         })
     }
 
@@ -1619,6 +1656,8 @@ impl IncrementalAccountCache {
     ) {
         self.lines.clear();
         self.marks_epoch = marks_epoch;
+        self.cache_mutation_epoch = self.cache_mutation_epoch.wrapping_add(1);
+        self.overlay_memo = None;
         self.built = true;
         self.stale_lines_count = 0;
         self.positions_snapshot_dirty = false;
@@ -1979,6 +2018,7 @@ impl IncrementalAccountCache {
                 .saturating_sub(if old_bad { 0 } else { old_abs })
                 .saturating_add(if new_bad { 0 } else { new_abs });
         }
+        self.cache_mutation_epoch = self.cache_mutation_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -2416,7 +2456,7 @@ impl IncrementalAccountCache {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn fast_eval_with_line(
         &self,
@@ -2429,7 +2469,7 @@ impl IncrementalAccountCache {
         baseline_res: i128,
         baseline_req: i128,
         baseline_abs: u128,
-        existing_line: LineAggregate,
+        existing_line: &LineAggregate,
     ) -> Option<(bool, i128, i128)> {
         if self.bad_count != 0 {
             return None;
@@ -2445,16 +2485,22 @@ impl IncrementalAccountCache {
                 let res = existing_line.res_quanta.checked_add(cand_res)?;
                 (res, existing_line.req_line, existing_line.line_abs)
             } else {
-                let mut proj = existing_line;
-                let cq = i128::from(cand.qty_lots);
-                match cand.side {
-                    Side::Buy => proj.buys_lots = proj.buys_lots.checked_add(cand.qty_lots)?,
-                    Side::Sell => proj.sells_lots = proj.sells_lots.checked_add(cand.qty_lots)?,
-                }
-                proj.frag_loss_sum = proj.frag_loss_sum.checked_add(cand_frag_loss)?;
-                if cand_raw_loss > 0 {
-                    proj.raw_loss_pos_sum = proj.raw_loss_pos_sum.checked_add(cand_raw_loss)?;
-                }
+                let (buys_lots, sells_lots) = match cand.side {
+                    Side::Buy => (
+                        existing_line.buys_lots.checked_add(cand.qty_lots)?,
+                        existing_line.sells_lots,
+                    ),
+                    Side::Sell => (
+                        existing_line.buys_lots,
+                        existing_line.sells_lots.checked_add(cand.qty_lots)?,
+                    ),
+                };
+                let frag_loss_sum = existing_line.frag_loss_sum.checked_add(cand_frag_loss)?;
+                let raw_loss_pos_sum = if cand_raw_loss > 0 {
+                    existing_line.raw_loss_pos_sum.checked_add(cand_raw_loss)?
+                } else {
+                    existing_line.raw_loss_pos_sum
+                };
                 let cm = Self::order_cash_signed_cq(
                     self.tier_table.cash_quantum,
                     cand.side,
@@ -2465,14 +2511,20 @@ impl IncrementalAccountCache {
                     cand.contract_den,
                 )
                 .ok()?;
-                match cand.side {
-                    Side::Buy => proj.cash_buy_net = proj.cash_buy_net.checked_add(cm)?,
-                    Side::Sell => proj.cash_sell_net = proj.cash_sell_net.checked_add(cm)?,
-                }
+                let (cash_buy_net, cash_sell_net) = match cand.side {
+                    Side::Buy => (
+                        existing_line.cash_buy_net.checked_add(cm)?,
+                        existing_line.cash_sell_net,
+                    ),
+                    Side::Sell => (
+                        existing_line.cash_buy_net,
+                        existing_line.cash_sell_net.checked_add(cm)?,
+                    ),
+                };
 
-                let q = i128::from(proj.q_lots);
-                let buys = i128::from(proj.buys_lots);
-                let sells = i128::from(proj.sells_lots);
+                let q = i128::from(existing_line.q_lots);
+                let buys = i128::from(buys_lots);
+                let sells = i128::from(sells_lots);
                 let lot_budget = q
                     .unsigned_abs()
                     .checked_add(buys.unsigned_abs())?
@@ -2485,14 +2537,14 @@ impl IncrementalAccountCache {
                 let value_new = Self::signed_value_cq(
                     self.tier_table.cash_quantum,
                     new_lots,
-                    proj.mark_price_ticks,
-                    proj.lot_size,
-                    proj.contract_num,
-                    proj.contract_den,
+                    existing_line.mark_price_ticks,
+                    existing_line.lot_size,
+                    existing_line.contract_num,
+                    existing_line.contract_den,
                 )
                 .ok()?;
 
-                let (im_req, mm_req, dv) = if proj.kind == InstrumentKind::Spot {
+                let (im_req, mm_req, dv) = if existing_line.kind == InstrumentKind::Spot {
                     (0, 0, 0)
                 } else {
                     match self.semantics {
@@ -2504,10 +2556,10 @@ impl IncrementalAccountCache {
                                         .tier_table
                                         .im_for_lots(
                                             q_plus_b,
-                                            proj.mark_price_ticks,
-                                            proj.lot_size,
-                                            proj.contract_num,
-                                            proj.contract_den,
+                                            existing_line.mark_price_ticks,
+                                            existing_line.lot_size,
+                                            existing_line.contract_num,
+                                            existing_line.contract_den,
                                         )
                                         .ok()?;
                                     (im_b, existing_line.im_s)
@@ -2518,10 +2570,10 @@ impl IncrementalAccountCache {
                                         .tier_table
                                         .im_for_lots(
                                             q_minus_s,
-                                            proj.mark_price_ticks,
-                                            proj.lot_size,
-                                            proj.contract_num,
-                                            proj.contract_den,
+                                            existing_line.mark_price_ticks,
+                                            existing_line.lot_size,
+                                            existing_line.contract_num,
+                                            existing_line.contract_den,
                                         )
                                         .ok()?;
                                     (existing_line.im_b, im_s)
@@ -2529,26 +2581,24 @@ impl IncrementalAccountCache {
                             };
                             let im = existing_line.im0.max(im_b).max(im_s);
                             let dv = match self.fee_treatment {
-                                FeeTreatment::RestingFeesIncluded => proj.frag_loss_sum,
-                                FeeTreatment::Adr0014 => proj.raw_loss_pos_sum,
+                                FeeTreatment::RestingFeesIncluded => frag_loss_sum,
+                                FeeTreatment::Adr0014 => raw_loss_pos_sum,
                             };
                             (im, existing_line.mm0, dv)
                         }
                         FillSubsetSemantics::AllOrdersFilled => {
-                            let _ = cq;
                             let (im, mm) = self
                                 .tier_table
                                 .margin_for_lots(
                                     new_lots,
-                                    proj.mark_price_ticks,
-                                    proj.lot_size,
-                                    proj.contract_num,
-                                    proj.contract_den,
+                                    existing_line.mark_price_ticks,
+                                    existing_line.lot_size,
+                                    existing_line.contract_num,
+                                    existing_line.contract_den,
                                 )
                                 .ok()?;
-                            let dv = proj
-                                .cash_buy_net
-                                .checked_add(proj.cash_sell_net)?
+                            let dv = cash_buy_net
+                                .checked_add(cash_sell_net)?
                                 .checked_add(value_new)?
                                 .checked_sub(existing_line.value_old)?;
                             (im, mm, dv)
@@ -2560,11 +2610,15 @@ impl IncrementalAccountCache {
                     FillSubsetSemantics::WorstCaseFillSubset => im_req.checked_add(dv)?,
                     FillSubsetSemantics::AllOrdersFilled => im_req.checked_sub(dv)?,
                 };
-                proj.value_new = value_new;
-                proj.dv_quanta = dv;
-                proj.im_req = im_req;
-                proj.mm_req = mm_req;
-                (proj.res_quanta, req, Self::line_abs_from(&proj))
+                let new_line_abs = cash_buy_net
+                    .unsigned_abs()
+                    .saturating_add(cash_sell_net.unsigned_abs())
+                    .saturating_add(value_new.unsigned_abs())
+                    .saturating_add(existing_line.value_old.unsigned_abs())
+                    .saturating_add(dv.unsigned_abs())
+                    .saturating_add(im_req.unsigned_abs())
+                    .saturating_add(mm_req.unsigned_abs());
+                (existing_line.res_quanta, req, new_line_abs)
             };
 
         let proj_res = self
@@ -2593,7 +2647,7 @@ impl IncrementalAccountCache {
         Some((avail >= proj_req, avail, proj_req))
     }
 
-    #[inline]
+    #[inline(always)]
     fn fast_eval_candidate_on_cache(
         &self,
         collateral_quanta: i128,
@@ -2603,28 +2657,354 @@ impl IncrementalAccountCache {
         cand_res: i128,
         cand_fee_lhs: i128,
     ) -> Option<(bool, i128, i128)> {
-        let (baseline_res, baseline_req, baseline_abs, existing_line) =
-            match self.lines.get(cand.instrument_id).copied() {
-                Some(line) => (line.res_quanta, line.req_line, line.line_abs, line),
-                None => (0, 0, 0, LineAggregate::from_candidate(cand)),
+        if let Some(line) = self.lines.get(cand.instrument_id) {
+            self.fast_eval_with_line(
+                collateral_quanta,
+                cand,
+                cand_frag_loss,
+                cand_raw_loss,
+                cand_res,
+                cand_fee_lhs,
+                line.res_quanta,
+                line.req_line,
+                line.line_abs,
+                line,
+            )
+        } else {
+            let empty = LineAggregate::from_candidate(cand);
+            self.fast_eval_with_line(
+                collateral_quanta,
+                cand,
+                cand_frag_loss,
+                cand_raw_loss,
+                cand_res,
+                cand_fee_lhs,
+                0,
+                0,
+                0,
+                &empty,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_overlay_fee_fingerprint(
+        instrument_id: InstrumentId,
+        mark_ticks: u128,
+        index_ticks: u128,
+        fee_treatment: FeeTreatment,
+        fee_model: &dyn FeeModel,
+        buy_limit_min: Option<u128>,
+        buy_limit_max: Option<u128>,
+        sell_limit_min: Option<u128>,
+        sell_limit_max: Option<u128>,
+        buy_qty_sample: u64,
+        sell_qty_sample: u64,
+    ) -> Option<u64> {
+        if buy_limit_min.is_none() && sell_limit_min.is_none() {
+            return Some(0);
+        }
+        let mut h = 0x517C_C1B7_2722_0A95_u64;
+        match fee_treatment {
+            FeeTreatment::RestingFeesIncluded => {
+                if let Some(min_px) = buy_limit_min {
+                    let f_min = fee_model
+                        .max_fee_per_lot_index_independent(instrument_id, Side::Buy, min_px)
+                        .ok()?;
+                    h = mix_u128(h, f_min as u128);
+                    if let Some(max_px) = buy_limit_max
+                        && max_px != min_px
+                    {
+                        let f_max = fee_model
+                            .max_fee_per_lot_index_independent(instrument_id, Side::Buy, max_px)
+                            .ok()?;
+                        h = mix_u128(h, f_max as u128);
+                    }
+                }
+                if let Some(min_px) = sell_limit_min {
+                    let bound = fee_model.sell_fee_bound(instrument_id);
+                    let bound_tag = match bound {
+                        SellFeeBound::NonIncreasing => 1_u64,
+                        SellFeeBound::BoundedByNotionalDelta => 2_u64,
+                        SellFeeBound::RequiresCertifiedIntervalBound => 3_u64,
+                    };
+                    h = mix_u64(h, bound_tag);
+                    let f_min = fee_model
+                        .max_fee_per_lot_index_independent(instrument_id, Side::Sell, min_px)
+                        .ok()?;
+                    h = mix_u128(h, f_min as u128);
+                    if let Some(max_px) = sell_limit_max
+                        && max_px != min_px
+                    {
+                        let f_max = fee_model
+                            .max_fee_per_lot_index_independent(instrument_id, Side::Sell, max_px)
+                            .ok()?;
+                        h = mix_u128(h, f_max as u128);
+                    }
+                    if bound == SellFeeBound::RequiresCertifiedIntervalBound {
+                        let c_min = fee_model
+                            .certified_max_loss_plus_fee_per_lot(
+                                instrument_id,
+                                Side::Sell,
+                                min_px,
+                                mark_ticks,
+                                index_ticks,
+                            )
+                            .ok()??;
+                        h = mix_u128(h, c_min as u128);
+                        if let Some(max_px) = sell_limit_max
+                            && max_px != min_px
+                        {
+                            let c_max = fee_model
+                                .certified_max_loss_plus_fee_per_lot(
+                                    instrument_id,
+                                    Side::Sell,
+                                    max_px,
+                                    mark_ticks,
+                                    index_ticks,
+                                )
+                                .ok()??;
+                            h = mix_u128(h, c_max as u128);
+                        }
+                    }
+                }
+            }
+            FeeTreatment::Adr0014 => {
+                if let Some(min_px) = buy_limit_min {
+                    let f_ord = fee_model
+                        .max_fee_order(
+                            instrument_id,
+                            Side::Buy,
+                            min_px,
+                            buy_qty_sample,
+                            index_ticks,
+                        )
+                        .ok()?;
+                    let f_lot = fee_model
+                        .max_fee_per_lot_at_index(instrument_id, Side::Buy, min_px, index_ticks)
+                        .ok()?;
+                    h = mix_u128(h, f_ord as u128);
+                    h = mix_u128(h, f_lot as u128);
+                    if let Some(max_px) = buy_limit_max
+                        && max_px != min_px
+                    {
+                        let f_ord = fee_model
+                            .max_fee_order(
+                                instrument_id,
+                                Side::Buy,
+                                max_px,
+                                buy_qty_sample,
+                                index_ticks,
+                            )
+                            .ok()?;
+                        let f_lot = fee_model
+                            .max_fee_per_lot_at_index(instrument_id, Side::Buy, max_px, index_ticks)
+                            .ok()?;
+                        h = mix_u128(h, f_ord as u128);
+                        h = mix_u128(h, f_lot as u128);
+                    }
+                }
+                if let Some(min_px) = sell_limit_min {
+                    let f_ord = fee_model
+                        .max_fee_order(
+                            instrument_id,
+                            Side::Sell,
+                            min_px,
+                            sell_qty_sample,
+                            index_ticks,
+                        )
+                        .ok()?;
+                    let f_lot = fee_model
+                        .max_fee_per_lot_at_index(instrument_id, Side::Sell, min_px, index_ticks)
+                        .ok()?;
+                    h = mix_u128(h, f_ord as u128);
+                    h = mix_u128(h, f_lot as u128);
+                    if let Some(max_px) = sell_limit_max
+                        && max_px != min_px
+                    {
+                        let f_ord = fee_model
+                            .max_fee_order(
+                                instrument_id,
+                                Side::Sell,
+                                max_px,
+                                sell_qty_sample,
+                                index_ticks,
+                            )
+                            .ok()?;
+                        let f_lot = fee_model
+                            .max_fee_per_lot_at_index(
+                                instrument_id,
+                                Side::Sell,
+                                max_px,
+                                index_ticks,
+                            )
+                            .ok()?;
+                        h = mix_u128(h, f_ord as u128);
+                        h = mix_u128(h, f_lot as u128);
+                    }
+                }
+            }
+        }
+        Some(splitmix64(h))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fast_eval_differing_mark_overlay(
+        &mut self,
+        collateral_quanta: i128,
+        resting: &[RestingOrderExposure],
+        cand: &NewOrderInput,
+        fee_model: &dyn FeeModel,
+        cand_frag_loss: i128,
+        cand_raw_loss: i128,
+        cand_res: i128,
+        cand_fee_lhs: i128,
+        line_idx: usize,
+    ) -> Result<Option<(bool, i128, i128)>, RejectReason> {
+        let stored_line = self.lines.get_by_idx(line_idx);
+        let has_resting = stored_line.buys_lots > 0 || stored_line.sells_lots > 0;
+        if let Some(memo) = self.overlay_memo
+            && memo.mutation_epoch == self.cache_mutation_epoch
+            && memo.instrument_id == cand.instrument_id
+            && memo.mark_price_ticks == cand.mark_price_ticks
+            && memo.index_price_ticks == cand.index_price_ticks
+            && memo.has_resting_orders == has_resting
+        {
+            let fee_ok = if !has_resting {
+                true
+            } else if let Some(fp) = Self::compute_overlay_fee_fingerprint(
+                cand.instrument_id,
+                cand.mark_price_ticks,
+                cand.index_price_ticks,
+                self.fee_treatment,
+                fee_model,
+                memo.buy_limit_min,
+                memo.buy_limit_max,
+                memo.sell_limit_min,
+                memo.sell_limit_max,
+                memo.buy_qty_sample,
+                memo.sell_qty_sample,
+            ) {
+                fp == memo.fee_fingerprint
+            } else {
+                false
             };
-        self.fast_eval_with_line(
+            if fee_ok {
+                return Ok(self.fast_eval_with_line(
+                    collateral_quanta,
+                    cand,
+                    cand_frag_loss,
+                    cand_raw_loss,
+                    cand_res,
+                    cand_fee_lhs,
+                    stored_line.res_quanta,
+                    stored_line.req_line,
+                    stored_line.line_abs,
+                    &memo.overlaid_line,
+                ));
+            }
+        }
+
+        let stored_copy = *stored_line;
+        let mut overlaid = stored_copy;
+        overlaid.mark_price_ticks = cand.mark_price_ticks;
+        overlaid.index_price_ticks = cand.index_price_ticks;
+        let (
+            buy_limit_min,
+            buy_limit_max,
+            sell_limit_min,
+            sell_limit_max,
+            buy_qty_sample,
+            sell_qty_sample,
+        ) = if has_resting {
+            match self.scan_line_resting_at_mark(
+                resting,
+                &stored_copy,
+                cand.mark_price_ticks,
+                cand.index_price_ticks,
+                fee_model,
+                false,
+            )? {
+                LineRestingScan::Matched(patch) => {
+                    overlaid.frag_loss_sum = patch.frag_loss_sum;
+                    overlaid.raw_loss_pos_sum = patch.raw_loss_pos_sum;
+                    (
+                        patch.buy_limit_min,
+                        patch.buy_limit_max,
+                        patch.sell_limit_min,
+                        patch.sell_limit_max,
+                        patch.buy_qty_sample,
+                        patch.sell_qty_sample,
+                    )
+                }
+                LineRestingScan::Mismatch | LineRestingScan::Overflow => return Ok(None),
+            }
+        } else {
+            (None, None, None, None, 0, 0)
+        };
+        if Self::recompute_line_with(
+            &self.tier_table,
+            self.semantics,
+            self.fee_treatment,
+            &mut overlaid,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let fee_fp = if has_resting {
+            Self::compute_overlay_fee_fingerprint(
+                cand.instrument_id,
+                cand.mark_price_ticks,
+                cand.index_price_ticks,
+                self.fee_treatment,
+                fee_model,
+                buy_limit_min,
+                buy_limit_max,
+                sell_limit_min,
+                sell_limit_max,
+                buy_qty_sample,
+                sell_qty_sample,
+            )
+        } else {
+            Some(0)
+        };
+        if let Some(fp) = fee_fp {
+            self.overlay_memo = Some(OverlayMemo {
+                mutation_epoch: self.cache_mutation_epoch,
+                instrument_id: cand.instrument_id,
+                mark_price_ticks: cand.mark_price_ticks,
+                index_price_ticks: cand.index_price_ticks,
+                fee_fingerprint: fp,
+                has_resting_orders: has_resting,
+                buy_limit_min,
+                buy_limit_max,
+                sell_limit_min,
+                sell_limit_max,
+                buy_qty_sample,
+                sell_qty_sample,
+                overlaid_line: overlaid,
+            });
+        }
+        Ok(self.fast_eval_with_line(
             collateral_quanta,
             cand,
             cand_frag_loss,
             cand_raw_loss,
             cand_res,
             cand_fee_lhs,
-            baseline_res,
-            baseline_req,
-            baseline_abs,
-            existing_line,
-        )
+            stored_copy.res_quanta,
+            stored_copy.req_line,
+            stored_copy.line_abs,
+            &overlaid,
+        ))
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn fast_eval_candidate_with_overlay(
-        &self,
+        &mut self,
         collateral_quanta: i128,
         resting: &[RestingOrderExposure],
         cand: &NewOrderInput,
@@ -2637,56 +3017,38 @@ impl IncrementalAccountCache {
         if self.bad_count != 0 {
             return Ok(None);
         }
-        let Some(stored_line) = self.lines.get(cand.instrument_id).copied() else {
-            return Ok(self.fast_eval_with_line(
-                collateral_quanta,
-                cand,
-                cand_frag_loss,
-                cand_raw_loss,
-                cand_res,
-                cand_fee_lhs,
-                0,
-                0,
-                0,
-                LineAggregate::from_candidate(cand),
-            ));
-        };
-
-        let mark_differs = stored_line.mark_price_ticks != cand.mark_price_ticks
-            || stored_line.index_price_ticks != cand.index_price_ticks;
-        let existing_line = if mark_differs && !Self::line_terms_differ(&stored_line, cand) {
-            let mut overlaid = stored_line;
-            overlaid.mark_price_ticks = cand.mark_price_ticks;
-            overlaid.index_price_ticks = cand.index_price_ticks;
-            if stored_line.buys_lots > 0 || stored_line.sells_lots > 0 {
-                match self.scan_line_resting_at_mark(
+        let empty;
+        let (baseline_res, baseline_req, baseline_abs, existing_line): (
+            i128,
+            i128,
+            u128,
+            &LineAggregate,
+        ) = if let Some(line_idx) = self.lines.get_idx(cand.instrument_id) {
+            let stored_line = self.lines.get_by_idx(line_idx);
+            let mark_differs = stored_line.mark_price_ticks != cand.mark_price_ticks
+                || stored_line.index_price_ticks != cand.index_price_ticks;
+            if mark_differs && !Self::line_terms_differ(stored_line, cand) {
+                return self.fast_eval_differing_mark_overlay(
+                    collateral_quanta,
                     resting,
-                    &stored_line,
-                    cand.mark_price_ticks,
-                    cand.index_price_ticks,
+                    cand,
                     fee_model,
-                    false,
-                )? {
-                    LineRestingScan::Matched(patch) => {
-                        overlaid.frag_loss_sum = patch.frag_loss_sum;
-                        overlaid.raw_loss_pos_sum = patch.raw_loss_pos_sum;
-                    }
-                    LineRestingScan::Mismatch | LineRestingScan::Overflow => return Ok(None),
-                }
+                    cand_frag_loss,
+                    cand_raw_loss,
+                    cand_res,
+                    cand_fee_lhs,
+                    line_idx,
+                );
             }
-            if Self::recompute_line_with(
-                &self.tier_table,
-                self.semantics,
-                self.fee_treatment,
-                &mut overlaid,
+            (
+                stored_line.res_quanta,
+                stored_line.req_line,
+                stored_line.line_abs,
+                stored_line,
             )
-            .is_err()
-            {
-                return Ok(None);
-            }
-            overlaid
         } else {
-            stored_line
+            empty = LineAggregate::from_candidate(cand);
+            (0, 0, 0, &empty)
         };
 
         Ok(self.fast_eval_with_line(
@@ -2696,9 +3058,9 @@ impl IncrementalAccountCache {
             cand_raw_loss,
             cand_res,
             cand_fee_lhs,
-            stored_line.res_quanta,
-            stored_line.req_line,
-            stored_line.line_abs,
+            baseline_res,
+            baseline_req,
+            baseline_abs,
             existing_line,
         ))
     }
@@ -2797,6 +3159,12 @@ impl IncrementalAccountCache {
         let mut frag_loss_sum = 0_i128;
         let mut raw_loss_pos_sum = 0_i128;
         let mut rest_entry_hash = 0_u64;
+        let mut buy_limit_min: Option<u128> = None;
+        let mut buy_limit_max: Option<u128> = None;
+        let mut sell_limit_min: Option<u128> = None;
+        let mut sell_limit_max: Option<u128> = None;
+        let mut buy_qty_sample = 0_u64;
+        let mut sell_qty_sample = 0_u64;
         let cash_quantum = self.tier_table.cash_quantum;
 
         for ord in resting {
@@ -2877,6 +3245,30 @@ impl IncrementalAccountCache {
                     if ord.mark_price_ticks == mark_ticks && ord.index_price_ticks == index_ticks {
                         (ord.frag_loss_quanta, ord.raw_loss_quanta)
                     } else {
+                        match ord.side {
+                            Side::Buy => {
+                                buy_limit_min =
+                                    Some(buy_limit_min.map_or(ord.limit_price_ticks, |v| {
+                                        v.min(ord.limit_price_ticks)
+                                    }));
+                                buy_limit_max =
+                                    Some(buy_limit_max.map_or(ord.limit_price_ticks, |v| {
+                                        v.max(ord.limit_price_ticks)
+                                    }));
+                                buy_qty_sample = buy_qty_sample.max(ord.qty_lots);
+                            }
+                            Side::Sell => {
+                                sell_limit_min =
+                                    Some(sell_limit_min.map_or(ord.limit_price_ticks, |v| {
+                                        v.min(ord.limit_price_ticks)
+                                    }));
+                                sell_limit_max =
+                                    Some(sell_limit_max.map_or(ord.limit_price_ticks, |v| {
+                                        v.max(ord.limit_price_ticks)
+                                    }));
+                                sell_qty_sample = sell_qty_sample.max(ord.qty_lots);
+                            }
+                        }
                         match compute_order_risk_terms(
                             ord.instrument_id,
                             ord.kind,
@@ -2924,6 +3316,12 @@ impl IncrementalAccountCache {
             frag_loss_sum,
             raw_loss_pos_sum,
             rest_entry_hash,
+            buy_limit_min,
+            buy_limit_max,
+            sell_limit_min,
+            sell_limit_max,
+            buy_qty_sample,
+            sell_qty_sample,
         }))
     }
 
@@ -2931,13 +3329,18 @@ impl IncrementalAccountCache {
     /// `ABS < 2^126`, using an explicit host `state_version` for O(1) staleness detection
     /// and falling back to `oracle` when out of domain (**I5**).
     ///
-    /// - **Version-matched fast path (`O(1)`, zero slice hashing):** when the cache is built,
-    ///   has no stale lines (`stale_lines_count == 0`), and its tracked version equals
-    ///   `state_version`, slice hashing is skipped entirely. If `cand`'s
-    ///   `(mark_price_ticks, index_price_ticks)` differs from the cached line and contract
-    ///   terms match, `cand`'s mark/index is applied as a non-mutating single-evaluation
-    ///   overlay (repricing its resting orders in `resting` when present) without mutating
-    ///   cached lines or triggering a `rebuild`.
+    /// - **Version-matched fast path (`O(1)` for equal marks and memoized overlays, zero slice
+    ///   hashing):** when the cache is built, has no stale lines (`stale_lines_count == 0`), and
+    ///   its tracked version equals `state_version`, slice hashing is skipped entirely. If
+    ///   `cand`'s `(mark_price_ticks, index_price_ticks)` differs from the cached line and
+    ///   contract terms match, `cand`'s mark/index is applied as a non-mutating single-evaluation
+    ///   overlay without mutating cached lines or triggering a `rebuild`:
+    ///   - when the line has no resting orders, the overlay is `O(1)` on the first call and
+    ///     memoized for repeat evaluations;
+    ///   - when the line has resting orders, the first candidate-mark overlay at
+    ///     `(instrument, mark, index)` scans `resting` in `O(R)` to reprice those orders and
+    ///     memoizes the overlaid line so repeat evaluations at the same
+    ///     `(instrument, mark, index, fee_model)` run in `O(1)` until the cache is mutated.
     /// - **Version-bumped single-instrument mark patch (`O(P + R)`, zero `rebuild`):** when
     ///   `state_version` advances, before falling back to a full `rebuild`, the cache checks
     ///   the `(positions, resting)` hashes modulo `cand.instrument_id`; if only
@@ -2947,7 +3350,7 @@ impl IncrementalAccountCache {
     /// - **Constant-time mark updates across version bumps (`O(1)`):** hosts that apply
     ///   incremental mark/loss updates via [`Self::on_mark_with_losses`] (or [`Self::on_mark`]
     ///   when no resting orders exist) followed by [`Self::ack_state_version`] stay on the
-    ///   `O(1)` version-matched fast path with zero slice hashing and zero rebuilds.
+    ///   `O(1)` version-matched fast path on every tick with zero slice hashing and zero rebuilds.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_candidate_versioned(
         &mut self,
@@ -3130,6 +3533,7 @@ impl IncrementalAccountCache {
             if let Some(line_mut) = self.lines.get_mut(cand.instrument_id) {
                 line_mut.pos_entry_hash = ph;
                 self.tracked_positions_hash = p_hash;
+                self.cache_mutation_epoch = self.cache_mutation_epoch.wrapping_add(1);
                 return Ok(true);
             }
             return Ok(false);
@@ -3146,7 +3550,8 @@ impl IncrementalAccountCache {
     /// only `cand.instrument_id`'s mark/index (and losses when resting orders moved), only that
     /// single line is patched in-place without a full `rebuild`. When only `cand`'s
     /// `(mark_price_ticks, index_price_ticks)` differs from the host slices and contract terms
-    /// match, `cand`'s mark/index is applied as a non-mutating single-evaluation overlay without
+    /// match, `cand`'s mark/index is applied as a non-mutating single-evaluation overlay
+    /// (memoized across repeat evaluations with unchanged slices and fee model) without
     /// mutating cached lines or tracked hashes.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_candidate(
