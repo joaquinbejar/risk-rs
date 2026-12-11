@@ -183,12 +183,29 @@ impl<K: SlotKey> SlotHashTable<K> {
     }
 }
 
-/// Process-local, gate-bound recovery token returned by [`AdmissionHold::token`].
+/// Process-local, gate-bound recovery token returned by [`AdmissionHold::token`],
+/// [`AdmissionGate::rebind_token`], or [`AdmissionGate::rebind_replay_token`].
 ///
 /// Pairs the issuing process-local [`AdmissionGate::gate_id`] with a pure history-only
 /// `raw_token` encoding `(slot_gen << 24) | pslot`. Keeping `gate_id` in its own
 /// 64-bit field prevents cross-gate token collisions across any gate IDs or mint
 /// counts (#92).
+///
+/// `HoldToken` fields are private, `HoldToken` does not implement `Deserialize`, and
+/// `from_parts` is crate-private, so external callers can only obtain a `HoldToken`
+/// directly from an [`AdmissionHold`] or an [`AdmissionGate`] rebind method. This
+/// prevents external callers from forging `(gate_id, raw_token)` parts to bypass
+/// [`AdmissionGateConfig::logical_gate_id`] binding (#110).
+///
+/// ```compile_fail
+/// use risk_rs::HoldToken;
+/// let _forged = HoldToken::from_parts(1, 0x100_0000);
+/// ```
+///
+/// ```compile_fail
+/// use risk_rs::HoldToken;
+/// let _forged = HoldToken { gate_id: 1, raw_token: 0x100_0000 };
+/// ```
 ///
 /// `HoldToken` is strictly process-local and non-persistent (`gate_id` is assigned from
 /// a process-global counter); for durable journals and cross-process replay, use
@@ -202,7 +219,7 @@ pub struct HoldToken {
 impl HoldToken {
     /// Constructs a [`HoldToken`] from its issuing gate identifier and raw slot-generation token.
     #[must_use]
-    pub const fn from_parts(gate_id: u64, raw_token: u64) -> Self {
+    pub(crate) const fn from_parts(gate_id: u64, raw_token: u64) -> Self {
         Self { gate_id, raw_token }
     }
 
@@ -2575,6 +2592,12 @@ impl AdmissionGate {
     ///
     /// Returns `false` immediately without touching local holds when `token.gate_id()`
     /// does not match `self.gate_id()`.
+    ///
+    /// Because [`HoldToken`] instances can only be obtained from a gate via
+    /// [`AdmissionHold::token`], [`AdmissionGate::rebind_token`], or
+    /// [`AdmissionGate::rebind_replay_token`], external callers cannot forge arbitrary
+    /// `(gate_id, raw_token)` parts to bypass [`AdmissionGateConfig::logical_gate_id`]
+    /// binding (#110).
     pub fn rollback_token(&mut self, token: HoldToken) -> bool {
         if token.gate_id != self.gate_id {
             return false;

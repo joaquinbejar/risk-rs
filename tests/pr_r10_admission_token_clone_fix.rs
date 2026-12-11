@@ -202,14 +202,14 @@ fn issue92_exact_gate_id_separation_prevents_cross_gate_collision_for_all_gate_i
     assert_eq!(hold_a.token().gate_id(), gate_a.gate_id());
     assert_eq!(hold_b.token().gate_id(), gate_b.gate_id());
 
-    // Gate A's token MUST NOT roll back Gate B's live hold, and forged tokens with any other
-    // gate_id (including bit-shifted/XORed values) MUST also be rejected cleanly.
+    // Gate A's token MUST NOT roll back Gate B's live hold, and a third unbound gate's
+    // rebound token carrying hold_b's exact raw_token MUST also be rejected cleanly.
+    let gate_c = AdmissionGate::new(AdmissionGateConfig::default(), tiers)
+        .unwrap()
+        .0;
+    assert_ne!(gate_c.gate_id(), gate_b.gate_id());
     assert!(!gate_b.rollback_token(hold_a.token()));
-    assert!(!gate_b.rollback_token(HoldToken::from_parts(
-        gate_b.gate_id() ^ (1_u64 << 63),
-        hold_b.raw_token()
-    )));
-    assert!(!gate_b.rollback_token(HoldToken::from_parts(0, hold_b.raw_token())));
+    assert!(!gate_b.rollback_token(gate_c.rebind_token(hold_b.raw_token()).unwrap()));
     assert_eq!(gate_b.account_reserved(AccountId(1)), (50, 0));
 
     // Gate B's collateral remains locked while hold_b is intact, and try_commit succeeds.
@@ -232,7 +232,7 @@ fn issue92_exact_gate_id_separation_prevents_cross_gate_collision_for_all_gate_i
 
     // Gate A's hold is still cleanly recoverable via its own HoldToken.
     std::mem::forget(hold_a);
-    assert!(gate_a.rollback_token(HoldToken::from_parts(gate_a.gate_id(), 26_u64 << 24)));
+    assert!(gate_a.rollback_token(gate_a.rebind_token(26_u64 << 24).unwrap()));
     assert_eq!(gate_a.account_reserved(AccountId(1)), (0, 0));
 }
 
@@ -372,7 +372,7 @@ fn issue110_deterministic_raw_token_and_journal_replay_across_differing_gate_ids
 
     // Follow-up order on both primary (rolled back via its HoldToken) and replica commits Ok!
     std::mem::forget(hold_p);
-    assert!(primary.rollback_token(HoldToken::from_parts(primary.gate_id(), journaled_raw)));
+    assert!(primary.rollback_token(primary.rebind_token(journaled_raw).unwrap()));
 
     let p_follow = primary
         .reserve(
@@ -1382,4 +1382,120 @@ fn issue110_r8_03_unbound_default_gates_rebind_and_accept_unbound_tokens_as_docu
     std::mem::forget(hold_1);
     assert!(gate_u1.rollback_token(u1_rebound));
     assert_eq!(gate_u1.account_reserved(AccountId(1)), (0, 0));
+}
+
+#[test]
+fn issue110_n9_04_hold_token_from_parts_is_not_public_api() {
+    // Compile/API-boundary regression check: `HoldToken::from_parts` must remain crate-private.
+    // If `HoldToken::from_parts` were `pub`, inherent method resolution on `HoldToken` would
+    // shadow this trait method and return `HoldToken` instead of `&'static str`, failing to compile.
+    trait NoPublicFromParts {
+        fn from_parts(_gate_id: u64, _raw_token: u64) -> &'static str {
+            "crate_private"
+        }
+    }
+    impl NoPublicFromParts for HoldToken {}
+
+    let sentinel: &'static str = HoldToken::from_parts(1, 0x100_0000);
+    assert_eq!(sentinel, "crate_private");
+}
+
+#[test]
+fn issue110_n9_04_bound_gates_cannot_forge_hold_token_or_bypass_logical_binding() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let host = TestHost::with_collateral_all(1_000, &[1]);
+    let ord = perp(1, Side::Buy, 1, 100, 100);
+
+    let mut gate_a = AdmissionGate::new(
+        AdmissionGateConfig::default().with_logical_gate_id(11),
+        tiers.clone(),
+    )
+    .unwrap()
+    .0;
+    let mut gate_b = AdmissionGate::new(
+        AdmissionGateConfig::default().with_logical_gate_id(12),
+        tiers.clone(),
+    )
+    .unwrap()
+    .0;
+    let gate_u = AdmissionGate::new(AdmissionGateConfig::default(), tiers)
+        .unwrap()
+        .0;
+
+    let hold_a = gate_a
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_b = gate_b
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+
+    assert_eq!(hold_a.raw_token(), 0x100_0000);
+    assert_eq!(hold_b.raw_token(), 0x100_0000);
+
+    let a_replay = hold_a.replay_token();
+    assert_eq!(a_replay.logical_gate_id(), Some(11));
+
+    // No public HoldToken constructor or rebind path lets A's token/raw settle B's live hold.
+    assert!(!gate_b.rollback_token(hold_a.token()));
+    assert!(!gate_b.rollback_replay_token(a_replay));
+    assert!(!gate_b.rollback_replayed_token(a_replay.raw_token()));
+    assert_eq!(gate_b.rebind_token(a_replay.raw_token()), None);
+    assert_eq!(gate_b.rebind_token(hold_b.raw_token()), None);
+    assert_eq!(gate_b.rebind_replay_token(a_replay), None);
+    assert_eq!(
+        gate_b.rebind_replay_token(ReplayToken::from_parts(None, hold_b.raw_token())),
+        None
+    );
+    assert!(!gate_b.rollback_replay_token(ReplayToken::from_parts(None, hold_b.raw_token())));
+
+    // Even an unbound gate minting a HoldToken with hold_b's raw_token carries gate_u.gate_id()
+    // and cannot settle gate_b's hold.
+    let tok_from_u = gate_u.rebind_token(hold_b.raw_token()).unwrap();
+    assert_ne!(tok_from_u.gate_id(), gate_b.gate_id());
+    assert!(!gate_b.rollback_token(tok_from_u));
+
+    // Both B's and A's live holds remain intact and commit cleanly.
+    gate_b.try_commit(hold_b, OrderId(1)).unwrap();
+    gate_a.try_commit(hold_a, OrderId(2)).unwrap();
+
+    // Legitimate recovery on bound gate B via matching ReplayToken (logical_gate_id == 12) works.
+    let hold_b2 = gate_b
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(2),
+        )
+        .unwrap();
+    let b2_replay = hold_b2.replay_token();
+    assert_eq!(b2_replay.logical_gate_id(), Some(12));
+    let rebound_b2 = gate_b
+        .rebind_replay_token(b2_replay)
+        .expect("matching logical_gate_id 12 should rebind ReplayToken");
+    std::mem::forget(hold_b2);
+    assert!(gate_b.rollback_token(rebound_b2));
+    assert!(!gate_b.rollback_token(rebound_b2));
+    assert_eq!(gate_b.account_reserved(AccountId(1)), (0, 0));
 }

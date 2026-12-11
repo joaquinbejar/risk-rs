@@ -759,7 +759,7 @@ fn issue94_per_slot_generation_uniqueness_and_reuse_isolation() {
 
     // 1) Repeated reuse on slot 0 issues strictly distinct non-zero tokens; stale tokens stay invalid.
     let mut stale_tokens: Vec<HoldToken> = Vec::with_capacity(128);
-    let mut prev_tok = HoldToken::from_parts(0, 0);
+    let mut prev_tok: Option<HoldToken> = None;
     for i in 0..50_000_u64 {
         let h = gate
             .reserve(
@@ -776,7 +776,7 @@ fn issue94_per_slot_generation_uniqueness_and_reuse_isolation() {
         let tok = h.token();
         assert_ne!(tok.raw_token(), 0);
         assert_eq!(tok.raw_token() & 0x00FF_FFFF, 0);
-        assert_ne!(tok, prev_tok);
+        assert_ne!(Some(tok), prev_tok);
         if i < 128 {
             stale_tokens.push(tok);
         }
@@ -787,7 +787,7 @@ fn issue94_per_slot_generation_uniqueness_and_reuse_isolation() {
                 assert!(!gate.rollback_token(stale_tokens[check_idx]));
             }
         }
-        prev_tok = tok;
+        prev_tok = Some(tok);
         gate.rollback(h);
     }
 
