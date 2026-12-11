@@ -1,6 +1,6 @@
 //! Regression tests for Round-8 `risk-rs` issue #45 (`R5P-02`):
 //! `IncrementalAccountCache` equal-mark fast path avoids by-value `LineAggregate` copies,
-//! and differing-mark overlays are memoized per `(mutation_epoch, instrument, mark, index, fee_model)`
+//! and differing-mark overlays are memoized per line `(line_rev, mark, index, fee_model)`
 //! in `O(1)` while remaining 100% history-free (`#85`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -299,10 +299,10 @@ fn issue45_r5p02_overlay_memo_is_o1_on_repeat_calls_with_and_without_resting_ord
         assert_eq!(first, expected);
         let first_calls = fee_model.take_calls();
         if line0_has_resting {
-            // 100 resting orders on line 0 + 1 candidate
+            // 100 resting orders on line 0 (same `(Side::Buy, 100)` deduplicates to 1 fee call) + 1 candidate
             assert!(
-                first_calls >= 100,
-                "expected O(R_line) scan on first differing-mark overlay, got {first_calls} fee calls"
+                (2..=101).contains(&first_calls),
+                "expected O(R_line) scan (<= 101 fee calls, never O(R_total)), got {first_calls} fee calls"
             );
         } else {
             // No resting orders on line 0 => never scans resting or calls fee_model for overlay!
