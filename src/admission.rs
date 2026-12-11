@@ -192,10 +192,16 @@ impl<K: SlotKey> SlotHashTable<K> {
 /// counts (#92).
 ///
 /// `HoldToken` fields are private, `HoldToken` does not implement `Deserialize`, and
-/// `from_parts` is crate-private, so external callers can only obtain a `HoldToken`
-/// directly from an [`AdmissionHold`] or an [`AdmissionGate`] rebind method. This
-/// prevents external callers from forging `(gate_id, raw_token)` parts to bypass
-/// [`AdmissionGateConfig::logical_gate_id`] binding (#110).
+/// `HoldToken::from_parts` is `pub(crate)` so external callers cannot construct a raw
+/// `HoldToken` directly and can only obtain one from an [`AdmissionHold`] or an
+/// [`AdmissionGate`] rebind method ([`AdmissionGate::rebind_token`] or
+/// [`AdmissionGate::rebind_replay_token`]).
+///
+/// However, [`ReplayToken::from_parts`] (and [`ReplayToken`]'s `Deserialize` impl under
+/// the `serde` feature) is intentionally public so hosts can persist and reconstruct
+/// durable journal entries. Therefore [`AdmissionGateConfig::logical_gate_id`] binding
+/// guards against misrouted journal entries and accidental cross-gate replays rather than
+/// adversarial callers that deliberately construct or relabel a [`ReplayToken`] (#110).
 ///
 /// ```compile_fail
 /// use risk_rs::HoldToken;
@@ -254,6 +260,14 @@ impl HoldToken {
 /// binding across all rollback and rebind APIs
 /// ([`AdmissionGate::rollback_replay_token`], [`AdmissionGate::rebind_replay_token`],
 /// [`AdmissionGate::rollback_replayed_token`], and [`AdmissionGate::rebind_token`]).
+///
+/// [`ReplayToken::from_parts`] (and `ReplayToken`'s `Deserialize` impl under the `serde`
+/// feature) is intentionally public so hosts can persist and reconstruct durable journal
+/// entries, whereas `HoldToken::from_parts` is `pub(crate)` so external callers cannot
+/// construct a raw [`HoldToken`] directly. Therefore
+/// [`AdmissionGateConfig::logical_gate_id`] binding guards against misrouted journal
+/// entries and accidental cross-gate replays rather than adversarial callers that
+/// deliberately construct or relabel a `ReplayToken`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReplayToken {
@@ -2593,11 +2607,15 @@ impl AdmissionGate {
     /// Returns `false` immediately without touching local holds when `token.gate_id()`
     /// does not match `self.gate_id()`.
     ///
-    /// Because [`HoldToken`] instances can only be obtained from a gate via
-    /// [`AdmissionHold::token`], [`AdmissionGate::rebind_token`], or
-    /// [`AdmissionGate::rebind_replay_token`], external callers cannot forge arbitrary
-    /// `(gate_id, raw_token)` parts to bypass [`AdmissionGateConfig::logical_gate_id`]
-    /// binding (#110).
+    /// Because `HoldToken::from_parts` is `pub(crate)` (and [`HoldToken`] fields are
+    /// private without a `Deserialize` impl), external callers cannot construct a raw
+    /// [`HoldToken`] directly and must obtain one from [`AdmissionHold::token`],
+    /// [`AdmissionGate::rebind_token`], or [`AdmissionGate::rebind_replay_token`].
+    /// Meanwhile, [`ReplayToken::from_parts`] (and [`ReplayToken`]'s `Deserialize` impl
+    /// under `serde`) is intentionally public so hosts can persist and reconstruct durable
+    /// journal entries; therefore [`AdmissionGateConfig::logical_gate_id`] binding guards
+    /// against misrouted journal entries and accidental cross-gate replays rather than
+    /// adversarial callers that deliberately construct or relabel a [`ReplayToken`] (#110).
     pub fn rollback_token(&mut self, token: HoldToken) -> bool {
         if token.gate_id != self.gate_id {
             return false;
@@ -2615,7 +2633,12 @@ impl AdmissionGate {
     /// Without [`AdmissionGateConfig::logical_gate_id`] (`None`), every unbound gate
     /// accepts every other unbound gate's [`ReplayToken`] and raw token (`None == None`),
     /// whereas setting `logical_gate_id: Some(id)` enforces logical gate binding across all
-    /// rollback and rebind APIs.
+    /// rollback and rebind APIs. Because [`ReplayToken::from_parts`] (and
+    /// [`ReplayToken`]'s `Deserialize` impl under `serde`) is intentionally public so
+    /// hosts can persist and reconstruct durable journal entries (unlike
+    /// `HoldToken::from_parts`, which is `pub(crate)`), this binding guards against
+    /// misrouted journal entries and accidental cross-gate replays rather than adversarial
+    /// callers that deliberately construct or relabel a [`ReplayToken`].
     pub fn rollback_replay_token(&mut self, token: ReplayToken) -> bool {
         if token.logical_gate_id != self.config.logical_gate_id {
             return false;
@@ -2685,7 +2708,12 @@ impl AdmissionGate {
     /// Without [`AdmissionGateConfig::logical_gate_id`] (`None`), every unbound gate
     /// accepts every other unbound gate's [`ReplayToken`] and raw token (`None == None`),
     /// whereas setting `logical_gate_id: Some(id)` enforces logical gate binding across all
-    /// rollback and rebind APIs.
+    /// rollback and rebind APIs. Because [`ReplayToken::from_parts`] (and
+    /// [`ReplayToken`]'s `Deserialize` impl under `serde`) is intentionally public so
+    /// hosts can persist and reconstruct durable journal entries (unlike
+    /// `HoldToken::from_parts`, which is `pub(crate)`), this binding guards against
+    /// misrouted journal entries and accidental cross-gate replays rather than adversarial
+    /// callers that deliberately construct or relabel a [`ReplayToken`].
     #[must_use]
     pub const fn rebind_replay_token(&self, token: ReplayToken) -> Option<HoldToken> {
         let matches = match (self.config.logical_gate_id, token.logical_gate_id) {
