@@ -1830,3 +1830,363 @@ fn n6_01_slotmap_deterministic_serialization_across_capacity_and_insert_order() 
     assert_eq!(ledger_rt, ledger_asc);
     assert_eq!(serialize_bin(&ledger_rt), ledger_bin);
 }
+
+#[test]
+fn r7_05_account_overwrite_without_aggregates_clears_aggregate_tiers_mask_json_and_binary() {
+    // Scenario (a): Account(7) set with { max_open_orders: Some(3) }, then overwritten with
+    // { max_order_qty: Some(5) } -> aggregate_tiers bit must be cleared immediately on mutation.
+    let mut gate = HierarchicalGate::new();
+    gate.set_scope_limits(
+        ScopeKey::Account(AccountId(7)),
+        ScopeLimits {
+            aggregates: ScopeAggregateThresholds {
+                max_open_orders: Some(3),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+
+    let before_bin = serialize_bin(&gate);
+    let before_json = String::from_utf8(serialize_json(&gate)).unwrap();
+    assert_eq!(before_bin[before_bin.len() - 2], 1_u8 << 2);
+    assert_eq!(before_bin[before_bin.len() - 1], 1_u8 << 2);
+    assert!(before_json.contains("\"configured_tiers\":4,\"aggregate_tiers\":4"));
+
+    // Overwrite Account(7) with scalar-only limits (no aggregates).
+    gate.set_scope_limits(
+        ScopeKey::Account(AccountId(7)),
+        ScopeLimits {
+            max_order_qty: Some(5),
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+
+    let live_bin = serialize_bin(&gate);
+    let live_json_bytes = serialize_json(&gate);
+    let live_json = String::from_utf8(live_json_bytes.clone()).unwrap();
+    assert_eq!(
+        live_bin[live_bin.len() - 2],
+        1_u8 << 2,
+        "Account configured_tiers bit must remain set"
+    );
+    assert_eq!(
+        live_bin[live_bin.len() - 1],
+        0,
+        "Account aggregate_tiers bit must be cleared when no Account has aggregates"
+    );
+    assert!(
+        live_json.contains("\"configured_tiers\":4,\"aggregate_tiers\":0"),
+        "JSON must record cleared aggregate_tiers: {live_json}"
+    );
+
+    let rt_bin: HierarchicalGate = deserialize_bin(&live_bin).unwrap();
+    let rt_json: HierarchicalGate = deserialize_json(&live_json_bytes).unwrap();
+    assert_eq!(rt_bin, gate);
+    assert_eq!(rt_json, gate);
+    assert_eq!(serialize_bin(&rt_bin), live_bin);
+    assert_eq!(serialize_json(&rt_json), live_json_bytes);
+
+    // Functional check: scalar limit enforced, old aggregate limit no longer applies.
+    let ctx = RiskContext {
+        venue: VenueId(1),
+        account: AccountId(7),
+        strategy: StrategyId(1),
+        underlying: UnderlyingId(1),
+        instrument: InstrumentId(1),
+    };
+    let mut ledger = ScopeOrderLedger::new();
+    for _ in 0..4 {
+        ledger.record_commit_order(&ctx.scope_chain(), ctx.instrument, Side::Buy, 1, 100);
+    }
+    for g in [&gate, &rt_bin, &rt_json] {
+        assert_eq!(
+            g.evaluate(
+                &ctx,
+                &sample_order(ctx.instrument, 5),
+                0,
+                0,
+                &NoopScopeView,
+                &ledger,
+                None,
+                TimestampNs(1),
+            ),
+            RiskVerdict::Approved
+        );
+        assert_eq!(
+            g.evaluate(
+                &ctx,
+                &sample_order(ctx.instrument, 6),
+                0,
+                0,
+                &NoopScopeView,
+                &ledger,
+                None,
+                TimestampNs(1),
+            ),
+            RiskVerdict::Rejected(RejectReason::OrderQtyExceeded)
+        );
+    }
+}
+
+#[test]
+fn r7_05_global_reset_to_default_clears_configured_and_aggregate_tiers_json_and_binary() {
+    // Scenario (b): Global set with { max_open_orders: Some(10) }, then reset to
+    // ScopeLimits::default() -> configured_tiers and aggregate_tiers both cleared.
+    let mut gate = HierarchicalGate::new();
+    gate.set_scope_limits(
+        ScopeKey::Global,
+        ScopeLimits {
+            aggregates: ScopeAggregateThresholds {
+                max_open_orders: Some(10),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+
+    let before_bin = serialize_bin(&gate);
+    assert_eq!(before_bin[before_bin.len() - 2], 1_u8 << 0);
+    assert_eq!(before_bin[before_bin.len() - 1], 1_u8 << 0);
+
+    gate.set_scope_limits(ScopeKey::Global, ScopeLimits::default())
+        .unwrap();
+
+    let live_bin = serialize_bin(&gate);
+    let live_json_bytes = serialize_json(&gate);
+    let live_json = String::from_utf8(live_json_bytes.clone()).unwrap();
+    assert_eq!(
+        live_bin[live_bin.len() - 2],
+        0,
+        "Global configured_tiers bit must be cleared on reset to default"
+    );
+    assert_eq!(
+        live_bin[live_bin.len() - 1],
+        0,
+        "Global aggregate_tiers bit must be cleared on reset to default"
+    );
+    assert!(
+        live_json.contains("\"configured_tiers\":0,\"aggregate_tiers\":0"),
+        "JSON must record both masks cleared: {live_json}"
+    );
+
+    let fresh = HierarchicalGate::new();
+    assert_eq!(gate, fresh);
+    assert_eq!(serialize_bin(&gate), serialize_bin(&fresh));
+    assert_eq!(serialize_json(&gate), serialize_json(&fresh));
+
+    let rt_bin: HierarchicalGate = deserialize_bin(&live_bin).unwrap();
+    let rt_json: HierarchicalGate = deserialize_json(&live_json_bytes).unwrap();
+    assert_eq!(rt_bin, gate);
+    assert_eq!(rt_json, gate);
+    assert_eq!(serialize_bin(&rt_bin), live_bin);
+    assert_eq!(serialize_json(&rt_json), live_json_bytes);
+}
+
+#[test]
+fn r7_05_and_r7_02_overwrite_history_matches_fresh_gate_across_all_tiers_and_codecs() {
+    // Scenario (c): gate `a` with overwrite history across dense, sparse, and Global scopes
+    // vs fresh gate `b` configured directly with final limits.
+    let mut a = HierarchicalGate::new();
+    // Initial limits with aggregates / kill switches that will later be overwritten or reset.
+    a.set_scope_limits(
+        ScopeKey::Global,
+        ScopeLimits {
+            kill_switch: KillSwitchMode::ReduceOnly,
+            aggregates: ScopeAggregateThresholds {
+                max_open_orders: Some(10),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+    a.set_scope_limits(
+        ScopeKey::Venue(VenueId(1)),
+        ScopeLimits {
+            aggregates: ScopeAggregateThresholds {
+                max_open_orders: Some(4),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+    a.set_scope_limits(
+        ScopeKey::Account(AccountId(7)),
+        ScopeLimits {
+            aggregates: ScopeAggregateThresholds {
+                max_open_orders: Some(3),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+    a.set_scope_limits(
+        ScopeKey::Strategy(StrategyId(6_001)),
+        ScopeLimits {
+            aggregates: ScopeAggregateThresholds {
+                max_position_abs: Some(20),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+    a.set_scope_limits(
+        ScopeKey::Underlying(UnderlyingId(3)),
+        ScopeLimits {
+            otr: Some(OtrConfig {
+                free_allowance: 5,
+                max_ratio: 2,
+                exempt_reduce_only: true,
+            }),
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+    a.set_scope_limits(
+        ScopeKey::Instrument(InstrumentId(8_008)),
+        ScopeLimits {
+            aggregates: ScopeAggregateThresholds {
+                max_gross_notional: Some(10_000),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+
+    // Also test same-tier multi-entry (dense + sparse): add Account(5_001) with aggregates,
+    // overwrite Account(7) without aggregates (mask bit must stay set while Account(5_001) has
+    // aggregates), then overwrite Account(5_001) without aggregates (mask bit must clear).
+    a.set_scope_limits(
+        ScopeKey::Account(AccountId(5_001)),
+        ScopeLimits {
+            aggregates: ScopeAggregateThresholds {
+                max_open_orders: Some(9),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+    a.set_scope_limits(
+        ScopeKey::Account(AccountId(7)),
+        ScopeLimits {
+            max_order_qty: Some(5),
+            ..ScopeLimits::default()
+        },
+    )
+    .unwrap();
+    let mid_bin = serialize_bin(&a);
+    assert_ne!(
+        mid_bin[mid_bin.len() - 1] & (1_u8 << 2),
+        0,
+        "Account aggregate_tiers bit must remain set while sparse Account(5_001) still has aggregates"
+    );
+
+    // Final overwrites / resets.
+    let final_venue = ScopeLimits {
+        max_order_qty: Some(50),
+        ..ScopeLimits::default()
+    };
+    let final_acct_dense = ScopeLimits {
+        max_order_qty: Some(5),
+        ..ScopeLimits::default()
+    };
+    let final_acct_sparse = ScopeLimits {
+        max_order_notional: Some(50_000),
+        ..ScopeLimits::default()
+    };
+    let final_strategy_sparse = ScopeLimits {
+        max_order_qty: Some(25),
+        ..ScopeLimits::default()
+    };
+    let final_underlying_dense = ScopeLimits {
+        price_band_bps: Some(250),
+        ..ScopeLimits::default()
+    };
+    let final_instrument_sparse = ScopeLimits {
+        aggregates: ScopeAggregateThresholds {
+            max_net_notional: Some(25_000),
+            ..ScopeAggregateThresholds::default()
+        },
+        ..ScopeLimits::default()
+    };
+
+    a.set_scope_limits(ScopeKey::Global, ScopeLimits::default())
+        .unwrap();
+    a.set_scope_limits(ScopeKey::Venue(VenueId(1)), final_venue)
+        .unwrap();
+    a.set_scope_limits(ScopeKey::Account(AccountId(5_001)), final_acct_sparse)
+        .unwrap();
+    a.set_scope_limits(ScopeKey::Strategy(StrategyId(6_001)), final_strategy_sparse)
+        .unwrap();
+    a.set_scope_limits(
+        ScopeKey::Underlying(UnderlyingId(3)),
+        final_underlying_dense,
+    )
+    .unwrap();
+    a.set_scope_limits(
+        ScopeKey::Instrument(InstrumentId(8_008)),
+        final_instrument_sparse,
+    )
+    .unwrap();
+
+    // Fresh gate `b` configured directly with final limits only.
+    let mut b = HierarchicalGate::new();
+    b.set_scope_limits(ScopeKey::Global, ScopeLimits::default())
+        .unwrap();
+    b.set_scope_limits(ScopeKey::Venue(VenueId(1)), final_venue)
+        .unwrap();
+    b.set_scope_limits(ScopeKey::Account(AccountId(7)), final_acct_dense)
+        .unwrap();
+    b.set_scope_limits(ScopeKey::Account(AccountId(5_001)), final_acct_sparse)
+        .unwrap();
+    b.set_scope_limits(ScopeKey::Strategy(StrategyId(6_001)), final_strategy_sparse)
+        .unwrap();
+    b.set_scope_limits(
+        ScopeKey::Underlying(UnderlyingId(3)),
+        final_underlying_dense,
+    )
+    .unwrap();
+    b.set_scope_limits(
+        ScopeKey::Instrument(InstrumentId(8_008)),
+        final_instrument_sparse,
+    )
+    .unwrap();
+
+    assert_eq!(a, b);
+
+    // JSON codec: a == b, live == deserialize(serialize(live)), serialize(deserialize(a)) == serialize(a)
+    let a_json = serialize_json(&a);
+    let b_json = serialize_json(&b);
+    assert_eq!(a_json, b_json, "JSON snapshots of a and b must match");
+
+    let a_rt_json: HierarchicalGate = deserialize_json(&a_json).unwrap();
+    assert_eq!(a_rt_json, a);
+    assert_eq!(a_rt_json, b);
+    assert_eq!(serialize_json(&a_rt_json), a_json);
+
+    // Positional binary codec: a == b, live == deserialize(serialize(live)), serialize(deserialize(a)) == serialize(a)
+    let a_bin = serialize_bin(&a);
+    let b_bin = serialize_bin(&b);
+    assert_eq!(
+        a_bin, b_bin,
+        "positional binary snapshots of a and b must match"
+    );
+    // Expected masks: Global cleared (bit 0 = 0), Venue..Instrument configured (bits 1..=5 = 0b111110 = 62),
+    // only Instrument has aggregates (bit 5 = 32).
+    assert_eq!(a_bin[a_bin.len() - 2], 0b0011_1110);
+    assert_eq!(a_bin[a_bin.len() - 1], 1_u8 << 5);
+
+    let a_rt_bin: HierarchicalGate = deserialize_bin(&a_bin).unwrap();
+    assert_eq!(a_rt_bin, a);
+    assert_eq!(a_rt_bin, b);
+    assert_eq!(serialize_bin(&a_rt_bin), a_bin);
+}
