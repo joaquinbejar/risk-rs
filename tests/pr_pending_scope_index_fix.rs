@@ -715,6 +715,28 @@ impl FullScanOracle {
                     o.remaining_lots,
                     o.initial_qty_lots,
                 );
+                let new_remaining = o.remaining_lots;
+                let old_side = o.order.side;
+                for ph in &mut self.pending {
+                    if ph.replaces_order == Some(order_id) && ph.target_alive {
+                        let is_spot = ph.order.kind == InstrumentKind::Spot;
+                        let (db, ds) = if is_spot {
+                            (0, 0)
+                        } else if ph.order.side == old_side {
+                            match ph.order.side {
+                                Side::Buy => (ph.order.qty_lots.saturating_sub(new_remaining), 0),
+                                Side::Sell => (0, ph.order.qty_lots.saturating_sub(new_remaining)),
+                            }
+                        } else {
+                            match ph.order.side {
+                                Side::Buy => (ph.order.qty_lots, 0),
+                                Side::Sell => (0, ph.order.qty_lots),
+                            }
+                        };
+                        ph.delta_buys = db;
+                        ph.delta_sells = ds;
+                    }
+                }
             }
         }
     }
@@ -1973,6 +1995,261 @@ fn complexity_and_isolation_independent_of_unrelated_pending_and_freed_slab() {
     );
 }
 
+fn run_indexed_pending_scope_ledger_case(
+    seed: u64,
+    sparse_mode: bool,
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let tiers = LinearTierTable::flat(10, 5, 1).unwrap();
+    let (mut gate, _) = AdmissionGate::new(AdmissionGateConfig::default(), tiers).unwrap();
+    let mut host = TestHost::with_collateral(10_000_000_000);
+    let accounts = if sparse_mode {
+        [1_u64, 5_010]
+    } else {
+        [1_u64, 2]
+    };
+    let strategies = if sparse_mode {
+        [1_u64, 6_010]
+    } else {
+        [1_u64, 2]
+    };
+    let venues = if sparse_mode {
+        [1_u64, 7_010]
+    } else {
+        [1_u64, 2]
+    };
+    let underlyings = [1_u64];
+    let instruments = if sparse_mode {
+        [1_u64, 9_010]
+    } else {
+        [1_u64, 2]
+    };
+    configure_tight_scopes(
+        &mut gate,
+        &mut host,
+        &accounts,
+        &strategies,
+        &venues,
+        &underlyings,
+        &instruments,
+    );
+    gate.register_scope(ScopeKey::Global);
+    gate.register_scope_instrument(
+        ScopeKey::Account(AccountId(accounts[0])),
+        InstrumentId(instruments[0]),
+    );
+    gate.register_scope_chain(
+        &make_ctx(
+            venues[0],
+            accounts[1],
+            strategies[0],
+            underlyings[0],
+            instruments[0],
+        )
+        .scope_chain(),
+        InstrumentId(instruments[0]),
+    );
+
+    let mut rng = Rng64(seed | 1);
+    let mut oracle = FullScanOracle::new();
+    let mut next_oid = 1_u64;
+
+    let drain_pending = |oracle: &mut FullScanOracle, gate: &mut AdmissionGate| {
+        while !oracle.pending.is_empty() {
+            oracle.rollback(0, gate);
+        }
+    };
+
+    for step in 0..120_u64 {
+        let a = accounts[rng.gen_range(accounts.len())];
+        let s = strategies[rng.gen_range(strategies.len())];
+        let v = venues[rng.gen_range(venues.len())];
+        let inst = instruments[rng.gen_range(instruments.len())];
+        let ctx = make_ctx(v, a, s, 1, inst);
+        let side = if rng.gen_range(2) == 0 {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let qty = (rng.gen_range(12) + 1) as u64;
+        let px = ((rng.gen_range(4) + 1) * 50) as u128;
+        let ord = make_perp(inst, side, qty, px);
+
+        match rng.gen_range(6) {
+            0 | 1 => {
+                let expected = oracle.evaluate_scope_verdict(
+                    &gate,
+                    &ctx,
+                    &ord,
+                    &host,
+                    None,
+                    TimestampNs(step + 1),
+                    None,
+                );
+                let actual = gate.reserve(
+                    &ctx,
+                    &ord,
+                    &host,
+                    &host,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(step + 1),
+                );
+                oracle.record_mark(
+                    ord.instrument_id,
+                    ord.mark_price_ticks,
+                    ord.index_price_ticks,
+                );
+                match (expected, actual) {
+                    (Ok(()), Ok(hold)) => oracle.record_reserve(hold, &ctx, &ord),
+                    (Err(e1), Err(e2)) => {
+                        if e1 != e2 {
+                            drain_pending(&mut oracle, &mut gate);
+                            prop_assert_eq!(e1, e2);
+                        }
+                    }
+                    (e1, e2) => {
+                        let actual_err = e2.as_ref().err().copied();
+                        if let Ok(hold) = e2 {
+                            gate.rollback(hold);
+                        }
+                        drain_pending(&mut oracle, &mut gate);
+                        prop_assert!(
+                            false,
+                            "reserve mismatch (seed={seed}, sparse={sparse_mode}, step={step}): {e1:?} vs {actual_err:?}"
+                        );
+                    }
+                }
+            }
+            2 if !oracle.live.is_empty() => {
+                let keys: Vec<OrderId> = oracle.live.keys().copied().collect();
+                let oid = keys[rng.gen_range(keys.len())];
+                let old_live = oracle.live.get(&oid).unwrap().clone();
+                if old_live.pending_resize {
+                    continue;
+                }
+                let r_ctx = make_ctx(
+                    old_live.scope_chain[1].raw_id_or_1(),
+                    old_live.account.0,
+                    old_live.scope_chain[3].raw_id_or_1(),
+                    1,
+                    old_live.order.instrument_id.0,
+                );
+                let (cm, ci) = oracle
+                    .marks
+                    .get(&old_live.order.instrument_id)
+                    .copied()
+                    .unwrap_or((
+                        old_live.order.mark_price_ticks,
+                        old_live.order.index_price_ticks,
+                    ));
+                let next_ord = NewOrderInput {
+                    side,
+                    qty_lots: qty,
+                    limit_price_ticks: px,
+                    mark_price_ticks: cm,
+                    index_price_ticks: ci,
+                    ..old_live.order
+                };
+                let expected = oracle.evaluate_scope_verdict(
+                    &gate,
+                    &r_ctx,
+                    &next_ord,
+                    &host,
+                    None,
+                    TimestampNs(step + 1),
+                    Some(oid),
+                );
+                let actual = gate.resize(
+                    &r_ctx,
+                    oid,
+                    &OrderShape {
+                        side: old_live.order.side,
+                        qty_lots: old_live.remaining_lots,
+                        limit_price_ticks: old_live.order.limit_price_ticks,
+                    },
+                    &OrderShape {
+                        side,
+                        qty_lots: qty,
+                        limit_price_ticks: px,
+                    },
+                    &host,
+                    &host,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(step + 1),
+                );
+                match (expected, actual) {
+                    (Ok(()), Ok(hold)) => oracle.record_resize(hold, &r_ctx, oid, &next_ord),
+                    (Err(e1), Err(e2)) => {
+                        if e1 != e2 {
+                            drain_pending(&mut oracle, &mut gate);
+                            prop_assert_eq!(e1, e2);
+                        }
+                    }
+                    (e1, e2) => {
+                        let actual_err = e2.as_ref().err().copied();
+                        if let Ok(hold) = e2 {
+                            gate.rollback(hold);
+                        }
+                        drain_pending(&mut oracle, &mut gate);
+                        prop_assert!(
+                            false,
+                            "resize mismatch (seed={seed}, sparse={sparse_mode}, step={step}): {e1:?} vs {actual_err:?}"
+                        );
+                    }
+                }
+            }
+            3 if !oracle.pending.is_empty() => {
+                let idx = rng.gen_range(oracle.pending.len());
+                if let Some(old_id) = oracle.pending[idx].replaces_order {
+                    oracle.commit(idx, old_id, &mut gate);
+                } else {
+                    next_oid += 1;
+                    let _ = oracle.try_commit(idx, OrderId(next_oid), &mut gate);
+                }
+            }
+            4 if !oracle.pending.is_empty() => {
+                let idx = rng.gen_range(oracle.pending.len());
+                oracle.rollback(idx, &mut gate);
+            }
+            _ if !oracle.live.is_empty() => {
+                let keys: Vec<OrderId> = oracle.live.keys().copied().collect();
+                let oid = keys[rng.gen_range(keys.len())];
+                let rem = oracle.live.get(&oid).unwrap().remaining_lots;
+                if rem > 0 && rng.gen_range(2) == 0 {
+                    let fill = (rng.gen_range(rem as usize) + 1) as u64;
+                    oracle.on_fill(oid, fill, &mut gate);
+                } else {
+                    oracle.release(oid, &mut gate);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    drain_pending(&mut oracle, &mut gate);
+    let rem_oids: Vec<OrderId> = oracle.live.keys().copied().collect();
+    for oid in rem_oids {
+        oracle.release(oid, &mut gate);
+    }
+    prop_assert_eq!(gate.scope_orders().open_orders(ScopeKey::Global), 0);
+    Ok(())
+}
+
+#[test]
+fn regression_pending_resize_on_fill_oracle_seeds() {
+    for seed in [
+        14_798_727_575_170_344_606_u64,
+        11_195_237_879_678_078_634_u64,
+    ] {
+        for sparse_mode in [false, true] {
+            run_indexed_pending_scope_ledger_case(seed, sparse_mode).unwrap();
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
     #[test]
@@ -1980,174 +2257,6 @@ proptest! {
         seed in any::<u64>(),
         sparse_mode in any::<bool>(),
     ) {
-        let tiers = LinearTierTable::flat(10, 5, 1).unwrap();
-        let (mut gate, _) = AdmissionGate::new(AdmissionGateConfig::default(), tiers).unwrap();
-        let mut host = TestHost::with_collateral(10_000_000_000);
-        let accounts = if sparse_mode { [1_u64, 5_010] } else { [1_u64, 2] };
-        let strategies = if sparse_mode { [1_u64, 6_010] } else { [1_u64, 2] };
-        let venues = if sparse_mode { [1_u64, 7_010] } else { [1_u64, 2] };
-        let underlyings = [1_u64];
-        let instruments = if sparse_mode { [1_u64, 9_010] } else { [1_u64, 2] };
-        configure_tight_scopes(
-            &mut gate,
-            &mut host,
-            &accounts,
-            &strategies,
-            &venues,
-            &underlyings,
-            &instruments,
-        );
-        gate.register_scope(ScopeKey::Global);
-        gate.register_scope_instrument(
-            ScopeKey::Account(AccountId(accounts[0])),
-            InstrumentId(instruments[0]),
-        );
-        gate.register_scope_chain(
-            &make_ctx(venues[0], accounts[1], strategies[0], underlyings[0], instruments[0])
-                .scope_chain(),
-            InstrumentId(instruments[0]),
-        );
-
-        let mut rng = Rng64(seed | 1);
-        let mut oracle = FullScanOracle::new();
-        let mut next_oid = 1_u64;
-
-        for step in 0..120_u64 {
-            let a = accounts[rng.gen_range(accounts.len())];
-            let s = strategies[rng.gen_range(strategies.len())];
-            let v = venues[rng.gen_range(venues.len())];
-            let inst = instruments[rng.gen_range(instruments.len())];
-            let ctx = make_ctx(v, a, s, 1, inst);
-            let side = if rng.gen_range(2) == 0 { Side::Buy } else { Side::Sell };
-            let qty = (rng.gen_range(12) + 1) as u64;
-            let px = ((rng.gen_range(4) + 1) * 50) as u128;
-            let ord = make_perp(inst, side, qty, px);
-
-            match rng.gen_range(6) {
-                0 | 1 => {
-                    let expected = oracle.evaluate_scope_verdict(
-                        &gate,
-                        &ctx,
-                        &ord,
-                        &host,
-                        None,
-                        TimestampNs(step + 1),
-                        None,
-                    );
-                    let actual = gate.reserve(
-                        &ctx,
-                        &ord,
-                        &host,
-                        &host,
-                        &ZeroFeeModel,
-                        None,
-                        None,
-                        TimestampNs(step + 1),
-                    );
-                    oracle.record_mark(ord.instrument_id, ord.mark_price_ticks, ord.index_price_ticks);
-                    match (expected, actual) {
-                        (Ok(()), Ok(hold)) => oracle.record_reserve(hold, &ctx, &ord),
-                        (Err(e1), Err(e2)) => prop_assert_eq!(e1, e2),
-                        (e1, e2) => prop_assert!(false, "reserve mismatch: {e1:?} vs {e2:?}"),
-                    }
-                }
-                2 if !oracle.live.is_empty() => {
-                    let keys: Vec<OrderId> = oracle.live.keys().copied().collect();
-                    let oid = keys[rng.gen_range(keys.len())];
-                    let old_live = oracle.live.get(&oid).unwrap().clone();
-                    if old_live.pending_resize {
-                        continue;
-                    }
-                    let r_ctx = make_ctx(
-                        old_live.scope_chain[1].raw_id_or_1(),
-                        old_live.account.0,
-                        old_live.scope_chain[3].raw_id_or_1(),
-                        1,
-                        old_live.order.instrument_id.0,
-                    );
-                    let (cm, ci) = oracle
-                        .marks
-                        .get(&old_live.order.instrument_id)
-                        .copied()
-                        .unwrap_or((old_live.order.mark_price_ticks, old_live.order.index_price_ticks));
-                    let next_ord = NewOrderInput {
-                        side,
-                        qty_lots: qty,
-                        limit_price_ticks: px,
-                        mark_price_ticks: cm,
-                        index_price_ticks: ci,
-                        ..old_live.order
-                    };
-                    let expected = oracle.evaluate_scope_verdict(
-                        &gate,
-                        &r_ctx,
-                        &next_ord,
-                        &host,
-                        None,
-                        TimestampNs(step + 1),
-                        Some(oid),
-                    );
-                    let actual = gate.resize(
-                        &r_ctx,
-                        oid,
-                        &OrderShape {
-                            side: old_live.order.side,
-                            qty_lots: old_live.remaining_lots,
-                            limit_price_ticks: old_live.order.limit_price_ticks,
-                        },
-                        &OrderShape {
-                            side,
-                            qty_lots: qty,
-                            limit_price_ticks: px,
-                        },
-                        &host,
-                        &host,
-                        &ZeroFeeModel,
-                        None,
-                        None,
-                        TimestampNs(step + 1),
-                    );
-                    match (expected, actual) {
-                        (Ok(()), Ok(hold)) => oracle.record_resize(hold, &r_ctx, oid, &next_ord),
-                        (Err(e1), Err(e2)) => prop_assert_eq!(e1, e2),
-                        (e1, e2) => prop_assert!(false, "resize mismatch: {e1:?} vs {e2:?}"),
-                    }
-                }
-                3 if !oracle.pending.is_empty() => {
-                    let idx = rng.gen_range(oracle.pending.len());
-                    if let Some(old_id) = oracle.pending[idx].replaces_order {
-                        oracle.commit(idx, old_id, &mut gate);
-                    } else {
-                        next_oid += 1;
-                        let _ = oracle.try_commit(idx, OrderId(next_oid), &mut gate);
-                    }
-                }
-                4 if !oracle.pending.is_empty() => {
-                    let idx = rng.gen_range(oracle.pending.len());
-                    oracle.rollback(idx, &mut gate);
-                }
-                _ if !oracle.live.is_empty() => {
-                    let keys: Vec<OrderId> = oracle.live.keys().copied().collect();
-                    let oid = keys[rng.gen_range(keys.len())];
-                    let rem = oracle.live.get(&oid).unwrap().remaining_lots;
-                    if rem > 0 && rng.gen_range(2) == 0 {
-                        let fill = (rng.gen_range(rem as usize) + 1) as u64;
-                        oracle.on_fill(oid, fill, &mut gate);
-                    } else {
-                        oracle.release(oid, &mut gate);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        while !oracle.pending.is_empty() {
-            oracle.rollback(0, &mut gate);
-        }
-        let rem_oids: Vec<OrderId> = oracle.live.keys().copied().collect();
-        for oid in rem_oids {
-            oracle.release(oid, &mut gate);
-        }
-        prop_assert_eq!(gate.scope_orders().open_orders(ScopeKey::Global), 0);
+        run_indexed_pending_scope_ledger_case(seed, sparse_mode)?;
     }
 }
