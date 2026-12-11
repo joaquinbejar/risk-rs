@@ -357,11 +357,13 @@ impl<K: SlotKey, V> SlotMap<K, V> {
 #[cfg(feature = "serde")]
 impl<K, V> serde::Serialize for SlotMap<K, V>
 where
-    K: SlotKey + serde::Serialize,
+    K: SlotKey + Ord + serde::Serialize,
     V: serde::Serialize,
 {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.iter())
+        let mut entries: Vec<(&K, &V)> = self.iter().collect();
+        entries.sort_unstable_by_key(|(ka, _)| *ka);
+        serializer.collect_seq(entries)
     }
 }
 
