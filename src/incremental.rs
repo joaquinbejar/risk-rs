@@ -2,8 +2,6 @@
 //! ADR 0002 §2 & ADR 0003 §4) with `2^126` overflow immunity and transparent
 //! fallback to [`MarginOracle`].
 
-use std::collections::BTreeMap;
-
 use crate::traits::{
     FeeModel, MarginOracle, MarginQuery, RestingOrderExposure, quantize_fee_quanta,
 };
@@ -86,48 +84,6 @@ impl U256 {
         Some(Self(out))
     }
 
-    fn bit(&self, idx: usize) -> u64 {
-        (self.0[idx / 64] >> (idx % 64)) & 1
-    }
-
-    fn set_bit(&mut self, idx: usize) {
-        self.0[idx / 64] |= 1_u64 << (idx % 64);
-    }
-
-    fn shl1(&mut self) {
-        let c0 = self.0[0] >> 63;
-        let c1 = self.0[1] >> 63;
-        let c2 = self.0[2] >> 63;
-        self.0[0] <<= 1;
-        self.0[1] = (self.0[1] << 1) | c0;
-        self.0[2] = (self.0[2] << 1) | c1;
-        self.0[3] = (self.0[3] << 1) | c2;
-    }
-
-    fn ge(&self, rhs: &Self) -> bool {
-        for i in (0..4).rev() {
-            if self.0[i] != rhs.0[i] {
-                return self.0[i] > rhs.0[i];
-            }
-        }
-        true
-    }
-
-    fn sub_assign(&mut self, rhs: &Self) {
-        let mut borrow = 0_u128;
-        for i in 0..4 {
-            let a = u128::from(self.0[i]);
-            let b = u128::from(rhs.0[i]) + borrow;
-            if a >= b {
-                self.0[i] = (a - b) as u64;
-                borrow = 0;
-            } else {
-                self.0[i] = ((1_u128 << 64) + a - b) as u64;
-                borrow = 1;
-            }
-        }
-    }
-
     fn div_ceil_to_u128(self, den: Self) -> Result<u128, RiskError> {
         if den.is_zero() {
             return Err(RiskError::InvalidInput("denominator must be positive"));
@@ -135,25 +91,136 @@ impl U256 {
         if self.is_zero() {
             return Ok(0);
         }
-        let mut q = Self::ZERO;
-        let mut r = Self::ZERO;
-        for i in (0..256).rev() {
-            r.shl1();
-            r.0[0] |= self.bit(i);
-            if r.ge(&den) {
-                r.sub_assign(&den);
-                q.set_bit(i);
+        let mut n = 4_usize;
+        while n > 0 && den.0[n - 1] == 0 {
+            n -= 1;
+        }
+        let mut m = 4_usize;
+        while m > 0 && self.0[m - 1] == 0 {
+            m -= 1;
+        }
+        if m < n {
+            return Ok(1);
+        }
+        if n == 1 {
+            let d = u128::from(den.0[0]);
+            let mut rem = 0_u128;
+            let mut q = [0_u64; 4];
+            for i in (0..m).rev() {
+                let cur = (rem << 64) | u128::from(self.0[i]);
+                q[i] = (cur / d) as u64;
+                rem = cur % d;
+            }
+            if rem != 0 {
+                let mut c = 1_u64;
+                for limb in &mut q {
+                    let (next, ov) = limb.overflowing_add(c);
+                    *limb = next;
+                    c = u64::from(ov);
+                    if c == 0 {
+                        break;
+                    }
+                }
+                if c != 0 {
+                    return Err(RiskError::ArithmeticOverflow);
+                }
+            }
+            if q[2] != 0 || q[3] != 0 {
+                return Err(RiskError::ArithmeticOverflow);
+            }
+            return Ok(u128::from(q[0]) | (u128::from(q[1]) << 64));
+        }
+
+        // Normalized 64-bit limb Knuth Algorithm D (n >= 2, m >= n).
+        let shift = den.0[n - 1].leading_zeros();
+        let mut v_norm = [0_u64; 4];
+        let mut u_norm = [0_u64; 5];
+        if shift == 0 {
+            v_norm[..n].copy_from_slice(&den.0[..n]);
+            u_norm[..m].copy_from_slice(&self.0[..m]);
+        } else {
+            let rshift = 64 - shift;
+            for i in (1..n).rev() {
+                v_norm[i] = (den.0[i] << shift) | (den.0[i - 1] >> rshift);
+            }
+            v_norm[0] = den.0[0] << shift;
+
+            u_norm[m] = self.0[m - 1] >> rshift;
+            for i in (1..m).rev() {
+                u_norm[i] = (self.0[i] << shift) | (self.0[i - 1] >> rshift);
+            }
+            u_norm[0] = self.0[0] << shift;
+        }
+
+        let vn1 = u128::from(v_norm[n - 1]);
+        let vn2 = u128::from(v_norm[n - 2]);
+        let mut q = [0_u64; 4];
+
+        for j in (0..=(m - n)).rev() {
+            let u2 = u128::from(u_norm[j + n]);
+            let u1 = u128::from(u_norm[j + n - 1]);
+            let u0 = u128::from(u_norm[j + n - 2]);
+            let top2 = (u2 << 64) | u1;
+
+            let (mut q_hat, mut r_hat) = if u2 >= vn1 {
+                (u128::from(u64::MAX), top2 - u128::from(u64::MAX) * vn1)
+            } else {
+                (top2 / vn1, top2 % vn1)
+            };
+
+            while r_hat < (1_u128 << 64) && q_hat * vn2 > ((r_hat << 64) | u0) {
+                q_hat -= 1;
+                r_hat += vn1;
+            }
+
+            let mut borrow = 0_u128;
+            for i in 0..n {
+                let prod = q_hat * u128::from(v_norm[i]) + borrow;
+                let sub_lo = prod as u64;
+                borrow = prod >> 64;
+                let cur = u_norm[j + i];
+                if cur >= sub_lo {
+                    u_norm[j + i] = cur - sub_lo;
+                } else {
+                    u_norm[j + i] = cur.wrapping_sub(sub_lo);
+                    borrow += 1;
+                }
+            }
+            let cur_top = u_norm[j + n];
+            let neg = u128::from(cur_top) < borrow;
+            u_norm[j + n] = cur_top.wrapping_sub(borrow as u64);
+
+            if neg {
+                q_hat -= 1;
+                let mut carry = 0_u128;
+                for i in 0..n {
+                    let sum = u128::from(u_norm[j + i]) + u128::from(v_norm[i]) + carry;
+                    u_norm[j + i] = sum as u64;
+                    carry = sum >> 64;
+                }
+                u_norm[j + n] = u_norm[j + n].wrapping_add(carry as u64);
+            }
+            q[j] = q_hat as u64;
+        }
+
+        if u_norm[..n].iter().any(|&x| x != 0) {
+            let mut c = 1_u64;
+            for limb in &mut q {
+                let (next, ov) = limb.overflowing_add(c);
+                *limb = next;
+                c = u64::from(ov);
+                if c == 0 {
+                    break;
+                }
+            }
+            if c != 0 {
+                return Err(RiskError::ArithmeticOverflow);
             }
         }
-        if !r.is_zero() {
-            q = q
-                .checked_add(Self::from_u128(1))
-                .ok_or(RiskError::ArithmeticOverflow)?;
-        }
-        if q.0[2] != 0 || q.0[3] != 0 {
+        if q[2] != 0 || q[3] != 0 {
             return Err(RiskError::ArithmeticOverflow);
         }
-        Ok(u128::from(q.0[0]) | (u128::from(q.0[1]) << 64))
+        Ok(u128::from(q[0]) | (u128::from(q[1]) << 64))
     }
 }
 
@@ -219,6 +286,55 @@ impl LinearTierTable {
     #[must_use]
     pub const fn cash_quantum(&self) -> u128 {
         self.cash_quantum
+    }
+
+    /// Returns the validated tier slice configured for this table.
+    #[must_use]
+    pub fn tiers(&self) -> &[LinearMarginTier] {
+        &self.tiers
+    }
+
+    #[inline]
+    fn quantize_split_quanta(
+        a_sum: u128,
+        b_rem: u128,
+        contract_den: u128,
+        d_scale: u128,
+        cash_quantum: u128,
+    ) -> Result<i128, RiskError> {
+        let q_a = a_sum / d_scale;
+        let r_a = a_sum % d_scale;
+        let extra = if r_a == 0 && b_rem == 0 {
+            0_u128
+        } else if contract_den == 1 {
+            1_u128
+        } else if let (Some(d_den), Some(rem_num)) = (
+            d_scale.checked_mul(contract_den),
+            r_a.checked_mul(contract_den)
+                .and_then(|v| v.checked_add(b_rem)),
+        ) {
+            if rem_num > d_den { 2 } else { 1 }
+        } else {
+            let d_den = U256::mul_u128(d_scale, contract_den);
+            let rem_num = U256::mul_u128(r_a, contract_den)
+                .checked_add(U256::from_u128(b_rem))
+                .ok_or(RiskError::ArithmeticOverflow)?;
+            let mut rem_gt_den = false;
+            for i in (0..4).rev() {
+                if rem_num.0[i] != d_den.0[i] {
+                    rem_gt_den = rem_num.0[i] > d_den.0[i];
+                    break;
+                }
+            }
+            if rem_gt_den { 2 } else { 1 }
+        };
+        let units = q_a
+            .checked_add(extra)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let quanta = units
+            .checked_mul(cash_quantum)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        i128::try_from(quanta).map_err(|_| RiskError::ArithmeticOverflow)
     }
 
     fn compute_margins_u256(
@@ -307,8 +423,14 @@ impl LinearTierTable {
         let q_n = raw_num / contract_den;
         let r_n = raw_num % contract_den;
 
-        let mut im_num = 0_u128;
-        let mut mm_num = 0_u128;
+        let Some(d_scale) = BPS_SCALE.checked_mul(self.cash_quantum) else {
+            return self.compute_margins_u256(raw_num, contract_den, compute_mm);
+        };
+
+        let mut a_im = 0_u128;
+        let mut b_im = 0_u128;
+        let mut a_mm = 0_u128;
+        let mut b_mm = 0_u128;
         for (idx, tier) in self.tiers.iter().enumerate() {
             if q_n < tier.floor_notional || (q_n == tier.floor_notional && r_n == 0) {
                 break;
@@ -317,48 +439,54 @@ impl LinearTierTable {
                 .tiers
                 .get(idx + 1)
                 .map_or(u128::MAX, |next| next.floor_notional);
-            let slice_num = if q_n >= upper {
-                (upper - tier.floor_notional) * contract_den
+            let (slice_q, slice_r) = if q_n >= upper {
+                (upper - tier.floor_notional, 0)
             } else {
-                raw_num - tier.floor_notional * contract_den
+                (q_n - tier.floor_notional, r_n)
             };
-            let Some(im_term) = slice_num.checked_mul(u128::from(tier.im_bps)) else {
+            let Some(im_q_term) = slice_q.checked_mul(u128::from(tier.im_bps)) else {
                 return self.compute_margins_u256(raw_num, contract_den, compute_mm);
             };
-            let Some(next_im) = im_num.checked_add(im_term) else {
+            let Some(next_a_im) = a_im.checked_add(im_q_term) else {
                 return self.compute_margins_u256(raw_num, contract_den, compute_mm);
             };
-            im_num = next_im;
+            a_im = next_a_im;
+            if slice_r > 0 {
+                let Some(im_r_term) = slice_r.checked_mul(u128::from(tier.im_bps)) else {
+                    return self.compute_margins_u256(raw_num, contract_den, compute_mm);
+                };
+                b_im = im_r_term;
+            }
             if compute_mm {
-                let Some(mm_term) = slice_num.checked_mul(u128::from(tier.mm_bps)) else {
+                let Some(mm_q_term) = slice_q.checked_mul(u128::from(tier.mm_bps)) else {
                     return self.compute_margins_u256(raw_num, contract_den, compute_mm);
                 };
-                let Some(next_mm) = mm_num.checked_add(mm_term) else {
+                let Some(next_a_mm) = a_mm.checked_add(mm_q_term) else {
                     return self.compute_margins_u256(raw_num, contract_den, compute_mm);
                 };
-                mm_num = next_mm;
+                a_mm = next_a_mm;
+                if slice_r > 0 {
+                    let Some(mm_r_term) = slice_r.checked_mul(u128::from(tier.mm_bps)) else {
+                        return self.compute_margins_u256(raw_num, contract_den, compute_mm);
+                    };
+                    b_mm = mm_r_term;
+                }
             }
         }
 
         if contract_den == 1 && self.cash_quantum == 1 {
-            let im = quantize_fee_quanta(im_num, BPS_SCALE, 1, true)?;
+            let im = quantize_fee_quanta(a_im, BPS_SCALE, 1, true)?;
             let mm = if compute_mm {
-                quantize_fee_quanta(mm_num, BPS_SCALE, 1, true)?
+                quantize_fee_quanta(a_mm, BPS_SCALE, 1, true)?
             } else {
                 0
             };
             return Ok((im, mm));
         }
 
-        let Some(den) = contract_den.checked_mul(BPS_SCALE) else {
-            return self.compute_margins_u256(raw_num, contract_den, compute_mm);
-        };
-        if den.checked_mul(self.cash_quantum).is_none() {
-            return self.compute_margins_u256(raw_num, contract_den, compute_mm);
-        }
-        let im = quantize_fee_quanta(im_num, den, self.cash_quantum, true)?;
+        let im = Self::quantize_split_quanta(a_im, b_im, contract_den, d_scale, self.cash_quantum)?;
         let mm = if compute_mm {
-            quantize_fee_quanta(mm_num, den, self.cash_quantum, true)?
+            Self::quantize_split_quanta(a_mm, b_mm, contract_den, d_scale, self.cash_quantum)?
         } else {
             0
         };
@@ -405,6 +533,13 @@ impl LinearTierTable {
             false,
         )
         .map(|(im, _)| im)
+    }
+}
+
+impl AsRef<[LinearMarginTier]> for LinearTierTable {
+    #[inline]
+    fn as_ref(&self) -> &[LinearMarginTier] {
+        &self.tiers
     }
 }
 
@@ -629,6 +764,7 @@ struct LineAggregate {
     instrument_id: InstrumentId,
     kind: InstrumentKind,
     q_lots: i64,
+    basis_quanta: i128,
     mark_price_ticks: u128,
     index_price_ticks: u128,
     lot_size: u128,
@@ -655,23 +791,29 @@ struct LineAggregate {
     mm_req: i128,
     req_line: i128,
     line_abs: u128,
+    pos_entry_hash: u64,
+    pos_count: u32,
+    orders_stale: bool,
     accum_bad: bool,
     bad_line: bool,
 }
 
 impl LineAggregate {
     #[inline]
-    fn from_position(pos: &PositionEntry) -> Self {
+    fn from_position(pos: &PositionEntry, pos_hash: u64) -> Self {
         Self {
             instrument_id: pos.instrument_id,
             kind: pos.kind,
             q_lots: pos.position_lots,
+            basis_quanta: pos.basis_quanta,
             mark_price_ticks: pos.mark_price_ticks,
             index_price_ticks: pos.index_price_ticks,
             lot_size: pos.lot_size,
             contract_num: pos.contract_num,
             contract_den: pos.contract_den,
             tick_size: pos.tick_size,
+            pos_entry_hash: pos_hash,
+            pos_count: 1,
             ..Self::default()
         }
     }
@@ -965,7 +1107,224 @@ impl LineAggregate {
                 }
             }
         }
+        if self.buys_lots == 0 && self.sells_lots == 0 {
+            self.orders_stale = false;
+        }
         Ok(())
+    }
+}
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[derive(Debug, Clone)]
+struct InstSlotMap {
+    entries: Vec<Option<(u64, usize)>>,
+    len: usize,
+}
+
+impl InstSlotMap {
+    fn with_capacity(expected_items: usize) -> Self {
+        let cap = expected_items.max(16).saturating_mul(4).next_power_of_two();
+        Self {
+            entries: vec![None; cap],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<usize> {
+        let mask = self.entries.len() - 1;
+        let mut idx = (splitmix64(key) as usize) & mask;
+        loop {
+            match self.entries[idx] {
+                Some((k, val)) if k == key => return Some(val),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    #[cold]
+    fn grow_and_rehash(&mut self) {
+        let new_cap = (self.entries.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut new_entries = vec![None; new_cap];
+        for item in self.entries.iter().flatten() {
+            let (k, v) = *item;
+            let mut idx = (splitmix64(k) as usize) & mask;
+            while new_entries[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            new_entries[idx] = Some((k, v));
+        }
+        self.entries = new_entries;
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, slot: usize) -> Option<usize> {
+        if (self.len + 1).saturating_mul(2) > self.entries.len() {
+            self.grow_and_rehash();
+        }
+        let mask = self.entries.len() - 1;
+        let mut idx = (splitmix64(key) as usize) & mask;
+        loop {
+            match &mut self.entries[idx] {
+                Some((k, val)) if *k == key => {
+                    let prev = *val;
+                    *val = slot;
+                    return Some(prev);
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                slot_ref @ None => {
+                    *slot_ref = Some((key, slot));
+                    self.len += 1;
+                    return None;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: u64) -> Option<usize> {
+        let cap = self.entries.len();
+        let mask = cap - 1;
+        let mut idx = (splitmix64(key) as usize) & mask;
+        loop {
+            match self.entries[idx] {
+                Some((k, _)) if k == key => break,
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+        let removed = self.entries[idx].take().map(|(_, v)| v);
+        self.len -= 1;
+
+        let mut hole = idx;
+        let mut cur = (hole + 1) & mask;
+        while let Some((k, v)) = self.entries[cur] {
+            let natural = (splitmix64(k) as usize) & mask;
+            let dist_hole = hole.wrapping_sub(natural) & mask;
+            let dist_cur = cur.wrapping_sub(natural) & mask;
+            if dist_hole < dist_cur {
+                self.entries[hole] = Some((k, v));
+                self.entries[cur] = None;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        removed
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.len > 0 {
+            self.entries.fill(None);
+            self.len = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LineSlot {
+    active: bool,
+    line: LineAggregate,
+}
+
+#[derive(Debug, Clone)]
+struct LineTable {
+    slab: Vec<LineSlot>,
+    free_slots: Vec<usize>,
+    map: InstSlotMap,
+}
+
+impl LineTable {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            slab: Vec::with_capacity(cap),
+            free_slots: Vec::with_capacity(cap.min(64)),
+            map: InstSlotMap::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.map.len == 0 {
+            self.slab.clear();
+            self.free_slots.clear();
+            return;
+        }
+        if self.map.len.saturating_mul(4) >= self.map.entries.len()
+            || self.map.entries.len() <= 1024
+        {
+            self.map.clear();
+        } else {
+            for slot in &self.slab {
+                if slot.active {
+                    self.map.remove(slot.line.instrument_id.0);
+                }
+            }
+        }
+        self.slab.clear();
+        self.free_slots.clear();
+    }
+
+    #[inline]
+    fn get(&self, inst: InstrumentId) -> Option<&LineAggregate> {
+        let idx = self.map.get(inst.0)?;
+        Some(&self.slab[idx].line)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, inst: InstrumentId) -> Option<&mut LineAggregate> {
+        let idx = self.map.get(inst.0)?;
+        Some(&mut self.slab[idx].line)
+    }
+
+    #[inline]
+    fn upsert(&mut self, inst: InstrumentId, line: LineAggregate) -> &mut LineAggregate {
+        if let Some(idx) = self.map.get(inst.0) {
+            self.slab[idx].line = line;
+            return &mut self.slab[idx].line;
+        }
+        let idx = if let Some(free) = self.free_slots.pop() {
+            self.slab[free] = LineSlot { active: true, line };
+            free
+        } else {
+            let idx = self.slab.len();
+            self.slab.push(LineSlot { active: true, line });
+            idx
+        };
+        self.map.insert(inst.0, idx);
+        &mut self.slab[idx].line
+    }
+
+    #[inline]
+    fn remove(&mut self, inst: InstrumentId) {
+        if let Some(idx) = self.map.remove(inst.0) {
+            self.slab[idx].active = false;
+            self.free_slots.push(idx);
+        }
+    }
+
+    #[inline]
+    fn values(&self) -> impl Iterator<Item = &LineAggregate> {
+        self.slab.iter().filter(|s| s.active).map(|s| &s.line)
+    }
+
+    #[inline]
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut LineAggregate> {
+        self.slab
+            .iter_mut()
+            .filter(|s| s.active)
+            .map(|s| &mut s.line)
     }
 }
 
@@ -976,20 +1335,21 @@ pub struct IncrementalAccountCache {
     semantics: FillSubsetSemantics,
     fee_treatment: FeeTreatment,
     tier_table: LinearTierTable,
-    lines: BTreeMap<InstrumentId, LineAggregate>,
+    lines: LineTable,
     total_res: i128,
     total_req_lines: i128,
     abs_sum: u128,
     bad_count: usize,
+    stale_lines_count: usize,
     marks_epoch: u64,
     built: bool,
-    incremental_dirty: bool,
+    positions_snapshot_dirty: bool,
+    tracked_state_version: Option<u64>,
     tracked_positions_len: usize,
     tracked_resting_len: usize,
-    tracked_positions_ptr: usize,
-    tracked_resting_ptr: usize,
-    tracked_positions_digest: u64,
-    tracked_resting_digest: u64,
+    tracked_positions_hash: u64,
+    tracked_resting_hash: u64,
+    fallback_resting_scratch: Vec<RestingOrderExposure>,
     stats: CacheStats,
 }
 
@@ -1004,6 +1364,23 @@ fn mix_u64(acc: u64, val: u64) -> u64 {
 fn mix_u128(acc: u64, val: u128) -> u64 {
     let lo = mix_u64(acc, val as u64);
     mix_u64(lo, (val >> 64) as u64)
+}
+
+#[inline]
+const fn kind_tag(kind: InstrumentKind) -> u64 {
+    match kind {
+        InstrumentKind::Spot => 1,
+        InstrumentKind::LinearFutureOrPerp => 2,
+        InstrumentKind::Option => 3,
+    }
+}
+
+#[inline]
+const fn side_tag(side: Side) -> u64 {
+    match side {
+        Side::Buy => 1,
+        Side::Sell => 2,
+    }
 }
 
 impl IncrementalAccountCache {
@@ -1030,20 +1407,21 @@ impl IncrementalAccountCache {
             semantics,
             fee_treatment,
             tier_table,
-            lines: BTreeMap::new(),
+            lines: LineTable::with_capacity(64),
             total_res: 0,
             total_req_lines: 0,
             abs_sum: 0,
             bad_count: 0,
+            stale_lines_count: 0,
             marks_epoch: 0,
             built: false,
-            incremental_dirty: false,
+            positions_snapshot_dirty: false,
+            tracked_state_version: None,
             tracked_positions_len: 0,
             tracked_resting_len: 0,
-            tracked_positions_ptr: 0,
-            tracked_resting_ptr: 0,
-            tracked_positions_digest: 0,
-            tracked_resting_digest: 0,
+            tracked_positions_hash: 0,
+            tracked_resting_hash: 0,
+            fallback_resting_scratch: Vec::with_capacity(64),
             stats: CacheStats::default(),
         })
     }
@@ -1060,34 +1438,57 @@ impl IncrementalAccountCache {
         self.marks_epoch
     }
 
-    fn positions_digest(positions: &[PositionEntry]) -> u64 {
+    #[inline]
+    fn position_entry_hash(p: &PositionEntry) -> u64 {
         let mut h = 0x517C_C1B7_2722_0A95_u64;
-        for p in positions {
-            h = mix_u64(h, p.instrument_id.0);
-            h = mix_u64(h, p.position_lots as u64);
-            h = mix_u128(h, p.mark_price_ticks);
-            h = mix_u128(h, p.index_price_ticks);
-            h = mix_u128(h, p.lot_size);
-            h = mix_u128(h, p.contract_num);
-            h = mix_u128(h, p.contract_den);
-            h = mix_u128(h, p.tick_size);
-        }
-        h
+        h = mix_u64(h, p.instrument_id.0);
+        h = mix_u64(h, kind_tag(p.kind));
+        h = mix_u64(h, p.position_lots as u64);
+        h = mix_u128(h, p.basis_quanta as u128);
+        h = mix_u128(h, p.mark_price_ticks);
+        h = mix_u128(h, p.index_price_ticks);
+        h = mix_u128(h, p.lot_size);
+        h = mix_u128(h, p.contract_num);
+        h = mix_u128(h, p.contract_den);
+        h = mix_u128(h, p.tick_size);
+        splitmix64(h)
     }
 
-    fn resting_digest(resting: &[RestingOrderExposure]) -> u64 {
+    #[inline]
+    fn resting_entry_hash(r: &RestingOrderExposure) -> u64 {
         let mut h = 0x9E37_79B9_7F4A_7C15_u64;
-        for r in resting {
-            h = mix_u64(h, r.instrument_id.0);
-            h = mix_u64(h, r.qty_lots);
-            h = mix_u128(h, r.limit_price_ticks);
-            h = mix_u128(h, r.mark_price_ticks);
-            h = mix_u128(h, r.index_price_ticks);
-            h = mix_u128(h, r.frag_loss_quanta as u128);
-            h = mix_u128(h, r.raw_loss_quanta as u128);
-            h = mix_u128(h, r.res_quanta as u128);
+        h = mix_u64(h, r.instrument_id.0);
+        h = mix_u64(h, kind_tag(r.kind));
+        h = mix_u64(h, side_tag(r.side));
+        h = mix_u64(h, r.qty_lots);
+        h = mix_u128(h, r.limit_price_ticks);
+        h = mix_u128(h, r.mark_price_ticks);
+        h = mix_u128(h, r.index_price_ticks);
+        h = mix_u128(h, r.lot_size);
+        h = mix_u128(h, r.contract_num);
+        h = mix_u128(h, r.contract_den);
+        h = mix_u128(h, r.tick_size);
+        h = mix_u128(h, r.frag_loss_quanta as u128);
+        h = mix_u128(h, r.raw_loss_quanta as u128);
+        h = mix_u64(h, u64::from(r.res_excluded));
+        h = mix_u128(h, r.res_quanta as u128);
+        splitmix64(h)
+    }
+
+    fn positions_sum_hash(positions: &[PositionEntry]) -> u64 {
+        let mut sum = 0_u64;
+        for p in positions {
+            sum = sum.wrapping_add(Self::position_entry_hash(p));
         }
-        h
+        sum
+    }
+
+    fn resting_sum_hash(resting: &[RestingOrderExposure]) -> u64 {
+        let mut sum = 0_u64;
+        for r in resting {
+            sum = sum.wrapping_add(Self::resting_entry_hash(r));
+        }
+        sum
     }
 
     /// Rebuilds the incremental cache from current host positions and resting orders.
@@ -1100,28 +1501,38 @@ impl IncrementalAccountCache {
         self.lines.clear();
         self.marks_epoch = marks_epoch;
         self.built = true;
-        self.incremental_dirty = false;
+        self.stale_lines_count = 0;
+        self.positions_snapshot_dirty = false;
+        self.tracked_state_version = Some(marks_epoch);
         self.tracked_positions_len = positions.len();
         self.tracked_resting_len = resting.len();
-        self.tracked_positions_ptr = positions.as_ptr() as usize;
-        self.tracked_resting_ptr = resting.as_ptr() as usize;
-        self.tracked_positions_digest = Self::positions_digest(positions);
-        self.tracked_resting_digest = Self::resting_digest(resting);
         self.stats.builds = self.stats.builds.saturating_add(1);
 
+        let mut pos_sum_hash = 0_u64;
         for pos in positions {
-            let line = LineAggregate::from_position(pos);
-            self.lines.insert(pos.instrument_id, line);
+            let ph = Self::position_entry_hash(pos);
+            pos_sum_hash = pos_sum_hash.wrapping_add(ph);
+            let mut line = LineAggregate::from_position(pos, ph);
+            if let Some(existing) = self.lines.get(pos.instrument_id) {
+                line.pos_count = existing.pos_count.saturating_add(1);
+            }
+            self.lines.upsert(pos.instrument_id, line);
         }
+        self.tracked_positions_hash = pos_sum_hash;
 
+        let mut rest_sum_hash = 0_u64;
         let cash_quantum = self.tier_table.cash_quantum;
         for ord in resting {
-            let line = self
-                .lines
-                .entry(ord.instrument_id)
-                .or_insert_with(|| LineAggregate::from_resting(ord));
+            rest_sum_hash = rest_sum_hash.wrapping_add(Self::resting_entry_hash(ord));
+            let line = if let Some(existing) = self.lines.get_mut(ord.instrument_id) {
+                existing
+            } else {
+                self.lines
+                    .upsert(ord.instrument_id, LineAggregate::from_resting(ord))
+            };
             line.apply_resting_order(cash_quantum, ord);
         }
+        self.tracked_resting_hash = rest_sum_hash;
 
         self.recompute_totals();
     }
@@ -1383,9 +1794,16 @@ impl IncrementalAccountCache {
         old: Option<&LineAggregate>,
         mut new_line: LineAggregate,
     ) -> Result<(), RiskError> {
-        let (had_old, old_bad, old_res, old_req, old_abs) = match old {
-            Some(l) => (true, l.bad_line, l.res_quanta, l.req_line, l.line_abs),
-            None => (false, false, 0, 0, 0),
+        let (had_old, old_bad, old_stale, old_res, old_req, old_abs) = match old {
+            Some(l) => (
+                true,
+                l.bad_line,
+                l.orders_stale,
+                l.res_quanta,
+                l.req_line,
+                l.line_abs,
+            ),
+            None => (false, false, false, 0, 0, 0),
         };
         let (new_bad, new_res, new_req, new_abs) = match Self::recompute_line_with(
             &self.tier_table,
@@ -1422,12 +1840,15 @@ impl IncrementalAccountCache {
 
         let remove_line = !new_bad && new_line.is_empty_line();
         if remove_line {
-            self.lines.remove(&inst);
-        } else if let Some(slot) = self.lines.get_mut(&inst) {
-            *slot = new_line;
+            new_line.orders_stale = false;
+            self.lines.remove(inst);
         } else {
-            self.lines.insert(inst, new_line);
+            self.lines.upsert(inst, new_line);
         }
+
+        let old_stale_n = usize::from(had_old && old_stale);
+        let new_stale_n = usize::from(!remove_line && new_line.orders_stale);
+        self.stale_lines_count = self.stale_lines_count - old_stale_n + new_stale_n;
 
         if self.abs_sum == u128::MAX && old_abs > 0 {
             self.abs_sum = self.recompute_abs_sum();
@@ -1459,13 +1880,16 @@ impl IncrementalAccountCache {
             ));
         }
 
-        let existing = self.lines.get(&ord.instrument_id).copied();
+        let existing = self.lines.get(ord.instrument_id).copied();
         let mut line = existing.unwrap_or_else(|| LineAggregate::from_resting(ord));
         line.apply_resting_order_checked(self.tier_table.cash_quantum, ord)?;
         self.commit_line_delta(ord.instrument_id, existing.as_ref(), line)?;
         self.built = true;
-        self.incremental_dirty = true;
+        self.tracked_state_version = None;
         self.tracked_resting_len = self.tracked_resting_len.saturating_add(1);
+        self.tracked_resting_hash = self
+            .tracked_resting_hash
+            .wrapping_add(Self::resting_entry_hash(ord));
         Ok(())
     }
 
@@ -1487,7 +1911,7 @@ impl IncrementalAccountCache {
                 "remove_order requires positive qty_lots, multipliers, tick_size, and non-option mark",
             ));
         }
-        let Some(old_line) = self.lines.get(&ord.instrument_id).copied() else {
+        let Some(old_line) = self.lines.get(ord.instrument_id).copied() else {
             return Err(RiskError::InvalidInput(
                 "remove_order target instrument not present in cache",
             ));
@@ -1496,8 +1920,11 @@ impl IncrementalAccountCache {
         line.remove_resting_order_checked(self.tier_table.cash_quantum, ord)?;
         self.commit_line_delta(ord.instrument_id, Some(&old_line), line)?;
         self.built = true;
-        self.incremental_dirty = true;
+        self.tracked_state_version = None;
         self.tracked_resting_len = self.tracked_resting_len.saturating_sub(1);
+        self.tracked_resting_hash = self
+            .tracked_resting_hash
+            .wrapping_sub(Self::resting_entry_hash(ord));
         Ok(())
     }
 
@@ -1546,7 +1973,7 @@ impl IncrementalAccountCache {
             }
         }
 
-        let Some(old_line) = self.lines.get(&old_ord.instrument_id).copied() else {
+        let Some(old_line) = self.lines.get(old_ord.instrument_id).copied() else {
             return Err(RiskError::InvalidInput(
                 "on_fill target instrument not present in cache",
             ));
@@ -1576,8 +2003,16 @@ impl IncrementalAccountCache {
 
         self.commit_line_delta(old_ord.instrument_id, Some(&old_line), line)?;
         self.built = true;
-        self.incremental_dirty = true;
-        if new_ord.is_none() {
+        self.positions_snapshot_dirty = true;
+        self.tracked_state_version = None;
+        self.tracked_resting_hash = self
+            .tracked_resting_hash
+            .wrapping_sub(Self::resting_entry_hash(old_ord));
+        if let Some(next_ord) = new_ord {
+            self.tracked_resting_hash = self
+                .tracked_resting_hash
+                .wrapping_add(Self::resting_entry_hash(next_ord));
+        } else {
             self.tracked_resting_len = self.tracked_resting_len.saturating_sub(1);
         }
         Ok(())
@@ -1593,7 +2028,7 @@ impl IncrementalAccountCache {
         instrument: InstrumentId,
         position_lots: i64,
     ) -> Result<(), RiskError> {
-        let Some(old_line) = self.lines.get(&instrument).copied() else {
+        let Some(old_line) = self.lines.get(instrument).copied() else {
             if position_lots == 0 {
                 return Ok(());
             }
@@ -1612,7 +2047,8 @@ impl IncrementalAccountCache {
 
         self.commit_line_delta(instrument, Some(&old_line), line)?;
         self.built = true;
-        self.incremental_dirty = true;
+        self.positions_snapshot_dirty = true;
+        self.tracked_state_version = None;
         Ok(())
     }
 
@@ -1632,17 +2068,21 @@ impl IncrementalAccountCache {
                 "on_position_entry requires positive multipliers, tick_size, and non-option mark",
             ));
         }
-        let existing = self.lines.get(&pos.instrument_id).copied();
+        let ph = Self::position_entry_hash(pos);
+        let existing = self.lines.get(pos.instrument_id).copied();
         let had_old = existing.is_some();
-        let mut line = existing.unwrap_or_else(|| LineAggregate::from_position(pos));
+        let mut line = existing.unwrap_or_else(|| LineAggregate::from_position(pos, ph));
         line.kind = pos.kind;
         line.q_lots = pos.position_lots;
+        line.basis_quanta = pos.basis_quanta;
         line.mark_price_ticks = pos.mark_price_ticks;
         line.index_price_ticks = pos.index_price_ticks;
         line.lot_size = pos.lot_size;
         line.contract_num = pos.contract_num;
         line.contract_den = pos.contract_den;
         line.tick_size = pos.tick_size;
+        line.pos_entry_hash = ph;
+        line.pos_count = 1;
         line.reducing_buys = if pos.position_lots < 0 {
             line.buys_lots
         } else {
@@ -1656,7 +2096,8 @@ impl IncrementalAccountCache {
 
         self.commit_line_delta(pos.instrument_id, existing.as_ref(), line)?;
         self.built = true;
-        self.incremental_dirty = true;
+        self.positions_snapshot_dirty = true;
+        self.tracked_state_version = None;
         if !had_old && pos.position_lots != 0 {
             self.tracked_positions_len = self.tracked_positions_len.saturating_add(1);
         }
@@ -1665,6 +2106,11 @@ impl IncrementalAccountCache {
 
     /// Incrementally refreshes `(mark_ticks, index_ticks)` for `instrument` and adjusts totals
     /// by delta.
+    ///
+    /// If the line has resting order lots (`buys_lots > 0 || sells_lots > 0`) and `mark_ticks`
+    /// or `index_ticks` changed, marks the line's resting order losses as stale so
+    /// [`Self::evaluate_cached`] fails closed until refreshed via [`Self::on_mark_with_losses`]
+    /// or by re-applying orders.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] for non-option `mark_ticks == 0` or
@@ -1675,7 +2121,45 @@ impl IncrementalAccountCache {
         mark_ticks: u128,
         index_ticks: u128,
     ) -> Result<(), RiskError> {
-        let Some(old_line) = self.lines.get(&instrument).copied() else {
+        let Some(old_line) = self.lines.get(instrument).copied() else {
+            return Ok(());
+        };
+        if old_line.kind != InstrumentKind::Option && mark_ticks == 0 {
+            return Err(RiskError::InvalidInput(
+                "mark_ticks must be positive for non-option instruments",
+            ));
+        }
+        let mark_changed =
+            mark_ticks != old_line.mark_price_ticks || index_ticks != old_line.index_price_ticks;
+        let mut line = old_line;
+        line.mark_price_ticks = mark_ticks;
+        line.index_price_ticks = index_ticks;
+        if mark_changed && (old_line.buys_lots > 0 || old_line.sells_lots > 0) {
+            line.orders_stale = true;
+        }
+        self.marks_epoch = self.marks_epoch.wrapping_add(1);
+        self.commit_line_delta(instrument, Some(&old_line), line)?;
+        self.positions_snapshot_dirty = true;
+        self.tracked_state_version = None;
+        Ok(())
+    }
+
+    /// Incrementally refreshes `(mark_ticks, index_ticks)` together with updated resting order
+    /// loss sums (`new_frag_loss_sum`, `new_raw_loss_pos_sum`) for `instrument`, clearing any
+    /// resting-order staleness flag set by [`Self::on_mark`].
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidInput`] for non-option `mark_ticks == 0` or
+    /// [`RiskError::ArithmeticOverflow`] on `i128` overflow.
+    pub fn on_mark_with_losses(
+        &mut self,
+        instrument: InstrumentId,
+        mark_ticks: u128,
+        index_ticks: u128,
+        new_frag_loss_sum: i128,
+        new_raw_loss_pos_sum: i128,
+    ) -> Result<(), RiskError> {
+        let Some(old_line) = self.lines.get(instrument).copied() else {
             return Ok(());
         };
         if old_line.kind != InstrumentKind::Option && mark_ticks == 0 {
@@ -1686,10 +2170,35 @@ impl IncrementalAccountCache {
         let mut line = old_line;
         line.mark_price_ticks = mark_ticks;
         line.index_price_ticks = index_ticks;
+        line.frag_loss_sum = new_frag_loss_sum;
+        line.raw_loss_pos_sum = new_raw_loss_pos_sum;
+        line.orders_stale = false;
         self.marks_epoch = self.marks_epoch.wrapping_add(1);
         self.commit_line_delta(instrument, Some(&old_line), line)?;
-        self.incremental_dirty = true;
+        self.positions_snapshot_dirty = true;
+        self.tracked_state_version = None;
         Ok(())
+    }
+
+    #[inline]
+    fn on_mark_single_line_in_place(
+        &mut self,
+        instrument: InstrumentId,
+        mark_ticks: u128,
+        index_ticks: u128,
+        new_pos_entry_hash: Option<u64>,
+    ) -> Result<(), RiskError> {
+        let Some(old_line) = self.lines.get(instrument).copied() else {
+            return Ok(());
+        };
+        let mut line = old_line;
+        line.mark_price_ticks = mark_ticks;
+        line.index_price_ticks = index_ticks;
+        if let Some(ph) = new_pos_entry_hash {
+            line.pos_entry_hash = ph;
+        }
+        self.marks_epoch = self.marks_epoch.wrapping_add(1);
+        self.commit_line_delta(instrument, Some(&old_line), line)
     }
 
     #[inline]
@@ -1707,7 +2216,7 @@ impl IncrementalAccountCache {
         }
         let existing_line = self
             .lines
-            .get(&cand.instrument_id)
+            .get(cand.instrument_id)
             .copied()
             .unwrap_or_else(|| LineAggregate::from_candidate(cand));
 
@@ -1873,8 +2382,9 @@ impl IncrementalAccountCache {
     /// (without re-passing `positions`/`resting` slices).
     ///
     /// # Errors
-    /// Returns [`RejectReason::InvalidState`] on invalid order terms, or
-    /// [`RejectReason::ArithmeticOverflow`] if `bad_count > 0` or `ABS >= 2^126`.
+    /// Returns [`RejectReason::InvalidState`] on invalid order terms or when resting order losses
+    /// are stale after [`Self::on_mark`], or [`RejectReason::ArithmeticOverflow`] if
+    /// `bad_count > 0` or `ABS >= 2^126`.
     pub fn evaluate_cached(
         &mut self,
         collateral_quanta: i128,
@@ -1887,6 +2397,9 @@ impl IncrementalAccountCache {
             || cand.tick_size == 0
             || (cand.kind != InstrumentKind::Option && cand.mark_price_ticks == 0)
         {
+            return Err(RejectReason::InvalidState);
+        }
+        if self.stale_lines_count > 0 {
             return Err(RejectReason::InvalidState);
         }
         let (cand_frag_loss, cand_raw_loss, cand_res, cand_fee_lhs, _) = compute_order_risk_terms(
@@ -1920,11 +2433,95 @@ impl IncrementalAccountCache {
         }
     }
 
+    #[inline]
+    fn validate_candidate(cand: &NewOrderInput) -> Result<(), RejectReason> {
+        if cand.lot_size == 0
+            || cand.contract_num == 0
+            || cand.contract_den == 0
+            || cand.tick_size == 0
+            || (cand.kind != InstrumentKind::Option && cand.mark_price_ticks == 0)
+        {
+            return Err(RejectReason::InvalidState);
+        }
+        Ok(())
+    }
+
+    /// Evaluates candidate admission using the O(1) incremental path when `bad == 0` and
+    /// `ABS < 2^126`, using an explicit host `state_version` for O(1) staleness detection
+    /// (zero slice hashing) and falling back to `oracle` when out of domain (**I5**).
+    ///
+    /// If `state_version` matches and only `cand`'s `(mark_price_ticks, index_price_ticks)`
+    /// changed on a line with no resting orders, updates only that line in-place in `O(1)`
+    /// without a full rebuild.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_candidate_versioned(
+        &mut self,
+        collateral_quanta: i128,
+        positions: &[PositionEntry],
+        resting: &[RestingOrderExposure],
+        state_version: u64,
+        cand: &NewOrderInput,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+    ) -> Result<(bool, i128, i128), RejectReason> {
+        Self::validate_candidate(cand)?;
+
+        let version_ok = self.built
+            && self.stale_lines_count == 0
+            && self.tracked_state_version == Some(state_version);
+
+        if !version_ok {
+            self.stats.deferred = self.stats.deferred.saturating_add(1);
+            self.rebuild(positions, resting, state_version);
+        } else if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
+            let terms_differ = existing.kind != cand.kind
+                || existing.lot_size != cand.lot_size
+                || existing.contract_num != cand.contract_num
+                || existing.contract_den != cand.contract_den
+                || existing.tick_size != cand.tick_size;
+            let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
+                || existing.index_price_ticks != cand.index_price_ticks;
+            if terms_differ {
+                self.stats.deferred = self.stats.deferred.saturating_add(1);
+                self.rebuild(positions, resting, state_version);
+            } else if mark_differs {
+                if existing.buys_lots == 0 && existing.sells_lots == 0 {
+                    self.stats.deferred = self.stats.deferred.saturating_add(1);
+                    if self
+                        .on_mark_single_line_in_place(
+                            cand.instrument_id,
+                            cand.mark_price_ticks,
+                            cand.index_price_ticks,
+                            None,
+                        )
+                        .is_err()
+                    {
+                        self.rebuild(positions, resting, state_version);
+                    }
+                } else {
+                    self.stats.deferred = self.stats.deferred.saturating_add(1);
+                    self.rebuild(positions, resting, state_version);
+                }
+            }
+        }
+
+        self.evaluate_candidate_inner(
+            collateral_quanta,
+            positions,
+            resting,
+            cand,
+            fee_model,
+            oracle,
+        )
+    }
+
     /// Evaluates candidate admission using the O(1) incremental path when `bad == 0` and
     /// `ABS < 2^126`, falling back to `oracle` otherwise (**I5**, ADR 0003 §4.A).
     ///
     /// Automatically detects stale cache snapshots against `(positions, resting)` or candidate
-    /// line terms and performs a deferred rebuild before answering.
+    /// line terms by hashing every field of `positions` and `resting`, performing an `O(1)`
+    /// single-line mark update when only the candidate line's mark/index changed or a deferred
+    /// rebuild otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_candidate(
         &mut self,
@@ -1935,52 +2532,130 @@ impl IncrementalAccountCache {
         fee_model: &dyn FeeModel,
         oracle: Option<&dyn MarginOracle>,
     ) -> Result<(bool, i128, i128), RejectReason> {
-        if cand.lot_size == 0
-            || cand.contract_num == 0
-            || cand.contract_den == 0
-            || cand.tick_size == 0
-            || (cand.kind != InstrumentKind::Option && cand.mark_price_ticks == 0)
-        {
-            return Err(RejectReason::InvalidState);
-        }
+        Self::validate_candidate(cand)?;
 
-        // O(1) staleness check against passed (positions, resting) and candidate line terms.
-        let mut stale = !self.built
+        let mut need_rebuild = !self.built
+            || self.stale_lines_count > 0
+            || self.positions_snapshot_dirty
             || positions.len() != self.tracked_positions_len
             || resting.len() != self.tracked_resting_len;
-        if !stale && !self.incremental_dirty {
-            let p_ptr = positions.as_ptr() as usize;
-            let r_ptr = resting.as_ptr() as usize;
-            if p_ptr != self.tracked_positions_ptr || r_ptr != self.tracked_resting_ptr {
-                let p_dig = Self::positions_digest(positions);
-                let r_dig = Self::resting_digest(resting);
-                if p_dig != self.tracked_positions_digest || r_dig != self.tracked_resting_digest {
-                    stale = true;
-                } else {
-                    self.tracked_positions_ptr = p_ptr;
-                    self.tracked_resting_ptr = r_ptr;
+
+        if !need_rebuild {
+            let r_hash = Self::resting_sum_hash(resting);
+            if r_hash != self.tracked_resting_hash {
+                need_rebuild = true;
+            } else {
+                let p_hash = Self::positions_sum_hash(positions);
+                if p_hash != self.tracked_positions_hash {
+                    if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
+                        let can_patch_single_mark = existing.pos_count == 1
+                            && existing.buys_lots == 0
+                            && existing.sells_lots == 0
+                            && existing.kind == cand.kind
+                            && existing.lot_size == cand.lot_size
+                            && existing.contract_num == cand.contract_num
+                            && existing.contract_den == cand.contract_den
+                            && existing.tick_size == cand.tick_size
+                            && (existing.mark_price_ticks != cand.mark_price_ticks
+                                || existing.index_price_ticks != cand.index_price_ticks);
+                        if can_patch_single_mark {
+                            let new_pos = PositionEntry {
+                                instrument_id: cand.instrument_id,
+                                kind: existing.kind,
+                                position_lots: existing.q_lots,
+                                basis_quanta: existing.basis_quanta,
+                                mark_price_ticks: cand.mark_price_ticks,
+                                index_price_ticks: cand.index_price_ticks,
+                                lot_size: existing.lot_size,
+                                contract_num: existing.contract_num,
+                                contract_den: existing.contract_den,
+                                tick_size: existing.tick_size,
+                            };
+                            let new_ph = Self::position_entry_hash(&new_pos);
+                            let expected_p_hash = self
+                                .tracked_positions_hash
+                                .wrapping_sub(existing.pos_entry_hash)
+                                .wrapping_add(new_ph);
+                            if p_hash == expected_p_hash {
+                                self.stats.deferred = self.stats.deferred.saturating_add(1);
+                                if self
+                                    .on_mark_single_line_in_place(
+                                        cand.instrument_id,
+                                        cand.mark_price_ticks,
+                                        cand.index_price_ticks,
+                                        Some(new_ph),
+                                    )
+                                    .is_ok()
+                                {
+                                    self.tracked_positions_hash = p_hash;
+                                } else {
+                                    need_rebuild = true;
+                                }
+                            } else {
+                                need_rebuild = true;
+                            }
+                        } else {
+                            need_rebuild = true;
+                        }
+                    } else {
+                        need_rebuild = true;
+                    }
+                } else if let Some(existing) = self.lines.get(cand.instrument_id).copied() {
+                    let terms_differ = existing.kind != cand.kind
+                        || existing.lot_size != cand.lot_size
+                        || existing.contract_num != cand.contract_num
+                        || existing.contract_den != cand.contract_den
+                        || existing.tick_size != cand.tick_size;
+                    let mark_differs = existing.mark_price_ticks != cand.mark_price_ticks
+                        || existing.index_price_ticks != cand.index_price_ticks;
+                    if terms_differ {
+                        need_rebuild = true;
+                    } else if mark_differs {
+                        if existing.buys_lots == 0 && existing.sells_lots == 0 {
+                            self.stats.deferred = self.stats.deferred.saturating_add(1);
+                            if self
+                                .on_mark_single_line_in_place(
+                                    cand.instrument_id,
+                                    cand.mark_price_ticks,
+                                    cand.index_price_ticks,
+                                    None,
+                                )
+                                .is_err()
+                            {
+                                need_rebuild = true;
+                            }
+                        } else {
+                            need_rebuild = true;
+                        }
+                    }
                 }
             }
         }
-        if !stale {
-            if let Some(existing) = self.lines.get(&cand.instrument_id) {
-                if existing.kind != cand.kind
-                    || existing.mark_price_ticks != cand.mark_price_ticks
-                    || existing.index_price_ticks != cand.index_price_ticks
-                    || existing.lot_size != cand.lot_size
-                    || existing.contract_num != cand.contract_num
-                    || existing.contract_den != cand.contract_den
-                    || existing.tick_size != cand.tick_size
-                {
-                    stale = true;
-                }
-            }
-        }
-        if stale {
+
+        if need_rebuild {
             self.stats.deferred = self.stats.deferred.saturating_add(1);
             self.rebuild(positions, resting, self.marks_epoch.wrapping_add(1));
         }
 
+        self.evaluate_candidate_inner(
+            collateral_quanta,
+            positions,
+            resting,
+            cand,
+            fee_model,
+            oracle,
+        )
+    }
+
+    fn evaluate_candidate_inner(
+        &mut self,
+        collateral_quanta: i128,
+        positions: &[PositionEntry],
+        resting: &[RestingOrderExposure],
+        cand: &NewOrderInput,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+    ) -> Result<(bool, i128, i128), RejectReason> {
         let (cand_frag_loss, cand_raw_loss, cand_res, cand_fee_lhs, _) = compute_order_risk_terms(
             cand.instrument_id,
             cand.kind,
@@ -2010,7 +2685,7 @@ impl IncrementalAccountCache {
         }
 
         // Transparent fallback to full-precision oracle when ABS >= 2^126 or out-of-domain.
-        // Zero-alloc: pass `resting` and `candidate` directly on `MarginQuery` without copying.
+        // Uses reusable `fallback_resting_scratch` so oracle always sees `cand` with 0 allocs when warm.
         self.stats.fallbacks = self.stats.fallbacks.saturating_add(1);
         let Some(oracle_impl) = oracle else {
             return Err(RejectReason::ArithmeticOverflow);
@@ -2019,12 +2694,33 @@ impl IncrementalAccountCache {
             FeeTreatment::RestingFeesIncluded => 0,
             FeeTreatment::Adr0014 => cand_fee_lhs,
         };
+        let res_excluded = cand.kind == InstrumentKind::Spot && cand.side == Side::Buy;
+        let cand_exp = RestingOrderExposure {
+            instrument_id: cand.instrument_id,
+            kind: cand.kind,
+            side: cand.side,
+            qty_lots: cand.qty_lots,
+            limit_price_ticks: cand.limit_price_ticks,
+            mark_price_ticks: cand.mark_price_ticks,
+            index_price_ticks: cand.index_price_ticks,
+            lot_size: cand.lot_size,
+            contract_num: cand.contract_num,
+            contract_den: cand.contract_den,
+            tick_size: cand.tick_size,
+            frag_loss_quanta: cand_frag_loss,
+            raw_loss_quanta: cand_raw_loss,
+            res_excluded,
+            res_quanta: cand_res,
+        };
+        self.fallback_resting_scratch.clear();
+        self.fallback_resting_scratch.extend_from_slice(resting);
+        self.fallback_resting_scratch.push(cand_exp);
         let query = MarginQuery {
             account: self.account,
             collateral_quanta,
             fee_treatment: self.fee_treatment,
             positions,
-            resting_orders: resting,
+            resting_orders: &self.fallback_resting_scratch,
             candidate: Some(cand),
         };
         let res = oracle_impl
@@ -2179,48 +2875,56 @@ impl DenseScenarioCache {
         }
         match (old_leg, new_leg) {
             (Some(old), Some(new)) => {
-                for (dst, (&o, &n)) in self
-                    .portfolio_r_s
-                    .iter_mut()
-                    .zip(old.iter().zip(new.iter()))
-                {
+                // Pass 1: validate all scenarios before mutating `portfolio_r_s`.
+                for (&cur, (&o, &n)) in self.portfolio_r_s.iter().zip(old.iter().zip(new.iter())) {
                     if o.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT
                         || n.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT
                     {
                         return Err(RiskError::ArithmeticOverflow);
                     }
-                    let next = dst
+                    let next = cur
                         .checked_sub(o)
                         .and_then(|v| v.checked_add(n))
                         .ok_or(RiskError::ArithmeticOverflow)?;
                     if next.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
                         return Err(RiskError::ArithmeticOverflow);
                     }
-                    *dst = next;
+                }
+                // Pass 2: infallible mutation.
+                for (dst, (&o, &n)) in self
+                    .portfolio_r_s
+                    .iter_mut()
+                    .zip(old.iter().zip(new.iter()))
+                {
+                    *dst = *dst - o + n;
                 }
             }
             (Some(old), None) => {
-                for (dst, &o) in self.portfolio_r_s.iter_mut().zip(old.iter()) {
+                for (&cur, &o) in self.portfolio_r_s.iter().zip(old.iter()) {
                     if o.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
                         return Err(RiskError::ArithmeticOverflow);
                     }
-                    let next = dst.checked_sub(o).ok_or(RiskError::ArithmeticOverflow)?;
+                    let next = cur.checked_sub(o).ok_or(RiskError::ArithmeticOverflow)?;
                     if next.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
                         return Err(RiskError::ArithmeticOverflow);
                     }
-                    *dst = next;
+                }
+                for (dst, &o) in self.portfolio_r_s.iter_mut().zip(old.iter()) {
+                    *dst -= o;
                 }
             }
             (None, Some(new)) => {
-                for (dst, &n) in self.portfolio_r_s.iter_mut().zip(new.iter()) {
+                for (&cur, &n) in self.portfolio_r_s.iter().zip(new.iter()) {
                     if n.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
                         return Err(RiskError::ArithmeticOverflow);
                     }
-                    let next = dst.checked_add(n).ok_or(RiskError::ArithmeticOverflow)?;
+                    let next = cur.checked_add(n).ok_or(RiskError::ArithmeticOverflow)?;
                     if next.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
                         return Err(RiskError::ArithmeticOverflow);
                     }
-                    *dst = next;
+                }
+                for (dst, &n) in self.portfolio_r_s.iter_mut().zip(new.iter()) {
+                    *dst += n;
                 }
             }
             (None, None) => {}
@@ -2291,6 +2995,19 @@ impl DenseScenarioCache {
 
         match (old_order_losses, new_order_losses) {
             (Some(old), Some(new)) => {
+                // Pass 1: validate all scenarios before mutating `portfolio_r_s` or `d_adm`.
+                for (&cur, (&o, &n)) in self.portfolio_r_s.iter().zip(old.iter().zip(new.iter())) {
+                    let o_pos = if o > 0 { o } else { 0 };
+                    let n_pos = if n > 0 { n } else { 0 };
+                    let next = cur
+                        .checked_sub(o_pos)
+                        .and_then(|v| v.checked_add(n_pos))
+                        .ok_or(RiskError::ArithmeticOverflow)?;
+                    if next.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
+                        return Err(RiskError::ArithmeticOverflow);
+                    }
+                }
+                // Pass 2: infallible mutation.
                 for (dst, (&o, &n)) in self
                     .portfolio_r_s
                     .iter_mut()
@@ -2298,35 +3015,36 @@ impl DenseScenarioCache {
                 {
                     let o_pos = if o > 0 { o } else { 0 };
                     let n_pos = if n > 0 { n } else { 0 };
-                    let next = dst
-                        .checked_sub(o_pos)
-                        .and_then(|v| v.checked_add(n_pos))
-                        .ok_or(RiskError::ArithmeticOverflow)?;
-                    if next.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
-                        return Err(RiskError::ArithmeticOverflow);
-                    }
-                    *dst = next;
+                    *dst = *dst - o_pos + n_pos;
                 }
             }
             (Some(old), None) => {
-                for (dst, &o) in self.portfolio_r_s.iter_mut().zip(old.iter()) {
+                for (&cur, &o) in self.portfolio_r_s.iter().zip(old.iter()) {
                     if o > 0 {
-                        let next = dst.checked_sub(o).ok_or(RiskError::ArithmeticOverflow)?;
+                        let next = cur.checked_sub(o).ok_or(RiskError::ArithmeticOverflow)?;
                         if next.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
                             return Err(RiskError::ArithmeticOverflow);
                         }
-                        *dst = next;
+                    }
+                }
+                for (dst, &o) in self.portfolio_r_s.iter_mut().zip(old.iter()) {
+                    if o > 0 {
+                        *dst -= o;
                     }
                 }
             }
             (None, Some(new)) => {
-                for (dst, &n) in self.portfolio_r_s.iter_mut().zip(new.iter()) {
+                for (&cur, &n) in self.portfolio_r_s.iter().zip(new.iter()) {
                     if n > 0 {
-                        let next = dst.checked_add(n).ok_or(RiskError::ArithmeticOverflow)?;
+                        let next = cur.checked_add(n).ok_or(RiskError::ArithmeticOverflow)?;
                         if next.unsigned_abs() >= DENSE_SCENARIO_SUM_LIMIT {
                             return Err(RiskError::ArithmeticOverflow);
                         }
-                        *dst = next;
+                    }
+                }
+                for (dst, &n) in self.portfolio_r_s.iter_mut().zip(new.iter()) {
+                    if n > 0 {
+                        *dst += n;
                     }
                 }
             }

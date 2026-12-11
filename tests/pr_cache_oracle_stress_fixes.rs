@@ -245,7 +245,7 @@ fn pr_r2_issue11_and_17_validation_and_checked_overflow() {
             FillSubsetSemantics::WorstCaseFillSubset
         }
         fn evaluate_margin(&self, q: &MarginQuery<'_>) -> Result<MarginResult, RiskError> {
-            assert_eq!(q.resting_orders.len(), 100);
+            assert_eq!(q.resting_orders.len(), 101);
             assert!(q.candidate.is_some());
             Ok(MarginResult::default())
         }
@@ -402,34 +402,28 @@ fn pr_r2_issue23_staleness_b28_and_incremental_updates() {
                 .unwrap()
         );
 
-        // Remove o2, update position on inst 2, refresh mark on inst 1.
+        // Remove o2, update position on inst 2, refresh mark + resting losses on inst 1.
         inc.remove_order(&o2).unwrap();
         inc.on_position(InstrumentId(2), -8).unwrap();
-        inc.on_mark(InstrumentId(1), 120, 120).unwrap();
 
         let p1_m = pos(1, 11, 120);
         let p2_m = pos(2, -8, 200);
         let o1_m = resting(1, Side::Buy, 3, 105, 120, fee);
+        inc.on_mark_with_losses(
+            InstrumentId(1),
+            120,
+            120,
+            o1_m.frag_loss_quanta,
+            o1_m.raw_loss_quanta.max(0),
+        )
+        .unwrap();
         let mut ref_after = new_cache(sem, fee);
-        // Mirror recomputed order risk terms at the updated mark when comparing against rebuild:
-        // note `on_mark` keeps resting order `frag_loss_sum`/`raw_loss_pos_sum` as-is unless order updated.
-        let mut o1_kept = o1_rem;
-        o1_kept.mark_price_ticks = 120;
-        o1_kept.index_price_ticks = 120;
-        let _ = o1_m;
-        ref_after.rebuild(&[p1_m, p2_m], &[o1_kept], 0);
+        ref_after.rebuild(&[p1_m, p2_m], &[o1_m], 0);
         let cand_m = perp(1, Side::Buy, 2, 120, 120);
         assert_eq!(
             inc.evaluate_cached(10_000, &cand_m, &ZeroFeeModel).unwrap(),
             ref_after
-                .evaluate_candidate(
-                    10_000,
-                    &[p1_m, p2_m],
-                    &[o1_kept],
-                    &cand_m,
-                    &ZeroFeeModel,
-                    None
-                )
+                .evaluate_candidate(10_000, &[p1_m, p2_m], &[o1_m], &cand_m, &ZeroFeeModel, None)
                 .unwrap()
         );
         assert_eq!(inc.stats().builds, builds_start);

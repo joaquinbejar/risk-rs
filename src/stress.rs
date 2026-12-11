@@ -71,6 +71,190 @@ pub struct StressEngine {
     scenarios: Vec<StressScenario>,
 }
 
+const DEC_MAX_MANTISSA: u128 = (1_u128 << 96) - 1;
+
+const POW10_I128: [i128; 29] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000,
+];
+
+#[derive(Clone, Copy, Default)]
+struct FastDec {
+    m: i128,
+    s: u8,
+}
+
+impl FastDec {
+    const ZERO: Self = Self { m: 0, s: 0 };
+    const HALF: Self = Self { m: 5, s: 1 };
+
+    #[inline]
+    fn from_decimal(d: Decimal) -> Self {
+        Self {
+            m: d.mantissa(),
+            s: d.scale() as u8,
+        }
+    }
+
+    #[inline]
+    fn mul_exact(self, rhs: Self) -> Option<Self> {
+        if self.m == 0 || rhs.m == 0 {
+            return Some(Self::ZERO);
+        }
+        let s = self.s + rhs.s;
+        if s > 28 {
+            return None;
+        }
+        let m = self.m.checked_mul(rhs.m)?;
+        if m.unsigned_abs() > DEC_MAX_MANTISSA {
+            return None;
+        }
+        Some(Self { m, s })
+    }
+
+    #[inline]
+    fn add_exact(self, rhs: Self) -> Option<Self> {
+        if rhs.m == 0 {
+            return Some(self);
+        }
+        if self.m == 0 {
+            return Some(rhs);
+        }
+        if self.s == rhs.s {
+            let m = self.m.checked_add(rhs.m)?;
+            if m.unsigned_abs() > DEC_MAX_MANTISSA {
+                return None;
+            }
+            return Some(Self { m, s: self.s });
+        }
+        if self.s < rhs.s {
+            let diff = (rhs.s - self.s) as usize;
+            let scaled = self.m.checked_mul(POW10_I128[diff])?;
+            let m = scaled.checked_add(rhs.m)?;
+            if m.unsigned_abs() > DEC_MAX_MANTISSA {
+                return None;
+            }
+            Some(Self { m, s: rhs.s })
+        } else {
+            let diff = (self.s - rhs.s) as usize;
+            let scaled = rhs.m.checked_mul(POW10_I128[diff])?;
+            let m = self.m.checked_add(scaled)?;
+            if m.unsigned_abs() > DEC_MAX_MANTISSA {
+                return None;
+            }
+            Some(Self { m, s: self.s })
+        }
+    }
+
+    #[inline]
+    fn to_decimal(self) -> Option<Decimal> {
+        if self.m == 0 {
+            return Some(Decimal::ZERO);
+        }
+        Decimal::try_from_i128_with_scale(self.m, u32::from(self.s)).ok()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FastUnderlyingAgg {
+    c1_s: FastDec,
+    c2_s: FastDec,
+    c1_v: FastDec,
+    c2_v: FastDec,
+    c_sv: FastDec,
+    max_coeff_scale: u8,
+}
+
+impl FastUnderlyingAgg {
+    #[inline]
+    fn finalize_half(&mut self) -> Option<()> {
+        if self.c2_s.m != 0 {
+            self.c2_s = self.c2_s.mul_exact(FastDec::HALF)?;
+            if self.c2_s.s >= 28 {
+                return None;
+            }
+            self.max_coeff_scale = self.max_coeff_scale.max(self.c2_s.s);
+        }
+        if self.c2_v.m != 0 {
+            self.c2_v = self.c2_v.mul_exact(FastDec::HALF)?;
+            if self.c2_v.s >= 28 {
+                return None;
+            }
+            self.max_coeff_scale = self.max_coeff_scale.max(self.c2_v.s);
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn eval_shock(self, shock: UnderlyingShock) -> Option<FastDec> {
+        let r = FastDec::from_decimal(shock.spot_return);
+        let dv = FastDec::from_decimal(shock.vol_point_shift);
+        if r.m == 0 && dv.m == 0 {
+            return Some(FastDec::ZERO);
+        }
+        let mut acc = FastDec::ZERO;
+        if r.m != 0 {
+            let r_sq = r.mul_exact(r)?;
+            if r_sq.s.saturating_add(self.max_coeff_scale) > 28 {
+                return None;
+            }
+            if self.c1_s.m != 0 {
+                acc = acc.add_exact(self.c1_s.mul_exact(r)?)?;
+            }
+            if self.c2_s.m != 0 {
+                acc = acc.add_exact(self.c2_s.mul_exact(r_sq)?)?;
+            }
+        }
+        if dv.m != 0 {
+            let dv_sq = dv.mul_exact(dv)?;
+            if dv_sq.s.saturating_add(self.max_coeff_scale) > 28 {
+                return None;
+            }
+            if self.c1_v.m != 0 {
+                acc = acc.add_exact(self.c1_v.mul_exact(dv)?)?;
+            }
+            if self.c2_v.m != 0 {
+                acc = acc.add_exact(self.c2_v.mul_exact(dv_sq)?)?;
+            }
+            if r.m != 0 && self.c_sv.m != 0 {
+                let r_dv = r.mul_exact(dv)?;
+                if r_dv.s.saturating_add(self.max_coeff_scale) > 28 {
+                    return None;
+                }
+                acc = acc.add_exact(self.c_sv.mul_exact(r_dv)?)?;
+            }
+        }
+        Some(acc)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct TaylorCoeffs {
     c1_s: Decimal,
@@ -126,24 +310,6 @@ struct PrecomputedPos {
     max_scale: u32,
 }
 
-#[derive(Clone, Copy, Default)]
-struct UnderlyingAgg {
-    coeffs: TaylorCoeffs,
-    max_scale: u32,
-}
-
-impl UnderlyingAgg {
-    fn add_pos(&mut self, p: &PrecomputedPos) -> Option<()> {
-        self.coeffs.c1_s = self.coeffs.c1_s.checked_add(p.coeffs.c1_s)?;
-        self.coeffs.c2_s = self.coeffs.c2_s.checked_add(p.coeffs.c2_s)?;
-        self.coeffs.c1_v = self.coeffs.c1_v.checked_add(p.coeffs.c1_v)?;
-        self.coeffs.c2_v = self.coeffs.c2_v.checked_add(p.coeffs.c2_v)?;
-        self.coeffs.c_sv = self.coeffs.c_sv.checked_add(p.coeffs.c_sv)?;
-        self.max_scale = self.max_scale.max(p.max_scale);
-        Some(())
-    }
-}
-
 impl TaylorCoeffs {
     #[inline]
     fn eval(self, shock: ShockTerms) -> Option<Decimal> {
@@ -165,6 +331,64 @@ impl StressEngine {
     pub fn new(mut scenarios: Vec<StressScenario>) -> Self {
         scenarios.sort_by_key(|s| s.scenario_id);
         Self { scenarios }
+    }
+
+    #[inline]
+    fn add_pos_fast(pos: &StressPosition, agg: &mut FastUnderlyingAgg) -> Option<()> {
+        let scale = FastDec::from_decimal(pos.contracts)
+            .mul_exact(FastDec::from_decimal(pos.multiplier))?;
+        if scale.m == 0 {
+            return Some(());
+        }
+        let spot = FastDec::from_decimal(pos.spot_price);
+        let g = &pos.unit_greeks;
+
+        if !g.delta.0.is_zero() {
+            let c1_s = scale
+                .mul_exact(FastDec::from_decimal(g.delta.0))?
+                .mul_exact(spot)?;
+            if c1_s.s >= 28 {
+                return None;
+            }
+            agg.c1_s = agg.c1_s.add_exact(c1_s)?;
+            agg.max_coeff_scale = agg.max_coeff_scale.max(agg.c1_s.s);
+        }
+        if !g.gamma.0.is_zero() || !g.vanna.0.is_zero() {
+            let scale_spot = scale.mul_exact(spot)?;
+            if !g.gamma.0.is_zero() {
+                let c2_s_2x = scale_spot
+                    .mul_exact(FastDec::from_decimal(g.gamma.0))?
+                    .mul_exact(spot)?;
+                if c2_s_2x.s >= 27 {
+                    return None;
+                }
+                agg.c2_s = agg.c2_s.add_exact(c2_s_2x)?;
+            }
+            if !g.vanna.0.is_zero() {
+                let c_sv = scale_spot.mul_exact(FastDec::from_decimal(g.vanna.0))?;
+                if c_sv.s >= 28 {
+                    return None;
+                }
+                agg.c_sv = agg.c_sv.add_exact(c_sv)?;
+                agg.max_coeff_scale = agg.max_coeff_scale.max(agg.c_sv.s);
+            }
+        }
+        if !g.vega.0.is_zero() {
+            let c1_v = scale.mul_exact(FastDec::from_decimal(g.vega.0))?;
+            if c1_v.s >= 28 {
+                return None;
+            }
+            agg.c1_v = agg.c1_v.add_exact(c1_v)?;
+            agg.max_coeff_scale = agg.max_coeff_scale.max(agg.c1_v.s);
+        }
+        if !g.volga.0.is_zero() {
+            let c2_v_2x = scale.mul_exact(FastDec::from_decimal(g.volga.0))?;
+            if c2_v_2x.s >= 27 {
+                return None;
+            }
+            agg.c2_v = agg.c2_v.add_exact(c2_v_2x)?;
+        }
+        Some(())
     }
 
     fn precompute_pos(pos: &StressPosition) -> Option<PrecomputedPos> {
@@ -281,6 +505,41 @@ impl StressEngine {
             .ok_or(RiskError::ArithmeticOverflow)
     }
 
+    fn map_underlyings(positions: &[StressPosition]) -> (Vec<UnderlyingId>, Vec<usize>) {
+        let mut underlyings: Vec<UnderlyingId> = Vec::with_capacity(16);
+        let mut u_map: BTreeMap<UnderlyingId, usize> = BTreeMap::new();
+        let mut pos_u_idx: Vec<usize> = Vec::with_capacity(positions.len());
+
+        for pos in positions {
+            let idx = if u_map.is_empty() {
+                if let Some(found) = underlyings.iter().position(|&u| u == pos.underlying_id) {
+                    found
+                } else if underlyings.len() < 16 {
+                    let idx = underlyings.len();
+                    underlyings.push(pos.underlying_id);
+                    idx
+                } else {
+                    for (i, &u) in underlyings.iter().enumerate() {
+                        u_map.insert(u, i);
+                    }
+                    let idx = underlyings.len();
+                    underlyings.push(pos.underlying_id);
+                    u_map.insert(pos.underlying_id, idx);
+                    idx
+                }
+            } else if let Some(&idx) = u_map.get(&pos.underlying_id) {
+                idx
+            } else {
+                let idx = underlyings.len();
+                underlyings.push(pos.underlying_id);
+                u_map.insert(pos.underlying_id, idx);
+                idx
+            };
+            pos_u_idx.push(idx);
+        }
+        (underlyings, pos_u_idx)
+    }
+
     /// Evaluates full stress grid over `positions`.
     ///
     /// # Errors
@@ -300,98 +559,101 @@ impl StressEngine {
             return Ok(report);
         }
 
-        // Collect unique underlyings once and map each position to its underlying index.
-        let mut underlyings: Vec<UnderlyingId> = Vec::with_capacity(16);
-        let mut u_map: BTreeMap<UnderlyingId, usize> = BTreeMap::new();
-        let mut pos_u_idx: Vec<usize> = Vec::with_capacity(positions.len());
-
-        for pos in positions {
-            let idx = if let Some(found) = underlyings.iter().position(|&u| u == pos.underlying_id)
-            {
-                found
-            } else if underlyings.len() < 16 && u_map.is_empty() {
-                let idx = underlyings.len();
-                underlyings.push(pos.underlying_id);
-                idx
-            } else {
-                if u_map.is_empty() {
-                    for (i, &u) in underlyings.iter().enumerate() {
-                        u_map.insert(u, i);
-                    }
-                }
-                if let Some(&idx) = u_map.get(&pos.underlying_id) {
-                    idx
-                } else {
-                    let idx = underlyings.len();
-                    underlyings.push(pos.underlying_id);
-                    u_map.insert(pos.underlying_id, idx);
-                    idx
-                }
-            };
-            pos_u_idx.push(idx);
-        }
-
-        let num_u = underlyings.len();
         let has_repriced = self
             .scenarios
             .iter()
             .any(|s| !s.full_repriced_values.is_empty());
 
         // Fast aggregated Taylor path when no scenario supplies full_repriced_values and
-        // all position terms fit cleanly without Decimal overflow or scale saturation.
+        // all position terms fit cleanly in exact `i128` fixed-point without scale saturation.
         if !has_repriced {
-            let mut u_aggs = vec![UnderlyingAgg::default(); num_u];
+            let mut underlyings: Vec<UnderlyingId> = Vec::with_capacity(16);
+            let mut u_map: BTreeMap<UnderlyingId, usize> = BTreeMap::new();
+            let mut u_aggs: Vec<FastUnderlyingAgg> = Vec::with_capacity(16);
+            let mut last_uid: Option<(UnderlyingId, usize)> = None;
             let mut can_use_agg = true;
-            for (pos, &u_idx) in positions.iter().zip(pos_u_idx.iter()) {
-                if let Some(pre) = Self::precompute_pos(pos) {
-                    if u_aggs[u_idx].add_pos(&pre).is_none() {
-                        can_use_agg = false;
-                        break;
+
+            for pos in positions {
+                let uid = pos.underlying_id;
+                let u_idx = if let Some((l_uid, l_idx)) = last_uid
+                    && l_uid == uid
+                {
+                    l_idx
+                } else if u_map.is_empty() {
+                    if let Some(found) = underlyings.iter().position(|&u| u == uid) {
+                        found
+                    } else if underlyings.len() < 16 {
+                        let idx = underlyings.len();
+                        underlyings.push(uid);
+                        u_aggs.push(FastUnderlyingAgg::default());
+                        idx
+                    } else {
+                        for (i, &u) in underlyings.iter().enumerate() {
+                            u_map.insert(u, i);
+                        }
+                        let idx = underlyings.len();
+                        underlyings.push(uid);
+                        u_map.insert(uid, idx);
+                        u_aggs.push(FastUnderlyingAgg::default());
+                        idx
                     }
+                } else if let Some(&idx) = u_map.get(&uid) {
+                    idx
                 } else {
+                    let idx = underlyings.len();
+                    underlyings.push(uid);
+                    u_map.insert(uid, idx);
+                    u_aggs.push(FastUnderlyingAgg::default());
+                    idx
+                };
+                last_uid = Some((uid, u_idx));
+
+                if Self::add_pos_fast(pos, &mut u_aggs[u_idx]).is_none() {
                     can_use_agg = false;
                     break;
                 }
             }
 
             if can_use_agg {
-                let mut by_u = vec![Decimal::ZERO; num_u];
-                let mut best_by_u = vec![Decimal::ZERO; num_u];
+                for agg in &mut u_aggs {
+                    if agg.finalize_half().is_none() {
+                        can_use_agg = false;
+                        break;
+                    }
+                }
+            }
+
+            if can_use_agg {
+                let num_u = underlyings.len();
+                let mut by_u = vec![FastDec::ZERO; num_u];
+                let mut best_by_u = vec![FastDec::ZERO; num_u];
                 for scenario in &self.scenarios {
-                    let mut total_pnl = Decimal::ZERO;
+                    let mut total_pnl_fast = FastDec::ZERO;
                     let mut scenario_ok = true;
                     for (u_idx, &uid) in underlyings.iter().enumerate() {
-                        let shock = scenario
-                            .underlying_shocks
-                            .get(&uid)
-                            .copied()
-                            .unwrap_or_default();
-                        let st = ShockTerms::from_shock(shock);
-                        if !st.valid {
-                            scenario_ok = false;
-                            break;
-                        }
-                        let agg = &u_aggs[u_idx];
-                        if agg.max_scale.saturating_add(st.max_scale) > 28 {
-                            scenario_ok = false;
-                            break;
-                        }
-                        let Some(u_pnl) = agg.coeffs.eval(st) else {
-                            scenario_ok = false;
-                            break;
+                        let u_pnl = if let Some(&shock) = scenario.underlying_shocks.get(&uid) {
+                            let Some(val) = u_aggs[u_idx].eval_shock(shock) else {
+                                scenario_ok = false;
+                                break;
+                            };
+                            val
+                        } else {
+                            FastDec::ZERO
                         };
                         by_u[u_idx] = u_pnl;
-                        let Some(next_tot) = total_pnl.checked_add(u_pnl) else {
+                        let Some(next_tot) = total_pnl_fast.add_exact(u_pnl) else {
                             scenario_ok = false;
                             break;
                         };
-                        total_pnl = next_tot;
+                        total_pnl_fast = next_tot;
                     }
 
-                    if !scenario_ok {
-                        // Fall back to exact per-position evaluation for this grid.
-                        return self.evaluate_per_position(positions, &underlyings, &pos_u_idx);
-                    }
+                    let Some(total_pnl) =
+                        scenario_ok.then(|| total_pnl_fast.to_decimal()).flatten()
+                    else {
+                        let (all_u, pos_u_idx) = Self::map_underlyings(positions);
+                        return self.evaluate_per_position(positions, &all_u, &pos_u_idx);
+                    };
 
                     report.scenario_pnls.insert(scenario.scenario_id, total_pnl);
                     let loss = if total_pnl < Decimal::ZERO {
@@ -411,14 +673,17 @@ impl StressEngine {
                 }
 
                 for (u_idx, &uid) in underlyings.iter().enumerate() {
-                    report
-                        .worst_scenario_by_underlying
-                        .insert(uid, best_by_u[u_idx]);
+                    let Some(val) = best_by_u[u_idx].to_decimal() else {
+                        let (all_u, pos_u_idx) = Self::map_underlyings(positions);
+                        return self.evaluate_per_position(positions, &all_u, &pos_u_idx);
+                    };
+                    report.worst_scenario_by_underlying.insert(uid, val);
                 }
                 return Ok(report);
             }
         }
 
+        let (underlyings, pos_u_idx) = Self::map_underlyings(positions);
         self.evaluate_per_position(positions, &underlyings, &pos_u_idx)
     }
 
