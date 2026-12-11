@@ -158,95 +158,176 @@ pub struct GreeksTotals {
 }
 
 impl GreeksTotals {
-    fn add_scaled(
-        &mut self,
+    /// Computes exact [`GreeksTotals`] contribution for a signed contract scale (`Q * M`).
+    ///
+    /// # Errors
+    /// Returns [`RiskError::ArithmeticOverflow`] on checked `Decimal` overflow.
+    pub fn from_scaled(
         scale: Decimal,
         underlying_price: Decimal,
         beta: Decimal,
         ug: &UnitGreeks,
-    ) -> Result<(), RiskError> {
-        let d_pos = scale
+    ) -> Result<Self, RiskError> {
+        let net_delta = scale
             .checked_mul(ug.delta.0)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        let g_pos = scale
+        let net_gamma = scale
             .checked_mul(ug.gamma.0)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        let dd = d_pos
+        let dollar_delta = net_delta
             .checked_mul(underlying_price)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        let bdd = dd.checked_mul(beta).ok_or(RiskError::ArithmeticOverflow)?;
+        let beta_weighted_dollar_delta = dollar_delta
+            .checked_mul(beta)
+            .ok_or(RiskError::ArithmeticOverflow)?;
         let one_pct_move = underlying_price
             .checked_mul(Decimal::new(1, 2))
             .ok_or(RiskError::ArithmeticOverflow)?;
         let one_pct_sq = one_pct_move
             .checked_mul(one_pct_move)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        let dg = Decimal::new(5, 1)
-            .checked_mul(g_pos)
+        let one_pct_dollar_gamma = Decimal::new(5, 1)
+            .checked_mul(net_gamma)
             .and_then(|v| v.checked_mul(one_pct_sq))
             .ok_or(RiskError::ArithmeticOverflow)?;
+        let vega = scale
+            .checked_mul(ug.vega.0)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let theta = scale
+            .checked_mul(ug.theta.0)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let rho = scale
+            .checked_mul(ug.rho.0)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let vanna = scale
+            .checked_mul(ug.vanna.0)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        let volga = scale
+            .checked_mul(ug.volga.0)
+            .ok_or(RiskError::ArithmeticOverflow)?;
+        Ok(Self {
+            net_delta,
+            dollar_delta,
+            beta_weighted_dollar_delta,
+            net_gamma,
+            one_pct_dollar_gamma,
+            vega,
+            theta,
+            rho,
+            vanna,
+            volga,
+        })
+    }
 
-        self.net_delta = self
+    /// Adds `delta` into `self` with checked arithmetic.
+    ///
+    /// # Errors
+    /// Returns [`RiskError::ArithmeticOverflow`] if any field overflows.
+    pub fn checked_add_assign(&mut self, delta: &Self) -> Result<(), RiskError> {
+        let net_delta = self
             .net_delta
-            .checked_add(d_pos)
+            .checked_add(delta.net_delta)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.dollar_delta = self
+        let dollar_delta = self
             .dollar_delta
-            .checked_add(dd)
+            .checked_add(delta.dollar_delta)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.beta_weighted_dollar_delta = self
+        let beta_weighted_dollar_delta = self
             .beta_weighted_dollar_delta
-            .checked_add(bdd)
+            .checked_add(delta.beta_weighted_dollar_delta)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.net_gamma = self
+        let net_gamma = self
             .net_gamma
-            .checked_add(g_pos)
+            .checked_add(delta.net_gamma)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.one_pct_dollar_gamma = self
+        let one_pct_dollar_gamma = self
             .one_pct_dollar_gamma
-            .checked_add(dg)
+            .checked_add(delta.one_pct_dollar_gamma)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.vega = self
+        let vega = self
             .vega
-            .checked_add(
-                scale
-                    .checked_mul(ug.vega.0)
-                    .ok_or(RiskError::ArithmeticOverflow)?,
-            )
+            .checked_add(delta.vega)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.theta = self
+        let theta = self
             .theta
-            .checked_add(
-                scale
-                    .checked_mul(ug.theta.0)
-                    .ok_or(RiskError::ArithmeticOverflow)?,
-            )
+            .checked_add(delta.theta)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.rho = self
+        let rho = self
             .rho
-            .checked_add(
-                scale
-                    .checked_mul(ug.rho.0)
-                    .ok_or(RiskError::ArithmeticOverflow)?,
-            )
+            .checked_add(delta.rho)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.vanna = self
+        let vanna = self
             .vanna
-            .checked_add(
-                scale
-                    .checked_mul(ug.vanna.0)
-                    .ok_or(RiskError::ArithmeticOverflow)?,
-            )
+            .checked_add(delta.vanna)
             .ok_or(RiskError::ArithmeticOverflow)?;
-        self.volga = self
+        let volga = self
             .volga
-            .checked_add(
-                scale
-                    .checked_mul(ug.volga.0)
-                    .ok_or(RiskError::ArithmeticOverflow)?,
-            )
+            .checked_add(delta.volga)
             .ok_or(RiskError::ArithmeticOverflow)?;
+        *self = Self {
+            net_delta,
+            dollar_delta,
+            beta_weighted_dollar_delta,
+            net_gamma,
+            one_pct_dollar_gamma,
+            vega,
+            theta,
+            rho,
+            vanna,
+            volga,
+        };
         Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+mod map_as_vec {
+    use std::collections::BTreeMap;
+
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<K, V, S>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        K: Serialize,
+        V: Serialize,
+        S: Serializer,
+    {
+        serializer.collect_seq(map.iter())
+    }
+
+    pub fn deserialize<'de, K, V, D>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        K: Ord + Deserialize<'de>,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        struct MapVecVisitor<K, V>(std::marker::PhantomData<(K, V)>);
+
+        impl<'de, K, V> Visitor<'de> for MapVecVisitor<K, V>
+        where
+            K: Ord + Deserialize<'de>,
+            V: Deserialize<'de>,
+        {
+            type Value = BTreeMap<K, V>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of (key, value) pairs")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut map = BTreeMap::new();
+                while let Some((k, v)) = seq.next_element()? {
+                    map.insert(k, v);
+                }
+                Ok(map)
+            }
+        }
+
+        deserializer.deserialize_seq(MapVecVisitor(std::marker::PhantomData))
     }
 }
 
@@ -269,6 +350,7 @@ pub struct GreeksLimits {
     /// Maximum `|theta|`.
     pub max_abs_theta: Option<Decimal>,
     /// Per-bucket `(|gamma|, |vega|)` ceilings.
+    #[cfg_attr(feature = "serde", serde(with = "map_as_vec"))]
     pub bucket_limits: BTreeMap<ExpiryBucket, (Option<Decimal>, Option<Decimal>)>,
 }
 
@@ -279,8 +361,10 @@ pub struct PortfolioGreeks {
     /// Portfolio-wide totals across all underlyings & buckets.
     pub totals: GreeksTotals,
     /// Deterministic `BTreeMap` breakdown by `(UnderlyingId, ExpiryBucket)`.
+    #[cfg_attr(feature = "serde", serde(with = "map_as_vec"))]
     pub by_underlying_bucket: BTreeMap<(UnderlyingId, ExpiryBucket), GreeksTotals>,
     /// Aggregated per-bucket totals across underlyings.
+    #[cfg_attr(feature = "serde", serde(with = "map_as_vec"))]
     pub by_bucket: BTreeMap<ExpiryBucket, GreeksTotals>,
 }
 
@@ -302,20 +386,51 @@ impl PortfolioGreeks {
                 .contracts
                 .checked_mul(pos.multiplier)
                 .ok_or(RiskError::ArithmeticOverflow)?;
-            out.totals
-                .add_scaled(scale, pos.underlying_price, pos.beta, &pos.unit_greeks)?;
-            out.by_underlying_bucket
-                .entry((pos.underlying_id, pos.bucket))
-                .or_default()
-                .add_scaled(scale, pos.underlying_price, pos.beta, &pos.unit_greeks)?;
-            out.by_bucket.entry(pos.bucket).or_default().add_scaled(
-                scale,
-                pos.underlying_price,
-                pos.beta,
-                &pos.unit_greeks,
-            )?;
+            let delta =
+                GreeksTotals::from_scaled(scale, pos.underlying_price, pos.beta, &pos.unit_greeks)?;
+            out.apply_fill(pos.underlying_id, pos.bucket, delta)?;
         }
         Ok(out)
+    }
+
+    /// Applies an incremental fill/position Greeks delta to `totals`, `by_underlying_bucket`, and
+    /// `by_bucket` atomically.
+    ///
+    /// # Errors
+    /// Returns [`RiskError::ArithmeticOverflow`] if any aggregated sensitivity overflows (leaving
+    /// `self` unchanged).
+    pub fn apply_fill(
+        &mut self,
+        underlying: UnderlyingId,
+        bucket: ExpiryBucket,
+        delta: GreeksTotals,
+    ) -> Result<(), RiskError> {
+        let mut next_totals = self.totals;
+        next_totals.checked_add_assign(&delta)?;
+
+        let mut next_ub = self
+            .by_underlying_bucket
+            .get(&(underlying, bucket))
+            .copied()
+            .unwrap_or_default();
+        next_ub.checked_add_assign(&delta)?;
+
+        let mut next_b = self.by_bucket.get(&bucket).copied().unwrap_or_default();
+        next_b.checked_add_assign(&delta)?;
+
+        self.totals = next_totals;
+        if let Some(entry) = self.by_underlying_bucket.get_mut(&(underlying, bucket)) {
+            *entry = next_ub;
+        } else {
+            self.by_underlying_bucket
+                .insert((underlying, bucket), next_ub);
+        }
+        if let Some(entry) = self.by_bucket.get_mut(&bucket) {
+            *entry = next_b;
+        } else {
+            self.by_bucket.insert(bucket, next_b);
+        }
+        Ok(())
     }
 
     /// Evaluates a candidate order in `O(1)` against cached [`PortfolioGreeks`] and [`GreeksLimits`].
@@ -350,8 +465,11 @@ impl PortfolioGreeks {
             .checked_mul(multiplier)
             .ok_or(RejectReason::ArithmeticOverflow)?;
 
+        let delta = GreeksTotals::from_scaled(scale, underlying_price, beta, unit_greeks)
+            .map_err(|_| RejectReason::ArithmeticOverflow)?;
+
         let mut next = self.totals;
-        next.add_scaled(scale, underlying_price, beta, unit_greeks)
+        next.checked_add_assign(&delta)
             .map_err(|_| RejectReason::ArithmeticOverflow)?;
 
         let check_metric = |cur: Decimal, nxt: Decimal, lim: Option<Decimal>| -> bool {
@@ -388,12 +506,16 @@ impl PortfolioGreeks {
 
         if let Some(&(max_bg, max_bv)) = limits.bucket_limits.get(&bucket) {
             let cur_b = self.by_bucket.get(&bucket).copied().unwrap_or_default();
-            let mut nxt_b = cur_b;
-            nxt_b
-                .add_scaled(scale, underlying_price, beta, unit_greeks)
-                .map_err(|_| RejectReason::ArithmeticOverflow)?;
-            if !check_metric(cur_b.net_gamma, nxt_b.net_gamma, max_bg)
-                || !check_metric(cur_b.vega, nxt_b.vega, max_bv)
+            let nxt_bg = cur_b
+                .net_gamma
+                .checked_add(delta.net_gamma)
+                .ok_or(RejectReason::ArithmeticOverflow)?;
+            let nxt_bv = cur_b
+                .vega
+                .checked_add(delta.vega)
+                .ok_or(RejectReason::ArithmeticOverflow)?;
+            if !check_metric(cur_b.net_gamma, nxt_bg, max_bg)
+                || !check_metric(cur_b.vega, nxt_bv, max_bv)
             {
                 return Err(RejectReason::GreeksLimitExceeded);
             }
