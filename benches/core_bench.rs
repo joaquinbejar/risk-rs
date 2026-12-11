@@ -3806,6 +3806,60 @@ fn bench_incremental_resting_index(
             .map(|i| asc_1m[(i.wrapping_mul(2_654_435_761)) % k_1m])
             .collect();
         let top1_1m = asc_1m[k_1m - 1];
+        let splitmix_bench = |mut x: u64| -> u64 {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+        let random_wide_1m: Vec<RestingOrderExposure> = (0..k_1m)
+            .map(|i| {
+                let mark = if i == k_1m - 1 {
+                    100 + (1_u128 << 40)
+                } else {
+                    100 + u128::from(splitmix_bench(i as u64) & ((1_u64 << 40) - 1))
+                };
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    mark,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let top1_random_wide_1m = random_wide_1m[k_1m - 1];
+        let mut outlier_1m: Vec<RestingOrderExposure> = (0..k_1m)
+            .map(|i| {
+                let key = (i.wrapping_mul(2_654_435_761)) % k_1m;
+                let mark = if i == 0 {
+                    1
+                } else {
+                    (1_u128 << 43) + (key as u128)
+                };
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    mark,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let top1_outlier_1m = resting_order_with_fee(
+            0,
+            Side::Buy,
+            1,
+            90,
+            (1_u128 << 43) + (k_1m as u128),
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        outlier_1m.push(top1_outlier_1m);
         let mut cache_top_1m = IncrementalAccountCache::new(
             AccountId(1),
             FillSubsetSemantics::WorstCaseFillSubset,
@@ -3846,6 +3900,44 @@ fn bench_incremental_resting_index(
                         cache_top_1m.rebuild(&[], &scr_1m, ver_1m);
                         let t0 = std::time::Instant::now();
                         cache_top_1m.remove_order(black_box(&top1_1m)).unwrap();
+                        total += t0.elapsed();
+                        black_box(&cache_top_1m);
+                    }
+                    total
+                });
+            },
+        );
+        group_top_1m.bench_function(
+            "incremental_cache_first_top_cancel_after_rebuild_random_wide_reserved_1m",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver_1m = ver_1m.wrapping_add(1);
+                        cache_top_1m.rebuild(&[], &random_wide_1m, ver_1m);
+                        let t0 = std::time::Instant::now();
+                        cache_top_1m
+                            .remove_order(black_box(&top1_random_wide_1m))
+                            .unwrap();
+                        total += t0.elapsed();
+                        black_box(&cache_top_1m);
+                    }
+                    total
+                });
+            },
+        );
+        group_top_1m.bench_function(
+            "incremental_cache_first_top_cancel_after_rebuild_outlier_reserved_1m",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver_1m = ver_1m.wrapping_add(1);
+                        cache_top_1m.rebuild(&[], &outlier_1m, ver_1m);
+                        let t0 = std::time::Instant::now();
+                        cache_top_1m
+                            .remove_order(black_box(&top1_outlier_1m))
+                            .unwrap();
                         total += t0.elapsed();
                         black_box(&cache_top_1m);
                     }
