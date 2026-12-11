@@ -230,7 +230,9 @@ mod tests {
         adm_sparse_64.reserve_order_capacity(64);
         let sparse_acct = AccountId(1_000_001);
         adm_sparse_64.register_scope(ScopeKey::Venue(VenueId(1)));
-        adm_sparse_64.register_scope(ScopeKey::Strategy(StrategyId(1)));
+        for s_id in 1..=128_u64 {
+            adm_sparse_64.register_scope(ScopeKey::Strategy(StrategyId(s_id)));
+        }
         adm_sparse_64.register_scope(ScopeKey::Underlying(UnderlyingId(1)));
         let sparse_insts: Vec<InstrumentId> =
             (0..64_u64).map(|i| InstrumentId(1_000_000 + i)).collect();
@@ -438,14 +440,15 @@ mod tests {
             }
         }
 
-        // Issue #53: zero allocations across 64 pre-registered sparse instruments (id >= 1_000_000)
-        // with rolling windows of 64 live orders, mark updates, partial fills, and positions_version.
+        // Issue #53 / #27 / #64: zero allocations across 64 pre-registered sparse instruments
+        // (id >= 1_000_000) with rolling windows of 64 live orders, mark updates, partial fills,
+        // positions_version (both reserve and resize), and >64 distinct RiskContext rule-cache keys.
         for k in 0..256_u64 {
             let inst = sparse_insts[(k as usize) & 63];
             let c_sp = RiskContext {
                 venue: VenueId(1),
                 account: sparse_acct,
-                strategy: StrategyId(1),
+                strategy: StrategyId(1 + (k & 127)),
                 underlying: UnderlyingId(1),
                 instrument: inst,
             };
@@ -470,6 +473,34 @@ mod tests {
                 )
                 .unwrap();
             adm_sparse_64.commit(h, oid);
+            if (k & 3) == 0 {
+                let old_shape = OrderShape {
+                    side: Side::Buy,
+                    qty_lots: 5,
+                    limit_price_ticks: 100,
+                };
+                let new_shape = OrderShape {
+                    side: Side::Buy,
+                    qty_lots: 6,
+                    limit_price_ticks: 100,
+                };
+                let h_res = adm_sparse_64
+                    .resize_with_positions_version(
+                        &c_sp,
+                        oid,
+                        &old_shape,
+                        &new_shape,
+                        &sparse_host,
+                        &sparse_host,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(10 + k),
+                        1,
+                    )
+                    .unwrap();
+                adm_sparse_64.commit(h_res, oid);
+            }
             adm_sparse_64.on_fill(oid, 1, 0, 0);
             if k >= 64 {
                 adm_sparse_64.release(OrderId(5_000_000 + k - 64));
