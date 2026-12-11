@@ -11,6 +11,7 @@
 #![cfg(feature = "serde")]
 
 use std::fmt;
+use std::time::Instant;
 
 use risk_rs::{
     AccountId, HierarchicalGate, InstrumentId, InstrumentKind, KillSwitchMode, NewOrderInput,
@@ -2189,4 +2190,272 @@ fn r7_05_and_r7_02_overwrite_history_matches_fresh_gate_across_all_tiers_and_cod
     assert_eq!(a_rt_bin, a);
     assert_eq!(a_rt_bin, b);
     assert_eq!(serialize_bin(&a_rt_bin), a_bin);
+}
+
+#[test]
+fn r8_02_bulk_sparse_instruments_setup_and_intraday_update_are_o1() {
+    const N: u64 = 50_000;
+    const BASE_ID: u64 = 1_000_000;
+
+    let mut gate = HierarchicalGate::new();
+    gate.reserve_sparse_scopes(0, 0, 0, 0, N as usize);
+
+    let scalar_only = ScopeLimits {
+        max_order_qty: Some(100),
+        ..ScopeLimits::default()
+    };
+
+    let t_setup_start = Instant::now();
+    for i in 0..N {
+        gate.set_scope_limits(ScopeKey::Instrument(InstrumentId(BASE_ID + i)), scalar_only)
+            .unwrap();
+    }
+    let setup_elapsed = t_setup_start.elapsed();
+    assert_eq!(gate.sparse_scope_count(), N as usize);
+    // O(1) per insert keeps 50k setup well under 2s even in unoptimized debug builds
+    // (the O(N^2) regression took >9s even in --release).
+    assert!(
+        setup_elapsed.as_secs_f64() < 2.0,
+        "bulk 50k sparse set_scope_limits regressed from O(N) to O(N^2): {setup_elapsed:?}"
+    );
+
+    // Intraday updates on a heavily populated non-aggregate tier must also be O(1).
+    let t_upd_start = Instant::now();
+    for step in 0..1_000_u64 {
+        gate.set_scope_limits(
+            ScopeKey::Instrument(InstrumentId(BASE_ID + (step % N))),
+            ScopeLimits {
+                max_order_qty: Some(100 + (step % 50)),
+                ..ScopeLimits::default()
+            },
+        )
+        .unwrap();
+    }
+    let upd_elapsed = t_upd_start.elapsed();
+    assert!(
+        upd_elapsed.as_secs_f64() < 0.5,
+        "1000 intraday updates on populated 50k tier regressed to O(N): {upd_elapsed:?}"
+    );
+
+    // Restore id 0..1000 back to max_order_qty=100 for deterministic mask & functional checks.
+    for step in 0..1_000_u64 {
+        gate.set_scope_limits(
+            ScopeKey::Instrument(InstrumentId(BASE_ID + step)),
+            scalar_only,
+        )
+        .unwrap();
+    }
+
+    let bin = serialize_bin(&gate);
+    assert_eq!(
+        bin[bin.len() - 2],
+        1_u8 << 5,
+        "only Instrument configured_tiers bit should be set"
+    );
+    assert_eq!(
+        bin[bin.len() - 1],
+        0,
+        "aggregate_tiers must remain 0 when no aggregates are set"
+    );
+
+    let rt: HierarchicalGate = deserialize_bin(&bin).unwrap();
+    assert_eq!(rt, gate);
+    assert_eq!(serialize_bin(&rt), bin);
+
+    let ctx = RiskContext {
+        venue: VenueId(1),
+        account: AccountId(1),
+        strategy: StrategyId(1),
+        underlying: UnderlyingId(1),
+        instrument: InstrumentId(BASE_ID + 42_000),
+    };
+    let ledger = ScopeOrderLedger::new();
+    assert_eq!(
+        gate.evaluate(
+            &ctx,
+            &sample_order(ctx.instrument, 100),
+            0,
+            0,
+            &NoopScopeView,
+            &ledger,
+            None,
+            TimestampNs(1),
+        ),
+        RiskVerdict::Approved
+    );
+    assert_eq!(
+        gate.evaluate(
+            &ctx,
+            &sample_order(ctx.instrument, 101),
+            0,
+            0,
+            &NoopScopeView,
+            &ledger,
+            None,
+            TimestampNs(1),
+        ),
+        RiskVerdict::Rejected(RejectReason::OrderQtyExceeded)
+    );
+}
+
+#[test]
+fn r8_02_mixed_dense_sparse_aggregate_counters_and_clone_determinism() {
+    let agg_limit = |max_orders: u32| ScopeLimits {
+        aggregates: ScopeAggregateThresholds {
+            max_open_orders: Some(max_orders),
+            ..ScopeAggregateThresholds::default()
+        },
+        ..ScopeLimits::default()
+    };
+    let scalar_limit = |max_qty: u64| ScopeLimits {
+        max_order_qty: Some(max_qty),
+        ..ScopeLimits::default()
+    };
+
+    let mut gate = HierarchicalGate::with_sparse_capacities(2, 4, 2, 2, 4);
+
+    // Global with aggregates -> scalar -> default.
+    gate.set_scope_limits(ScopeKey::Global, agg_limit(5))
+        .unwrap();
+    let bin = serialize_bin(&gate);
+    assert_eq!(bin[bin.len() - 2], 1_u8 << 0);
+    assert_eq!(bin[bin.len() - 1], 1_u8 << 0);
+
+    gate.set_scope_limits(ScopeKey::Global, scalar_limit(50))
+        .unwrap();
+    let bin = serialize_bin(&gate);
+    assert_eq!(bin[bin.len() - 2], 1_u8 << 0);
+    assert_eq!(bin[bin.len() - 1], 0);
+
+    // Mixed dense + sparse in Account tier (bit 2) and Instrument tier (bit 5).
+    gate.set_scope_limits(ScopeKey::Account(AccountId(10)), agg_limit(2))
+        .unwrap();
+    gate.set_scope_limits(ScopeKey::Account(AccountId(1_000_010)), agg_limit(3))
+        .unwrap();
+    // Overwriting an existing aggregate entry with another aggregate entry must NOT double-count.
+    gate.set_scope_limits(ScopeKey::Account(AccountId(10)), agg_limit(4))
+        .unwrap();
+    // Overwriting a non-existent dense/sparse entry with scalar-only, then promoting to aggregate.
+    gate.set_scope_limits(ScopeKey::Instrument(InstrumentId(5)), scalar_limit(20))
+        .unwrap();
+    gate.set_scope_limits(
+        ScopeKey::Instrument(InstrumentId(1_000_005)),
+        scalar_limit(25),
+    )
+    .unwrap();
+    gate.set_scope_limits(ScopeKey::Instrument(InstrumentId(5)), agg_limit(6))
+        .unwrap();
+
+    // Clone mid-way: both clone and original must maintain independent, exact O(1) counters.
+    let mut cloned = gate.clone();
+    assert_eq!(cloned, gate);
+    assert_eq!(serialize_bin(&cloned), serialize_bin(&gate));
+    assert_eq!(serialize_json(&cloned), serialize_json(&gate));
+
+    // On `gate`: clear one of the two Account aggregates; bit 2 must STAY set.
+    gate.set_scope_limits(ScopeKey::Account(AccountId(10)), scalar_limit(10))
+        .unwrap();
+    let mid_bin = serialize_bin(&gate);
+    assert_eq!(
+        mid_bin[mid_bin.len() - 1] & (1_u8 << 2),
+        1_u8 << 2,
+        "Account aggregate bit must stay set while sparse Account(1_000_010) still has aggregates"
+    );
+
+    // Clear the second Account aggregate and the Instrument aggregate, plus reset Global to default.
+    gate.set_scope_limits(ScopeKey::Account(AccountId(1_000_010)), scalar_limit(15))
+        .unwrap();
+    gate.set_scope_limits(
+        ScopeKey::Instrument(InstrumentId(5)),
+        ScopeLimits::default(),
+    )
+    .unwrap();
+    gate.set_scope_limits(ScopeKey::Global, ScopeLimits::default())
+        .unwrap();
+
+    let gate_bin = serialize_bin(&gate);
+    let gate_json = serialize_json(&gate);
+    // Global cleared (bit 0 = 0), Account (bit 2) and Instrument (bit 5) configured, 0 aggregates.
+    assert_eq!(gate_bin[gate_bin.len() - 2], (1_u8 << 2) | (1_u8 << 5));
+    assert_eq!(gate_bin[gate_bin.len() - 1], 0);
+
+    // Fresh gate configured directly with `gate`'s final state must match byte-for-byte.
+    let mut fresh = HierarchicalGate::new();
+    fresh
+        .set_scope_limits(ScopeKey::Account(AccountId(10)), scalar_limit(10))
+        .unwrap();
+    fresh
+        .set_scope_limits(ScopeKey::Account(AccountId(1_000_010)), scalar_limit(15))
+        .unwrap();
+    fresh
+        .set_scope_limits(
+            ScopeKey::Instrument(InstrumentId(5)),
+            ScopeLimits::default(),
+        )
+        .unwrap();
+    fresh
+        .set_scope_limits(
+            ScopeKey::Instrument(InstrumentId(1_000_005)),
+            scalar_limit(25),
+        )
+        .unwrap();
+    assert_eq!(gate, fresh);
+    assert_eq!(gate_bin, serialize_bin(&fresh));
+    assert_eq!(gate_json, serialize_json(&fresh));
+
+    let rt_bin: HierarchicalGate = deserialize_bin(&gate_bin).unwrap();
+    let rt_json: HierarchicalGate = deserialize_json(&gate_json).unwrap();
+    assert_eq!(rt_bin, gate);
+    assert_eq!(rt_json, gate);
+    assert_eq!(serialize_bin(&rt_bin), gate_bin);
+    assert_eq!(serialize_json(&rt_json), gate_json);
+
+    // On `cloned`: mutate differently (promote sparse Instrument to aggregate, clear Account(10) only,
+    // add Venue sparse + Strategy dense aggregates) and verify deserialization matches byte-for-byte.
+    cloned
+        .set_scope_limits(ScopeKey::Venue(VenueId(2_000_001)), agg_limit(8))
+        .unwrap();
+    cloned
+        .set_scope_limits(ScopeKey::Strategy(StrategyId(12)), scalar_limit(30))
+        .unwrap();
+    cloned
+        .set_scope_limits(ScopeKey::Account(AccountId(10)), scalar_limit(10))
+        .unwrap();
+    cloned
+        .set_scope_limits(ScopeKey::Instrument(InstrumentId(1_000_005)), agg_limit(7))
+        .unwrap();
+    let cloned_bin = serialize_bin(&cloned);
+    let cloned_json = serialize_json(&cloned);
+    // Configured: Global (0), Venue (1), Account (2), Strategy (3), Instrument (5).
+    assert_eq!(
+        cloned_bin[cloned_bin.len() - 2],
+        (1_u8 << 0) | (1_u8 << 1) | (1_u8 << 2) | (1_u8 << 3) | (1_u8 << 5)
+    );
+    // Aggregates: Venue (1), Account (2), Instrument (5).
+    assert_eq!(
+        cloned_bin[cloned_bin.len() - 1],
+        (1_u8 << 1) | (1_u8 << 2) | (1_u8 << 5)
+    );
+
+    let cloned_rt_bin: HierarchicalGate = deserialize_bin(&cloned_bin).unwrap();
+    let cloned_rt_json: HierarchicalGate = deserialize_json(&cloned_json).unwrap();
+    assert_eq!(cloned_rt_bin, cloned);
+    assert_eq!(cloned_rt_json, cloned);
+    assert_eq!(serialize_bin(&cloned_rt_bin), cloned_bin);
+    assert_eq!(serialize_json(&cloned_rt_json), cloned_json);
+
+    // Verify a deserialized gate also updates its recomputed O(1) counters accurately on further mutations.
+    let mut post_rt = cloned_rt_bin;
+    post_rt
+        .set_scope_limits(ScopeKey::Venue(VenueId(2_000_001)), scalar_limit(99))
+        .unwrap();
+    post_rt
+        .set_scope_limits(ScopeKey::Account(AccountId(1_000_010)), scalar_limit(88))
+        .unwrap();
+    let post_rt_bin = serialize_bin(&post_rt);
+    // Venue (1) and Account (2) aggregate bits must now clear, leaving only Instrument (5).
+    assert_eq!(post_rt_bin[post_rt_bin.len() - 1], 1_u8 << 5);
+    let post_rt_check: HierarchicalGate = deserialize_bin(&post_rt_bin).unwrap();
+    assert_eq!(post_rt_check, post_rt);
+    assert_eq!(serialize_bin(&post_rt_check), post_rt_bin);
 }
