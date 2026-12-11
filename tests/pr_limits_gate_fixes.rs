@@ -548,9 +548,10 @@ fn issue_20_rate_limiter_zero_timestamp_and_bucket_coverage() {
     assert!(bw.check_and_record(TimestampNs(1_000), false));
     assert!(!bw.check_and_record(TimestampNs(1_064), false));
     assert!(!bw.check_and_record(TimestampNs(1_126), false));
-    // Bucket width = div_ceil(127, 64) = 2; 64 buckets cover [437..=500] at epoch 500;
-    // at t = 1_128 (epoch 564), min_active_epoch = 501, so epoch 500 has expired.
-    assert!(bw.check_and_record(TimestampNs(1_128), false));
+    // Bucket width = div_ceil(127, 64) = 2; 64 + 1 tracked epochs cover [500..=564] at epoch 564
+    // (since t = 1_001 in epoch 500 is < 127ns from t = 1_127); expires at t = 1_130 (epoch 565).
+    assert!(!bw.check_and_record(TimestampNs(1_128), false));
+    assert!(bw.check_and_record(TimestampNs(1_130), false));
 }
 
 /// Issue #22: ctx.instrument != order.instrument_id is rejected with InvalidState.
@@ -778,9 +779,10 @@ fn issue_32_bucketed_window_differential_against_reference() {
             self.last_ts = eff;
             let cur_epoch = eff / self.bucket_width_ns;
             let nb = self.num_buckets as u64;
-            let min_active = cur_epoch.saturating_sub(nb.saturating_sub(1));
+            let slot_count = self.buckets.len() as u64;
+            let min_active = cur_epoch.saturating_sub(nb);
             let mut total = 0_u64;
-            for i in 0..self.num_buckets {
+            for i in 0..self.buckets.len() {
                 if self.bucket_epochs[i] != u64::MAX && self.bucket_epochs[i] >= min_active {
                     total = total.saturating_add(self.buckets[i]);
                 }
@@ -788,7 +790,7 @@ fn issue_32_bucketed_window_differential_against_reference() {
             if total >= self.max_commands {
                 return false;
             }
-            let slot = (cur_epoch % nb) as usize;
+            let slot = (cur_epoch % slot_count) as usize;
             if self.bucket_epochs[slot] != cur_epoch {
                 self.bucket_epochs[slot] = cur_epoch;
                 self.buckets[slot] = 0;
@@ -802,8 +804,8 @@ fn issue_32_bucketed_window_differential_against_reference() {
         let mut fast = BucketedSlidingWindow::new(max_cmd, win_ns, nb, true).unwrap();
         let bw = win_ns.div_ceil(nb as u64);
         let mut reference = ReferenceBucketed {
-            buckets: vec![0; nb],
-            bucket_epochs: vec![u64::MAX; nb],
+            buckets: vec![0; nb + 1],
+            bucket_epochs: vec![u64::MAX; nb + 1],
             bucket_width_ns: bw,
             num_buckets: nb,
             max_commands: max_cmd,
