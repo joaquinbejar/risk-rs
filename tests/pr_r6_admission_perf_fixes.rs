@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use risk_rs::{
-    AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
+    AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig, HoldToken,
     InstrumentId, InstrumentKind, LinearTierTable, NewOrderInput, OrderId, PositionEntry,
     RejectReason, RiskContext, RiskError, ScopeAggregateThresholds, ScopeExposureView, ScopeKey,
     ScopeLimits, Side, StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
@@ -637,7 +637,10 @@ fn issue78_rollback_token_o1_after_50k_pending_peak_and_exact_release() {
     // Also measure unknown/already-settled tokens (must also be O(1), no slab scan).
     let t_unknown = Instant::now();
     for i in 0..iters {
-        assert!(!gate.rollback_token(0xDEAD_0000_0000_0000 | i));
+        assert!(!gate.rollback_token(HoldToken::from_parts(
+            gate.gate_id(),
+            0xDEAD_0000_0000_0000 | i
+        )));
     }
     let dt_unknown = t_unknown.elapsed().as_nanos();
 
@@ -663,8 +666,10 @@ fn issue78_self_locating_token_generation_and_slot_reuse_safety() {
     let ord = perp(1, Side::Buy, 10, 105, 100); // IM = 100, frag_loss = 50 -> exact 150
 
     // Invalid sentinel tokens must return false cleanly.
-    assert!(!gate.rollback_token(0));
-    assert!(!gate.rollback_token(u64::MAX));
+    assert!(!gate.rollback_token(HoldToken::from_parts(gate.gate_id(), 0)));
+    assert!(!gate.rollback_token(HoldToken::from_parts(gate.gate_id(), u64::MAX)));
+    assert!(!gate.rollback_replayed_token(0));
+    assert!(!gate.rollback_replayed_token(u64::MAX));
 
     let h1 = gate
         .reserve(
@@ -679,7 +684,7 @@ fn issue78_self_locating_token_generation_and_slot_reuse_safety() {
         )
         .unwrap();
     let tok1 = h1.token();
-    assert_ne!(tok1, 0);
+    assert_ne!(tok1.raw_token(), 0);
     assert_eq!(gate.account_reserved(AccountId(1)), (50, 0));
     // Locked collateral rejects a second order.
     assert_eq!(
@@ -723,7 +728,10 @@ fn issue78_self_locating_token_generation_and_slot_reuse_safety() {
         .unwrap();
     let tok2 = h2.token();
     assert_ne!(tok2, tok1);
-    assert_eq!(tok2 & 0x00FF_FFFF, tok1 & 0x00FF_FFFF);
+    assert_eq!(
+        tok2.raw_token() & 0x00FF_FFFF,
+        tok1.raw_token() & 0x00FF_FFFF
+    );
     assert!(!gate.rollback_token(tok1));
     assert_eq!(gate.account_reserved(AccountId(1)), (50, 0));
 

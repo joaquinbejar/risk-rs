@@ -19,10 +19,10 @@ use std::time::Instant;
 
 use risk_rs::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    HierarchicalGate, InstrumentId, InstrumentKind, KillSwitchMode, LinearTierTable, NewOrderInput,
-    OptionBuybackPolicy, OrderId, PositionEntry, RejectReason, RiskContext, RiskError,
-    ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, Side, StrategyId,
-    StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
+    HierarchicalGate, HoldToken, InstrumentId, InstrumentKind, KillSwitchMode, LinearTierTable,
+    NewOrderInput, OptionBuybackPolicy, OrderId, PositionEntry, RejectReason, RiskContext,
+    RiskError, ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, Side,
+    StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
 };
 
 #[derive(Default)]
@@ -652,8 +652,9 @@ fn issue92_rollback_token_bound_to_issuing_gate_independent_and_cloned() {
         .unwrap();
     let tok_a = hold_a.token();
     let tok_b = hold_b.token();
-    assert_eq!(tok_a & 0x00FF_FFFF, 0);
-    assert_eq!(tok_b & 0x00FF_FFFF, 0);
+    assert_eq!(tok_a.raw_token() & 0x00FF_FFFF, 0);
+    assert_eq!(tok_b.raw_token() & 0x00FF_FFFF, 0);
+    assert_eq!(tok_a.raw_token(), tok_b.raw_token());
     assert_ne!(tok_a, tok_b);
 
     // Cross-gate rollback_token MUST return false and leave both holds intact.
@@ -757,8 +758,8 @@ fn issue94_per_slot_generation_uniqueness_and_reuse_isolation() {
     let ord = perp(1, Side::Buy, 1, 100, 100);
 
     // 1) Repeated reuse on slot 0 issues strictly distinct non-zero tokens; stale tokens stay invalid.
-    let mut stale_tokens = Vec::with_capacity(128);
-    let mut prev_tok = 0_u64;
+    let mut stale_tokens: Vec<HoldToken> = Vec::with_capacity(128);
+    let mut prev_tok = HoldToken::from_parts(0, 0);
     for i in 0..50_000_u64 {
         let h = gate
             .reserve(
@@ -773,8 +774,8 @@ fn issue94_per_slot_generation_uniqueness_and_reuse_isolation() {
             )
             .unwrap();
         let tok = h.token();
-        assert_ne!(tok, 0);
-        assert_eq!(tok & 0x00FF_FFFF, 0);
+        assert_ne!(tok.raw_token(), 0);
+        assert_eq!(tok.raw_token() & 0x00FF_FFFF, 0);
         assert_ne!(tok, prev_tok);
         if i < 128 {
             stale_tokens.push(tok);
@@ -809,12 +810,12 @@ fn issue94_per_slot_generation_uniqueness_and_reuse_isolation() {
     }
     let mut seen_slots = Vec::new();
     for h in &holds {
-        let slot = h.token() & 0x00FF_FFFF;
+        let slot = h.raw_token() & 0x00FF_FFFF;
         assert!(!seen_slots.contains(&slot));
         seen_slots.push(slot);
     }
     let popped = holds.pop().unwrap();
-    let recycled_slot = popped.token() & 0x00FF_FFFF;
+    let recycled_slot = popped.raw_token() & 0x00FF_FFFF;
     let old_tok = popped.token();
     gate.rollback(popped);
 
@@ -830,7 +831,7 @@ fn issue94_per_slot_generation_uniqueness_and_reuse_isolation() {
             TimestampNs(200_000),
         )
         .unwrap();
-    assert_eq!(reused.token() & 0x00FF_FFFF, recycled_slot);
+    assert_eq!(reused.raw_token() & 0x00FF_FFFF, recycled_slot);
     assert_ne!(reused.token(), old_tok);
     assert!(!gate.rollback_token(old_tok));
     gate.rollback(reused);

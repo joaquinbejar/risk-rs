@@ -714,7 +714,11 @@ fn pr_r2_issue46_hold_bound_to_gate_id_and_clone_isolation() {
         )
         .unwrap();
     assert_ne!(hold_a.token(), hold_b.token());
-    assert_eq!(hold_a.token() & 0x00FF_FFFF, hold_b.token() & 0x00FF_FFFF);
+    assert_eq!(hold_a.raw_token(), hold_b.raw_token());
+    assert_eq!(
+        hold_a.raw_token() & 0x00FF_FFFF,
+        hold_b.raw_token() & 0x00FF_FFFF
+    );
     assert_eq!(gate_b.account_reserved(AccountId(2)), (50, 0));
 
     // Second order for account 2 on B MUST reject while hold_b is active.

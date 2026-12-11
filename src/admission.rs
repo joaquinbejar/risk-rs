@@ -183,6 +183,40 @@ impl<K: SlotKey> SlotHashTable<K> {
     }
 }
 
+/// Gate-bound, replay-compatible recovery token returned by [`AdmissionHold::token`].
+///
+/// Pairs the issuing [`AdmissionGate::gate_id`] with a pure history-only
+/// `raw_token` encoding `(slot_gen << 24) | pslot`. Keeping `gate_id` in its own
+/// 64-bit field prevents cross-gate token collisions across any gate IDs or mint
+/// counts (#92), while keeping `raw_token` deterministic for journal replay via
+/// [`AdmissionGate::rollback_replayed_token`] or [`AdmissionGate::rebind_token`] (#110).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HoldToken {
+    gate_id: u64,
+    raw_token: u64,
+}
+
+impl HoldToken {
+    /// Constructs a [`HoldToken`] from its issuing gate identifier and raw slot-generation token.
+    #[must_use]
+    pub const fn from_parts(gate_id: u64, raw_token: u64) -> Self {
+        Self { gate_id, raw_token }
+    }
+
+    /// Identifier of the [`AdmissionGate`] instance that minted this token.
+    #[must_use]
+    pub const fn gate_id(self) -> u64 {
+        self.gate_id
+    }
+
+    /// Pure history-only `(slot_gen << 24) | pslot` raw token without `gate_id` mixing.
+    #[must_use]
+    pub const fn raw_token(self) -> u64 {
+        self.raw_token
+    }
+}
+
 /// Move-only linear reservation token returned by `reserve`, `resize`, or
 /// `evaluate_privileged`.
 ///
@@ -245,9 +279,20 @@ impl AdmissionHold {
         self.is_resize
     }
 
-    /// Order token identifier.
+    /// Gate-bound recovery token identifier for [`AdmissionGate::rollback_token`].
     #[must_use]
-    pub const fn token(&self) -> u64 {
+    pub const fn token(&self) -> HoldToken {
+        HoldToken {
+            gate_id: self.gate_id,
+            raw_token: self.token,
+        }
+    }
+
+    /// Pure history-only `(slot_gen << 24) | pslot` raw token for deterministic
+    /// journal replay via [`AdmissionGate::rollback_replayed_token`] or
+    /// [`AdmissionGate::rebind_token`].
+    #[must_use]
+    pub const fn raw_token(&self) -> u64 {
         self.token
     }
 }
@@ -401,7 +446,6 @@ impl LiveOrder {
 struct PendingHold {
     token: u64,
     next_gen: u64,
-    minted_gate_id: u64,
     account: AccountId,
     acct_slot: usize,
     instrument: InstrumentId,
@@ -1329,6 +1373,9 @@ pub struct AdmissionGate {
 /// Plain [`Clone::clone`] assigns a fresh `gate_id` and yields a gate **without** privileged
 /// access (neither the original [`PrivilegedCap`] nor any newly minted token works on the clone).
 /// Use [`AdmissionGate::clone_with_cap`] when transferring privileged authority to a standby clone.
+///
+/// Preserves pre-sized rule cache table length and compiled body pool capacities (cold entries,
+/// `rule_cache_bodies_len == 0`) so standby failover avoids cache thrashing and heap reallocations.
 impl Clone for AdmissionGate {
     fn clone(&self) -> Self {
         let gate_id = NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed);
@@ -1363,15 +1410,12 @@ impl Clone for AdmissionGate {
             sparse_mark_map: self.sparse_mark_map.clone(),
             next_mark_seq: self.next_mark_seq,
             resting_scratch: Vec::with_capacity(self.resting_scratch.capacity()),
-            rule_cache_tags: vec![
-                RuleCacheTag::default();
-                DEFAULT_RULE_CACHE_SETS * RULE_CACHE_WAYS
-            ],
-            rule_cache_lru: vec![0_u8; DEFAULT_RULE_CACHE_SETS],
-            rule_cache_mask: DEFAULT_RULE_CACHE_SETS - 1,
-            rule_cache_bodies: Vec::new(),
+            rule_cache_tags: vec![RuleCacheTag::default(); self.rule_cache_tags.len()],
+            rule_cache_lru: vec![0_u8; self.rule_cache_lru.len()],
+            rule_cache_mask: self.rule_cache_mask,
+            rule_cache_bodies: Vec::with_capacity(self.rule_cache_bodies.capacity()),
             rule_cache_bodies_len: 0,
-            rule_cache_free_bodies: Vec::new(),
+            rule_cache_free_bodies: Vec::with_capacity(self.rule_cache_free_bodies.capacity()),
             rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
         };
@@ -1566,6 +1610,18 @@ impl AdmissionGate {
     #[must_use]
     pub const fn gate_id(&self) -> u64 {
         self.gate_id
+    }
+
+    /// Returns the configured 4-way set-associative rule cache tag slot count.
+    #[must_use]
+    pub fn rule_cache_capacity(&self) -> usize {
+        self.rule_cache_tags.len()
+    }
+
+    /// Returns the allocated capacity of the compiled scope rule body pool.
+    #[must_use]
+    pub fn rule_cache_body_capacity(&self) -> usize {
+        self.rule_cache_bodies.capacity()
     }
 
     /// Clones this [`AdmissionGate`] along with a freshly minted [`PrivilegedCap`] bound to the
@@ -2379,7 +2435,7 @@ impl AdmissionGate {
         let is_valid_pending = self
             .pending_holds
             .get(pslot)
-            .is_some_and(|p| p.active && p.token == hold.token && p.minted_gate_id == self.gate_id);
+            .is_some_and(|p| p.active && p.token == hold.token);
         if !is_valid_pending {
             core::mem::forget(hold);
             return Err((None, RejectReason::InvalidState));
@@ -2421,19 +2477,44 @@ impl AdmissionGate {
     }
 
     /// Rolls back an unsettled pending hold on this [`AdmissionGate`] identified by its
-    /// [`AdmissionHold::token`], returning `true` if a matching active pending hold on this gate
+    /// [`HoldToken`], returning `true` if a matching active pending hold on this gate
     /// was found and settled (`O(1)` via self-locating gate-bound token; **I10**: 0 heap
-    /// allocations, #70, #78, #92, #94).
-    pub fn rollback_token(&mut self, token: u64) -> bool {
-        let pslot = (token & 0x00FF_FFFF) as usize;
+    /// allocations, #70, #78, #92, #94, #110).
+    ///
+    /// Returns `false` immediately without touching local holds when `token.gate_id()`
+    /// does not match `self.gate_id()`.
+    pub fn rollback_token(&mut self, token: HoldToken) -> bool {
+        if token.gate_id != self.gate_id {
+            return false;
+        }
+        self.rollback_replayed_token(token.raw_token)
+    }
+
+    /// Rolls back an unsettled pending hold on this [`AdmissionGate`] using a pure
+    /// history-only `raw_token` (`(slot_gen << 24) | pslot`), regardless of which
+    /// `gate_id` originally minted it during primary execution (#110).
+    ///
+    /// Returns `true` if a matching active pending hold was found and settled (`O(1)`,
+    /// zero heap allocations). Use [`AdmissionGate::rollback_token`] for cross-gate-safe
+    /// live recovery and [`AdmissionGate::rollback_replayed_token`] (or
+    /// [`AdmissionGate::rebind_token`]) for deterministic journal replay on a replica gate.
+    pub fn rollback_replayed_token(&mut self, raw_token: u64) -> bool {
+        let pslot = (raw_token & 0x00FF_FFFF) as usize;
         if !self
             .pending_holds
             .get(pslot)
-            .is_some_and(|p| p.active && p.token == token && p.minted_gate_id == self.gate_id)
+            .is_some_and(|p| p.active && p.token == raw_token)
         {
             return false;
         }
-        self.settle_pending_hold(pslot, token, true, true)
+        self.settle_pending_hold(pslot, raw_token, true, true)
+    }
+
+    /// Binds a replayed `raw_token` to this gate's `gate_id` so it can be passed to
+    /// [`AdmissionGate::rollback_token`] (#110).
+    #[must_use]
+    pub const fn rebind_token(&self, raw_token: u64) -> HoldToken {
+        HoldToken::from_parts(self.gate_id, raw_token)
     }
 
     /// Recomputes `d_lot`, `frag_loss_quanta`, `raw_loss_quanta` for a single order at `(new_mark, new_index)`.
@@ -4651,7 +4732,6 @@ impl AdmissionGate {
         let pending = PendingHold {
             token,
             next_gen,
-            minted_gate_id: self.gate_id,
             account: ctx.account,
             acct_slot,
             instrument: order.instrument_id,
@@ -5303,27 +5383,21 @@ impl AdmissionGate {
     }
 
     #[inline]
-    const fn gate_token_tag(gate_id: u64) -> u64 {
-        mix_u64(gate_id ^ 0xA076_1D64_78BD_642F) & 0xFFFF_FFFF_FF00_0000
-    }
-
-    #[inline]
     fn mint_token(&mut self, pslot: usize) -> Result<(u64, u64), RejectReason> {
         if pslot >= (1 << 24) {
             return Err(RejectReason::ArithmeticOverflow);
         }
-        let gate_tag = Self::gate_token_tag(self.gate_id);
         let mut slot_gen = self.pending_holds.get(pslot).map_or(1, |p| p.next_gen);
-        let mut token = (((slot_gen & 0x0000_00FF_FFFF_FFFF) << 24) ^ gate_tag) | (pslot as u64);
-        if token == 0 {
+        let mut raw_token = ((slot_gen & 0x0000_00FF_FFFF_FFFF) << 24) | (pslot as u64);
+        if raw_token == 0 {
             slot_gen = slot_gen.wrapping_add(1);
-            token = (((slot_gen & 0x0000_00FF_FFFF_FFFF) << 24) ^ gate_tag) | (pslot as u64);
+            raw_token = ((slot_gen & 0x0000_00FF_FFFF_FFFF) << 24) | (pslot as u64);
         }
         let next_gen = slot_gen.wrapping_add(1);
         if let Some(slot) = self.pending_holds.get_mut(pslot) {
             slot.next_gen = next_gen;
         }
-        Ok((token, next_gen))
+        Ok((raw_token, next_gen))
     }
 
     #[inline]
@@ -5790,7 +5864,7 @@ impl AdmissionEngine for AdmissionGate {
         let is_valid_pending = self
             .pending_holds
             .get(pslot)
-            .is_some_and(|p| p.active && p.token == hold.token && p.minted_gate_id == self.gate_id);
+            .is_some_and(|p| p.active && p.token == hold.token);
         if !is_valid_pending {
             core::mem::forget(hold);
             return;
@@ -6869,13 +6943,11 @@ mod tests {
         assert!(gate.rule_cache_bodies.is_empty());
 
         let cloned = gate.clone();
-        assert_eq!(
-            cloned.rule_cache_tags.len(),
-            DEFAULT_RULE_CACHE_SETS * RULE_CACHE_WAYS
-        );
-        assert_eq!(cloned.rule_cache_lru.len(), DEFAULT_RULE_CACHE_SETS);
-        assert_eq!(cloned.rule_cache_bodies.capacity(), 0);
-        assert_eq!(cloned.rule_cache_free_bodies.capacity(), 0);
+        assert_eq!(cloned.rule_cache_tags.len(), gate.rule_cache_tags.len());
+        assert_eq!(cloned.rule_cache_lru.len(), gate.rule_cache_lru.len());
+        assert_eq!(cloned.rule_cache_mask, gate.rule_cache_mask);
+        assert!(cloned.rule_cache_bodies.capacity() >= gate.rule_cache_bodies.capacity());
+        assert!(cloned.rule_cache_free_bodies.capacity() >= gate.rule_cache_free_bodies.capacity());
         assert_eq!(cloned.rule_cache_bodies_len, 0);
         assert_eq!(cloned.rule_cache_generation, 1);
     }
@@ -6992,12 +7064,11 @@ mod tests {
         let mut gate = AdmissionGate::new(AdmissionGateConfig::default(), tiers)
             .unwrap()
             .0;
-        let gate_tag = AdmissionGate::gate_token_tag(gate.gate_id);
 
         let (t1, ng1) = gate.mint_token(42).unwrap();
         assert_ne!(t1, 0);
         assert_eq!(t1 & 0x00FF_FFFF, 42);
-        assert_eq!(t1 & 0xFFFF_FFFF_FF00_0000, (1_u64 << 24) ^ gate_tag);
+        assert_eq!(t1 & 0xFFFF_FFFF_FF00_0000, 1_u64 << 24);
         assert_eq!(ng1, 2);
 
         // Slot >= 2^24 is rejected with ArithmeticOverflow.
@@ -7010,7 +7081,6 @@ mod tests {
         gate.pending_holds.push(PendingHold {
             token: 0,
             next_gen: 0x0000_00FF_FFFF_FFFF,
-            minted_gate_id: gate.gate_id,
             account: AccountId(1),
             acct_slot: 0,
             instrument: InstrumentId(1),
@@ -7071,7 +7141,7 @@ mod tests {
         let (t_max, ng_after_max) = gate.mint_token(0).unwrap();
         assert_eq!(
             t_max & 0xFFFF_FFFF_FF00_0000,
-            (0x0000_00FF_FFFF_FFFF_u64 << 24) ^ gate_tag
+            0x0000_00FF_FFFF_FFFF_u64 << 24
         );
         assert_eq!(t_max & 0x00FF_FFFF, 0);
         assert_eq!(ng_after_max, 1_u64 << 40);
@@ -7081,8 +7151,7 @@ mod tests {
         assert_eq!(t_wrap & 0x00FF_FFFF, 0);
         assert!(ng_after_wrap > ng_after_max);
 
-        // Even if gate_tag happens to be 0 and gen40 == 0 on slot 0, token == 0 is skipped.
-        gate.gate_id = 0xA076_1D64_78BD_642F; // mix_u64(0) == 0 -> gate_tag == 0
+        // Even when gen40 == 0 on slot 0, raw_token == 0 is skipped regardless of gate_id.
         gate.pending_holds[0].next_gen = 1_u64 << 40;
         let (t_nonzero, ng_nonzero) = gate.mint_token(0).unwrap();
         assert_eq!(t_nonzero, 1_u64 << 24);
