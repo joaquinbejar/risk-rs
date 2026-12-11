@@ -429,7 +429,9 @@ fn issue110_deterministic_raw_token_and_journal_replay_across_differing_gate_ids
         .unwrap();
     let journaled_raw2 = hold_p2.raw_token();
     assert_eq!(journaled_raw2, hold_r2.raw_token());
-    let rebound = replica.rebind_token(journaled_raw2);
+    let rebound = replica
+        .rebind_token(journaled_raw2)
+        .expect("unbound replica rebind_token returns Some");
     assert_eq!(rebound, hold_r2.token());
     std::mem::forget(hold_r2);
     assert!(replica.rollback_token(rebound));
@@ -1213,4 +1215,171 @@ fn issue110_r7_03_same_logical_gate_id_replays_deterministically_across_processe
     // Clean up primary's unsettled hold via its own ReplayToken.
     std::mem::forget(hold_p);
     assert!(primary.rollback_replay_token(tok_p));
+}
+
+#[test]
+fn issue110_r8_03_r8_05_rebind_token_enforces_logical_gate_id_and_rebind_replay_token() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let host = TestHost::with_collateral_all(1_000, &[1]);
+    let ord = perp(1, Side::Buy, 1, 100, 100);
+
+    let cfg_a = AdmissionGateConfig::default().with_logical_gate_id(10);
+    let cfg_b = AdmissionGateConfig::default().with_logical_gate_id(20);
+    let mut gate_a = AdmissionGate::new(cfg_a, tiers.clone()).unwrap().0;
+    let mut gate_b = AdmissionGate::new(cfg_b, tiers.clone()).unwrap().0;
+    let mut gate_unbound = AdmissionGate::new(AdmissionGateConfig::default(), tiers)
+        .unwrap()
+        .0;
+
+    let hold_a = gate_a
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_b = gate_b
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_u = gate_unbound
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+
+    // Every fresh gate starts at raw_token = 0x100_0000.
+    let raw_a = hold_a.raw_token();
+    assert_eq!(raw_a, 0x100_0000);
+    assert_eq!(hold_b.raw_token(), raw_a);
+    assert_eq!(hold_u.raw_token(), raw_a);
+
+    let a_replay = hold_a.replay_token();
+    let u_replay = hold_u.replay_token();
+
+    // R8-03 / R8-05: bound gate B rejects raw rebind_token (even for its own raw),
+    // foreign rebind_replay_token, raw rollback_replayed_token, and foreign rollback_replay_token.
+    assert_eq!(gate_b.rebind_token(raw_a), None);
+    assert_eq!(gate_b.rebind_token(hold_b.raw_token()), None);
+    assert_eq!(gate_a.rebind_token(raw_a), None);
+    assert_eq!(gate_b.rebind_replay_token(a_replay), None);
+    assert_eq!(gate_b.rebind_replay_token(u_replay), None);
+    assert_eq!(gate_unbound.rebind_replay_token(a_replay), None);
+    assert!(!gate_b.rollback_replayed_token(raw_a));
+    assert!(!gate_b.rollback_replay_token(a_replay));
+
+    // Gate B's live hold remains intact and commits cleanly.
+    gate_b.try_commit(hold_b, OrderId(1)).unwrap();
+
+    // Reserve another hold on B and verify matching ReplayToken rebinds & rolls back cleanly.
+    let hold_b2 = gate_b
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(2),
+        )
+        .unwrap();
+    let b2_replay = hold_b2.replay_token();
+    let b2_token = hold_b2.token();
+    let rebound_b2 = gate_b
+        .rebind_replay_token(b2_replay)
+        .expect("matching logical_gate_id should rebind ReplayToken");
+    assert_eq!(rebound_b2, b2_token);
+    std::mem::forget(hold_b2);
+    assert!(gate_b.rollback_token(rebound_b2));
+    assert!(!gate_b.rollback_token(rebound_b2));
+
+    // Clean up gate_a and gate_unbound holds.
+    gate_a.rollback(hold_a);
+    gate_unbound.rollback(hold_u);
+}
+
+#[test]
+fn issue110_r8_03_unbound_default_gates_rebind_and_accept_unbound_tokens_as_documented() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let host = TestHost::with_collateral_all(1_000, &[1]);
+    let ord = perp(1, Side::Buy, 1, 100, 100);
+
+    let cfg = AdmissionGateConfig::default();
+    assert_eq!(cfg.logical_gate_id, None);
+    let mut gate_u1 = AdmissionGate::new(cfg, tiers.clone()).unwrap().0;
+    let mut gate_u2 = AdmissionGate::new(cfg, tiers).unwrap().0;
+    assert_ne!(gate_u1.gate_id(), gate_u2.gate_id());
+
+    let hold_1 = gate_u1
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    let hold_2 = gate_u2
+        .reserve(
+            &ctx(1, 1, 1),
+            &ord,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+
+    let raw = hold_1.raw_token();
+    assert_eq!(hold_2.raw_token(), raw);
+
+    // On unbound default gates (logical_gate_id == None), rebind_token returns Some(...)
+    // and rebind_replay_token accepts unbound ReplayTokens (None == None), as documented.
+    let rebound_raw = gate_u2
+        .rebind_token(raw)
+        .expect("unbound gate rebind_token should return Some");
+    assert_eq!(rebound_raw, hold_2.token());
+    let rebound_replay = gate_u2
+        .rebind_replay_token(hold_1.replay_token())
+        .expect("unbound gate rebind_replay_token accepts unbound ReplayToken");
+    assert_eq!(rebound_replay, hold_2.token());
+
+    std::mem::forget(hold_2);
+    assert!(gate_u2.rollback_token(rebound_raw));
+    assert!(!gate_u2.rollback_token(rebound_replay));
+    assert_eq!(gate_u2.account_reserved(AccountId(1)), (0, 0));
+
+    // Also verify rebind_replay_token settles gate_u1 cleanly.
+    let u1_rebound = gate_u1
+        .rebind_replay_token(hold_1.replay_token())
+        .expect("unbound gate rebind_replay_token accepts own ReplayToken");
+    std::mem::forget(hold_1);
+    assert!(gate_u1.rollback_token(u1_rebound));
+    assert_eq!(gate_u1.account_reserved(AccountId(1)), (0, 0));
 }

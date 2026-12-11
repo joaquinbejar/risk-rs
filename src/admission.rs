@@ -226,7 +226,17 @@ impl HoldToken {
 /// pure history-only `raw_token` encoding `(slot_gen << 24) | pslot`. Unlike
 /// process-local [`HoldToken`], `ReplayToken` carries no process-global counter and
 /// supports serialization for deterministic cross-process journal replay via
-/// [`AdmissionGate::rollback_replay_token`] (#110).
+/// [`AdmissionGate::rollback_replay_token`] and
+/// [`AdmissionGate::rebind_replay_token`] (#110).
+///
+/// # Logical Gate Binding
+///
+/// Without [`AdmissionGateConfig::logical_gate_id`] (`None`), every unbound gate accepts
+/// every other unbound gate's `ReplayToken` and raw token (matching on `None == None`
+/// and slot generation). Setting `logical_gate_id: Some(id)` enforces logical gate
+/// binding across all rollback and rebind APIs
+/// ([`AdmissionGate::rollback_replay_token`], [`AdmissionGate::rebind_replay_token`],
+/// [`AdmissionGate::rollback_replayed_token`], and [`AdmissionGate::rebind_token`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReplayToken {
@@ -397,9 +407,17 @@ pub struct AdmissionGateConfig {
     /// Optional host-supplied deterministic logical gate identifier for cross-process
     /// journal replay via [`ReplayToken`] (#110).
     ///
-    /// When `Some(id)`, [`AdmissionHold::replay_token`] stamps `Some(id)` and
-    /// [`AdmissionGate::rollback_replay_token`] verifies it before settling, while
-    /// unbound [`AdmissionGate::rollback_replayed_token`] returns `false`.
+    /// Without `logical_gate_id` (`None`, the default), every unbound gate accepts every
+    /// other unbound gate's [`ReplayToken`] and raw token (because `None == None` and raw
+    /// slot-generation tokens start at `(1 << 24) | 0` on every gate).
+    ///
+    /// Setting `logical_gate_id: Some(id)` enforces logical gate binding across all
+    /// rollback and rebind APIs: [`AdmissionHold::replay_token`] stamps `Some(id)`,
+    /// [`AdmissionGate::rollback_replay_token`] and
+    /// [`AdmissionGate::rebind_replay_token`] verify `token.logical_gate_id() == Some(id)`
+    /// before settling or rebinding, and the unbound raw-token APIs
+    /// ([`AdmissionGate::rollback_replayed_token`] and [`AdmissionGate::rebind_token`])
+    /// refuse all calls (`false` / `None`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub logical_gate_id: Option<u64>,
 }
@@ -2570,6 +2588,11 @@ impl AdmissionGate {
     ///
     /// Checks `token.logical_gate_id() == self.config.logical_gate_id` **first** before
     /// inspecting any pending slot, returning `false` immediately on logical gate mismatch.
+    ///
+    /// Without [`AdmissionGateConfig::logical_gate_id`] (`None`), every unbound gate
+    /// accepts every other unbound gate's [`ReplayToken`] and raw token (`None == None`),
+    /// whereas setting `logical_gate_id: Some(id)` enforces logical gate binding across all
+    /// rollback and rebind APIs.
     pub fn rollback_replay_token(&mut self, token: ReplayToken) -> bool {
         if token.logical_gate_id != self.config.logical_gate_id {
             return false;
@@ -2581,12 +2604,13 @@ impl AdmissionGate {
     /// pure history-only `raw_token` (`(slot_gen << 24) | pslot`) (#110).
     ///
     /// Returns `false` immediately whenever [`AdmissionGateConfig::logical_gate_id`] is
-    /// `Some(_)`, refusing unbound raw rollback on logically bound gates.
+    /// `Some(_)`, enforcing logical gate binding across all rollback and rebind APIs.
     ///
-    /// This method and [`AdmissionGate::rebind_token`] are solely for unbound single-gate
-    /// replicas (`logical_gate_id == None`); multi-gate hosts should configure
-    /// [`AdmissionGateConfig::logical_gate_id`] and use [`ReplayToken`] with
-    /// [`AdmissionGate::rollback_replay_token`].
+    /// Without [`AdmissionGateConfig::logical_gate_id`] (`None`), every unbound gate
+    /// accepts every other unbound gate's [`ReplayToken`] and raw token; multi-gate hosts
+    /// should configure [`AdmissionGateConfig::logical_gate_id`] and use [`ReplayToken`]
+    /// with [`AdmissionGate::rollback_replay_token`] or
+    /// [`AdmissionGate::rebind_replay_token`].
     pub fn rollback_replayed_token(&mut self, raw_token: u64) -> bool {
         if self.config.logical_gate_id.is_some() {
             return false;
@@ -2610,12 +2634,47 @@ impl AdmissionGate {
     /// Binds an unbound replayed `raw_token` to this gate's process-local `gate_id` so it
     /// can be passed to [`AdmissionGate::rollback_token`] (#110).
     ///
-    /// Intended solely for unbound single-gate replicas (`logical_gate_id == None`);
-    /// multi-gate hosts should configure [`AdmissionGateConfig::logical_gate_id`] and use
-    /// [`ReplayToken`] with [`AdmissionGate::rollback_replay_token`].
+    /// Returns `None` immediately whenever [`AdmissionGateConfig::logical_gate_id`] is
+    /// `Some(_)`, and returns `Some(HoldToken::from_parts(self.gate_id, raw_token))`
+    /// only when `self.config.logical_gate_id` is `None`.
+    ///
+    /// Without [`AdmissionGateConfig::logical_gate_id`] (`None`), every unbound gate
+    /// accepts every other unbound gate's [`ReplayToken`] and raw token; multi-gate hosts
+    /// should configure [`AdmissionGateConfig::logical_gate_id`] and use [`ReplayToken`]
+    /// with [`AdmissionGate::rollback_replay_token`] or
+    /// [`AdmissionGate::rebind_replay_token`].
     #[must_use]
-    pub const fn rebind_token(&self, raw_token: u64) -> HoldToken {
-        HoldToken::from_parts(self.gate_id, raw_token)
+    pub const fn rebind_token(&self, raw_token: u64) -> Option<HoldToken> {
+        if self.config.logical_gate_id.is_some() {
+            return None;
+        }
+        Some(HoldToken::from_parts(self.gate_id, raw_token))
+    }
+
+    /// Binds a durable [`ReplayToken`] to this gate's process-local `gate_id` so it can
+    /// be passed to [`AdmissionGate::rollback_token`], verifying logical gate binding
+    /// (#110).
+    ///
+    /// Checks `token.logical_gate_id() == self.config.logical_gate_id` **first**; returns
+    /// `Some(HoldToken::from_parts(self.gate_id, token.raw_token()))` on match, else
+    /// `None`.
+    ///
+    /// Without [`AdmissionGateConfig::logical_gate_id`] (`None`), every unbound gate
+    /// accepts every other unbound gate's [`ReplayToken`] and raw token (`None == None`),
+    /// whereas setting `logical_gate_id: Some(id)` enforces logical gate binding across all
+    /// rollback and rebind APIs.
+    #[must_use]
+    pub const fn rebind_replay_token(&self, token: ReplayToken) -> Option<HoldToken> {
+        let matches = match (self.config.logical_gate_id, token.logical_gate_id) {
+            (Some(expected), Some(actual)) => expected == actual,
+            (None, None) => true,
+            _ => false,
+        };
+        if matches {
+            Some(HoldToken::from_parts(self.gate_id, token.raw_token))
+        } else {
+            None
+        }
     }
 
     /// Recomputes `d_lot`, `frag_loss_quanta`, `raw_loss_quanta` for a single order at `(new_mark, new_index)`.
