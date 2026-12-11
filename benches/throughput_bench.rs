@@ -3195,7 +3195,7 @@ fn bench_incremental_resting_index(
             cache_top.apply_order(black_box(&top_ord)).unwrap();
         }));
 
-        let spot_100 = RestingOrderExposure {
+        let spot_base = RestingOrderExposure {
             instrument_id: InstrumentId(0),
             kind: InstrumentKind::Spot,
             side: Side::Sell,
@@ -3212,13 +3212,25 @@ fn bench_incremental_resting_index(
             res_excluded: false,
             res_quanta: 0,
         };
+        let spot_orders: Vec<RestingOrderExposure> = (0..k)
+            .map(|i| RestingOrderExposure {
+                mark_price_ticks: 100 + (i as u128),
+                index_price_ticks: 100 + (i as u128),
+                ..spot_base
+            })
+            .collect();
+        let top_spot_mark = 100 + (k as u128);
+        let spot_x = RestingOrderExposure {
+            mark_price_ticks: top_spot_mark,
+            index_price_ticks: top_spot_mark,
+            ..spot_base
+        };
         let spot_x_prime = RestingOrderExposure {
             qty_lots: 1,
-            mark_price_ticks: 101,
-            index_price_ticks: 101,
-            ..spot_100
+            mark_price_ticks: top_spot_mark + 1,
+            index_price_ticks: top_spot_mark + 1,
+            ..spot_base
         };
-        let spot_orders = vec![spot_100; k];
         let mut cache_fill = IncrementalAccountCache::new(
             AccountId(1),
             FillSubsetSemantics::WorstCaseFillSubset,
@@ -3226,15 +3238,170 @@ fn bench_incremental_resting_index(
             tiers.clone(),
         )
         .unwrap();
-        cache_fill.reserve_resting_capacity(k + 2);
+        cache_fill.reserve_resting_capacity(k + 4);
         cache_fill.rebuild(&[], &spot_orders, 1);
         rows.push(measure_custom(fill_label, 128, 500, || {
-            cache_fill.apply_order(black_box(&spot_100)).unwrap();
+            cache_fill.apply_order(black_box(&spot_x)).unwrap();
             cache_fill
-                .on_fill(black_box(&spot_100), Some(black_box(&spot_x_prime)), 1)
+                .on_fill(black_box(&spot_x), Some(black_box(&spot_x_prime)), 1)
                 .unwrap();
             cache_fill.remove_order(black_box(&spot_x_prime)).unwrap();
         }));
+    }
+
+    // Issue #146 / #149 (N11-01 / N11-02 / N11-05):
+    {
+        let k = 10_000_usize;
+        let mut posless_10k: Vec<RestingOrderExposure> = (0..k)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    80,
+                    100 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let pos_top = PositionEntry {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            position_lots: 5,
+            basis_quanta: 0,
+            mark_price_ticks: 100 + (k as u128) - 1,
+            index_price_ticks: 100 + (k as u128) - 1,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+        };
+        let mut cache_t1 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_t1.reserve_resting_capacity(k + 4);
+        cache_t1.rebuild(&[], &posless_10k, 1);
+        rows.push(measure_custom(
+            "incremental_cache_positionless_remove_position_10000r",
+            128,
+            500,
+            || {
+                cache_t1.on_position_entry(black_box(&pos_top)).unwrap();
+                cache_t1
+                    .remove_position(black_box(InstrumentId(0)))
+                    .unwrap();
+            },
+        ));
+
+        let work_sell = resting_order_with_fee(
+            0,
+            Side::Sell,
+            1,
+            110,
+            95,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let work_buy = resting_order_with_fee(
+            0,
+            Side::Buy,
+            1,
+            90,
+            95,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        posless_10k.push(work_sell);
+        posless_10k.push(work_buy);
+        let mut cache_f1 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_f1.reserve_resting_capacity(k + 8);
+        cache_f1.rebuild(&[], &posless_10k, 1);
+        rows.push(measure_custom(
+            "incremental_cache_positionless_fill_through_flat_10000r",
+            128,
+            500,
+            || {
+                cache_f1.on_fill(black_box(&work_sell), None, 1).unwrap();
+                cache_f1.on_fill(black_box(&work_buy), None, 1).unwrap();
+                cache_f1.apply_order(black_box(&work_sell)).unwrap();
+                cache_f1.apply_order(black_box(&work_buy)).unwrap();
+            },
+        ));
+
+        let orders_100k: Vec<RestingOrderExposure> = (0..100_000_usize)
+            .map(|i| {
+                resting_order_with_fee(
+                    (i % 1_000) as u64,
+                    Side::Buy,
+                    1,
+                    90,
+                    100 + ((i / 1_000) as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let mut cache_100k = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_100k.rebuild(&[], &orders_100k, 1);
+        let mut ver_100k = 2_u64;
+        rows.push(measure_custom(
+            "incremental_cache_rebuild_positionless_distinct_marks_100k",
+            1,
+            16,
+            || {
+                ver_100k = ver_100k.wrapping_add(1);
+                cache_100k.rebuild(&[], black_box(&orders_100k), ver_100k);
+            },
+        ));
+
+        let orders_1m: Vec<RestingOrderExposure> = (0..1_000_000_usize)
+            .map(|i| {
+                resting_order_with_fee(
+                    (i % 1_000) as u64,
+                    Side::Buy,
+                    1,
+                    90,
+                    100 + ((i / 1_000) as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let mut cache_1m = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_1m.rebuild(&[], &orders_1m, 1);
+        let mut ver_1m = 2_u64;
+        rows.push(measure_custom(
+            "incremental_cache_rebuild_positionless_distinct_marks_1m",
+            1,
+            8,
+            || {
+                ver_1m = ver_1m.wrapping_add(1);
+                cache_1m.rebuild(&[], black_box(&orders_1m), ver_1m);
+            },
+        ));
     }
 
     // Issue #140 (N10-03): FIRST rebuild(P=0, R=100) after L_peak=10k position-less lines cancelled.
