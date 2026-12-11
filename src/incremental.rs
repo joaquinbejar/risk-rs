@@ -1410,6 +1410,29 @@ const AVL_BF_BALANCED: u32 = 0;
 const AVL_BF_LEFT_HEAVY: u32 = 1;
 const AVL_BF_RIGHT_HEAVY: u32 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MsdPhase {
+    Mark,
+    Index,
+}
+
+struct MsdSortCtx<'a> {
+    arena: &'a mut [MarkPairNode],
+    mark_diff_mask: u128,
+    index_diff_mask: u128,
+    direct: &'a mut [u32; 1024],
+    local_u64: &'a mut [(u64, u32); 2048],
+}
+
+struct MaterializeOrderState {
+    prev_pair: Option<(u128, u128)>,
+    first_pair: Option<(u128, u128)>,
+    mark_diff_mask: u128,
+    index_diff_mask: u128,
+    is_asc: bool,
+    is_desc: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MarkPairNode {
     mark: u128,
@@ -1736,15 +1759,18 @@ struct LineOverlayMemo {
 /// to position-less; removing/replacing the unique top-mark order on a position-less mixed-mark
 /// line (or transitioning a deferred positioned line to position-less) triggers at most once per
 /// line per rebuild a one-off bottom-up balanced AVL build in `materialize_line_mark_heap`
-/// (`O(R_line + D)` when monotonic, `O(R_line + D log D)` via `sort_unstable_by` otherwise, with
-/// `0` rotations and `0` heap allocations when [`Self::reserve_resting_capacity`],
-/// [`Self::try_reserve_resting_capacity`], [`Self::reserve_resting_capacity_with_mark_pairs`], or
+/// (`O(R_line + D)` when monotonic, or `O(R_line + D)` via 2-pass 16-lane intrusive MSD radix
+/// sort on `(mark, index)` using `MarkPairNode::avl_left` as a temporary bucket link with `O(1)`
+/// direct-table / inline L1 `u64` / full `u128` fast paths and bounded-stack 8-bit recursive
+/// fallback for skewed buckets, with `0` rotations and `0` heap allocations when
+/// [`Self::reserve_resting_capacity`], [`Self::try_reserve_resting_capacity`],
+/// [`Self::reserve_resting_capacity_with_mark_pairs`], or
 /// [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches
 /// or if live pairs across all lines exceed `reserved_mark_pair_capacity`), with subsequent top
 /// removals running in worst-case `O(log D)`. On a `1M`-record distinct-mark line, first-top-cancel
-/// materialization measures `~36.1 ms` reserved monotonic (`~75.6 ms` scrambled) vs `~71.0 ms`
-/// cold unreserved (`100k`: `~1.52 ms` reserved monotonic, `~3.81 ms` scrambled, `~4.47 ms`
-/// unreserved); preallocate via [`Self::reserve_resting_capacity`] or
+/// materialization measures `~36.6–38.4 ms` reserved monotonic (`~50.8–53.2 ms` scrambled) vs
+/// `~73.1–74.9 ms` cold unreserved (`100k`: `~1.48 ms` reserved monotonic, `~1.73–1.74 ms`
+/// scrambled, `~4.45–4.56 ms` unreserved); preallocate via [`Self::reserve_resting_capacity`] or
 /// [`Self::reserve_resting_capacity_with_mark_pairs`] whenever first-top-cancel tail latency
 /// matters.
 ///
@@ -1899,8 +1925,8 @@ impl IncrementalAccountCache {
     /// such lines require `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node
     /// promotion and `materialize_line_mark_heap` will allocate if total live pairs across all
     /// lines exceed `reserved_mark_pair_capacity` (on a `1M`-record distinct-mark line, first
-    /// materialization measures `~36.1 ms` reserved monotonic / `~75.6 ms` scrambled vs `~71.0 ms`
-    /// cold unreserved).
+    /// materialization measures `~36.6–38.4 ms` reserved monotonic / `~50.8–53.2 ms` scrambled vs
+    /// `~73.1–74.9 ms` cold unreserved).
     ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
@@ -2169,8 +2195,8 @@ impl IncrementalAccountCache {
     /// `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion and
     /// `materialize_line_mark_heap` will allocate if live pairs across all lines exceed
     /// `reserved_mark_pair_capacity` (on a `1M`-record distinct-mark line, first materialization
-    /// measures `~36.1 ms` reserved monotonic / `~75.6 ms` scrambled vs `~71.0 ms` cold
-    /// unreserved).
+    /// measures `~36.6–38.4 ms` reserved monotonic / `~50.8–53.2 ms` scrambled vs `~73.1–74.9 ms`
+    /// cold unreserved).
     ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
@@ -2220,9 +2246,10 @@ impl IncrementalAccountCache {
     /// trees are materialized lazily bottom-up at most once per line per rebuild when removing the
     /// unique top-mark order on a rebuilt mixed-mark position-less line (or deferred on positioned
     /// lines until transitioning to position-less), allocating on unreserved caches (`1M`
-    /// distinct-mark first materialization measures `~71.0 ms` cold unreserved vs `~36.1 ms`
-    /// reserved monotonic / `~75.6 ms` reserved scrambled; `100k`: `~4.47 ms` unreserved vs
-    /// `~1.52 ms` reserved monotonic; preallocate when first-top-cancel tail latency matters).
+    /// distinct-mark first materialization measures `~73.1–74.9 ms` cold unreserved vs `~36.6–38.4 ms`
+    /// reserved monotonic / `~50.8–53.2 ms` reserved scrambled; `100k`: `~4.45–4.56 ms` unreserved vs
+    /// `~1.48 ms` reserved monotonic / `~1.73–1.74 ms` reserved scrambled; preallocate when
+    /// first-top-cancel tail latency matters).
     pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
         let _ = self
             .try_reserve_resting_capacity_with_mark_pairs(max_resting_orders, max_resting_orders);
@@ -3136,14 +3163,717 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
+    const fn msd_key_of(node: &MarkPairNode, phase: MsdPhase) -> u128 {
+        match phase {
+            MsdPhase::Mark => node.mark,
+            MsdPhase::Index => node.index,
+        }
+    }
+
+    #[inline]
+    fn sort_2_mark_pairs_pair(arena: &[MarkPairNode], n0: u32, n1: u32, out: &mut [u32]) {
+        let a0 = &arena[n0 as usize];
+        let a1 = &arena[n1 as usize];
+        if (a0.mark, a0.index) <= (a1.mark, a1.index) {
+            out[0] = n0;
+            out[1] = n1;
+        } else {
+            out[0] = n1;
+            out[1] = n0;
+        }
+    }
+
+    #[inline]
+    fn sort_2_mark_pairs(arena: &[MarkPairNode], head: u32, out: &mut [u32]) {
+        let n0 = head;
+        let n1 = arena[n0 as usize].avl_left;
+        Self::sort_2_mark_pairs_pair(arena, n0, n1, out);
+    }
+
+    #[inline]
+    fn drain_bucket_chain(arena: &[MarkPairNode], head: u32, out: &mut [u32]) {
+        let mut cur = head;
+        for dst in out.iter_mut() {
+            *dst = cur;
+            cur = arena[cur as usize].avl_left;
+        }
+        debug_assert_eq!(cur, EMPTY_NODE);
+    }
+
+    #[inline]
+    fn drain_bucket_lanes(arena: &[MarkPairNode], lanes: &[u32], cnt: usize, out: &mut [u32]) {
+        let mut w = 0_usize;
+        for &head in &lanes[..cnt.min(16)] {
+            let mut cur = head;
+            while cur != EMPTY_NODE {
+                if w < out.len() {
+                    out[w] = cur;
+                }
+                w += 1;
+                cur = arena[cur as usize].avl_left;
+            }
+        }
+        debug_assert_eq!(w, cnt);
+    }
+
+    #[inline]
+    fn try_direct_table_sort_bucket(
+        arena: &[MarkPairNode],
+        direct: &mut [u32; 1024],
+        head: u32,
+        cnt: usize,
+        out: &mut [u32],
+        phase: MsdPhase,
+        rem_bits: u32,
+    ) -> bool {
+        debug_assert!((1..=10).contains(&rem_bits));
+        let table_len = 1_usize << rem_bits;
+        let low_mask = (table_len as u128) - 1;
+        let mut cur = head;
+        let mut collision = false;
+        while cur != EMPTY_NODE {
+            let node = &arena[cur as usize];
+            let key = Self::msd_key_of(node, phase);
+            let slot = ((key & low_mask) as usize) & 1023;
+            if direct[slot] != EMPTY_NODE {
+                collision = true;
+                break;
+            }
+            direct[slot] = cur;
+            cur = node.avl_left;
+        }
+        if collision {
+            let mut p = head;
+            while p != cur {
+                let node = &arena[p as usize];
+                let key = Self::msd_key_of(node, phase);
+                let slot = ((key & low_mask) as usize) & 1023;
+                direct[slot] = EMPTY_NODE;
+                p = node.avl_left;
+            }
+            return false;
+        }
+        let mut w = 0_usize;
+        for slot_ref in &mut direct[..table_len] {
+            let idx = *slot_ref;
+            if idx != EMPTY_NODE {
+                if w < out.len() {
+                    out[w] = idx;
+                }
+                w += 1;
+                *slot_ref = EMPTY_NODE;
+            }
+        }
+        debug_assert_eq!(w, cnt);
+        true
+    }
+
+    #[inline]
+    fn try_direct_table_sort_lanes(
+        arena: &[MarkPairNode],
+        direct: &mut [u32; 1024],
+        lanes: &[u32],
+        cnt: usize,
+        out: &mut [u32],
+        phase: MsdPhase,
+        rem_bits: u32,
+    ) -> bool {
+        debug_assert!((1..=10).contains(&rem_bits));
+        let table_len = 1_usize << rem_bits;
+        if cnt > table_len {
+            return false;
+        }
+        let low_mask = (table_len as u128) - 1;
+        let q = cnt >> 4;
+        let rem = cnt & 15;
+
+        let mut c: [u32; 16] = [
+            lanes[0], lanes[1], lanes[2], lanes[3], lanes[4], lanes[5], lanes[6], lanes[7],
+            lanes[8], lanes[9], lanes[10], lanes[11], lanes[12], lanes[13], lanes[14], lanes[15],
+        ];
+
+        for _ in 0..q {
+            let n0 = &arena[c[0] as usize];
+            let n1 = &arena[c[1] as usize];
+            let n2 = &arena[c[2] as usize];
+            let n3 = &arena[c[3] as usize];
+            let n4 = &arena[c[4] as usize];
+            let n5 = &arena[c[5] as usize];
+            let n6 = &arena[c[6] as usize];
+            let n7 = &arena[c[7] as usize];
+            let n8 = &arena[c[8] as usize];
+            let n9 = &arena[c[9] as usize];
+            let n10 = &arena[c[10] as usize];
+            let n11 = &arena[c[11] as usize];
+            let n12 = &arena[c[12] as usize];
+            let n13 = &arena[c[13] as usize];
+            let n14 = &arena[c[14] as usize];
+            let n15 = &arena[c[15] as usize];
+
+            let slots = [
+                ((Self::msd_key_of(n0, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n1, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n2, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n3, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n4, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n5, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n6, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n7, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n8, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n9, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n10, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n11, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n12, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n13, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n14, phase) & low_mask) as usize) & 1023,
+                ((Self::msd_key_of(n15, phase) & low_mask) as usize) & 1023,
+            ];
+            let nexts = [
+                n0.avl_left,
+                n1.avl_left,
+                n2.avl_left,
+                n3.avl_left,
+                n4.avl_left,
+                n5.avl_left,
+                n6.avl_left,
+                n7.avl_left,
+                n8.avl_left,
+                n9.avl_left,
+                n10.avl_left,
+                n11.avl_left,
+                n12.avl_left,
+                n13.avl_left,
+                n14.avl_left,
+                n15.avl_left,
+            ];
+            for k in 0..16 {
+                let slot = slots[k];
+                if direct[slot] != EMPTY_NODE {
+                    direct[..table_len].fill(EMPTY_NODE);
+                    return false;
+                }
+                direct[slot] = c[k];
+            }
+            c = nexts;
+        }
+
+        for &cur in &c[..rem] {
+            let key = Self::msd_key_of(&arena[cur as usize], phase);
+            let slot = ((key & low_mask) as usize) & 1023;
+            if direct[slot] != EMPTY_NODE {
+                direct[..table_len].fill(EMPTY_NODE);
+                return false;
+            }
+            direct[slot] = cur;
+        }
+
+        let mut w = 0_usize;
+        for slot_ref in &mut direct[..table_len] {
+            let idx = *slot_ref;
+            if idx != EMPTY_NODE {
+                if w < out.len() {
+                    out[w] = idx;
+                }
+                w += 1;
+                *slot_ref = EMPTY_NODE;
+            }
+        }
+        debug_assert_eq!(w, cnt);
+        true
+    }
+
+    #[inline]
+    fn finish_u64_slice_sort(
+        arena: &[MarkPairNode],
+        slice: &mut [(u64, u32)],
+        out: &mut [u32],
+        phase: MsdPhase,
+        need_index_tiebreak: bool,
+    ) {
+        slice.sort_unstable();
+        if phase == MsdPhase::Mark && need_index_tiebreak {
+            let len = slice.len();
+            let mut s = 0_usize;
+            while s < len {
+                let k = slice[s].0;
+                let mut e = s + 1;
+                while e < len && slice[e].0 == k {
+                    e += 1;
+                }
+                if e - s >= 2 {
+                    slice[s..e].sort_unstable_by(|a, b| {
+                        arena[a.1 as usize].index.cmp(&arena[b.1 as usize].index)
+                    });
+                }
+                s = e;
+            }
+        }
+        for (dst, &(_, idx)) in out.iter_mut().zip(slice.iter()) {
+            *dst = idx;
+        }
+    }
+
+    #[inline]
+    fn sort_bucket_u64_inline(
+        arena: &[MarkPairNode],
+        local_u64: &mut [(u64, u32); 2048],
+        head: u32,
+        cnt: usize,
+        out: &mut [u32],
+        phase: MsdPhase,
+        need_index_tiebreak: bool,
+    ) {
+        let mut cur = head;
+        let mut i = 0_usize;
+        while cur != EMPTY_NODE && i < cnt {
+            let node = &arena[cur as usize];
+            local_u64[i] = (Self::msd_key_of(node, phase) as u64, cur);
+            i += 1;
+            cur = node.avl_left;
+        }
+        debug_assert_eq!(i, cnt);
+        debug_assert_eq!(cur, EMPTY_NODE);
+        Self::finish_u64_slice_sort(arena, &mut local_u64[..i], out, phase, need_index_tiebreak);
+    }
+
+    #[inline]
+    fn sort_lanes_u64_inline(
+        arena: &[MarkPairNode],
+        local_u64: &mut [(u64, u32); 2048],
+        lanes: &[u32],
+        cnt: usize,
+        out: &mut [u32],
+        phase: MsdPhase,
+        need_index_tiebreak: bool,
+    ) {
+        let mut i = 0_usize;
+        for &head in &lanes[..cnt.min(16)] {
+            let mut cur = head;
+            while cur != EMPTY_NODE && i < cnt {
+                let node = &arena[cur as usize];
+                local_u64[i] = (Self::msd_key_of(node, phase) as u64, cur);
+                i += 1;
+                cur = node.avl_left;
+            }
+        }
+        debug_assert_eq!(i, cnt);
+        Self::finish_u64_slice_sort(arena, &mut local_u64[..i], out, phase, need_index_tiebreak);
+    }
+
+    #[inline(never)]
+    fn sort_bucket_full_u128_inline(arena: &[MarkPairNode], head: u32, out: &mut [u32]) {
+        let mut local_full = [(0_u128, 0_u128, 0_u32); 512];
+        let mut cur = head;
+        let mut i = 0_usize;
+        while cur != EMPTY_NODE && i < local_full.len() {
+            let node = &arena[cur as usize];
+            local_full[i] = (node.mark, node.index, cur);
+            i += 1;
+            cur = node.avl_left;
+        }
+        debug_assert_eq!(i, out.len());
+        debug_assert_eq!(cur, EMPTY_NODE);
+        let slice = &mut local_full[..i];
+        slice.sort_unstable();
+        for (dst, &(_, _, idx)) in out.iter_mut().zip(slice.iter()) {
+            *dst = idx;
+        }
+    }
+
+    #[inline(never)]
+    fn sort_lanes_full_u128_inline(
+        arena: &[MarkPairNode],
+        lanes: &[u32],
+        cnt: usize,
+        out: &mut [u32],
+    ) {
+        let mut local_full = [(0_u128, 0_u128, 0_u32); 512];
+        let mut i = 0_usize;
+        for &head in &lanes[..cnt.min(16)] {
+            let mut cur = head;
+            while cur != EMPTY_NODE && i < local_full.len() {
+                let node = &arena[cur as usize];
+                local_full[i] = (node.mark, node.index, cur);
+                i += 1;
+                cur = node.avl_left;
+            }
+        }
+        debug_assert_eq!(i, out.len());
+        let slice = &mut local_full[..i];
+        slice.sort_unstable();
+        for (dst, &(_, _, idx)) in out.iter_mut().zip(slice.iter()) {
+            *dst = idx;
+        }
+    }
+
+    #[inline]
+    fn resolve_active_hi(
+        mark_diff_mask: u128,
+        index_diff_mask: u128,
+        phase: MsdPhase,
+        rem_hi: u32,
+    ) -> Option<(MsdPhase, u32)> {
+        let mut cur_phase = phase;
+        let mut cur_rem_hi = rem_hi;
+        loop {
+            let diff_mask = match cur_phase {
+                MsdPhase::Mark => mark_diff_mask,
+                MsdPhase::Index => index_diff_mask,
+            };
+            let rem_mask = if cur_rem_hi >= 128 {
+                diff_mask
+            } else if cur_rem_hi == 0 {
+                0
+            } else {
+                diff_mask & ((1_u128 << cur_rem_hi) - 1)
+            };
+            if rem_mask != 0 {
+                return Some((cur_phase, 128 - rem_mask.leading_zeros()));
+            }
+            match cur_phase {
+                MsdPhase::Mark if index_diff_mask != 0 => {
+                    cur_phase = MsdPhase::Index;
+                    cur_rem_hi = 128;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn msd_sort_lanes_8bit(
+        ctx: &mut MsdSortCtx<'_>,
+        lanes: &[u32],
+        cnt: usize,
+        out: &mut [u32],
+        phase: MsdPhase,
+        rem_hi: u32,
+    ) {
+        if cnt == 0 {
+            return;
+        }
+        if cnt == 1 {
+            out[0] = lanes[0];
+            return;
+        }
+        if cnt == 2 {
+            Self::sort_2_mark_pairs_pair(ctx.arena, lanes[0], lanes[1], out);
+            return;
+        }
+
+        let Some((cur_phase, active_hi)) =
+            Self::resolve_active_hi(ctx.mark_diff_mask, ctx.index_diff_mask, phase, rem_hi)
+        else {
+            Self::drain_bucket_lanes(ctx.arena, lanes, cnt, out);
+            return;
+        };
+
+        if active_hi <= 10
+            && Self::try_direct_table_sort_lanes(
+                ctx.arena, ctx.direct, lanes, cnt, out, cur_phase, active_hi,
+            )
+        {
+            return;
+        }
+
+        if active_hi <= 64 && cnt <= 2048 {
+            Self::sort_lanes_u64_inline(
+                ctx.arena,
+                ctx.local_u64,
+                lanes,
+                cnt,
+                out,
+                cur_phase,
+                ctx.index_diff_mask != 0,
+            );
+            return;
+        }
+
+        if active_hi > 64 && cnt <= 512 {
+            Self::sort_lanes_full_u128_inline(ctx.arena, lanes, cnt, out);
+            return;
+        }
+
+        let lo = active_hi.saturating_sub(8);
+        let width = active_hi - lo;
+        let num_buckets = 1_usize << width;
+        let bucket_mask = (num_buckets as u128) - 1;
+
+        let mut heads = [EMPTY_NODE; 256];
+        let mut counts = [0_u32; 256];
+        for &head in &lanes[..cnt.min(16)] {
+            let mut cur = head;
+            while cur != EMPTY_NODE {
+                let node = &mut ctx.arena[cur as usize];
+                let next = node.avl_left;
+                let key = Self::msd_key_of(node, cur_phase);
+                let b = (((key >> lo) & bucket_mask) as usize) & 255;
+                node.avl_left = heads[b];
+                heads[b] = cur;
+                counts[b] += 1;
+                cur = next;
+            }
+        }
+
+        Self::resolve_8bit_buckets(ctx, &heads, &counts, num_buckets, out, cur_phase, lo, cnt);
+    }
+
+    fn msd_sort_bucket_8bit(
+        ctx: &mut MsdSortCtx<'_>,
+        head: u32,
+        cnt: usize,
+        out: &mut [u32],
+        phase: MsdPhase,
+        rem_hi: u32,
+    ) {
+        if cnt == 0 {
+            return;
+        }
+        if cnt == 1 {
+            out[0] = head;
+            return;
+        }
+        if cnt == 2 {
+            Self::sort_2_mark_pairs(ctx.arena, head, out);
+            return;
+        }
+
+        let Some((cur_phase, active_hi)) =
+            Self::resolve_active_hi(ctx.mark_diff_mask, ctx.index_diff_mask, phase, rem_hi)
+        else {
+            Self::drain_bucket_chain(ctx.arena, head, out);
+            return;
+        };
+
+        if active_hi <= 10
+            && Self::try_direct_table_sort_bucket(
+                ctx.arena, ctx.direct, head, cnt, out, cur_phase, active_hi,
+            )
+        {
+            return;
+        }
+
+        if active_hi <= 64 && cnt <= 2048 {
+            Self::sort_bucket_u64_inline(
+                ctx.arena,
+                ctx.local_u64,
+                head,
+                cnt,
+                out,
+                cur_phase,
+                ctx.index_diff_mask != 0,
+            );
+            return;
+        }
+
+        if active_hi > 64 && cnt <= 512 {
+            Self::sort_bucket_full_u128_inline(ctx.arena, head, out);
+            return;
+        }
+
+        let lo = active_hi.saturating_sub(8);
+        let width = active_hi - lo;
+        let num_buckets = 1_usize << width;
+        let bucket_mask = (num_buckets as u128) - 1;
+
+        let mut heads = [EMPTY_NODE; 256];
+        let mut counts = [0_u32; 256];
+        let mut cur = head;
+        while cur != EMPTY_NODE {
+            let node = &mut ctx.arena[cur as usize];
+            let next = node.avl_left;
+            let key = Self::msd_key_of(node, cur_phase);
+            let b = (((key >> lo) & bucket_mask) as usize) & 255;
+            node.avl_left = heads[b];
+            heads[b] = cur;
+            counts[b] += 1;
+            cur = next;
+        }
+
+        Self::resolve_8bit_buckets(ctx, &heads, &counts, num_buckets, out, cur_phase, lo, cnt);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_8bit_buckets(
+        ctx: &mut MsdSortCtx<'_>,
+        heads: &[u32; 256],
+        counts: &[u32; 256],
+        num_buckets: usize,
+        out: &mut [u32],
+        cur_phase: MsdPhase,
+        lo: u32,
+        total_cnt: usize,
+    ) {
+        let mut write_pos = 0_usize;
+        for b in 0..num_buckets {
+            let c = counts[b] as usize;
+            if c == 0 {
+                continue;
+            }
+            let sub_head = heads[b];
+            let sub_out = &mut out[write_pos..write_pos + c];
+            write_pos += c;
+
+            if c == 1 {
+                sub_out[0] = sub_head;
+                continue;
+            }
+            if c == 2 {
+                Self::sort_2_mark_pairs(ctx.arena, sub_head, sub_out);
+                continue;
+            }
+
+            if lo == 0 {
+                if cur_phase == MsdPhase::Mark && ctx.index_diff_mask != 0 {
+                    Self::msd_sort_bucket_8bit(ctx, sub_head, c, sub_out, MsdPhase::Index, 128);
+                } else {
+                    Self::drain_bucket_chain(ctx.arena, sub_head, sub_out);
+                }
+            } else if lo <= 10
+                && Self::try_direct_table_sort_bucket(
+                    ctx.arena, ctx.direct, sub_head, c, sub_out, cur_phase, lo,
+                )
+            {
+                continue;
+            } else if lo <= 64 && c <= 2048 {
+                Self::sort_bucket_u64_inline(
+                    ctx.arena,
+                    ctx.local_u64,
+                    sub_head,
+                    c,
+                    sub_out,
+                    cur_phase,
+                    ctx.index_diff_mask != 0,
+                );
+            } else if lo > 64 && c <= 512 {
+                Self::sort_bucket_full_u128_inline(ctx.arena, sub_head, sub_out);
+            } else {
+                Self::msd_sort_bucket_8bit(ctx, sub_head, c, sub_out, cur_phase, lo);
+            }
+        }
+        debug_assert_eq!(write_pos, total_cnt);
+    }
+
+    #[inline(never)]
+    fn msd_sort_mark_pairs(
+        arena: &mut [MarkPairNode],
+        buf: &mut [u32],
+        mark_diff_mask: u128,
+        index_diff_mask: u128,
+    ) {
+        let d = buf.len();
+        if d <= 1 {
+            return;
+        }
+        if d <= 64 {
+            buf.sort_unstable_by(|&a, &b| {
+                let na = &arena[a as usize];
+                let nb = &arena[b as usize];
+                (na.mark, na.index).cmp(&(nb.mark, nb.index))
+            });
+            return;
+        }
+
+        let (phase, hi) = if mark_diff_mask != 0 {
+            (MsdPhase::Mark, 128 - mark_diff_mask.leading_zeros())
+        } else if index_diff_mask != 0 {
+            (MsdPhase::Index, 128 - index_diff_mask.leading_zeros())
+        } else {
+            return;
+        };
+        let lo = hi.saturating_sub(10);
+        let width = hi - lo;
+        let num_buckets = 1_usize << width;
+        let bucket_mask = (num_buckets as u128) - 1;
+
+        let mut heads_16 = [EMPTY_NODE; 16_384];
+        let mut counts = [0_u32; 1024];
+        for &idx in buf.iter() {
+            let node = &mut arena[idx as usize];
+            let key = Self::msd_key_of(node, phase);
+            let b = (((key >> lo) & bucket_mask) as usize) & 1023;
+            let c = counts[b];
+            counts[b] = c + 1;
+            let head_idx = (b << 4) | ((c as usize) & 15);
+            node.avl_left = heads_16[head_idx];
+            heads_16[head_idx] = idx;
+        }
+
+        let mut direct = [EMPTY_NODE; 1024];
+        let mut local_u64 = [(0_u64, 0_u32); 2048];
+        let mut ctx = MsdSortCtx {
+            arena,
+            mark_diff_mask,
+            index_diff_mask,
+            direct: &mut direct,
+            local_u64: &mut local_u64,
+        };
+
+        let mut write_pos = 0_usize;
+        for b in 0..num_buckets {
+            let cnt = counts[b] as usize;
+            if cnt == 0 {
+                continue;
+            }
+            let lanes = &heads_16[(b << 4)..((b << 4) + 16)];
+            let out = &mut buf[write_pos..write_pos + cnt];
+            write_pos += cnt;
+
+            if cnt == 1 {
+                out[0] = lanes[0];
+                continue;
+            }
+            if cnt == 2 {
+                Self::sort_2_mark_pairs_pair(ctx.arena, lanes[0], lanes[1], out);
+                continue;
+            }
+
+            if lo == 0 {
+                if phase == MsdPhase::Mark && index_diff_mask != 0 {
+                    Self::msd_sort_lanes_8bit(&mut ctx, lanes, cnt, out, MsdPhase::Index, 128);
+                } else {
+                    Self::drain_bucket_lanes(ctx.arena, lanes, cnt, out);
+                }
+                continue;
+            }
+
+            if lo <= 10
+                && Self::try_direct_table_sort_lanes(
+                    ctx.arena, ctx.direct, lanes, cnt, out, phase, lo,
+                )
+            {
+                continue;
+            }
+
+            if lo <= 64 && cnt <= 2048 {
+                Self::sort_lanes_u64_inline(
+                    ctx.arena,
+                    ctx.local_u64,
+                    lanes,
+                    cnt,
+                    out,
+                    phase,
+                    index_diff_mask != 0,
+                );
+                continue;
+            }
+
+            if lo > 64 && cnt <= 512 {
+                Self::sort_lanes_full_u128_inline(ctx.arena, lanes, cnt, out);
+                continue;
+            }
+
+            Self::msd_sort_lanes_8bit(&mut ctx, lanes, cnt, out, phase, lo);
+        }
+        debug_assert_eq!(write_pos, d);
+    }
+
+    #[inline]
     fn record_materialize_mark_pair(
         &mut self,
         line_u32: u32,
         pair: (u128, u128),
         count: u64,
-        prev_pair: &mut Option<(u128, u128)>,
-        is_asc: &mut bool,
-        is_desc: &mut bool,
+        order_state: &mut MaterializeOrderState,
     ) {
         let h = Self::mark_pair_hash(line_u32, pair.0, pair.1);
         if let Some(existing) = self.find_mark_pair_node(line_u32, pair.0, pair.1, h) {
@@ -3153,15 +3883,21 @@ impl IncrementalAccountCache {
         } else if let Some(new_node) =
             self.insert_mark_pair_node_with_hash(line_u32, pair.0, pair.1, count, h)
         {
-            if let Some(prev) = *prev_pair {
+            if let Some(prev) = order_state.prev_pair {
                 if pair < prev {
-                    *is_asc = false;
+                    order_state.is_asc = false;
                 }
                 if pair > prev {
-                    *is_desc = false;
+                    order_state.is_desc = false;
                 }
             }
-            *prev_pair = Some(pair);
+            order_state.prev_pair = Some(pair);
+            if let Some(fp) = order_state.first_pair {
+                order_state.mark_diff_mask |= pair.0 ^ fp.0;
+                order_state.index_diff_mask |= pair.1 ^ fp.1;
+            } else {
+                order_state.first_pair = Some(pair);
+            }
             self.mark_pair_materialize_buf.push(new_node);
         }
     }
@@ -3189,9 +3925,14 @@ impl IncrementalAccountCache {
         let mut single_pair: Option<(u128, u128)> = None;
         let mut single_count: u64 = 0;
         let mut has_multiple_pairs = false;
-        let mut prev_pushed_pair: Option<(u128, u128)> = None;
-        let mut is_asc = true;
-        let mut is_desc = true;
+        let mut order_state = MaterializeOrderState {
+            prev_pair: None,
+            first_pair: None,
+            mark_diff_mask: 0,
+            index_diff_mask: 0,
+            is_asc: true,
+            is_desc: true,
+        };
         let mut total_orders: u64 = 0;
 
         let mut cur = self.lines.resting_heads[line_idx];
@@ -3233,21 +3974,12 @@ impl IncrementalAccountCache {
                                 line_u32,
                                 sp,
                                 single_count,
-                                &mut prev_pushed_pair,
-                                &mut is_asc,
-                                &mut is_desc,
+                                &mut order_state,
                             );
                         }
                     }
                 }
-                self.record_materialize_mark_pair(
-                    line_u32,
-                    pair,
-                    count,
-                    &mut prev_pushed_pair,
-                    &mut is_asc,
-                    &mut is_desc,
-                );
+                self.record_materialize_mark_pair(line_u32, pair, count, &mut order_state);
             }
             cur = next_cur;
         }
@@ -3256,17 +3988,17 @@ impl IncrementalAccountCache {
         if has_multiple_pairs {
             let d = self.mark_pair_materialize_buf.len();
             if d >= 2 {
-                if is_asc {
+                if order_state.is_asc {
                     // Already sorted in ascending `(mark, index)` order.
-                } else if is_desc {
+                } else if order_state.is_desc {
                     self.mark_pair_materialize_buf.reverse();
                 } else {
-                    let arena = &self.mark_pair_arena;
-                    self.mark_pair_materialize_buf.sort_unstable_by(|&a, &b| {
-                        let na = &arena[a as usize];
-                        let nb = &arena[b as usize];
-                        (na.mark, na.index).cmp(&(nb.mark, nb.index))
-                    });
+                    Self::msd_sort_mark_pairs(
+                        &mut self.mark_pair_arena,
+                        &mut self.mark_pair_materialize_buf,
+                        order_state.mark_diff_mask,
+                        order_state.index_diff_mask,
+                    );
                 }
                 let tree_root = Self::link_sorted_mark_pair_avl(
                     &mut self.mark_pair_arena,
@@ -4605,15 +5337,16 @@ impl IncrementalAccountCache {
     ///   the unique top-mark order on a positioned (`pos_count > 0 || q_lots != 0`) line defers
     ///   materialization in `O(1)` (`top_count = 0`) until [`Self::remove_position`] / transition to
     ///   position-less; removing it on a position-less line runs a one-off bottom-up balanced AVL
-    ///   build in `materialize_line_mark_heap` (`O(R_line + D)` when monotonic, `O(R_line + D log D)`
-    ///   via `sort_unstable_by` otherwise) at most once per line per rebuild (`0` heap allocations
-    ///   when [`Self::reserve_resting_capacity`] /
+    ///   build in `materialize_line_mark_heap` (`O(R_line + D)` monotonic fast path or 2-pass
+    ///   16-lane intrusive MSD radix sort on `(mark, index)` with `O(1)` direct-table / inline
+    ///   `u64` / full `u128` fast paths and bounded-stack 8-bit recursive fallback) at most once per
+    ///   line per rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches,
-    ///   where `1M` distinct-mark first materialization measures `~71.0 ms` cold unreserved vs
-    ///   `~36.1 ms` reserved monotonic / `~75.6 ms` reserved scrambled; `100k`: `~4.47 ms`
-    ///   unreserved vs `~1.52 ms` reserved monotonic — preallocate whenever first-top-cancel tail
-    ///   latency matters), with subsequent arbitrary and top-mark removals in worst-case
-    ///   `O(log D)`.
+    ///   where `1M` distinct-mark first materialization measures `~73.1–74.9 ms` cold unreserved vs
+    ///   `~36.6–38.4 ms` reserved monotonic / `~50.8–53.2 ms` reserved scrambled; `100k`: `~4.45–4.56 ms`
+    ///   unreserved vs `~1.48 ms` reserved monotonic / `~1.73–1.74 ms` reserved scrambled —
+    ///   preallocate whenever first-top-cancel tail latency matters), with subsequent arbitrary and
+    ///   top-mark removals in worst-case `O(log D)`.
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
@@ -4714,15 +5447,16 @@ impl IncrementalAccountCache {
     ///   a mixed-mark line built by [`Self::rebuild`] (`0 < top_count < total`, or a deferred
     ///   `pos_count == 0` line whose fill closes `q_lots` back to `0`), filling/replacing the
     ///   unique top-mark order with a lower mark or `None` on a position-less line runs a one-off
-    ///   bottom-up balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)` when
-    ///   monotonic, `O(R_line + D log D)` via `sort_unstable_by` otherwise) at most once per line
-    ///   per rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
+    ///   bottom-up balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)` monotonic
+    ///   fast path or 2-pass 16-lane intrusive MSD radix sort on `(mark, index)`) at most once per
+    ///   line per rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
     ///   [`Self::try_reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] /
     ///   [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized for all live pairs summed
     ///   across lines; allocates on unreserved caches — `1M` first materialization measures
-    ///   `~71.0 ms` unreserved vs `~36.1 ms` reserved monotonic / `~75.6 ms` reserved scrambled;
-    ///   `100k`: `~4.47 ms` unreserved vs `~1.52 ms` reserved monotonic — or if live pairs exceed
+    ///   `~73.1–74.9 ms` unreserved vs `~36.6–38.4 ms` reserved monotonic / `~50.8–53.2 ms` reserved
+    ///   scrambled; `100k`: `~4.45–4.56 ms` unreserved vs `~1.48 ms` reserved monotonic /
+    ///   `~1.73–1.74 ms` reserved scrambled — or if live pairs exceed
     ///   `reserved_mark_pair_capacity`; deferred in `O(1)` on positioned lines until transitioning
     ///   to position-less), with subsequent top operations in worst-case `O(log D)`.
     ///
@@ -5120,12 +5854,12 @@ impl IncrementalAccountCache {
     /// - If `pos_count == 1` and resting orders remain, transitions the line to position-less
     ///   (`pos_count = 0, q_lots = 0`), resolves position-less mark tracking from the live
     ///   resting orders (running the one-off bottom-up `materialize_line_mark_heap` balanced AVL
-    ///   build — `O(R_line + D)` when monotonic, `O(R_line + D log D)` via `sort_unstable_by`
-    ///   otherwise — only if top-mark tracking was deferred on a mixed-mark positioned line; `0`
+    ///   build — `O(R_line + D)` monotonic fast path or 2-pass 16-lane intrusive MSD radix sort on
+    ///   `(mark, index)` — only if top-mark tracking was deferred on a mixed-mark positioned line; `0`
     ///   heap allocations when [`Self::reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized, whereas unreserved `1M`
-    ///   first materialization measures `~71.0 ms` vs `~36.1 ms` reserved monotonic / `~75.6 ms`
-    ///   reserved scrambled), and (when
+    ///   first materialization measures `~73.1–74.9 ms` vs `~36.6–38.4 ms` reserved monotonic /
+    ///   `~50.8–53.2 ms` reserved scrambled), and (when
     ///   `!orders_stale && !resting_marks_dirty`) updates the line mark to the lexicographic
     ///   maximum across those live resting orders, or marks `orders_stale = true` if a dirty line
     ///   holds mixed or off-mark resting orders.
@@ -8541,6 +9275,234 @@ mod tests {
         assert_freshly_materialized_bf_only_neg1_or_0(
             &dirty_cache,
             dirty_cache.lines.posless_heap_root[d_line],
+        );
+    }
+
+    #[test]
+    fn issue159_n15_01_msd_sort_mark_pairs_all_branches_and_avl_invariants() {
+        let verify_msd = |label: &str, pairs: &[(u128, u128)]| {
+            let mut arena: Vec<MarkPairNode> = pairs
+                .iter()
+                .map(|&(mark, index)| MarkPairNode {
+                    mark,
+                    index,
+                    count: 1,
+                    line_idx_and_bf: 0,
+                    avl_left: EMPTY_NODE,
+                    avl_right: EMPTY_NODE,
+                    avl_parent: EMPTY_NODE,
+                    bucket_prev: EMPTY_NODE,
+                    bucket_next: EMPTY_NODE,
+                })
+                .collect();
+            let mut buf: Vec<u32> = (0..u32::try_from(pairs.len()).unwrap()).collect();
+            let mut mark_diff_mask = 0_u128;
+            let mut index_diff_mask = 0_u128;
+            if let Some(&fp) = pairs.first() {
+                for &(m, idx) in pairs.iter().skip(1) {
+                    mark_diff_mask |= m ^ fp.0;
+                    index_diff_mask |= idx ^ fp.1;
+                }
+            }
+            IncrementalAccountCache::msd_sort_mark_pairs(
+                &mut arena,
+                &mut buf,
+                mark_diff_mask,
+                index_diff_mask,
+            );
+            assert_eq!(buf.len(), pairs.len(), "{label}: length mismatch");
+            let mut seen = vec![false; pairs.len()];
+            for &idx in &buf {
+                let u = idx as usize;
+                assert!(!seen[u], "{label}: duplicate node idx {u}");
+                seen[u] = true;
+            }
+            for w in buf.windows(2) {
+                let a = &arena[w[0] as usize];
+                let b = &arena[w[1] as usize];
+                assert!(
+                    (a.mark, a.index) <= (b.mark, b.index),
+                    "{label}: out of order ({}, {}) > ({}, {})",
+                    a.mark,
+                    a.index,
+                    b.mark,
+                    b.index
+                );
+            }
+        };
+
+        // 1. Small-slice fast paths (d <= 64).
+        for d in [0_usize, 1, 2, 17, 64] {
+            let pairs: Vec<(u128, u128)> = (0..d)
+                .map(|i| {
+                    let k = ((i * 7919) % d.max(1)) as u128;
+                    (100 + k, 50 + (k % 5))
+                })
+                .collect();
+            verify_msd("small_slice", &pairs);
+        }
+
+        // 2. All keys identical (mark_diff_mask == 0 && index_diff_mask == 0).
+        verify_msd("all_equal", &vec![(42, 99); 200]);
+
+        // 3. mark_diff_mask == 0 && index_diff_mask != 0 (MsdPhase::Index at depth 0).
+        let idx_only_lo0: Vec<(u128, u128)> = (0..300_usize)
+            .map(|i| (500, 100 + ((i * 7919) % 300) as u128))
+            .collect();
+        verify_msd("index_only_lo0", &idx_only_lo0);
+        let idx_only_direct: Vec<(u128, u128)> = (0..5_000_usize)
+            .map(|i| (500, 100 + ((i * 7919) % 5_000) as u128))
+            .collect();
+        verify_msd("index_only_direct", &idx_only_direct);
+
+        // 4. Direct-table O(1) fast path without collisions (index_diff_mask == 0 and index == mark).
+        let direct_no_idx_diff: Vec<(u128, u128)> = (0..5_000_usize)
+            .map(|i| (100 + ((i * 7919) % 5_000) as u128, 7))
+            .collect();
+        verify_msd("direct_no_idx_diff", &direct_no_idx_diff);
+        let direct_eq_idx: Vec<(u128, u128)> = (0..5_000_usize)
+            .map(|i| {
+                let v = 100 + ((i * 7919) % 5_000) as u128;
+                (v, v)
+            })
+            .collect();
+        verify_msd("direct_eq_idx", &direct_eq_idx);
+
+        // 5. Direct-table collision (same mark, distinct index) -> u64 inline fallback (cnt <= 2048).
+        let mut direct_collide_small: Vec<(u128, u128)> = (0..4_000_usize)
+            .map(|i| {
+                let k = (i * 7919) % 2_000;
+                (100 + (k as u128), 1_000 - ((i % 7) as u128))
+            })
+            .collect();
+        direct_collide_small.push((100, 99_999));
+        verify_msd("direct_collide_small", &direct_collide_small);
+
+        // 6. lo == 0 at depth 0 with index_diff_mask != 0 (transitions Mark -> Index).
+        let lo0_mark_to_index: Vec<(u128, u128)> = (0..500_usize)
+            .map(|i| {
+                (
+                    100 + ((i * 37) % 128) as u128,
+                    1_000 - ((i * 13) % 500) as u128,
+                )
+            })
+            .collect();
+        verify_msd("lo0_mark_to_index", &lo0_mark_to_index);
+
+        // 7. Inline u64 sort (10 < lo <= 64, cnt <= 2048) with & without colliding marks,
+        //    plus shared upper 64 bits (> 2^64 keys with hi <= 64).
+        let high_base = 7_u128 << 96;
+        let u64_with_ties: Vec<(u128, u128)> = (0..1_500_usize)
+            .map(|i| {
+                let m = high_base + (((i * 7919) % 500) as u128) * (1_u128 << 20);
+                let idx = (9_u128 << 80) + (5_000 - ((i * 101) % 1_500) as u128);
+                (m, idx)
+            })
+            .collect();
+        verify_msd("u64_shared_upper_with_ties", &u64_with_ties);
+
+        // 8. Full u128 marks & indices (> 64 bits differing, lo > 64 && cnt <= 512).
+        let full_u128: Vec<(u128, u128)> = (0..400_usize)
+            .map(|i| {
+                let s = ((i * 7919) % 400) as u128;
+                let m = (s << 96) ^ (s.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let idx = ((400 - i as u128) << 90) ^ (i as u128);
+                (m, idx)
+            })
+            .collect();
+        verify_msd("full_u128", &full_u128);
+
+        // 9. Skewed bucket (> 2048 sharing top 10 bits) triggering recursive 8-bit MSD fallback:
+        //    (a) skewed Mark bits
+        let mut skewed_mark: Vec<(u128, u128)> = (0..3_000_usize)
+            .map(|i| {
+                let k = ((i * 7919) % 3_000) as u128;
+                (1_000 + k, 100 - (k % 9))
+            })
+            .collect();
+        skewed_mark.push((1_u128 << 30, 1));
+        verify_msd("skewed_mark_recursive", &skewed_mark);
+
+        //    (b) skewed Mark hitting lo == 0 and transitioning to >64-bit Index
+        let mut skewed_mark_to_index: Vec<(u128, u128)> = (0..2_600_usize)
+            .map(|i| {
+                let s = ((i * 7919) % 2_600) as u128;
+                (42, (s << 80) ^ (2_600 - s))
+            })
+            .collect();
+        skewed_mark_to_index.push((1_u128 << 30, 0));
+        verify_msd("skewed_mark_to_index", &skewed_mark_to_index);
+
+        //    (c) skewed Index draining equal-(mark, index) elements when both phases exhaust bit 0
+        let mut skewed_equal_drain = vec![(42_u128, 77_u128); 2_600];
+        skewed_equal_drain.push((42_u128, 1_u128 << 30));
+        verify_msd("skewed_equal_drain", &skewed_equal_drain);
+
+        //    (d) lo > 64 with cnt > 512 triggering recursive 8-bit MSD on >64-bit keys
+        let mut skewed_u128_over_512: Vec<(u128, u128)> = (0..700_usize)
+            .map(|i| {
+                let s = ((i * 7919) % 700) as u128;
+                ((1_u128 << 90) + (s << 70) + s, 700 - s)
+            })
+            .collect();
+        skewed_u128_over_512.push((1_u128 << 115, 0));
+        verify_msd("skewed_u128_over_512", &skewed_u128_over_512);
+
+        //    (e) direct-table collision with cnt > 2048 falling back to 8-bit MSD
+        let mut direct_collide_large: Vec<(u128, u128)> = (0..2_500_usize)
+            .map(|i| (100 + ((i % 64) as u128), 10_000 - (i as u128)))
+            .collect();
+        direct_collide_large.push((1_u128 << 15, 0));
+        verify_msd("direct_collide_large", &direct_collide_large);
+
+        // 10. End-to-end 10,000 scrambled `(i * 7919) % 10_000` via materialize_line_mark_heap
+        //     with full AVL invariant verification.
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let k = 10_000_usize;
+        let orders: Vec<RestingOrderExposure> = (0..k)
+            .map(|i| {
+                let key = (i * 7919) % k;
+                RestingOrderExposure {
+                    instrument_id: InstrumentId(0),
+                    kind: InstrumentKind::Spot,
+                    side: Side::Buy,
+                    qty_lots: 1,
+                    limit_price_ticks: 50 + ((i % 17) as u128),
+                    mark_price_ticks: 100 + (key as u128),
+                    index_price_ticks: 100 + (key as u128),
+                    lot_size: 1,
+                    contract_num: 1,
+                    contract_den: 1,
+                    tick_size: 1,
+                    frag_loss_quanta: 0,
+                    raw_loss_quanta: 0,
+                    res_excluded: false,
+                    res_quanta: 0,
+                }
+            })
+            .collect();
+        let mut oracle = std::collections::BTreeMap::<(u128, u128), u64>::new();
+        for o in &orders {
+            *oracle
+                .entry((o.mark_price_ticks, o.index_price_ticks))
+                .or_insert(0) += 1;
+        }
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(3),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers,
+        )
+        .unwrap();
+        cache.reserve_resting_capacity(k + 8);
+        cache.rebuild(&[], &orders, 1);
+        let line_idx = cache.lines.get_idx(InstrumentId(0)).unwrap();
+        cache.materialize_line_mark_heap(line_idx);
+        assert!(cache.mark_pair_materialize_buf.is_empty());
+        validate_line_avl_state(&cache, line_idx, &oracle);
+        assert_freshly_materialized_bf_only_neg1_or_0(
+            &cache,
+            cache.lines.posless_heap_root[line_idx],
         );
     }
 }
