@@ -329,51 +329,85 @@ impl<'de> serde::Deserialize<'de> for HierarchicalGate {
 }
 
 impl HierarchicalGate {
+    fn tier_mask_flags(
+        dense: &[Option<ScopeLimits>],
+        sparse: &SlotMap<u64, ScopeLimits>,
+    ) -> (bool, bool) {
+        let mut has_cfg = sparse.len() != 0;
+        let mut has_agg = false;
+        for lim in dense.iter().flatten() {
+            has_cfg = true;
+            if lim.has_aggregates() {
+                has_agg = true;
+                break;
+            }
+        }
+        if !has_agg {
+            has_agg = sparse.iter().any(|(_, lim)| lim.has_aggregates());
+        }
+        (has_cfg, has_agg)
+    }
+
+    fn recompute_tier_bit(&mut self, scope: ScopeKey) {
+        let (bit, has_cfg, has_agg) = match scope {
+            ScopeKey::Global => {
+                let cfg = self.global != ScopeLimits::default();
+                let agg = cfg && self.global.has_aggregates();
+                (1_u8 << 0, cfg, agg)
+            }
+            ScopeKey::Venue(_) => {
+                let (cfg, agg) = Self::tier_mask_flags(&self.dense_venues, &self.sparse_venues);
+                (1_u8 << 1, cfg, agg)
+            }
+            ScopeKey::Account(_) => {
+                let (cfg, agg) = Self::tier_mask_flags(&self.dense_accounts, &self.sparse_accounts);
+                (1_u8 << 2, cfg, agg)
+            }
+            ScopeKey::Strategy(_) => {
+                let (cfg, agg) =
+                    Self::tier_mask_flags(&self.dense_strategies, &self.sparse_strategies);
+                (1_u8 << 3, cfg, agg)
+            }
+            ScopeKey::Underlying(_) => {
+                let (cfg, agg) =
+                    Self::tier_mask_flags(&self.dense_underlyings, &self.sparse_underlyings);
+                (1_u8 << 4, cfg, agg)
+            }
+            ScopeKey::Instrument(_) => {
+                let (cfg, agg) =
+                    Self::tier_mask_flags(&self.dense_instruments, &self.sparse_instruments);
+                (1_u8 << 5, cfg, agg)
+            }
+        };
+
+        if has_cfg {
+            self.configured_tiers |= bit;
+        } else {
+            self.configured_tiers &= !bit;
+        }
+        if has_agg {
+            self.aggregate_tiers |= bit;
+        } else {
+            self.aggregate_tiers &= !bit;
+        }
+    }
+
     #[cfg(feature = "serde")]
     fn recompute_tier_masks(&mut self) {
-        let mut configured = 0_u8;
-        let mut aggregate = 0_u8;
+        use crate::types::{AccountId, InstrumentId, StrategyId, UnderlyingId, VenueId};
 
-        if self.global != ScopeLimits::default() {
-            configured |= 1_u8 << 0;
-            if self.global.has_aggregates() {
-                aggregate |= 1_u8 << 0;
-            }
+        self.configured_tiers = 0;
+        self.aggregate_tiers = 0;
+        for scope in [
+            ScopeKey::Global,
+            ScopeKey::Venue(VenueId(0)),
+            ScopeKey::Account(AccountId(0)),
+            ScopeKey::Strategy(StrategyId(0)),
+            ScopeKey::Underlying(UnderlyingId(0)),
+            ScopeKey::Instrument(InstrumentId(0)),
+        ] {
+            self.recompute_tier_bit(scope);
         }
-
-        let tiers = [
-            (&self.dense_venues[..], &self.sparse_venues, 1_u8 << 1),
-            (&self.dense_accounts[..], &self.sparse_accounts, 1_u8 << 2),
-            (
-                &self.dense_strategies[..],
-                &self.sparse_strategies,
-                1_u8 << 3,
-            ),
-            (
-                &self.dense_underlyings[..],
-                &self.sparse_underlyings,
-                1_u8 << 4,
-            ),
-            (
-                &self.dense_instruments[..],
-                &self.sparse_instruments,
-                1_u8 << 5,
-            ),
-        ];
-
-        for &(dense, sparse, bit) in &tiers {
-            if dense.iter().any(Option::is_some) || sparse.len() != 0 {
-                configured |= bit;
-            }
-            if dense.iter().flatten().any(ScopeLimits::has_aggregates)
-                || sparse.iter().any(|(_, lim)| lim.has_aggregates())
-            {
-                aggregate |= bit;
-            }
-        }
-
-        self.configured_tiers = configured;
-        self.aggregate_tiers = aggregate;
     }
 
     /// Creates an empty [`HierarchicalGate`].
@@ -505,18 +539,6 @@ impl HierarchicalGate {
     ) -> Result<(), RiskError> {
         limits.validate()?;
         self.config_epoch = next_global_epoch();
-        let tier_bit = match scope {
-            ScopeKey::Global => 1_u8 << 0,
-            ScopeKey::Venue(_) => 1_u8 << 1,
-            ScopeKey::Account(_) => 1_u8 << 2,
-            ScopeKey::Strategy(_) => 1_u8 << 3,
-            ScopeKey::Underlying(_) => 1_u8 << 4,
-            ScopeKey::Instrument(_) => 1_u8 << 5,
-        };
-        self.configured_tiers |= tier_bit;
-        if limits.has_aggregates() {
-            self.aggregate_tiers |= tier_bit;
-        }
         match scope {
             ScopeKey::Global => self.global = limits,
             ScopeKey::Venue(id) => Self::set_dense_or_sparse(
@@ -550,6 +572,7 @@ impl HierarchicalGate {
                 limits,
             ),
         }
+        self.recompute_tier_bit(scope);
         Ok(())
     }
 
