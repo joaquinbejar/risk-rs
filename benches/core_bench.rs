@@ -18,6 +18,9 @@ use risk_rs::{
 #[cfg(feature = "analytics")]
 use risk_rs::analytics::{CovarianceMatrix, ledoit_wolf_scaled_identity, monte_carlo_var_es};
 
+#[cfg(feature = "margin")]
+use risk_rs::{MarginOracle, MarginQuery, MarginRsOracle};
+
 #[cfg(feature = "decimal")]
 use std::collections::BTreeMap;
 
@@ -722,7 +725,7 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
         }
     }
 
-    // 8) Issue #64 (R4P-01): 16,384 distinct RiskContexts round-robin (no-limits and 6-level limits).
+    // 8) Issue #64 (R4P-01): 16,384 distinct RiskContexts round-robin (no-limits and 6-level limits with distinct bodies).
     {
         let contexts_16k: Vec<RiskContext> = (1..=16_384_u64)
             .map(|s| RiskContext {
@@ -738,7 +741,7 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
             AdmissionGate::new(AdmissionGateConfig::with_capacities(4_096), tiers.clone())
                 .unwrap()
                 .0;
-        adm_nolim.reserve_rule_cache_capacity(32_768);
+        adm_nolim.reserve_rule_cache_capacity(65_536);
         adm_nolim.pre_register(AccountId(1), &contexts_16k[0].scope_chain());
         for c_k in &contexts_16k {
             adm_nolim.register_scope(ScopeKey::Strategy(c_k.strategy));
@@ -768,7 +771,7 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
             AdmissionGate::new(AdmissionGateConfig::with_capacities(4_096), tiers.clone())
                 .unwrap()
                 .0;
-        adm_6lvl.reserve_rule_cache_capacity(32_768);
+        adm_6lvl.reserve_rule_cache_with_bodies(65_536, 16_384);
         let lim_6 = ScopeLimits {
             max_order_qty: Some(1_000),
             max_order_notional: Some(10_u128.pow(12)),
@@ -809,6 +812,10 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
                     ScopeKey::Strategy(c_k.strategy),
                     ScopeLimits {
                         max_order_qty: Some(500),
+                        aggregates: ScopeAggregateThresholds {
+                            max_gross_notional: Some(10_u128.pow(12) + u128::from(c_k.strategy.0)),
+                            ..ScopeAggregateThresholds::default()
+                        },
                         ..ScopeLimits::default()
                     },
                 )
@@ -833,6 +840,173 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
                     )
                     .unwrap();
                 adm_6lvl.rollback(hold);
+            });
+        });
+
+        // 9) Issue #98 (1): Default (unsized) rule cache with 4,096 (> 512) distinct contexts.
+        let mut adm_4k_default = AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone())
+            .unwrap()
+            .0;
+        adm_4k_default
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Global, lim_6)
+            .unwrap();
+        adm_4k_default
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Venue(VenueId(1)), lim_6)
+            .unwrap();
+        adm_4k_default
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Account(AccountId(1)), lim_6)
+            .unwrap();
+        adm_4k_default
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Underlying(UnderlyingId(1)), lim_6)
+            .unwrap();
+        adm_4k_default
+            .hierarchy_mut()
+            .set_scope_limits(ScopeKey::Instrument(InstrumentId(1)), lim_6)
+            .unwrap();
+        adm_4k_default.pre_register(AccountId(1), &contexts_16k[0].scope_chain());
+        for c_k in &contexts_16k[..4_096] {
+            adm_4k_default
+                .hierarchy_mut()
+                .set_scope_limits(
+                    ScopeKey::Strategy(c_k.strategy),
+                    ScopeLimits {
+                        max_order_qty: Some(500),
+                        aggregates: ScopeAggregateThresholds {
+                            max_gross_notional: Some(10_u128.pow(12) + u128::from(c_k.strategy.0)),
+                            ..ScopeAggregateThresholds::default()
+                        },
+                        ..ScopeLimits::default()
+                    },
+                )
+                .unwrap();
+            adm_4k_default.register_scope(ScopeKey::Strategy(c_k.strategy));
+        }
+        let mut idx_4k = 0_usize;
+        c.bench_function(
+            "admission_reserve_rollback_4k_contexts_default_cache",
+            |b| {
+                b.iter(|| {
+                    let c_k = &contexts_16k[idx_4k];
+                    idx_4k = (idx_4k + 1) & 4_095;
+                    let hold = adm_4k_default
+                        .reserve(
+                            c_k,
+                            black_box(&ord),
+                            &host_1pos,
+                            &host_1pos,
+                            &ZeroFeeModel,
+                            None,
+                            None,
+                            TimestampNs(2),
+                        )
+                        .unwrap();
+                    adm_4k_default.rollback(hold);
+                });
+            },
+        );
+
+        // 10) Issue #98 (2): Limit change bumping config epoch -> O(1) lazy invalidation + 64-context warm-up.
+        for c_k in &contexts_16k {
+            let hold = adm_6lvl
+                .reserve(
+                    c_k,
+                    &ord,
+                    &host_1pos,
+                    &host_1pos,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(2),
+                )
+                .unwrap();
+            adm_6lvl.rollback(hold);
+        }
+        let mut epoch_toggle = false;
+        let mut epoch_base = 0_usize;
+        c.bench_function("admission_epoch_invalidation_and_warmup_64_contexts", |b| {
+            b.iter(|| {
+                epoch_toggle = !epoch_toggle;
+                let cap = if epoch_toggle { 500 } else { 600 };
+                adm_6lvl
+                    .hierarchy_mut()
+                    .set_scope_limits(
+                        ScopeKey::Global,
+                        ScopeLimits {
+                            max_order_qty: Some(cap),
+                            ..lim_6
+                        },
+                    )
+                    .unwrap();
+                for offset in 0..64_usize {
+                    let c_k = &contexts_16k[(epoch_base + offset) & 16_383];
+                    let hold = adm_6lvl
+                        .reserve(
+                            c_k,
+                            black_box(&ord),
+                            &host_1pos,
+                            &host_1pos,
+                            &ZeroFeeModel,
+                            None,
+                            None,
+                            TimestampNs(2),
+                        )
+                        .unwrap();
+                    adm_6lvl.rollback(hold);
+                }
+                epoch_base = (epoch_base + 64) & 16_383;
+            });
+        });
+    }
+
+    // 11) Issue #98 (4): rollback_token lookup & release path vs rollback(hold).
+    {
+        let mut adm_rb_hold = AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone())
+            .unwrap()
+            .0;
+        adm_rb_hold.pre_register(AccountId(1), &ctx.scope_chain());
+        c.bench_function("admission_reserve_rollback_hold", |b| {
+            b.iter(|| {
+                let hold = adm_rb_hold
+                    .reserve(
+                        &ctx,
+                        black_box(&ord),
+                        &host_1pos,
+                        &host_1pos,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm_rb_hold.rollback(hold);
+            });
+        });
+
+        let mut adm_rb_tok = AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone())
+            .unwrap()
+            .0;
+        adm_rb_tok.pre_register(AccountId(1), &ctx.scope_chain());
+        c.bench_function("admission_reserve_rollback_token", |b| {
+            b.iter(|| {
+                let hold = adm_rb_tok
+                    .reserve(
+                        &ctx,
+                        black_box(&ord),
+                        &host_1pos,
+                        &host_1pos,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                let tok = hold.token();
+                std::mem::forget(hold);
+                assert!(adm_rb_tok.rollback_token(black_box(tok)));
             });
         });
     }
@@ -1239,6 +1413,74 @@ fn bench_v02_hot_paths(c: &mut Criterion) {
         });
     });
 
+    // Issue #98 (3) / #45: differing candidate mark overlay memoization (empty vs populated line 0).
+    let pos_100_line0: Vec<PositionEntry> = (0..100_u64).map(|id| perp_pos(id, 10, 100)).collect();
+    let rest_100_empty_line0: Vec<RestingOrderExposure> = (0..100_u64)
+        .map(|k| resting_order(1 + (k % 99), Side::Buy, 5, 100, 100))
+        .collect();
+    let rest_100_pop_line0: Vec<RestingOrderExposure> = (0..100_u64)
+        .map(|k| resting_order(k % 100, Side::Buy, 5, 100, 100))
+        .collect();
+    let cand_diff_line0 = perp_order(0, Side::Buy, 5, 101);
+
+    let mut cache_diff_empty = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_diff_empty.rebuild(&pos_100_line0, &rest_100_empty_line0, 1);
+    c.bench_function(
+        "incremental_cache_evaluate_versioned_diff_mark_empty_line0_100p_100r",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    cache_diff_empty
+                        .evaluate_candidate_versioned(
+                            1_000_000_000,
+                            &pos_100_line0,
+                            &rest_100_empty_line0,
+                            1,
+                            black_box(&cand_diff_line0),
+                            &ZeroFeeModel,
+                            None,
+                        )
+                        .unwrap(),
+                )
+            });
+        },
+    );
+
+    let mut cache_diff_pop = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_diff_pop.rebuild(&pos_100_line0, &rest_100_pop_line0, 1);
+    c.bench_function(
+        "incremental_cache_evaluate_versioned_diff_mark_populated_line0_100p_100r",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    cache_diff_pop
+                        .evaluate_candidate_versioned(
+                            1_000_000_000,
+                            &pos_100_line0,
+                            &rest_100_pop_line0,
+                            1,
+                            black_box(&cand_diff_line0),
+                            &ZeroFeeModel,
+                            None,
+                        )
+                        .unwrap(),
+                )
+            });
+        },
+    );
+
     let mut cache_fresh = IncrementalAccountCache::new(
         AccountId(1),
         FillSubsetSemantics::WorstCaseFillSubset,
@@ -1388,8 +1630,96 @@ fn bench_v02_hot_paths(c: &mut Criterion) {
     #[cfg(feature = "decimal")]
     bench_decimal(c);
 
+    #[cfg(feature = "margin")]
+    bench_margin(c);
+
     #[cfg(feature = "analytics")]
     bench_analytics(c);
+}
+
+#[cfg(feature = "margin")]
+fn bench_margin(c: &mut Criterion) {
+    let tiers_wide = [
+        LinearMarginTier {
+            floor_notional: 0,
+            im_bps: 500,
+            mm_bps: 250,
+        },
+        LinearMarginTier {
+            floor_notional: 10_000_000_000_000_000_000_000,
+            im_bps: 750,
+            mm_bps: 375,
+        },
+        LinearMarginTier {
+            floor_notional: 100_000_000_000_000_000_000_000,
+            im_bps: 1_000,
+            mm_bps: 500,
+        },
+        LinearMarginTier {
+            floor_notional: 1_000_000_000_000_000_000_000_000,
+            im_bps: 1_250,
+            mm_bps: 625,
+        },
+        LinearMarginTier {
+            floor_notional: 10_000_000_000_000_000_000_000_000,
+            im_bps: 1_500,
+            mm_bps: 750,
+        },
+    ];
+    let oracle = MarginRsOracle::new_with_quantum(
+        tiers_wide,
+        18,
+        1,
+        FillSubsetSemantics::WorstCaseFillSubset,
+    )
+    .unwrap();
+    let mark = 6_500_000_u128;
+    let cnum = 10_000_000_000_000_000_000_u128;
+    let cden = 3_u128;
+    let positions: Vec<PositionEntry> = (1..=64_u64)
+        .map(|id| PositionEntry {
+            instrument_id: InstrumentId(id),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            position_lots: 100_000_000_000,
+            basis_quanta: 0,
+            mark_price_ticks: mark,
+            index_price_ticks: mark,
+            lot_size: 1,
+            contract_num: cnum,
+            contract_den: cden,
+            tick_size: 1,
+        })
+        .collect();
+    let resting: Vec<RestingOrderExposure> = (1..=64_u64)
+        .map(|id| RestingOrderExposure {
+            instrument_id: InstrumentId(id),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 5,
+            limit_price_ticks: mark,
+            mark_price_ticks: mark,
+            index_price_ticks: mark,
+            lot_size: 1,
+            contract_num: cnum,
+            contract_den: cden,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        })
+        .collect();
+    let query = MarginQuery {
+        account: AccountId(1),
+        collateral_quanta: 1_000_000_000_000,
+        fee_treatment: FeeTreatment::RestingFeesIncluded,
+        positions: &positions,
+        resting_orders: &resting,
+        candidate: None,
+    };
+    c.bench_function("margin_rs_oracle_wide_64p_64r_5tier_18dp", |b| {
+        b.iter(|| black_box(oracle.evaluate_margin(black_box(&query)).unwrap()));
+    });
 }
 
 #[cfg(feature = "decimal")]
