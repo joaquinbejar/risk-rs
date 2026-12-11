@@ -802,7 +802,20 @@ fn issue105_builtin_proportional_and_underlying_capped_edits_invalidate_memo() {
             )
             .unwrap();
         let first_calls = counting_opt.take_calls();
-        assert!(first_calls >= 3, "expected resting + candidate fee calls");
+        match ft {
+            FeeTreatment::RestingFeesIncluded => {
+                assert!(
+                    first_calls >= 3,
+                    "expected resting + candidate fee calls under RestingFeesIncluded, got {first_calls}"
+                );
+            }
+            FeeTreatment::Adr0014 => {
+                assert_eq!(
+                    first_calls, 2,
+                    "Adr0014 resting orders must not call fee_model; expected 2 candidate calls"
+                );
+            }
+        }
 
         let _ = opt_cache
             .evaluate_candidate_versioned(

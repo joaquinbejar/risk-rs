@@ -191,6 +191,18 @@ impl FeeScheduleIdentity {
 
 /// Relative-to-limit host fee contract with explicit sell-side price monotonicity regime
 /// (ADR 0003 §2, Review Rounds 4–5).
+///
+/// Custom `FeeModel` implementations used with
+/// [`FeeTreatment::RestingFeesIncluded`] on
+/// differing-mark overlays in [`IncrementalAccountCache`](crate::IncrementalAccountCache) should
+/// implement [`Self::schedule_identity`] via [`FeeScheduleIdentity::custom`] (updating the
+/// revision whenever any output-affecting parameter changes) to enable `O(1)` per-line overlay
+/// memoization; leaving [`Self::schedule_identity`] as `None` falls back to `O(R_line)`
+/// conservative recomputation on every differing-mark evaluation with resting orders (and
+/// increments
+/// [`CacheStats::overlay_unmemoizable_misses`](crate::CacheStats::overlay_unmemoizable_misses)).
+/// Under [`FeeTreatment::Adr0014`], resting-order risk terms do not
+/// depend on `FeeModel`, so overlays memoize in `O(1)` regardless of [`Self::schedule_identity`].
 pub trait FeeModel {
     /// Whole-order worst-case fee `max(maker, taker)` at `price_ticks` and `index_ticks`
     /// (used verbatim on LHS under `FeeTreatment::Adr0014`).
@@ -238,14 +250,26 @@ pub trait FeeModel {
 
     /// Optional sound identity for this fee schedule and all output-affecting parameters.
     ///
-    /// Returning `Some(id)` opts this schedule into differing-mark overlay memoization in
-    /// [`IncrementalAccountCache`](crate::IncrementalAccountCache). Implementations returning
-    /// `Some(id)` MUST guarantee that equal [`FeeScheduleIdentity`] values produce identical
-    /// outputs across all [`FeeModel`] methods for all inputs, and MUST update the identity
-    /// whenever any output-affecting parameter changes.
+    /// Custom `FeeModel`s used with
+    /// [`FeeTreatment::RestingFeesIncluded`] on
+    /// differing-mark overlays should implement this method using
+    /// `FeeScheduleIdentity::custom(namespace, revision)` so
+    /// [`IncrementalAccountCache`](crate::IncrementalAccountCache) can memoize the per-line
+    /// overlay in `O(1)` across repeat evaluations; otherwise every differing-mark evaluation on
+    /// an instrument with resting orders pays `O(R_line)` to re-scan that line's resting orders
+    /// and increments
+    /// [`CacheStats::overlay_unmemoizable_misses`](crate::CacheStats::overlay_unmemoizable_misses).
+    /// Under [`FeeTreatment::Adr0014`], resting-order risk terms do
+    /// not depend on `FeeModel`, so differing-mark overlays memoize in `O(1)` even when this
+    /// returns `None`.
+    ///
+    /// Implementations returning `Some(id)` MUST guarantee that equal [`FeeScheduleIdentity`]
+    /// values produce identical outputs across all [`FeeModel`] methods for all inputs, and MUST
+    /// update the identity whenever any output-affecting parameter changes.
     ///
     /// Returning `None` (the default) disables cross-call fee-dependent overlay memoization so
-    /// differing-mark overlays with resting orders recompute conservatively on every call.
+    /// differing-mark overlays with resting orders under `RestingFeesIncluded` recompute
+    /// conservatively in `O(R_line)` on every call.
     #[inline]
     fn schedule_identity(&self) -> Option<FeeScheduleIdentity> {
         None
