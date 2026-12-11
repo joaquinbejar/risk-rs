@@ -2939,4 +2939,301 @@ fn bench_incremental_resting_index(
         );
         group.finish();
     }
+
+    // 8) Issue #138 (N10-01): Flow-E tick (`on_mark_with_losses` + `ack_state_version` +
+    // `remove_order` + `apply_order`) with identical records after `2N` ticks, N = 1k and 10k.
+    for &(n, label) in &[
+        (
+            1_000_usize,
+            "incremental_cache_flow_e_identical_cancel_replace_after_2n_ticks_1000r",
+        ),
+        (
+            10_000_usize,
+            "incremental_cache_flow_e_identical_cancel_replace_after_2n_ticks_10000r",
+        ),
+    ] {
+        let ord = resting_order_with_fee(
+            0,
+            Side::Buy,
+            1,
+            90,
+            100,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let resting = vec![ord; n];
+        let frag_sum = ord.frag_loss_quanta * (n as i128);
+        let raw_sum = ord.raw_loss_quanta.max(0) * (n as i128);
+        let mut cache_n10 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_n10.reserve_resting_capacity(n + 2);
+        cache_n10.rebuild(&single_pos, &resting, 1);
+        let mut ver = 1_u64;
+        for _ in 0..(2 * n) {
+            ver = ver.wrapping_add(1);
+            cache_n10
+                .on_mark_with_losses(InstrumentId(0), 100, 100, frag_sum, raw_sum)
+                .unwrap();
+            cache_n10.ack_state_version(ver);
+            cache_n10.remove_order(&ord).unwrap();
+            cache_n10.apply_order(&ord).unwrap();
+        }
+        c.bench_function(label, |b| {
+            b.iter(|| {
+                ver = ver.wrapping_add(1);
+                cache_n10
+                    .on_mark_with_losses(InstrumentId(0), 100, 100, frag_sum, raw_sum)
+                    .unwrap();
+                cache_n10.ack_state_version(ver);
+                cache_n10.remove_order(black_box(&ord)).unwrap();
+                cache_n10.apply_order(black_box(&ord)).unwrap();
+            });
+        });
+    }
+
+    // 9) Issue #139 (N10-02): position-less top-mark cancel/replace & higher-mark `on_fill`
+    // at K = 1k and 10k.
+    for &(k, top_label, fill_label) in &[
+        (
+            1_000_usize,
+            "incremental_cache_positionless_top_mark_cancel_replace_1000r",
+            "incremental_cache_positionless_higher_mark_on_fill_1000r",
+        ),
+        (
+            10_000_usize,
+            "incremental_cache_positionless_top_mark_cancel_replace_10000r",
+            "incremental_cache_positionless_higher_mark_on_fill_10000r",
+        ),
+    ] {
+        let posless_orders: Vec<RestingOrderExposure> = (0..k)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    100 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let top_ord = *posless_orders.last().unwrap();
+        let mut cache_top = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_top.reserve_resting_capacity(k + 2);
+        cache_top.rebuild(&[], &posless_orders, 1);
+        c.bench_function(top_label, |b| {
+            b.iter(|| {
+                cache_top.remove_order(black_box(&top_ord)).unwrap();
+                cache_top.apply_order(black_box(&top_ord)).unwrap();
+            });
+        });
+
+        let spot_100 = RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::Spot,
+            side: Side::Sell,
+            qty_lots: 2,
+            limit_price_ticks: 90,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+        let spot_x_prime = RestingOrderExposure {
+            qty_lots: 1,
+            mark_price_ticks: 101,
+            index_price_ticks: 101,
+            ..spot_100
+        };
+        let spot_orders = vec![spot_100; k];
+        let mut cache_fill = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_fill.reserve_resting_capacity(k + 2);
+        cache_fill.rebuild(&[], &spot_orders, 1);
+        c.bench_function(fill_label, |b| {
+            b.iter(|| {
+                cache_fill.apply_order(black_box(&spot_100)).unwrap();
+                cache_fill
+                    .on_fill(black_box(&spot_100), Some(black_box(&spot_x_prime)), 1)
+                    .unwrap();
+                cache_fill.remove_order(black_box(&spot_x_prime)).unwrap();
+            });
+        });
+    }
+
+    // 10) Issue #140 (N10-03): FIRST `rebuild(P=0, R=100)` after mass-cancelling `L_peak = 10,000`
+    // position-less lines (10 orders each).
+    {
+        let l_peak = 10_000_usize;
+        let mut peak_posless = Vec::with_capacity(l_peak * 10);
+        for inst in 0..l_peak {
+            for j in 0..10_u128 {
+                peak_posless.push(resting_order_with_fee(
+                    inst as u64,
+                    Side::Buy,
+                    1,
+                    90 + j,
+                    100,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                ));
+            }
+        }
+        let small_posless: Vec<RestingOrderExposure> = (0..100_usize)
+            .map(|k| {
+                resting_order_with_fee(
+                    (k % 10) as u64,
+                    Side::Buy,
+                    1,
+                    90 + ((k / 10) as u128),
+                    100,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let mut cache_lpeak = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        let mut ver = 1_u64;
+        let mut group = c.benchmark_group("incremental_cache_posless_mass_cancel");
+        group.sample_size(10);
+        group.warm_up_time(std::time::Duration::from_millis(1));
+        group.measurement_time(std::time::Duration::from_millis(1));
+        group.bench_function(
+            "incremental_cache_rebuild_posless_100r_after_10k_lines_cancelled",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver = ver.wrapping_add(1);
+                        cache_lpeak.rebuild(&[], &peak_posless, ver);
+                        for ord in &peak_posless {
+                            cache_lpeak.remove_order(ord).unwrap();
+                        }
+                        for ord in &small_posless {
+                            cache_lpeak.apply_order(ord).unwrap();
+                        }
+                        ver = ver.wrapping_add(1);
+                        let t0 = std::time::Instant::now();
+                        cache_lpeak.rebuild(&[], black_box(&small_posless), ver);
+                        total += t0.elapsed();
+                        black_box(&cache_lpeak);
+                    }
+                    total
+                });
+            },
+        );
+        group.finish();
+    }
+
+    // 11) Issue #141 (N10-03): 2,000 pre-sync shape-matched removals on a dirty line with 2,000
+    // post-sync same-shape members.
+    {
+        let n_pre = 2_000_usize;
+        let m_post = 2_000_usize;
+        let pre_orders: Vec<RestingOrderExposure> = (0..n_pre)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    100 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let post_orders: Vec<RestingOrderExposure> = (0..m_post)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    50_000 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let synced_ord = resting_order_with_fee(
+            0,
+            Side::Buy,
+            1,
+            90,
+            200,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let synced_frag = synced_ord.frag_loss_quanta * (n_pre as i128);
+        let synced_raw = synced_ord.raw_loss_quanta.max(0) * (n_pre as i128);
+        let mut cache_shape = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_shape.reserve_resting_capacity(n_pre + m_post + 4);
+        let mut ver = 1_u64;
+        let mut group = c.benchmark_group("incremental_cache_dirty_shape_removals");
+        group.sample_size(10);
+        group.warm_up_time(std::time::Duration::from_millis(1));
+        group.measurement_time(std::time::Duration::from_millis(1));
+        group.bench_function(
+            "incremental_cache_dirty_same_shape_pre_sync_removals_2k_2k",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver = ver.wrapping_add(1);
+                        cache_shape.rebuild(&single_pos, &pre_orders, ver);
+                        cache_shape
+                            .on_mark_with_losses(InstrumentId(0), 200, 200, synced_frag, synced_raw)
+                            .unwrap();
+                        for ord in &post_orders {
+                            cache_shape.apply_order(ord).unwrap();
+                        }
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..n_pre {
+                            cache_shape.remove_order(black_box(&synced_ord)).unwrap();
+                        }
+                        total += t0.elapsed();
+                        black_box(&cache_shape);
+                    }
+                    total
+                });
+            },
+        );
+        group.finish();
+    }
 }

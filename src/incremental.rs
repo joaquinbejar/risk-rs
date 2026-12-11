@@ -941,12 +941,18 @@ impl LineAggregate {
 
     #[inline]
     fn is_empty_line(&self) -> bool {
-        self.q_lots == 0
+        self.pos_count == 0
+            && self.q_lots == 0
             && self.buys_lots == 0
             && self.sells_lots == 0
             && self.res_quanta == 0
             && self.frag_loss_sum == 0
             && self.raw_loss_pos_sum == 0
+    }
+
+    #[inline]
+    const fn is_positionless(&self) -> bool {
+        self.pos_count == 0 && self.q_lots == 0
     }
 
     #[inline]
@@ -1339,8 +1345,9 @@ enum LineSyncedMark {
 struct RestingNode {
     ord: RestingOrderExposure,
     entry_hash: u64,
-    sync_epoch: u64,
-    multiplicity: u32,
+    sync_epoch: u32,
+    cur_mult: u32,
+    stale_mult: u32,
     shape_node: u32,
     line_prev: u32,
     line_next: u32,
@@ -1350,10 +1357,27 @@ struct RestingNode {
     shape_member_next: u32,
 }
 
+impl RestingNode {
+    #[inline]
+    const fn total_mult(&self) -> u32 {
+        self.cur_mult.saturating_add(self.stale_mult)
+    }
+
+    #[inline]
+    fn normalize(&mut self, line_epoch: u32) {
+        if self.sync_epoch != line_epoch {
+            self.stale_mult = self.stale_mult.saturating_add(self.cur_mult);
+            self.cur_mult = 0;
+            self.sync_epoch = line_epoch;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ShapeNode {
     shape_hash: u64,
-    total_mult: u64,
+    total_mult: u32,
+    tail_exact: u32,
     line_idx: u32,
     head_exact: u32,
     bucket_prev: u32,
@@ -1361,19 +1385,39 @@ struct ShapeNode {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct MarkPairNode {
+    mark: u128,
+    index: u128,
+    count: u64,
+    line_idx: u32,
+    heap_pos: u32,
+    bucket_prev: u32,
+    bucket_next: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RestingNode>() == 240);
+const _: () = assert!(core::mem::size_of::<ShapeNode>() == 32);
+
+#[derive(Debug, Clone, Copy)]
 struct LineSlot {
     active: bool,
+    active_pos: u32,
     line: LineAggregate,
 }
 
 #[derive(Debug, Clone)]
 struct LineTable {
     slab: Vec<LineSlot>,
+    active_lines: Vec<u32>,
     overlay_memos: Vec<Option<LineOverlayMemo>>,
     resting_heads: Vec<u32>,
     resting_marks_dirty: Vec<bool>,
     resting_synced_mark: Vec<LineSyncedMark>,
-    resting_sync_epoch: Vec<u64>,
+    resting_sync_epoch: Vec<u32>,
+    shape_indexed: Vec<bool>,
+    posless_top_count: Vec<u64>,
+    posless_total_orders: Vec<u64>,
+    posless_heap_idx: Vec<u32>,
     free_slots: Vec<usize>,
     map: InstSlotMap,
 }
@@ -1382,11 +1426,16 @@ impl LineTable {
     fn with_capacity(cap: usize) -> Self {
         Self {
             slab: Vec::with_capacity(cap),
+            active_lines: Vec::with_capacity(cap),
             overlay_memos: Vec::with_capacity(cap),
             resting_heads: Vec::with_capacity(cap),
             resting_marks_dirty: Vec::with_capacity(cap),
             resting_synced_mark: Vec::with_capacity(cap),
             resting_sync_epoch: Vec::with_capacity(cap),
+            shape_indexed: Vec::with_capacity(cap),
+            posless_top_count: Vec::with_capacity(cap),
+            posless_total_orders: Vec::with_capacity(cap),
+            posless_heap_idx: Vec::with_capacity(cap),
             free_slots: Vec::with_capacity(cap.min(64)),
             map: InstSlotMap::with_capacity(cap),
         }
@@ -1394,33 +1443,31 @@ impl LineTable {
 
     #[inline]
     fn clear(&mut self) {
-        if self.map.len == 0 {
-            self.slab.clear();
-            self.overlay_memos.clear();
-            self.resting_heads.clear();
-            self.resting_marks_dirty.clear();
-            self.resting_synced_mark.clear();
-            self.resting_sync_epoch.clear();
-            self.free_slots.clear();
-            return;
-        }
-        if self.map.len.saturating_mul(4) >= self.map.entries.len()
-            || self.map.entries.len() <= 1024
-        {
-            self.map.clear();
-        } else {
-            for slot in &self.slab {
-                if slot.active {
-                    self.map.remove(slot.line.instrument_id.0);
+        if self.map.len != 0 {
+            if self.map.len.saturating_mul(4) >= self.map.entries.len()
+                || self.map.entries.len() <= 1024
+            {
+                self.map.clear();
+            } else {
+                for &idx in &self.active_lines {
+                    let slot = &self.slab[idx as usize];
+                    if slot.active {
+                        self.map.remove(slot.line.instrument_id.0);
+                    }
                 }
             }
         }
         self.slab.clear();
+        self.active_lines.clear();
         self.overlay_memos.clear();
         self.resting_heads.clear();
         self.resting_marks_dirty.clear();
         self.resting_synced_mark.clear();
         self.resting_sync_epoch.clear();
+        self.shape_indexed.clear();
+        self.posless_top_count.clear();
+        self.posless_total_orders.clear();
+        self.posless_heap_idx.clear();
         self.free_slots.clear();
     }
 
@@ -1462,24 +1509,42 @@ impl LineTable {
             self.slab[idx].line = line;
             return (idx, &mut self.slab[idx].line);
         }
+        let active_pos = self.active_lines.len() as u32;
         let idx = if let Some(free) = self.free_slots.pop() {
-            self.slab[free] = LineSlot { active: true, line };
+            self.slab[free] = LineSlot {
+                active: true,
+                active_pos,
+                line,
+            };
             self.overlay_memos[free] = None;
             self.resting_heads[free] = EMPTY_NODE;
             self.resting_marks_dirty[free] = false;
             self.resting_synced_mark[free] = LineSyncedMark::Clean;
             self.resting_sync_epoch[free] = 0;
+            self.shape_indexed[free] = false;
+            self.posless_top_count[free] = 0;
+            self.posless_total_orders[free] = 0;
+            self.posless_heap_idx[free] = EMPTY_NODE;
             free
         } else {
             let idx = self.slab.len();
-            self.slab.push(LineSlot { active: true, line });
+            self.slab.push(LineSlot {
+                active: true,
+                active_pos,
+                line,
+            });
             self.overlay_memos.push(None);
             self.resting_heads.push(EMPTY_NODE);
             self.resting_marks_dirty.push(false);
             self.resting_synced_mark.push(LineSyncedMark::Clean);
             self.resting_sync_epoch.push(0);
+            self.shape_indexed.push(false);
+            self.posless_top_count.push(0);
+            self.posless_total_orders.push(0);
+            self.posless_heap_idx.push(EMPTY_NODE);
             idx
         };
+        self.active_lines.push(idx as u32);
         self.map.insert(inst.0, idx);
         (idx, &mut self.slab[idx].line)
     }
@@ -1492,27 +1557,32 @@ impl LineTable {
     #[inline]
     fn remove(&mut self, inst: InstrumentId) {
         if let Some(idx) = self.map.remove(inst.0) {
+            let pos = self.slab[idx].active_pos as usize;
             self.slab[idx].active = false;
+            self.slab[idx].active_pos = EMPTY_NODE;
+            self.active_lines.swap_remove(pos);
+            if pos < self.active_lines.len() {
+                let moved_idx = self.active_lines[pos] as usize;
+                self.slab[moved_idx].active_pos = pos as u32;
+            }
             self.overlay_memos[idx] = None;
             self.resting_heads[idx] = EMPTY_NODE;
             self.resting_marks_dirty[idx] = false;
             self.resting_synced_mark[idx] = LineSyncedMark::Clean;
             self.resting_sync_epoch[idx] = 0;
+            self.shape_indexed[idx] = false;
+            self.posless_top_count[idx] = 0;
+            self.posless_total_orders[idx] = 0;
+            self.posless_heap_idx[idx] = EMPTY_NODE;
             self.free_slots.push(idx);
         }
     }
 
     #[inline]
     fn values(&self) -> impl Iterator<Item = &LineAggregate> {
-        self.slab.iter().filter(|s| s.active).map(|s| &s.line)
-    }
-
-    #[inline]
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut LineAggregate> {
-        self.slab
-            .iter_mut()
-            .filter(|s| s.active)
-            .map(|s| &mut s.line)
+        self.active_lines
+            .iter()
+            .map(|&idx| &self.slab[idx as usize].line)
     }
 }
 
@@ -1578,9 +1648,14 @@ struct LineOverlayMemo {
 
 /// Per-account exact fixed-point incremental evaluator (ADR 0003 §4.A).
 ///
-/// On a clean position-less instrument line (`pos_count == 0`, `!orders_stale`,
+/// On a clean position-less instrument line (`pos_count == 0 && q_lots == 0`, `!orders_stale`,
 /// `!resting_marks_dirty`), `(mark_price_ticks, index_price_ticks)` is deterministically defined
 /// as the lexicographic maximum across all live resting orders on that instrument.
+///
+/// On a dirty position-less line (`pos_count == 0`, `resting_marks_dirty == true`), resting marks
+/// must remain uniform at the synced mark: [`Self::on_mark_with_losses`] rejects position-less
+/// lines with mixed resting marks, and [`Self::apply_order`] / [`Self::on_fill`] reject off-mark
+/// orders on synced position-less lines.
 #[derive(Debug, Clone)]
 pub struct IncrementalAccountCache {
     account: AccountId,
@@ -1596,6 +1671,12 @@ pub struct IncrementalAccountCache {
     shape_free_head: u32,
     shape_buckets: Vec<u32>,
     shape_distinct_len: usize,
+    mark_heaps: Vec<Vec<u32>>,
+    mark_heap_free: Vec<u32>,
+    mark_pair_arena: Vec<MarkPairNode>,
+    mark_pair_free_head: u32,
+    mark_pair_buckets: Vec<u32>,
+    mark_pair_distinct_len: usize,
     reserved_resting_capacity: usize,
     total_res: i128,
     total_req_lines: i128,
@@ -1674,10 +1755,16 @@ impl IncrementalAccountCache {
             resting_free_head: EMPTY_NODE,
             resting_buckets: vec![EMPTY_NODE; INITIAL_RESTING_BUCKETS],
             resting_distinct_len: 0,
-            shape_arena: Vec::with_capacity(64),
+            shape_arena: Vec::new(),
             shape_free_head: EMPTY_NODE,
-            shape_buckets: vec![EMPTY_NODE; INITIAL_RESTING_BUCKETS],
+            shape_buckets: Vec::new(),
             shape_distinct_len: 0,
+            mark_heaps: Vec::new(),
+            mark_heap_free: Vec::new(),
+            mark_pair_arena: Vec::new(),
+            mark_pair_free_head: EMPTY_NODE,
+            mark_pair_buckets: Vec::new(),
+            mark_pair_distinct_len: 0,
             reserved_resting_capacity: 0,
             total_res: 0,
             total_req_lines: 0,
@@ -1705,13 +1792,13 @@ impl IncrementalAccountCache {
     /// **Per-order byte footprint:** preallocates one `240 B` `RestingNode`, one `32 B`
     /// `ShapeNode`, and `4 B` each in `resting_buckets` and `shape_buckets` (sized to the next
     /// power of two at `0.75` max load, `~288.8 B/order` at `1_000_000` orders). Unreserved
-    /// [`Self::rebuild`] calls instead size `shape_arena` / `shape_buckets` lazily and grow on
-    /// demand per distinct order shape.
+    /// [`Self::rebuild`] calls instead leave `shape_arena` / `shape_buckets` unallocated and build
+    /// a line's shape chains lazily only on its first dirty-line shape fallback lookup.
     ///
     /// Clamps the retained reservation to `reserved_resting_capacity.max(max_resting_orders)` so
     /// subsequent [`Self::rebuild`] calls never shrink below the reserved capacity. Bucket array
     /// capacity follows the peak reservation, while [`Self::rebuild`] clears only live bucket slots
-    /// via `lines.resting_heads` in strict `O(old_live_nodes + live_lines + R)` time whenever the
+    /// via `lines.active_lines` in strict `O(old_live_nodes + live_lines + R)` time whenever the
     /// tables are sparsely populated.
     pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
         self.reserved_resting_capacity = self.reserved_resting_capacity.max(max_resting_orders);
@@ -1730,6 +1817,17 @@ impl IncrementalAccountCache {
         }
         if target_buckets > self.shape_buckets.len() {
             self.rehash_shape_buckets(target_buckets);
+        }
+        let mp_target = max_resting_orders.min(256);
+        if mp_target > 0 {
+            let mp_add = mp_target.saturating_sub(self.mark_pair_arena.len());
+            if self.mark_pair_arena.capacity() < mp_target {
+                self.mark_pair_arena.reserve(mp_add);
+            }
+            let mp_buckets = Self::bucket_capacity_for(mp_target);
+            if mp_buckets > self.mark_pair_buckets.len() {
+                self.rehash_mark_pair_buckets(mp_buckets);
+            }
         }
     }
 
@@ -1893,7 +1991,9 @@ impl IncrementalAccountCache {
     fn free_resting_node(&mut self, idx: u32) {
         let next_free = self.resting_free_head;
         let slot = &mut self.resting_arena[idx as usize];
-        slot.multiplicity = 0;
+        slot.cur_mult = 0;
+        slot.stale_mult = 0;
+        slot.sync_epoch = 0;
         slot.shape_node = EMPTY_NODE;
         slot.line_prev = EMPTY_NODE;
         slot.line_next = next_free;
@@ -1927,9 +2027,47 @@ impl IncrementalAccountCache {
         let slot = &mut self.shape_arena[idx as usize];
         slot.total_mult = 0;
         slot.head_exact = EMPTY_NODE;
+        slot.tail_exact = EMPTY_NODE;
         slot.bucket_prev = EMPTY_NODE;
         slot.bucket_next = next_free;
         self.shape_free_head = idx;
+    }
+
+    #[inline]
+    fn mark_pair_hash(line_idx: u32, mark: u128, index: u128) -> u64 {
+        let mut h = 0x517C_C1B7_2722_0A95_u64;
+        h = mix_u64(h, u64::from(line_idx));
+        h = mix_u128(h, mark);
+        h = mix_u128(h, index);
+        splitmix64(h)
+    }
+
+    #[inline]
+    fn alloc_mark_pair_node(&mut self, node: MarkPairNode) -> Option<u32> {
+        if self.mark_pair_free_head != EMPTY_NODE {
+            let idx = self.mark_pair_free_head;
+            self.mark_pair_free_head = self.mark_pair_arena[idx as usize].bucket_next;
+            self.mark_pair_arena[idx as usize] = node;
+            Some(idx)
+        } else {
+            let idx = u32::try_from(self.mark_pair_arena.len()).ok()?;
+            if idx == EMPTY_NODE {
+                return None;
+            }
+            self.mark_pair_arena.push(node);
+            Some(idx)
+        }
+    }
+
+    #[inline]
+    fn free_mark_pair_node(&mut self, idx: u32) {
+        let next_free = self.mark_pair_free_head;
+        let slot = &mut self.mark_pair_arena[idx as usize];
+        slot.count = 0;
+        slot.heap_pos = EMPTY_NODE;
+        slot.bucket_prev = EMPTY_NODE;
+        slot.bucket_next = next_free;
+        self.mark_pair_free_head = idx;
     }
 
     #[cold]
@@ -1984,28 +2122,429 @@ impl IncrementalAccountCache {
         self.shape_buckets = new_buckets;
     }
 
+    #[cold]
+    fn rehash_mark_pair_buckets(&mut self, new_cap: usize) {
+        let new_cap = new_cap.max(INITIAL_RESTING_BUCKETS).next_power_of_two();
+        if new_cap <= self.mark_pair_buckets.len() {
+            return;
+        }
+        let mut new_buckets = vec![EMPTY_NODE; new_cap];
+        let mask = new_cap - 1;
+        for &head in &self.mark_pair_buckets {
+            let mut cur = head;
+            while cur != EMPTY_NODE {
+                let node = self.mark_pair_arena[cur as usize];
+                let next = node.bucket_next;
+                let h = Self::mark_pair_hash(node.line_idx, node.mark, node.index);
+                let b = (h as usize) & mask;
+                let old_head = new_buckets[b];
+                self.mark_pair_arena[cur as usize].bucket_prev = EMPTY_NODE;
+                self.mark_pair_arena[cur as usize].bucket_next = old_head;
+                if old_head != EMPTY_NODE {
+                    self.mark_pair_arena[old_head as usize].bucket_prev = cur;
+                }
+                new_buckets[b] = cur;
+                cur = next;
+            }
+        }
+        self.mark_pair_buckets = new_buckets;
+    }
+
     #[inline]
-    fn find_exact_resting_node(
-        &self,
-        line_idx: usize,
-        ord: &RestingOrderExposure,
-        eh: u64,
-    ) -> Option<u32> {
-        if self.resting_buckets.is_empty() {
+    fn find_mark_pair_node(&self, line_idx: u32, mark: u128, index: u128, h: u64) -> Option<u32> {
+        if self.mark_pair_buckets.is_empty() {
             return None;
         }
-        let line_sync_epoch = self.lines.resting_sync_epoch[line_idx];
-        let mask = self.resting_buckets.len() - 1;
-        let bucket_idx = (eh as usize) & mask;
-        let mut cur = self.resting_buckets[bucket_idx];
+        let mask = self.mark_pair_buckets.len() - 1;
+        let bucket_idx = (h as usize) & mask;
+        let mut cur = self.mark_pair_buckets[bucket_idx];
         while cur != EMPTY_NODE {
-            let node = &self.resting_arena[cur as usize];
-            if node.entry_hash == eh && node.ord == *ord && node.sync_epoch == line_sync_epoch {
+            let node = &self.mark_pair_arena[cur as usize];
+            if node.line_idx == line_idx && node.mark == mark && node.index == index {
                 return Some(cur);
             }
             cur = node.bucket_next;
         }
         None
+    }
+
+    #[inline]
+    fn insert_mark_pair_node_with_hash(
+        &mut self,
+        line_idx: u32,
+        mark: u128,
+        index: u128,
+        count: u64,
+        h: u64,
+    ) -> Option<u32> {
+        if self.mark_pair_buckets.is_empty() {
+            self.mark_pair_buckets
+                .resize(INITIAL_RESTING_BUCKETS, EMPTY_NODE);
+        } else if self.mark_pair_distinct_len.saturating_mul(4)
+            >= self.mark_pair_buckets.len().saturating_mul(3)
+        {
+            let next_cap = self.mark_pair_buckets.len().saturating_mul(2);
+            self.rehash_mark_pair_buckets(next_cap);
+        }
+        let mask = self.mark_pair_buckets.len() - 1;
+        let bucket_idx = (h as usize) & mask;
+        let old_head = self.mark_pair_buckets[bucket_idx];
+        let node = MarkPairNode {
+            mark,
+            index,
+            count,
+            line_idx,
+            heap_pos: EMPTY_NODE,
+            bucket_prev: EMPTY_NODE,
+            bucket_next: old_head,
+        };
+        let node_idx = self.alloc_mark_pair_node(node)?;
+        if old_head != EMPTY_NODE {
+            self.mark_pair_arena[old_head as usize].bucket_prev = node_idx;
+        }
+        self.mark_pair_buckets[bucket_idx] = node_idx;
+        self.mark_pair_distinct_len = self.mark_pair_distinct_len.saturating_add(1);
+        Some(node_idx)
+    }
+
+    #[inline]
+    fn unlink_mark_pair_node(&mut self, node_idx: u32) {
+        let node = self.mark_pair_arena[node_idx as usize];
+        let b_prev = node.bucket_prev;
+        let b_next = node.bucket_next;
+        if b_prev == EMPTY_NODE {
+            let h = Self::mark_pair_hash(node.line_idx, node.mark, node.index);
+            let mask = self.mark_pair_buckets.len() - 1;
+            self.mark_pair_buckets[(h as usize) & mask] = b_next;
+        } else {
+            self.mark_pair_arena[b_prev as usize].bucket_next = b_next;
+        }
+        if b_next != EMPTY_NODE {
+            self.mark_pair_arena[b_next as usize].bucket_prev = b_prev;
+        }
+        self.mark_pair_distinct_len = self.mark_pair_distinct_len.saturating_sub(1);
+        self.free_mark_pair_node(node_idx);
+    }
+
+    #[inline]
+    fn alloc_mark_heap(&mut self) -> Option<u32> {
+        if let Some(h) = self.mark_heap_free.pop() {
+            self.mark_heaps[h as usize].clear();
+            Some(h)
+        } else {
+            let h = u32::try_from(self.mark_heaps.len()).ok()?;
+            if h == EMPTY_NODE {
+                return None;
+            }
+            self.mark_heaps.push(Vec::new());
+            Some(h)
+        }
+    }
+
+    #[inline]
+    fn heap_sift_up(&mut self, heap_idx: u32, mut pos: usize) {
+        let heap = &mut self.mark_heaps[heap_idx as usize];
+        let moved = heap[pos];
+        let moved_node = self.mark_pair_arena[moved as usize];
+        let moved_key = (moved_node.mark, moved_node.index);
+        while pos > 0 {
+            let parent_pos = (pos - 1) >> 1;
+            let parent = heap[parent_pos];
+            let p_node = self.mark_pair_arena[parent as usize];
+            if moved_key <= (p_node.mark, p_node.index) {
+                break;
+            }
+            heap[pos] = parent;
+            self.mark_pair_arena[parent as usize].heap_pos = pos as u32;
+            pos = parent_pos;
+        }
+        heap[pos] = moved;
+        self.mark_pair_arena[moved as usize].heap_pos = pos as u32;
+    }
+
+    #[inline]
+    fn heap_sift_down(&mut self, heap_idx: u32, mut pos: usize) {
+        let heap = &mut self.mark_heaps[heap_idx as usize];
+        let len = heap.len();
+        let moved = heap[pos];
+        let moved_node = self.mark_pair_arena[moved as usize];
+        let moved_key = (moved_node.mark, moved_node.index);
+        loop {
+            let left = (pos << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut best = left;
+            let l_node = self.mark_pair_arena[heap[left] as usize];
+            let mut best_key = (l_node.mark, l_node.index);
+            if right < len {
+                let r_node = self.mark_pair_arena[heap[right] as usize];
+                let r_key = (r_node.mark, r_node.index);
+                if r_key > best_key {
+                    best = right;
+                    best_key = r_key;
+                }
+            }
+            if best_key <= moved_key {
+                break;
+            }
+            let child = heap[best];
+            heap[pos] = child;
+            self.mark_pair_arena[child as usize].heap_pos = pos as u32;
+            pos = best;
+        }
+        heap[pos] = moved;
+        self.mark_pair_arena[moved as usize].heap_pos = pos as u32;
+    }
+
+    #[inline]
+    fn heap_push(&mut self, heap_idx: u32, pair_idx: u32) {
+        let pos = self.mark_heaps[heap_idx as usize].len();
+        self.mark_heaps[heap_idx as usize].push(pair_idx);
+        self.mark_pair_arena[pair_idx as usize].heap_pos = pos as u32;
+        self.heap_sift_up(heap_idx, pos);
+    }
+
+    #[inline]
+    fn heap_remove_at(&mut self, heap_idx: u32, pos: usize) {
+        let len = self.mark_heaps[heap_idx as usize].len();
+        if pos >= len {
+            return;
+        }
+        let removed = self.mark_heaps[heap_idx as usize][pos];
+        self.mark_pair_arena[removed as usize].heap_pos = EMPTY_NODE;
+        if pos + 1 == len {
+            self.mark_heaps[heap_idx as usize].pop();
+            return;
+        }
+        let replacement = self.mark_heaps[heap_idx as usize].pop().unwrap();
+        self.mark_heaps[heap_idx as usize][pos] = replacement;
+        self.mark_pair_arena[replacement as usize].heap_pos = pos as u32;
+        if pos > 0 {
+            let rep_node = self.mark_pair_arena[replacement as usize];
+            let parent = self.mark_heaps[heap_idx as usize][(pos - 1) >> 1];
+            let p_node = self.mark_pair_arena[parent as usize];
+            if (rep_node.mark, rep_node.index) > (p_node.mark, p_node.index) {
+                self.heap_sift_up(heap_idx, pos);
+                return;
+            }
+        }
+        self.heap_sift_down(heap_idx, pos);
+    }
+
+    #[inline]
+    fn free_line_mark_heap(&mut self, line_idx: usize) {
+        let h = self.lines.posless_heap_idx[line_idx];
+        if h == EMPTY_NODE {
+            return;
+        }
+        self.lines.posless_heap_idx[line_idx] = EMPTY_NODE;
+        let mut heap_vec = core::mem::take(&mut self.mark_heaps[h as usize]);
+        for &pair_idx in &heap_vec {
+            self.unlink_mark_pair_node(pair_idx);
+        }
+        heap_vec.clear();
+        self.mark_heaps[h as usize] = heap_vec;
+        self.mark_heap_free.push(h);
+    }
+
+    #[inline]
+    fn posless_add_order(
+        &mut self,
+        line_idx: usize,
+        prev_pair: Option<(u128, u128)>,
+        pair: (u128, u128),
+        count: u64,
+    ) -> (u128, u128) {
+        if count == 0 {
+            let l = self.lines.get_by_idx(line_idx);
+            return (l.mark_price_ticks, l.index_price_ticks);
+        }
+        let total = self.lines.posless_total_orders[line_idx];
+        if total == 0 {
+            self.lines.posless_top_count[line_idx] = count;
+            self.lines.posless_total_orders[line_idx] = count;
+            self.lines.posless_heap_idx[line_idx] = EMPTY_NODE;
+            return pair;
+        }
+        let h = self.lines.posless_heap_idx[line_idx];
+        if h == EMPTY_NODE {
+            let cur_pair = prev_pair.unwrap_or_else(|| {
+                let l = self.lines.get_by_idx(line_idx);
+                (l.mark_price_ticks, l.index_price_ticks)
+            });
+            if pair == cur_pair {
+                self.lines.posless_top_count[line_idx] =
+                    self.lines.posless_top_count[line_idx].saturating_add(count);
+                self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+                return cur_pair;
+            }
+            let Ok(line_u32) = u32::try_from(line_idx) else {
+                return cur_pair.max(pair);
+            };
+            let Some(new_h) = self.alloc_mark_heap() else {
+                return cur_pair.max(pair);
+            };
+            self.lines.posless_heap_idx[line_idx] = new_h;
+            let h1 = Self::mark_pair_hash(line_u32, cur_pair.0, cur_pair.1);
+            if let Some(n1) =
+                self.insert_mark_pair_node_with_hash(line_u32, cur_pair.0, cur_pair.1, total, h1)
+            {
+                self.heap_push(new_h, n1);
+            }
+            let h2 = Self::mark_pair_hash(line_u32, pair.0, pair.1);
+            if let Some(n2) =
+                self.insert_mark_pair_node_with_hash(line_u32, pair.0, pair.1, count, h2)
+            {
+                self.heap_push(new_h, n2);
+            }
+            self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+            let top_idx = self.mark_heaps[new_h as usize][0];
+            let top_node = self.mark_pair_arena[top_idx as usize];
+            self.lines.posless_top_count[line_idx] = top_node.count;
+            return (top_node.mark, top_node.index);
+        }
+
+        let Ok(line_u32) = u32::try_from(line_idx) else {
+            return pair;
+        };
+        let hash = Self::mark_pair_hash(line_u32, pair.0, pair.1);
+        if let Some(pair_idx) = self.find_mark_pair_node(line_u32, pair.0, pair.1, hash) {
+            self.mark_pair_arena[pair_idx as usize].count = self.mark_pair_arena[pair_idx as usize]
+                .count
+                .saturating_add(count);
+        } else if let Some(new_pair_idx) =
+            self.insert_mark_pair_node_with_hash(line_u32, pair.0, pair.1, count, hash)
+        {
+            self.heap_push(h, new_pair_idx);
+        }
+        self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+        let top_idx = self.mark_heaps[h as usize][0];
+        let top_node = self.mark_pair_arena[top_idx as usize];
+        self.lines.posless_top_count[line_idx] = top_node.count;
+        (top_node.mark, top_node.index)
+    }
+
+    #[inline]
+    fn posless_remove_order(
+        &mut self,
+        line_idx: usize,
+        pair: (u128, u128),
+    ) -> Option<(u128, u128)> {
+        let total = self.lines.posless_total_orders[line_idx];
+        if total == 0 {
+            return None;
+        }
+        let next_total = total - 1;
+        self.lines.posless_total_orders[line_idx] = next_total;
+        if next_total == 0 {
+            self.lines.posless_top_count[line_idx] = 0;
+            self.free_line_mark_heap(line_idx);
+            return None;
+        }
+        let h = self.lines.posless_heap_idx[line_idx];
+        if h == EMPTY_NODE {
+            self.lines.posless_top_count[line_idx] = next_total;
+            let l = self.lines.get_by_idx(line_idx);
+            return Some((l.mark_price_ticks, l.index_price_ticks));
+        }
+
+        let Ok(line_u32) = u32::try_from(line_idx) else {
+            return None;
+        };
+        let hash = Self::mark_pair_hash(line_u32, pair.0, pair.1);
+        if let Some(pair_idx) = self.find_mark_pair_node(line_u32, pair.0, pair.1, hash) {
+            let next_count = self.mark_pair_arena[pair_idx as usize]
+                .count
+                .saturating_sub(1);
+            if next_count == 0 {
+                let heap_pos = self.mark_pair_arena[pair_idx as usize].heap_pos as usize;
+                self.heap_remove_at(h, heap_pos);
+                self.unlink_mark_pair_node(pair_idx);
+            } else {
+                self.mark_pair_arena[pair_idx as usize].count = next_count;
+            }
+        }
+        let heap_len = self.mark_heaps[h as usize].len();
+        if heap_len == 0 {
+            self.free_line_mark_heap(line_idx);
+            self.lines.posless_top_count[line_idx] = 0;
+            return None;
+        }
+        if heap_len == 1 {
+            let last_idx = self.mark_heaps[h as usize][0];
+            let last_node = self.mark_pair_arena[last_idx as usize];
+            self.free_line_mark_heap(line_idx);
+            self.lines.posless_top_count[line_idx] = next_total;
+            return Some((last_node.mark, last_node.index));
+        }
+        let top_idx = self.mark_heaps[h as usize][0];
+        let top_node = self.mark_pair_arena[top_idx as usize];
+        self.lines.posless_top_count[line_idx] = top_node.count;
+        Some((top_node.mark, top_node.index))
+    }
+
+    fn init_posless_from_line(&mut self, line_idx: usize) -> Option<(u128, u128)> {
+        self.free_line_mark_heap(line_idx);
+        self.lines.posless_top_count[line_idx] = 0;
+        self.lines.posless_total_orders[line_idx] = 0;
+        let dirty_known = if self.lines.resting_marks_dirty[line_idx] {
+            match self.lines.resting_synced_mark[line_idx] {
+                LineSyncedMark::Known { mark, index } => Some((mark, index)),
+                LineSyncedMark::Clean => None,
+            }
+        } else {
+            None
+        };
+        let line_sync_epoch = self.lines.resting_sync_epoch[line_idx];
+        let mut max_pair: Option<(u128, u128)> = None;
+        let mut cur = self.lines.resting_heads[line_idx];
+        while cur != EMPTY_NODE {
+            let node = self.resting_arena[cur as usize];
+            if let Some(synced) = dirty_known {
+                let (stale_count, fresh_count) = if node.sync_epoch != line_sync_epoch {
+                    (u64::from(node.total_mult()), 0_u64)
+                } else {
+                    (u64::from(node.stale_mult), u64::from(node.cur_mult))
+                };
+                if stale_count > 0 {
+                    max_pair =
+                        Some(self.posless_add_order(line_idx, max_pair, synced, stale_count));
+                }
+                if fresh_count > 0 {
+                    let ord_pair = (node.ord.mark_price_ticks, node.ord.index_price_ticks);
+                    max_pair =
+                        Some(self.posless_add_order(line_idx, max_pair, ord_pair, fresh_count));
+                }
+            } else {
+                let count = u64::from(node.total_mult());
+                if count > 0 {
+                    let ord_pair = (node.ord.mark_price_ticks, node.ord.index_price_ticks);
+                    max_pair = Some(self.posless_add_order(line_idx, max_pair, ord_pair, count));
+                }
+            }
+            cur = node.line_next;
+        }
+        max_pair
+    }
+
+    #[inline]
+    fn bump_line_sync_epoch(&mut self, line_idx: usize) {
+        let cur_epoch = self.lines.resting_sync_epoch[line_idx];
+        if cur_epoch == u32::MAX {
+            let mut cur = self.lines.resting_heads[line_idx];
+            while cur != EMPTY_NODE {
+                let node = &mut self.resting_arena[cur as usize];
+                node.stale_mult = node.stale_mult.saturating_add(node.cur_mult);
+                node.cur_mult = 0;
+                node.sync_epoch = 0;
+                cur = node.line_next;
+            }
+            self.lines.resting_sync_epoch[line_idx] = 1;
+        } else {
+            self.lines.resting_sync_epoch[line_idx] = cur_epoch + 1;
+        }
     }
 
     #[inline]
@@ -2034,14 +2573,176 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
+    fn get_or_insert_shape_node(
+        &mut self,
+        line_idx: usize,
+        ord: &RestingOrderExposure,
+        sh: u64,
+    ) -> Option<u32> {
+        if let Some(existing_shape) = self.find_shape_node(line_idx, ord, sh) {
+            return Some(existing_shape);
+        }
+        if self.shape_buckets.is_empty() {
+            self.shape_buckets
+                .resize(INITIAL_RESTING_BUCKETS, EMPTY_NODE);
+        } else if self.shape_distinct_len.saturating_mul(4)
+            >= self.shape_buckets.len().saturating_mul(3)
+        {
+            let next_cap = self.shape_buckets.len().saturating_mul(2);
+            self.rehash_shape_buckets(next_cap);
+        }
+        let line_u32 = u32::try_from(line_idx).ok()?;
+        let s_mask = self.shape_buckets.len() - 1;
+        let s_bucket_idx = (sh as usize) & s_mask;
+        let s_bucket_head = self.shape_buckets[s_bucket_idx];
+        let new_shape = ShapeNode {
+            shape_hash: sh,
+            total_mult: 0,
+            tail_exact: EMPTY_NODE,
+            line_idx: line_u32,
+            head_exact: EMPTY_NODE,
+            bucket_prev: EMPTY_NODE,
+            bucket_next: s_bucket_head,
+        };
+        let new_shape_idx = self.alloc_shape_node(new_shape)?;
+        if s_bucket_head != EMPTY_NODE {
+            self.shape_arena[s_bucket_head as usize].bucket_prev = new_shape_idx;
+        }
+        self.shape_buckets[s_bucket_idx] = new_shape_idx;
+        self.shape_distinct_len = self.shape_distinct_len.saturating_add(1);
+        Some(new_shape_idx)
+    }
+
+    #[inline]
+    fn link_resting_node_into_shape(
+        &mut self,
+        shape_idx: u32,
+        node_idx: u32,
+        mult: u32,
+        at_head: bool,
+    ) {
+        if at_head {
+            let head = self.shape_arena[shape_idx as usize].head_exact;
+            if head == EMPTY_NODE {
+                let node = &mut self.resting_arena[node_idx as usize];
+                node.shape_node = shape_idx;
+                node.shape_member_prev = EMPTY_NODE;
+                node.shape_member_next = EMPTY_NODE;
+                let s = &mut self.shape_arena[shape_idx as usize];
+                s.head_exact = node_idx;
+                s.tail_exact = node_idx;
+                s.total_mult = s.total_mult.saturating_add(mult);
+            } else {
+                self.resting_arena[head as usize].shape_member_prev = node_idx;
+                let node = &mut self.resting_arena[node_idx as usize];
+                node.shape_node = shape_idx;
+                node.shape_member_prev = EMPTY_NODE;
+                node.shape_member_next = head;
+                let s = &mut self.shape_arena[shape_idx as usize];
+                s.head_exact = node_idx;
+                s.total_mult = s.total_mult.saturating_add(mult);
+            }
+        } else {
+            let tail = self.shape_arena[shape_idx as usize].tail_exact;
+            if tail == EMPTY_NODE {
+                let node = &mut self.resting_arena[node_idx as usize];
+                node.shape_node = shape_idx;
+                node.shape_member_prev = EMPTY_NODE;
+                node.shape_member_next = EMPTY_NODE;
+                let s = &mut self.shape_arena[shape_idx as usize];
+                s.head_exact = node_idx;
+                s.tail_exact = node_idx;
+                s.total_mult = s.total_mult.saturating_add(mult);
+            } else {
+                self.resting_arena[tail as usize].shape_member_next = node_idx;
+                let node = &mut self.resting_arena[node_idx as usize];
+                node.shape_node = shape_idx;
+                node.shape_member_prev = tail;
+                node.shape_member_next = EMPTY_NODE;
+                let s = &mut self.shape_arena[shape_idx as usize];
+                s.tail_exact = node_idx;
+                s.total_mult = s.total_mult.saturating_add(mult);
+            }
+        }
+    }
+
+    #[inline]
+    fn move_shape_member_to_tail(&mut self, shape_idx: u32, node_idx: u32) {
+        let tail = self.shape_arena[shape_idx as usize].tail_exact;
+        if tail == node_idx || tail == EMPTY_NODE {
+            return;
+        }
+        let sm_prev = self.resting_arena[node_idx as usize].shape_member_prev;
+        let sm_next = self.resting_arena[node_idx as usize].shape_member_next;
+        if sm_prev == EMPTY_NODE {
+            self.shape_arena[shape_idx as usize].head_exact = sm_next;
+        } else {
+            self.resting_arena[sm_prev as usize].shape_member_next = sm_next;
+        }
+        if sm_next != EMPTY_NODE {
+            self.resting_arena[sm_next as usize].shape_member_prev = sm_prev;
+        }
+        self.resting_arena[tail as usize].shape_member_next = node_idx;
+        let node = &mut self.resting_arena[node_idx as usize];
+        node.shape_member_prev = tail;
+        node.shape_member_next = EMPTY_NODE;
+        self.shape_arena[shape_idx as usize].tail_exact = node_idx;
+    }
+
+    fn ensure_line_shape_indexed(&mut self, line_idx: usize) {
+        if self.lines.shape_indexed[line_idx] {
+            return;
+        }
+        self.lines.shape_indexed[line_idx] = true;
+        if self.shape_buckets.is_empty() {
+            self.shape_buckets
+                .resize(INITIAL_RESTING_BUCKETS, EMPTY_NODE);
+        }
+        let line_sync_epoch = self.lines.resting_sync_epoch[line_idx];
+        let mut cur = self.lines.resting_heads[line_idx];
+        while cur != EMPTY_NODE {
+            let (ord, next, sync_epoch, cur_mult, stale_mult) = {
+                let node = &self.resting_arena[cur as usize];
+                (
+                    node.ord,
+                    node.line_next,
+                    node.sync_epoch,
+                    node.cur_mult,
+                    node.stale_mult,
+                )
+            };
+            let total_mult = cur_mult.saturating_add(stale_mult);
+            let sh = Self::shape_hash(&ord);
+            if let Some(shape_idx) = self.get_or_insert_shape_node(line_idx, &ord, sh) {
+                let is_stale = sync_epoch != line_sync_epoch || stale_mult > 0;
+                self.link_resting_node_into_shape(shape_idx, cur, total_mult, is_stale);
+            }
+            cur = next;
+        }
+    }
+
+    #[inline]
     fn find_resting_node_with_hash(
-        &self,
+        &mut self,
         line_idx: usize,
         ord: &RestingOrderExposure,
         eh: u64,
-    ) -> Option<u32> {
-        if let Some(exact) = self.find_exact_resting_node(line_idx, ord, eh) {
-            return Some(exact);
+    ) -> Option<(u32, bool)> {
+        if !self.resting_buckets.is_empty() {
+            let line_sync_epoch = self.lines.resting_sync_epoch[line_idx];
+            let mask = self.resting_buckets.len() - 1;
+            let bucket_idx = (eh as usize) & mask;
+            let mut cur = self.resting_buckets[bucket_idx];
+            while cur != EMPTY_NODE {
+                let node = &self.resting_arena[cur as usize];
+                if node.entry_hash == eh && node.ord == *ord {
+                    if node.sync_epoch == line_sync_epoch && node.cur_mult > 0 {
+                        return Some((cur, true));
+                    }
+                    break;
+                }
+                cur = node.bucket_next;
+            }
         }
         if !self.lines.resting_marks_dirty[line_idx] {
             return None;
@@ -2052,18 +2753,20 @@ impl IncrementalAccountCache {
         if ord.mark_price_ticks != mark || ord.index_price_ticks != index {
             return None;
         }
+        self.ensure_line_shape_indexed(line_idx);
         let sh = Self::shape_hash(ord);
         let shape_idx = self.find_shape_node(line_idx, ord, sh)?;
-        let line_sync_epoch = self.lines.resting_sync_epoch[line_idx];
-        let mut cur = self.shape_arena[shape_idx as usize].head_exact;
-        while cur != EMPTY_NODE {
-            let node = &self.resting_arena[cur as usize];
-            if node.sync_epoch != line_sync_epoch {
-                return Some(cur);
-            }
-            cur = node.shape_member_next;
+        let head = self.shape_arena[shape_idx as usize].head_exact;
+        if head == EMPTY_NODE {
+            return None;
         }
-        None
+        let line_sync_epoch = self.lines.resting_sync_epoch[line_idx];
+        let head_node = &self.resting_arena[head as usize];
+        if head_node.sync_epoch != line_sync_epoch || head_node.stale_mult > 0 {
+            Some((head, false))
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -2079,16 +2782,15 @@ impl IncrementalAccountCache {
         let mut cur = self.resting_buckets[bucket_idx];
         while cur != EMPTY_NODE {
             let node = &mut self.resting_arena[cur as usize];
-            if node.entry_hash == eh
-                && node.ord == ord
-                && node.sync_epoch == line_sync_epoch
-                && let Some(next_mult) = node.multiplicity.checked_add(1)
-            {
-                node.multiplicity = next_mult;
-                let shape_idx = node.shape_node;
-                if shape_idx != EMPTY_NODE {
-                    let s_node = &mut self.shape_arena[shape_idx as usize];
-                    s_node.total_mult = s_node.total_mult.saturating_add(1);
+            if node.entry_hash == eh && node.ord == ord {
+                node.normalize(line_sync_epoch);
+                if let Some(next_cur) = node.cur_mult.checked_add(1) {
+                    node.cur_mult = next_cur;
+                    let shape_idx = node.shape_node;
+                    if shape_idx != EMPTY_NODE {
+                        let s_node = &mut self.shape_arena[shape_idx as usize];
+                        s_node.total_mult = s_node.total_mult.saturating_add(1);
+                    }
                 }
                 return;
             }
@@ -2102,97 +2804,44 @@ impl IncrementalAccountCache {
             self.rehash_resting_buckets(next_cap);
         }
 
-        let sh = Self::shape_hash(&ord);
-        let shape_idx = if let Some(existing_shape) = self.find_shape_node(line_idx, &ord, sh) {
-            existing_shape
-        } else {
-            if self.shape_distinct_len.saturating_mul(4)
-                >= self.shape_buckets.len().saturating_mul(3)
-            {
-                let next_cap = self.shape_buckets.len().saturating_mul(2);
-                self.rehash_shape_buckets(next_cap);
-            }
-            let Ok(line_u32) = u32::try_from(line_idx) else {
-                return;
-            };
-            let s_mask = self.shape_buckets.len() - 1;
-            let s_bucket_idx = (sh as usize) & s_mask;
-            let s_bucket_head = self.shape_buckets[s_bucket_idx];
-            let new_shape = ShapeNode {
-                shape_hash: sh,
-                total_mult: 0,
-                line_idx: line_u32,
-                head_exact: EMPTY_NODE,
-                bucket_prev: EMPTY_NODE,
-                bucket_next: s_bucket_head,
-            };
-            let Some(new_shape_idx) = self.alloc_shape_node(new_shape) else {
-                return;
-            };
-            if s_bucket_head != EMPTY_NODE {
-                self.shape_arena[s_bucket_head as usize].bucket_prev = new_shape_idx;
-            }
-            self.shape_buckets[s_bucket_idx] = new_shape_idx;
-            self.shape_distinct_len = self.shape_distinct_len.saturating_add(1);
-            new_shape_idx
-        };
-
         let mask = self.resting_buckets.len() - 1;
         let bucket_idx = (eh as usize) & mask;
         let line_head = self.lines.resting_heads[line_idx];
         let bucket_head = self.resting_buckets[bucket_idx];
-        let shape_head = self.shape_arena[shape_idx as usize].head_exact;
-        let insert_after_shape_head = shape_head != EMPTY_NODE
-            && self.resting_arena[shape_head as usize].sync_epoch != line_sync_epoch;
-        let (sm_prev, sm_next) = if insert_after_shape_head {
-            (
-                shape_head,
-                self.resting_arena[shape_head as usize].shape_member_next,
-            )
-        } else {
-            (EMPTY_NODE, shape_head)
-        };
 
         let new_node = RestingNode {
             ord,
             entry_hash: eh,
             sync_epoch: line_sync_epoch,
-            multiplicity: 1,
-            shape_node: shape_idx,
+            cur_mult: 1,
+            stale_mult: 0,
+            shape_node: EMPTY_NODE,
             line_prev: EMPTY_NODE,
             line_next: line_head,
             bucket_prev: EMPTY_NODE,
             bucket_next: bucket_head,
-            shape_member_prev: sm_prev,
-            shape_member_next: sm_next,
+            shape_member_prev: EMPTY_NODE,
+            shape_member_next: EMPTY_NODE,
         };
-        if let Some(node_idx) = self.alloc_resting_node(new_node) {
-            if line_head != EMPTY_NODE {
-                self.resting_arena[line_head as usize].line_prev = node_idx;
-            }
-            self.lines.resting_heads[line_idx] = node_idx;
+        let Some(node_idx) = self.alloc_resting_node(new_node) else {
+            return;
+        };
+        if line_head != EMPTY_NODE {
+            self.resting_arena[line_head as usize].line_prev = node_idx;
+        }
+        self.lines.resting_heads[line_idx] = node_idx;
 
-            if bucket_head != EMPTY_NODE {
-                self.resting_arena[bucket_head as usize].bucket_prev = node_idx;
-            }
-            self.resting_buckets[bucket_idx] = node_idx;
-            self.resting_distinct_len = self.resting_distinct_len.saturating_add(1);
+        if bucket_head != EMPTY_NODE {
+            self.resting_arena[bucket_head as usize].bucket_prev = node_idx;
+        }
+        self.resting_buckets[bucket_idx] = node_idx;
+        self.resting_distinct_len = self.resting_distinct_len.saturating_add(1);
 
-            if insert_after_shape_head {
-                self.resting_arena[shape_head as usize].shape_member_next = node_idx;
-                if sm_next != EMPTY_NODE {
-                    self.resting_arena[sm_next as usize].shape_member_prev = node_idx;
-                }
-            } else {
-                if shape_head != EMPTY_NODE {
-                    self.resting_arena[shape_head as usize].shape_member_prev = node_idx;
-                }
-                self.shape_arena[shape_idx as usize].head_exact = node_idx;
+        if self.lines.shape_indexed[line_idx] {
+            let sh = Self::shape_hash(&ord);
+            if let Some(shape_idx) = self.get_or_insert_shape_node(line_idx, &ord, sh) {
+                self.link_resting_node_into_shape(shape_idx, node_idx, 1, false);
             }
-            let s_node = &mut self.shape_arena[shape_idx as usize];
-            s_node.total_mult = s_node.total_mult.saturating_add(1);
-        } else if self.shape_arena[shape_idx as usize].total_mult == 0 {
-            self.unlink_shape_node(shape_idx);
         }
     }
 
@@ -2228,6 +2877,9 @@ impl IncrementalAccountCache {
         if l_next != EMPTY_NODE {
             self.resting_arena[l_next as usize].line_prev = l_prev;
         }
+        if self.lines.resting_heads[line_idx] == EMPTY_NODE {
+            self.lines.shape_indexed[line_idx] = false;
+        }
 
         let b_prev = node.bucket_prev;
         let b_next = node.bucket_next;
@@ -2251,13 +2903,13 @@ impl IncrementalAccountCache {
             } else {
                 self.resting_arena[sm_prev as usize].shape_member_next = sm_next;
             }
-            if sm_next != EMPTY_NODE {
+            if sm_next == EMPTY_NODE {
+                self.shape_arena[shape_idx as usize].tail_exact = sm_prev;
+            } else {
                 self.resting_arena[sm_next as usize].shape_member_prev = sm_prev;
             }
             let s_node = &mut self.shape_arena[shape_idx as usize];
-            s_node.total_mult = s_node
-                .total_mult
-                .saturating_sub(u64::from(node.multiplicity));
+            s_node.total_mult = s_node.total_mult.saturating_sub(node.total_mult());
             if s_node.total_mult == 0 || s_node.head_exact == EMPTY_NODE {
                 self.unlink_shape_node(shape_idx);
             }
@@ -2268,17 +2920,32 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
-    fn decrement_or_unlink_resting_node(&mut self, line_idx: usize, node_idx: u32) {
-        let node = &mut self.resting_arena[node_idx as usize];
-        if node.multiplicity > 1 {
-            node.multiplicity -= 1;
-            let shape_idx = node.shape_node;
+    fn decrement_resting_node(&mut self, line_idx: usize, node_idx: u32, matched_exact: bool) {
+        let line_sync_epoch = self.lines.resting_sync_epoch[line_idx];
+        let (cur_mult, stale_mult, shape_idx) = {
+            let node = &mut self.resting_arena[node_idx as usize];
+            node.normalize(line_sync_epoch);
+            if matched_exact {
+                node.cur_mult = node.cur_mult.saturating_sub(1);
+            } else {
+                node.stale_mult = node.stale_mult.saturating_sub(1);
+            }
+            (node.cur_mult, node.stale_mult, node.shape_node)
+        };
+        if cur_mult == 0 && stale_mult == 0 {
             if shape_idx != EMPTY_NODE {
                 let s_node = &mut self.shape_arena[shape_idx as usize];
                 s_node.total_mult = s_node.total_mult.saturating_sub(1);
             }
-        } else {
             self.unlink_resting_node(line_idx, node_idx);
+            return;
+        }
+        if shape_idx != EMPTY_NODE {
+            let s_node = &mut self.shape_arena[shape_idx as usize];
+            s_node.total_mult = s_node.total_mult.saturating_sub(1);
+            if !matched_exact && stale_mult == 0 && cur_mult > 0 {
+                self.move_shape_member_to_tail(shape_idx, node_idx);
+            }
         }
     }
 
@@ -2293,6 +2960,10 @@ impl IncrementalAccountCache {
         self.lines.resting_heads[line_idx] = EMPTY_NODE;
         self.lines.resting_marks_dirty[line_idx] = false;
         self.lines.resting_synced_mark[line_idx] = LineSyncedMark::Clean;
+        self.lines.shape_indexed[line_idx] = false;
+        self.free_line_mark_heap(line_idx);
+        self.lines.posless_top_count[line_idx] = 0;
+        self.lines.posless_total_orders[line_idx] = 0;
     }
 
     /// Rebuilds the incremental cache from current host positions and resting orders.
@@ -2306,7 +2977,8 @@ impl IncrementalAccountCache {
             let clear_r_fill = !self.resting_buckets.is_empty()
                 && (self.resting_buckets.len() <= 1024
                     || self.resting_distinct_len.saturating_mul(4) >= self.resting_buckets.len());
-            let clear_s_fill = !self.shape_buckets.is_empty()
+            let clear_s_fill = self.shape_distinct_len > 0
+                && !self.shape_buckets.is_empty()
                 && (self.shape_buckets.len() <= 1024
                     || self.shape_distinct_len.saturating_mul(4) >= self.shape_buckets.len());
             if clear_r_fill {
@@ -2316,21 +2988,21 @@ impl IncrementalAccountCache {
                 self.shape_buckets.fill(EMPTY_NODE);
             }
             if (!clear_r_fill && !self.resting_buckets.is_empty())
-                || (!clear_s_fill && !self.shape_buckets.is_empty())
+                || (self.shape_distinct_len > 0 && !clear_s_fill && !self.shape_buckets.is_empty())
             {
                 let r_mask = self.resting_buckets.len().saturating_sub(1);
                 let s_mask = self.shape_buckets.len().saturating_sub(1);
-                for (line_idx, slot) in self.lines.slab.iter().enumerate() {
-                    if !slot.active {
-                        continue;
-                    }
+                let clear_s =
+                    self.shape_distinct_len > 0 && !clear_s_fill && !self.shape_buckets.is_empty();
+                for &line_idx_u32 in &self.lines.active_lines {
+                    let line_idx = line_idx_u32 as usize;
                     let mut cur = self.lines.resting_heads[line_idx];
                     while cur != EMPTY_NODE {
                         let node = &self.resting_arena[cur as usize];
                         if !clear_r_fill && !self.resting_buckets.is_empty() {
                             self.resting_buckets[(node.entry_hash as usize) & r_mask] = EMPTY_NODE;
                         }
-                        if !clear_s_fill && !self.shape_buckets.is_empty() {
+                        if clear_s {
                             let shape_idx = node.shape_node;
                             if shape_idx != EMPTY_NODE {
                                 let shape = &self.shape_arena[shape_idx as usize];
@@ -2343,6 +3015,34 @@ impl IncrementalAccountCache {
                 }
             }
         }
+        if self.mark_pair_distinct_len > 0 || self.mark_heap_free.len() < self.mark_heaps.len() {
+            let clear_mp_fill = !self.mark_pair_buckets.is_empty()
+                && (self.mark_pair_buckets.len() <= 1024
+                    || self.mark_pair_distinct_len.saturating_mul(4)
+                        >= self.mark_pair_buckets.len());
+            if clear_mp_fill {
+                self.mark_pair_buckets.fill(EMPTY_NODE);
+            }
+            let mp_mask = self.mark_pair_buckets.len().saturating_sub(1);
+            for &line_idx_u32 in &self.lines.active_lines {
+                let h = self.lines.posless_heap_idx[line_idx_u32 as usize];
+                if h != EMPTY_NODE {
+                    let heap = &mut self.mark_heaps[h as usize];
+                    if !clear_mp_fill && !self.mark_pair_buckets.is_empty() {
+                        for &pair_idx in heap.iter() {
+                            let node = self.mark_pair_arena[pair_idx as usize];
+                            let hash = Self::mark_pair_hash(node.line_idx, node.mark, node.index);
+                            self.mark_pair_buckets[(hash as usize) & mp_mask] = EMPTY_NODE;
+                        }
+                    }
+                    heap.clear();
+                    self.mark_heap_free.push(h);
+                }
+            }
+            self.mark_pair_arena.clear();
+            self.mark_pair_free_head = EMPTY_NODE;
+            self.mark_pair_distinct_len = 0;
+        }
         self.lines.clear();
 
         let target_arena = resting.len().max(self.reserved_resting_capacity);
@@ -2354,22 +3054,24 @@ impl IncrementalAccountCache {
         self.resting_free_head = EMPTY_NODE;
         self.resting_distinct_len = 0;
 
-        let target_shape_arena = self.reserved_resting_capacity.max(resting.len().min(64));
         self.shape_arena.clear();
-        let shape_additional = target_shape_arena.saturating_sub(self.shape_arena.len());
-        if self.shape_arena.capacity() < target_shape_arena {
-            self.shape_arena.reserve(shape_additional);
-        }
         self.shape_free_head = EMPTY_NODE;
         self.shape_distinct_len = 0;
+        if self.reserved_resting_capacity > 0 {
+            let target_shape_arena = self.reserved_resting_capacity;
+            let shape_additional = target_shape_arena.saturating_sub(self.shape_arena.len());
+            if self.shape_arena.capacity() < target_shape_arena {
+                self.shape_arena.reserve(shape_additional);
+            }
+            let target_shape_buckets = Self::bucket_capacity_for(target_shape_arena);
+            if self.shape_buckets.len() < target_shape_buckets {
+                self.shape_buckets.resize(target_shape_buckets, EMPTY_NODE);
+            }
+        }
 
         let target_buckets = Self::bucket_capacity_for(target_arena);
         if self.resting_buckets.len() < target_buckets {
             self.resting_buckets.resize(target_buckets, EMPTY_NODE);
-        }
-        let target_shape_buckets = Self::bucket_capacity_for(target_shape_arena);
-        if self.shape_buckets.len() < target_shape_buckets {
-            self.shape_buckets.resize(target_shape_buckets, EMPTY_NODE);
         }
         self.marks_epoch = marks_epoch;
         self.built = true;
@@ -2409,16 +3111,24 @@ impl IncrementalAccountCache {
                 };
             line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
             line.apply_resting_order(cash_quantum, ord);
-            if line.accum_bad {
+            let accum_bad = line.accum_bad;
+            let is_posless = !accum_bad && line.is_positionless();
+            let prev_pair = if existed {
+                Some((line.mark_price_ticks, line.index_price_ticks))
+            } else {
+                None
+            };
+            if accum_bad {
                 self.free_line_resting_nodes(line_idx);
             } else {
-                if existed
-                    && line.pos_count == 0
-                    && (ord.mark_price_ticks, ord.index_price_ticks)
-                        > (line.mark_price_ticks, line.index_price_ticks)
-                {
-                    line.mark_price_ticks = ord.mark_price_ticks;
-                    line.index_price_ticks = ord.index_price_ticks;
+                if is_posless {
+                    let ord_pair = (ord.mark_price_ticks, ord.index_price_ticks);
+                    let top_pair = self.posless_add_order(line_idx, prev_pair, ord_pair, 1);
+                    if existed && top_pair != prev_pair.unwrap_or(top_pair) {
+                        let line_mut = &mut self.lines.slab[line_idx].line;
+                        line_mut.mark_price_ticks = top_pair.0;
+                        line_mut.index_price_ticks = top_pair.1;
+                    }
                 }
                 self.insert_resting_node_with_hash(line_idx, *ord, rh);
             }
@@ -2645,7 +3355,8 @@ impl IncrementalAccountCache {
         let semantics = self.semantics;
         let fee_treatment = self.fee_treatment;
 
-        for line in self.lines.values_mut() {
+        for &line_idx_u32 in &self.lines.active_lines {
+            let line = &mut self.lines.slab[line_idx_u32 as usize].line;
             match Self::recompute_line_with(tier_table, semantics, fee_treatment, line) {
                 Ok((res, req, l_abs)) => {
                     if let (Some(next_res), Some(next_req)) =
@@ -2756,64 +3467,22 @@ impl IncrementalAccountCache {
         Ok(())
     }
 
-    #[inline]
-    fn sync_clean_positionless_line_mark(
-        &mut self,
-        inst: InstrumentId,
-        line_idx: usize,
-        removed_pair: (u128, u128),
-        added_pair: Option<(u128, u128)>,
-    ) -> Result<(), RiskError> {
-        let cur_line = *self.lines.get_by_idx(line_idx);
-        if cur_line.pos_count != 0
-            || cur_line.orders_stale
-            || self.lines.resting_marks_dirty[line_idx]
-            || (cur_line.buys_lots == 0 && cur_line.sells_lots == 0)
-        {
-            return Ok(());
-        }
-        let cur_pair = (cur_line.mark_price_ticks, cur_line.index_price_ticks);
-        let needs_rescan = removed_pair == cur_pair || added_pair.is_some_and(|p| p > cur_pair);
-        if !needs_rescan {
-            return Ok(());
-        }
-        let mut max_pair: Option<(u128, u128)> = None;
-        let mut cur = self.lines.resting_heads[line_idx];
-        while cur != EMPTY_NODE {
-            let node = &self.resting_arena[cur as usize];
-            let pair = (node.ord.mark_price_ticks, node.ord.index_price_ticks);
-            if pair == cur_pair && added_pair.is_none_or(|p| p <= cur_pair) {
-                return Ok(());
-            }
-            if max_pair.is_none_or(|m| pair > m) {
-                max_pair = Some(pair);
-            }
-            cur = node.line_next;
-        }
-        if let Some((next_mark, next_index)) = max_pair
-            && (next_mark, next_index) != cur_pair
-        {
-            let mut updated = cur_line;
-            updated.mark_price_ticks = next_mark;
-            updated.index_price_ticks = next_index;
-            self.commit_line_delta(inst, Some(&cur_line), updated)?;
-        }
-        Ok(())
-    }
-
     /// Incrementally applies a newly committed resting order to its single instrument line,
     /// adjusting `total_res`, `total_req_lines`, `abs_sum`, and `bad_count` by delta.
     ///
-    /// On a clean position-less line (`pos_count == 0`, `!orders_stale`, `!resting_marks_dirty`),
-    /// updates `(mark_price_ticks, index_price_ticks)` to the lexicographic maximum across live
-    /// resting orders (or directly from `ord` if no resting lots remain).
+    /// On a clean position-less line (`pos_count == 0 && q_lots == 0`, `!orders_stale`,
+    /// `!resting_marks_dirty`), updates `(mark_price_ticks, index_price_ticks)` to the
+    /// lexicographic maximum across live resting orders (or directly from `ord` if no resting
+    /// lots remain). On a dirty synced position-less line (`pos_count == 0`,
+    /// `resting_marks_dirty == true`), off-mark orders are rejected with [`RiskError::InvalidInput`].
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
     ///
     /// # Errors
-    /// Returns [`RiskError::InvalidInput`] on zero multipliers/tick size/non-option mark or
-    /// [`RiskError::ArithmeticOverflow`] if `i128` accumulation overflows.
+    /// Returns [`RiskError::InvalidInput`] on zero multipliers/tick size/non-option mark or an
+    /// off-mark order on a dirty synced position-less line, or [`RiskError::ArithmeticOverflow`]
+    /// if `i128` accumulation overflows.
     pub fn apply_order(&mut self, ord: &RestingOrderExposure) -> Result<(), RiskError> {
         if ord.qty_lots == 0
             || ord.lot_size == 0
@@ -2830,23 +3499,53 @@ impl IncrementalAccountCache {
         let rh = Self::resting_entry_hash(ord);
         let existing_idx = self.lines.get_idx(ord.instrument_id);
         let existing = existing_idx.map(|idx| *self.lines.get_by_idx(idx));
-        let mut line = existing.unwrap_or_else(|| LineAggregate::from_resting(ord));
         if let Some(line_idx) = existing_idx
             && let Some(ex) = existing
             && ex.pos_count == 0
-            && !ex.orders_stale
-            && !self.lines.resting_marks_dirty[line_idx]
-            && ((ex.buys_lots == 0 && ex.sells_lots == 0)
-                || (ord.mark_price_ticks, ord.index_price_ticks)
-                    > (line.mark_price_ticks, line.index_price_ticks))
+            && self.lines.resting_marks_dirty[line_idx]
+            && let LineSyncedMark::Known { mark, index } = self.lines.resting_synced_mark[line_idx]
+            && (ord.mark_price_ticks, ord.index_price_ticks) != (mark, index)
         {
-            line.mark_price_ticks = ord.mark_price_ticks;
-            line.index_price_ticks = ord.index_price_ticks;
+            return Err(RiskError::InvalidInput(
+                "cannot apply off-mark resting order to a synced position-less line",
+            ));
         }
+
+        let mut line = existing.unwrap_or_else(|| LineAggregate::from_resting(ord));
+        let prev_posless_pair = if let Some(line_idx) = existing_idx
+            && let Some(ex) = existing
+            && ex.is_positionless()
+        {
+            let prev = if self.lines.posless_total_orders[line_idx] > 0 {
+                Some((ex.mark_price_ticks, ex.index_price_ticks))
+            } else {
+                None
+            };
+            if !ex.orders_stale
+                && !self.lines.resting_marks_dirty[line_idx]
+                && ((ex.buys_lots == 0 && ex.sells_lots == 0)
+                    || (ord.mark_price_ticks, ord.index_price_ticks)
+                        > (line.mark_price_ticks, line.index_price_ticks))
+            {
+                line.mark_price_ticks = ord.mark_price_ticks;
+                line.index_price_ticks = ord.index_price_ticks;
+            }
+            prev
+        } else {
+            None
+        };
         line.apply_resting_order_checked(self.tier_table.cash_quantum, ord)?;
         line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
         self.commit_line_delta(ord.instrument_id, existing.as_ref(), line)?;
         if let Some(line_idx) = self.lines.get_idx(ord.instrument_id) {
+            if self.lines.get_by_idx(line_idx).is_positionless() {
+                let _ = self.posless_add_order(
+                    line_idx,
+                    prev_posless_pair,
+                    (ord.mark_price_ticks, ord.index_price_ticks),
+                    1,
+                );
+            }
             self.insert_resting_node_with_hash(line_idx, *ord, rh);
         }
         self.built = true;
@@ -2882,7 +3581,8 @@ impl IncrementalAccountCache {
             ));
         };
         let rh = Self::resting_entry_hash(ord);
-        let Some(node_idx) = self.find_resting_node_with_hash(line_idx, ord, rh) else {
+        let Some((node_idx, matched_exact)) = self.find_resting_node_with_hash(line_idx, ord, rh)
+        else {
             return Err(RiskError::InvalidInput(
                 "remove_order target order not present in cache",
             ));
@@ -2893,18 +3593,28 @@ impl IncrementalAccountCache {
         line.rest_entry_hash = line.rest_entry_hash.wrapping_sub(rh);
         self.commit_line_delta(ord.instrument_id, Some(&old_line), line)?;
         if let Some(cur_line_idx) = self.lines.get_idx(ord.instrument_id) {
-            self.decrement_or_unlink_resting_node(cur_line_idx, node_idx);
-            let l = self.lines.get_by_idx(cur_line_idx);
+            self.decrement_resting_node(cur_line_idx, node_idx, matched_exact);
+            let l = *self.lines.get_by_idx(cur_line_idx);
             if l.buys_lots == 0 && l.sells_lots == 0 {
                 self.lines.resting_marks_dirty[cur_line_idx] = false;
                 self.lines.resting_synced_mark[cur_line_idx] = LineSyncedMark::Clean;
-            } else {
-                self.sync_clean_positionless_line_mark(
-                    ord.instrument_id,
+                self.lines.shape_indexed[cur_line_idx] = false;
+                self.free_line_mark_heap(cur_line_idx);
+                self.lines.posless_top_count[cur_line_idx] = 0;
+                self.lines.posless_total_orders[cur_line_idx] = 0;
+            } else if l.is_positionless()
+                && let Some((next_mark, next_index)) = self.posless_remove_order(
                     cur_line_idx,
                     (ord.mark_price_ticks, ord.index_price_ticks),
-                    None,
-                )?;
+                )
+                && !l.orders_stale
+                && !self.lines.resting_marks_dirty[cur_line_idx]
+                && (next_mark, next_index) != (l.mark_price_ticks, l.index_price_ticks)
+            {
+                let mut updated = l;
+                updated.mark_price_ticks = next_mark;
+                updated.index_price_ticks = next_index;
+                self.commit_line_delta(ord.instrument_id, Some(&l), updated)?;
             }
         }
         self.built = true;
@@ -2920,7 +3630,8 @@ impl IncrementalAccountCache {
     /// preserves [`Self::evaluate_candidate_versioned`]'s tracked state version.
     ///
     /// # Errors
-    /// Returns [`RiskError`] on invalid fill sizes or arithmetic overflow.
+    /// Returns [`RiskError`] on invalid fill sizes, an off-mark replacement order on a dirty
+    /// synced position-less line, or arithmetic overflow.
     pub fn on_fill(
         &mut self,
         old_ord: &RestingOrderExposure,
@@ -2966,13 +3677,25 @@ impl IncrementalAccountCache {
                 "on_fill target instrument not present in cache",
             ));
         };
+        let old_line = *self.lines.get_by_idx(line_idx);
+        if let Some(next_ord) = new_ord
+            && old_line.pos_count == 0
+            && self.lines.resting_marks_dirty[line_idx]
+            && let LineSyncedMark::Known { mark, index } = self.lines.resting_synced_mark[line_idx]
+            && (next_ord.mark_price_ticks, next_ord.index_price_ticks) != (mark, index)
+        {
+            return Err(RiskError::InvalidInput(
+                "cannot apply off-mark resting order to a synced position-less line",
+            ));
+        }
         let old_rh = Self::resting_entry_hash(old_ord);
-        let Some(old_node_idx) = self.find_resting_node_with_hash(line_idx, old_ord, old_rh) else {
+        let Some((old_node_idx, matched_exact)) =
+            self.find_resting_node_with_hash(line_idx, old_ord, old_rh)
+        else {
             return Err(RiskError::InvalidInput(
                 "on_fill target order not present in cache",
             ));
         };
-        let old_line = *self.lines.get_by_idx(line_idx);
         let new_rh = new_ord.map(Self::resting_entry_hash);
         let mut line = old_line;
 
@@ -3001,6 +3724,23 @@ impl IncrementalAccountCache {
         line.reducing_buys = if line.q_lots < 0 { line.buys_lots } else { 0 };
         line.reducing_sells = if line.q_lots > 0 { line.sells_lots } else { 0 };
 
+        let old_posless = old_line.is_positionless();
+        let new_posless = line.is_positionless();
+        let old_posless_pair = (old_line.mark_price_ticks, old_line.index_price_ticks);
+        let dirty_line = self.lines.resting_marks_dirty[line_idx];
+        if old_posless
+            && new_posless
+            && !line.orders_stale
+            && !dirty_line
+            && let Some(next_ord) = new_ord
+        {
+            let added_pair = (next_ord.mark_price_ticks, next_ord.index_price_ticks);
+            if added_pair > old_posless_pair {
+                line.mark_price_ticks = added_pair.0;
+                line.index_price_ticks = added_pair.1;
+            }
+        }
+
         let new_ph = if old_line.pos_count == 1 {
             let ph = Self::position_entry_hash(&Self::line_position_entry(&line));
             line.pos_entry_hash = ph;
@@ -3011,22 +3751,64 @@ impl IncrementalAccountCache {
 
         self.commit_line_delta(old_ord.instrument_id, Some(&old_line), line)?;
         if let Some(cur_line_idx) = self.lines.get_idx(old_ord.instrument_id) {
-            self.decrement_or_unlink_resting_node(cur_line_idx, old_node_idx);
+            self.decrement_resting_node(cur_line_idx, old_node_idx, matched_exact);
             if let Some(next_ord) = new_ord {
                 let rh = new_rh.unwrap_or_else(|| Self::resting_entry_hash(next_ord));
                 self.insert_resting_node_with_hash(cur_line_idx, *next_ord, rh);
             }
-            let l = self.lines.get_by_idx(cur_line_idx);
+            let l = *self.lines.get_by_idx(cur_line_idx);
             if l.buys_lots == 0 && l.sells_lots == 0 {
                 self.lines.resting_marks_dirty[cur_line_idx] = false;
                 self.lines.resting_synced_mark[cur_line_idx] = LineSyncedMark::Clean;
-            } else {
-                self.sync_clean_positionless_line_mark(
-                    old_ord.instrument_id,
-                    cur_line_idx,
-                    (old_ord.mark_price_ticks, old_ord.index_price_ticks),
-                    new_ord.map(|n| (n.mark_price_ticks, n.index_price_ticks)),
-                )?;
+                self.lines.shape_indexed[cur_line_idx] = false;
+                self.free_line_mark_heap(cur_line_idx);
+                self.lines.posless_top_count[cur_line_idx] = 0;
+                self.lines.posless_total_orders[cur_line_idx] = 0;
+            } else if old_posless && new_posless {
+                let old_ord_pair = (old_ord.mark_price_ticks, old_ord.index_price_ticks);
+                let new_ord_pair = new_ord.map(|n| (n.mark_price_ticks, n.index_price_ticks));
+                if new_ord_pair != Some(old_ord_pair) {
+                    let after_rem = self.posless_remove_order(cur_line_idx, old_ord_pair);
+                    let next_top = match new_ord_pair {
+                        Some(np) => {
+                            let prev = if after_rem.is_some()
+                                && self.lines.posless_heap_idx[cur_line_idx] == EMPTY_NODE
+                            {
+                                Some(old_posless_pair)
+                            } else {
+                                None
+                            };
+                            Some(self.posless_add_order(cur_line_idx, prev, np, 1))
+                        }
+                        None => after_rem,
+                    };
+                    if let Some((next_mark, next_index)) = next_top
+                        && !l.orders_stale
+                        && !self.lines.resting_marks_dirty[cur_line_idx]
+                        && (next_mark, next_index) != (l.mark_price_ticks, l.index_price_ticks)
+                    {
+                        let mut updated = l;
+                        updated.mark_price_ticks = next_mark;
+                        updated.index_price_ticks = next_index;
+                        self.commit_line_delta(old_ord.instrument_id, Some(&l), updated)?;
+                    }
+                }
+            } else if old_posless && !new_posless {
+                self.free_line_mark_heap(cur_line_idx);
+                self.lines.posless_top_count[cur_line_idx] = 0;
+                self.lines.posless_total_orders[cur_line_idx] = 0;
+            } else if !old_posless && new_posless {
+                let max_pair = self.init_posless_from_line(cur_line_idx);
+                if let Some((next_mark, next_index)) = max_pair
+                    && !l.orders_stale
+                    && !self.lines.resting_marks_dirty[cur_line_idx]
+                    && (next_mark, next_index) != (l.mark_price_ticks, l.index_price_ticks)
+                {
+                    let mut updated = l;
+                    updated.mark_price_ticks = next_mark;
+                    updated.index_price_ticks = next_index;
+                    self.commit_line_delta(old_ord.instrument_id, Some(&l), updated)?;
+                }
             }
         }
         self.built = true;
@@ -3050,6 +3832,11 @@ impl IncrementalAccountCache {
     }
 
     /// Incrementally updates signed `position_lots` for an instrument already present in the cache.
+    ///
+    /// Setting `position_lots = 0` keeps the `PositionEntry` in the cache (`pos_count` unchanged,
+    /// retaining the position mark) for hosts that keep zero-lot entries in their `positions`
+    /// slice. Hosts that drop zero-lot entries from their slice must call
+    /// [`Self::remove_position`] instead.
     ///
     /// Updates `tracked_positions_hash` incrementally when `pos_count == 1` and preserves
     /// [`Self::evaluate_candidate_versioned`]'s tracked state version.
@@ -3087,6 +3874,28 @@ impl IncrementalAccountCache {
         };
 
         self.commit_line_delta(instrument, Some(&old_line), line)?;
+        if let Some(line_idx) = self.lines.get_idx(instrument) {
+            if old_line.is_positionless() && !line.is_positionless() {
+                self.free_line_mark_heap(line_idx);
+                self.lines.posless_top_count[line_idx] = 0;
+                self.lines.posless_total_orders[line_idx] = 0;
+            } else if !old_line.is_positionless() && line.is_positionless() {
+                let l = *self.lines.get_by_idx(line_idx);
+                if l.buys_lots > 0 || l.sells_lots > 0 {
+                    let max_pair = self.init_posless_from_line(line_idx);
+                    if let Some((next_mark, next_index)) = max_pair
+                        && !l.orders_stale
+                        && !self.lines.resting_marks_dirty[line_idx]
+                        && (next_mark, next_index) != (l.mark_price_ticks, l.index_price_ticks)
+                    {
+                        let mut updated = l;
+                        updated.mark_price_ticks = next_mark;
+                        updated.index_price_ticks = next_index;
+                        self.commit_line_delta(instrument, Some(&l), updated)?;
+                    }
+                }
+            }
+        }
         self.built = true;
         if let Some(ph) = new_ph {
             self.tracked_positions_hash = self
@@ -3100,6 +3909,11 @@ impl IncrementalAccountCache {
     }
 
     /// Incrementally upserts a [`PositionEntry`] into the cache, adjusting totals by delta.
+    ///
+    /// Setting `pos.position_lots = 0` keeps the `PositionEntry` in the cache (`pos_count = 1`,
+    /// retaining the position mark) for hosts that keep zero-lot entries in their `positions`
+    /// slice. Hosts that drop zero-lot entries from their slice must call
+    /// [`Self::remove_position`] when closing a position.
     ///
     /// Mark/index refreshes on lines with resting orders must go through
     /// [`Self::on_mark_with_losses`]: if resting orders exist on `pos.instrument_id` and `pos`
@@ -3173,6 +3987,11 @@ impl IncrementalAccountCache {
         };
 
         self.commit_line_delta(pos.instrument_id, existing.as_ref(), line)?;
+        if let Some(line_idx) = self.lines.get_idx(pos.instrument_id) {
+            self.free_line_mark_heap(line_idx);
+            self.lines.posless_top_count[line_idx] = 0;
+            self.lines.posless_total_orders[line_idx] = 0;
+        }
         if has_resting && mark_changed {
             self.marks_epoch = self.marks_epoch.wrapping_add(1);
         }
@@ -3182,12 +4001,70 @@ impl IncrementalAccountCache {
                 .tracked_positions_hash
                 .wrapping_sub(old_ph)
                 .wrapping_add(ph);
-        } else if old_pos_count == 0 && pos.position_lots != 0 {
+        } else if old_pos_count == 0 {
             self.tracked_positions_len = self.tracked_positions_len.saturating_add(1);
             self.tracked_positions_hash = self.tracked_positions_hash.wrapping_add(ph);
         } else {
             self.positions_snapshot_dirty = true;
         }
+        Ok(())
+    }
+
+    /// Incrementally removes a [`PositionEntry`] for `instrument` when a host drops closed or
+    /// zero-lot position entries from its `positions` slice.
+    ///
+    /// - If `instrument` is absent or has `pos_count == 0`, returns `Ok(())`.
+    /// - If `pos_count == 1` and no resting orders remain, removes the instrument line.
+    /// - If `pos_count == 1` and resting orders remain, transitions the line to position-less
+    ///   (`pos_count = 0, q_lots = 0`), initializes position-less mark tracking from the live
+    ///   resting orders, and (when `!orders_stale && !resting_marks_dirty`) updates the line
+    ///   mark to the lexicographic maximum across those live resting orders.
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidInput`] if `pos_count > 1` (multiple [`PositionEntry`] rows
+    /// share `instrument`; caller must `rebuild`), or [`RiskError::ArithmeticOverflow`] on `i128`
+    /// overflow.
+    pub fn remove_position(&mut self, instrument: InstrumentId) -> Result<(), RiskError> {
+        let Some(line_idx) = self.lines.get_idx(instrument) else {
+            return Ok(());
+        };
+        let old_line = *self.lines.get_by_idx(line_idx);
+        if old_line.pos_count == 0 {
+            return Ok(());
+        }
+        if old_line.pos_count > 1 {
+            return Err(RiskError::InvalidInput(
+                "cannot remove_position incrementally when multiple PositionEntry rows share an instrument; use rebuild",
+            ));
+        }
+
+        let mut line = old_line;
+        let has_resting = old_line.buys_lots > 0 || old_line.sells_lots > 0;
+        line.pos_count = 0;
+        line.q_lots = 0;
+        line.basis_quanta = 0;
+        line.pos_entry_hash = 0;
+        line.reducing_buys = 0;
+        line.reducing_sells = 0;
+        if has_resting {
+            let max_pair = self.init_posless_from_line(line_idx);
+            if !line.orders_stale
+                && !self.lines.resting_marks_dirty[line_idx]
+                && let Some((next_mark, next_index)) = max_pair
+            {
+                line.mark_price_ticks = next_mark;
+                line.index_price_ticks = next_index;
+            }
+        } else {
+            line.orders_stale = false;
+        }
+
+        self.commit_line_delta(instrument, Some(&old_line), line)?;
+        self.built = true;
+        self.tracked_positions_len = self.tracked_positions_len.saturating_sub(1);
+        self.tracked_positions_hash = self
+            .tracked_positions_hash
+            .wrapping_sub(old_line.pos_entry_hash);
         Ok(())
     }
 
@@ -3265,12 +4142,22 @@ impl IncrementalAccountCache {
         new_frag_loss_sum: i128,
         new_raw_loss_pos_sum: i128,
     ) -> Result<(), RiskError> {
-        let Some(old_line) = self.lines.get(instrument).copied() else {
+        let Some(line_idx) = self.lines.get_idx(instrument) else {
             return Ok(());
         };
+        let old_line = *self.lines.get_by_idx(line_idx);
         if old_line.kind != InstrumentKind::Option && mark_ticks == 0 {
             return Err(RiskError::InvalidInput(
                 "mark_ticks must be positive for non-option instruments",
+            ));
+        }
+        if old_line.pos_count == 0
+            && old_line.q_lots == 0
+            && (old_line.buys_lots > 0 || old_line.sells_lots > 0)
+            && self.lines.posless_top_count[line_idx] < self.lines.posless_total_orders[line_idx]
+        {
+            return Err(RiskError::InvalidInput(
+                "cannot call on_mark_with_losses on a position-less line with mixed resting marks",
             ));
         }
         let mut line = old_line;
@@ -3295,8 +4182,7 @@ impl IncrementalAccountCache {
                 mark: mark_ticks,
                 index: index_ticks,
             };
-            self.lines.resting_sync_epoch[line_idx] =
-                self.lines.resting_sync_epoch[line_idx].wrapping_add(1);
+            self.bump_line_sync_epoch(line_idx);
             self.resting_snapshot_dirty = true;
         }
         self.marks_epoch = self.marks_epoch.wrapping_add(1);
@@ -3348,8 +4234,7 @@ impl IncrementalAccountCache {
                 mark: mark_ticks,
                 index: index_ticks,
             };
-            self.lines.resting_sync_epoch[line_idx] =
-                self.lines.resting_sync_epoch[line_idx].wrapping_add(1);
+            self.bump_line_sync_epoch(line_idx);
             if new_rest_entry_hash.is_none() {
                 self.resting_snapshot_dirty = true;
             }
@@ -4178,7 +5063,7 @@ impl IncrementalAccountCache {
                 &mut acc,
                 &ctx,
                 &node.ord,
-                node.multiplicity,
+                node.total_mult(),
                 fee_model,
             )? {
                 return Ok(early);
@@ -4411,10 +5296,20 @@ impl IncrementalAccountCache {
                     }
                     if let Some(line_idx) = self.lines.get_idx(cand.instrument_id) {
                         self.free_line_resting_nodes(line_idx);
-                        if !self.lines.get_by_idx(line_idx).accum_bad {
+                        let line_snap = *self.lines.get_by_idx(line_idx);
+                        if !line_snap.accum_bad {
+                            let is_posless = line_snap.is_positionless();
                             for ord in resting {
                                 if ord.instrument_id == cand.instrument_id {
                                     let rh = Self::resting_entry_hash(ord);
+                                    if is_posless {
+                                        let _ = self.posless_add_order(
+                                            line_idx,
+                                            None,
+                                            (ord.mark_price_ticks, ord.index_price_ticks),
+                                            1,
+                                        );
+                                    }
                                     self.insert_resting_node_with_hash(line_idx, *ord, rh);
                                 }
                             }
@@ -5180,17 +6075,35 @@ mod tests {
             .collect();
 
         cache.rebuild(&positions, &resting, 1);
-        assert_eq!(cache.shape_distinct_len, 1_000);
-        assert!(
-            cache.shape_arena.capacity() <= 2_048,
-            "expected lazy shape_arena capacity <= 2048 for 1000 collapsed shapes, got {}",
-            cache.shape_arena.capacity()
-        );
-        assert!(
-            cache.shape_buckets.len() <= 2_048,
-            "expected lazy shape_buckets len <= 2048 for 1000 collapsed shapes, got {}",
-            cache.shape_buckets.len()
-        );
+        // #134: clean rebuild builds ZERO ShapeNodes and allocates ZERO shape_arena/shape_buckets.
+        assert_eq!(cache.shape_distinct_len, 0);
+        assert_eq!(cache.shape_arena.capacity(), 0);
+        assert_eq!(cache.shape_buckets.capacity(), 0);
+
+        // Dirty-line shape fallback lazily builds ONLY line 0's shape chain (1 shape).
+        cache
+            .on_mark_with_losses(InstrumentId(0), 105, 105, 1_000, 1_000)
+            .unwrap();
+        let synced_line0_ord = RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 95,
+            mark_price_ticks: 105,
+            index_price_ticks: 105,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 10,
+            raw_loss_quanta: 10,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+        cache.remove_order(&synced_line0_ord).unwrap();
+        assert_eq!(cache.shape_distinct_len, 1);
+
         let cand = NewOrderInput {
             instrument_id: InstrumentId(0),
             kind: InstrumentKind::LinearFutureOrPerp,
@@ -5228,8 +6141,16 @@ mod tests {
             reserved_1m.shape_arena.capacity() * core::mem::size_of::<ShapeNode>();
         let reserved_s_buckets_b =
             reserved_1m.shape_buckets.capacity() * core::mem::size_of::<u32>();
-        let reserved_bytes =
-            reserved_r_arena_b + reserved_r_buckets_b + reserved_s_arena_b + reserved_s_buckets_b;
+        let reserved_mp_arena_b =
+            reserved_1m.mark_pair_arena.capacity() * core::mem::size_of::<MarkPairNode>();
+        let reserved_mp_buckets_b =
+            reserved_1m.mark_pair_buckets.capacity() * core::mem::size_of::<u32>();
+        let reserved_bytes = reserved_r_arena_b
+            + reserved_r_buckets_b
+            + reserved_s_arena_b
+            + reserved_s_buckets_b
+            + reserved_mp_arena_b
+            + reserved_mp_buckets_b;
         assert!(
             reserved_bytes < 300 * 1024 * 1024,
             "expected reserve_resting_capacity(1_000_000) footprint < 300 MiB, got {reserved_bytes} B"
@@ -5264,8 +6185,8 @@ mod tests {
             )
             .unwrap();
             c_col.rebuild(&positions, &rest_1m_collapsed, 1);
-            assert_eq!(c_col.shape_distinct_len, 1_000);
-            assert!(c_col.shape_arena.capacity() <= 2_048);
+            assert_eq!(c_col.shape_distinct_len, 0);
+            assert_eq!(c_col.shape_arena.capacity(), 0);
             let col_s_arena_b = c_col.shape_arena.capacity() * core::mem::size_of::<ShapeNode>();
             let col_s_buckets_b = c_col.shape_buckets.capacity() * core::mem::size_of::<u32>();
             let col_r_arena_b =
@@ -5300,7 +6221,8 @@ mod tests {
             )
             .unwrap();
             c_dist.rebuild(&positions, &rest_1m_distinct, 1);
-            assert_eq!(c_dist.shape_distinct_len, 1_000_000);
+            assert_eq!(c_dist.shape_distinct_len, 0);
+            assert_eq!(c_dist.shape_arena.capacity(), 0);
             let dist_s_arena_b = c_dist.shape_arena.capacity() * core::mem::size_of::<ShapeNode>();
             let dist_s_buckets_b = c_dist.shape_buckets.capacity() * core::mem::size_of::<u32>();
             let dist_r_arena_b =
@@ -5314,9 +6236,82 @@ mod tests {
                 "expected collapsed 1M rebuild footprint < 250 MiB, got {col_total_b} B"
             );
             assert!(
-                dist_total_b < 300 * 1024 * 1024,
-                "expected distinct 1M rebuild footprint < 300 MiB, got {dist_total_b} B"
+                dist_total_b < 250 * 1024 * 1024,
+                "expected distinct 1M rebuild footprint < 250 MiB, got {dist_total_b} B"
             );
         }
+    }
+
+    #[test]
+    fn issue138_single_node_per_identical_record_and_u32_epoch_wrap() {
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers,
+        )
+        .unwrap();
+        let pos = PositionEntry {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            position_lots: 10,
+            basis_quanta: 1_000,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+        };
+        let ord = RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 90,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+        let resting = vec![ord; 1_000];
+        cache.rebuild(&[pos], &resting, 1);
+        assert_eq!(cache.resting_distinct_len, 1);
+
+        for t in 0..2_100_u64 {
+            cache
+                .on_mark_with_losses(InstrumentId(0), 100, 100, 0, 0)
+                .unwrap();
+            cache.ack_state_version(2 + t);
+            cache.remove_order(&ord).unwrap();
+            cache.apply_order(&ord).unwrap();
+        }
+        assert_eq!(cache.resting_distinct_len, 1);
+
+        // Simulate u32::MAX wrap on line 0: all cur_mult becomes stale_mult and epoch resets to 1.
+        let line_idx = cache.lines.get_idx(InstrumentId(0)).unwrap();
+        cache.lines.resting_sync_epoch[line_idx] = u32::MAX;
+        let node_idx = cache.lines.resting_heads[line_idx];
+        cache.resting_arena[node_idx as usize].sync_epoch = u32::MAX;
+        cache.resting_arena[node_idx as usize].cur_mult = 400;
+        cache.resting_arena[node_idx as usize].stale_mult = 600;
+        cache
+            .on_mark_with_losses(InstrumentId(0), 100, 100, 0, 0)
+            .unwrap();
+        assert_eq!(cache.lines.resting_sync_epoch[line_idx], 1);
+        let node = &cache.resting_arena[node_idx as usize];
+        assert_eq!(node.sync_epoch, 0);
+        assert_eq!(node.cur_mult, 0);
+        assert_eq!(node.stale_mult, 1_000);
+        assert_eq!(node.total_mult(), 1_000);
+        cache.remove_order(&ord).unwrap();
+        assert_eq!(cache.resting_arena[node_idx as usize].total_mult(), 999);
     }
 }
