@@ -26,7 +26,7 @@ pub mod traits;
 pub mod types;
 
 pub use admission::{
-    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, PrivilegedCap,
+    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, HoldToken, PrivilegedCap,
 };
 #[cfg(feature = "analytics")]
 pub use analytics::{
