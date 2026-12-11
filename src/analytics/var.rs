@@ -292,7 +292,9 @@ fn tail_count(m: usize, alpha: f64) -> usize {
 /// Historical Simulation VaR, ES, empirical Component ES, and finite-difference Marginal VaR.
 ///
 /// # Errors
-/// Returns [`AnalyticsError::InvalidInput`] on dimension mismatch, invalid `alpha`, or zero obs.
+/// Returns [`AnalyticsError::InvalidInput`] on dimension mismatch, invalid `alpha`/`fd_eps`,
+/// non-finite inputs, or zero obs, and [`AnalyticsError::NonFiniteResult`] if portfolio losses,
+/// tail aggregations, or finite-difference marginals overflow to non-finite values.
 pub fn historical_var_es(
     returns_row_major: &[f64],
     t_obs: usize,
@@ -329,6 +331,11 @@ pub fn historical_var_es(
         for (j, &r) in row.iter().enumerate() {
             rp += weights[j] * r;
         }
+        if !rp.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "historical portfolio loss overflowed to non-finite value",
+            ));
+        }
         losses_with_idx.push((-rp, t));
     }
 
@@ -350,6 +357,16 @@ pub fn historical_var_es(
     }
     let raw_es = tail_sum / (k_eff as f64);
     let expected_shortfall = if raw_es > var { raw_es } else { var };
+    if !var.is_finite()
+        || !tail_sum.is_finite()
+        || !raw_es.is_finite()
+        || !expected_shortfall.is_finite()
+        || empirical_component_es.iter().any(|x| !x.is_finite())
+    {
+        return Err(AnalyticsError::NonFiniteResult(
+            "historical VaR/ES calculation produced non-finite value",
+        ));
+    }
 
     let mut empirical_marginal_var_fd = vec![0.0_f64; n_assets];
     let mut pert_losses = vec![0.0_f64; t_obs];
@@ -357,10 +374,21 @@ pub fn historical_var_es(
         for (dst, &(base_loss, orig_t)) in pert_losses.iter_mut().zip(losses_with_idx.iter()) {
             let r_tj = returns_row_major[orig_t * n_assets + j];
             *dst = base_loss + fd_eps * (-r_tj);
+            if !dst.is_finite() {
+                return Err(AnalyticsError::NonFiniteResult(
+                    "historical perturbed loss overflowed to non-finite value",
+                ));
+            }
         }
         let (_, mid, _) = pert_losses.select_nth_unstable_by(k_eff - 1, |a, b| b.total_cmp(a));
         let var_pert = *mid;
-        empirical_marginal_var_fd[j] = (var_pert - var) / fd_eps;
+        let mv = (var_pert - var) / fd_eps;
+        if !var_pert.is_finite() || !mv.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "historical marginal VaR finite difference overflowed to non-finite value",
+            ));
+        }
+        empirical_marginal_var_fd[j] = mv;
     }
 
     Ok(EmpiricalTailReport {
@@ -375,7 +403,8 @@ pub fn historical_var_es(
 /// current EWMA volatility ratio before computing Historical Simulation VaR/ES.
 ///
 /// # Errors
-/// Returns [`AnalyticsError`] when EWMA decay `lambda` or return history is invalid.
+/// Returns [`AnalyticsError`] when EWMA decay `lambda`, return history, or weights are invalid,
+/// or when intermediate volatility/rescaling calculations overflow to non-finite values.
 pub fn filtered_historical_var_es(
     returns_row_major: &[f64],
     t_obs: usize,
@@ -385,7 +414,11 @@ pub fn filtered_historical_var_es(
     decay_lambda: f64,
     fd_eps: f64,
 ) -> Result<EmpiricalTailReport, AnalyticsError> {
-    if t_obs < 2 || n_assets == 0 || t_obs.checked_mul(n_assets) != Some(returns_row_major.len()) {
+    if t_obs < 2
+        || n_assets == 0
+        || t_obs.checked_mul(n_assets) != Some(returns_row_major.len())
+        || weights.len() != n_assets
+    {
         return Err(AnalyticsError::InvalidInput(
             "FHS requires T >= 2 and matching dimensions",
         ));
@@ -395,23 +428,50 @@ pub fn filtered_historical_var_es(
             "FHS EWMA decay_lambda must lie in (0.0, 1.0)",
         ));
     }
+    if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 || !fd_eps.is_finite() || fd_eps <= 0.0 {
+        return Err(AnalyticsError::InvalidInput(
+            "alpha must be in (0, 1) and fd_eps > 0",
+        ));
+    }
+    for &x in returns_row_major.iter().chain(weights.iter()) {
+        if !x.is_finite() {
+            return Err(AnalyticsError::InvalidInput("non-finite FHS input"));
+        }
+    }
     let one_minus_l = 1.0 - decay_lambda;
     let mut vars_t = vec![0.0_f64; t_obs * n_assets];
     for j in 0..n_assets {
         let r0 = returns_row_major[j];
-        vars_t[j] = (r0 * r0).max(1.0e-12);
+        let v0 = (r0 * r0).max(1.0e-12);
+        if !v0.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "FHS initial EWMA variance overflowed to non-finite value",
+            ));
+        }
+        vars_t[j] = v0;
     }
     for t in 1..t_obs {
         for j in 0..n_assets {
             let prev = vars_t[(t - 1) * n_assets + j];
             let r_prev = returns_row_major[(t - 1) * n_assets + j];
-            let next = decay_lambda * prev + one_minus_l * (r_prev * r_prev);
-            vars_t[t * n_assets + j] = next.max(1.0e-12);
+            let next = (decay_lambda * prev + one_minus_l * (r_prev * r_prev)).max(1.0e-12);
+            if !next.is_finite() {
+                return Err(AnalyticsError::NonFiniteResult(
+                    "FHS EWMA variance overflowed to non-finite value",
+                ));
+            }
+            vars_t[t * n_assets + j] = next;
         }
     }
     let mut current_vol = Vec::with_capacity(n_assets);
     for j in 0..n_assets {
-        current_vol.push(libm::sqrt(vars_t[(t_obs - 1) * n_assets + j]));
+        let vol = libm::sqrt(vars_t[(t_obs - 1) * n_assets + j]);
+        if !vol.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "FHS current volatility is non-finite",
+            ));
+        }
+        current_vol.push(vol);
     }
 
     let mut rescaled = vec![0.0_f64; t_obs * n_assets];
@@ -419,7 +479,13 @@ pub fn filtered_historical_var_es(
         for j in 0..n_assets {
             let sig_t = libm::sqrt(vars_t[t * n_assets + j]);
             let r = returns_row_major[t * n_assets + j];
-            rescaled[t * n_assets + j] = (r / sig_t) * current_vol[j];
+            let val = (r / sig_t) * current_vol[j];
+            if !sig_t.is_finite() || !val.is_finite() {
+                return Err(AnalyticsError::NonFiniteResult(
+                    "FHS rescaled return overflowed to non-finite value",
+                ));
+            }
+            rescaled[t * n_assets + j] = val;
         }
     }
     historical_var_es(&rescaled, t_obs, n_assets, weights, alpha, fd_eps)
@@ -544,7 +610,14 @@ pub fn monte_carlo_var_es(
     }
     let raw_es = tail_sum / (k_eff as f64);
     let expected_shortfall = if raw_es > var { raw_es } else { var };
-    if !var.is_finite() || !expected_shortfall.is_finite() {
+    let empirical_marginal_var_fd: Vec<f64> = Vec::new();
+    if !var.is_finite()
+        || !tail_sum.is_finite()
+        || !raw_es.is_finite()
+        || !expected_shortfall.is_finite()
+        || empirical_component_es.iter().any(|x| !x.is_finite())
+        || empirical_marginal_var_fd.iter().any(|x| !x.is_finite())
+    {
         return Err(AnalyticsError::NonFiniteResult(
             "Monte Carlo VaR/ES became non-finite",
         ));
@@ -554,6 +627,6 @@ pub fn monte_carlo_var_es(
         var,
         expected_shortfall,
         empirical_component_es,
-        empirical_marginal_var_fd: Vec::new(),
+        empirical_marginal_var_fd,
     })
 }
