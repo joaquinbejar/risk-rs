@@ -5,12 +5,14 @@ fmt:
 
 clippy:
 	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 test:
 	cargo test
+	cargo test --all-features
 
 doc:
-	cargo doc --no-deps
+	RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
 
 bench:
 	cargo bench --bench core_bench
@@ -23,3 +25,4 @@ alloc-test:
 
 pre-push: fmt clippy test doc alloc-test
 	cargo bench --no-run
+	cargo bench --all-features --no-run
