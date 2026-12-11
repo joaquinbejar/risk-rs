@@ -65,7 +65,7 @@ pub fn fit_gpd_pot(losses: &[f64], threshold: f64) -> Result<GpdFit, AnalyticsEr
     let mut alpha0 = 0.0_f64;
     let mut alpha1 = 0.0_f64;
     for (i, &x) in exceedances.iter().enumerate() {
-        let p_i = ((i as f64) + 0.35) / nu_f;
+        let p_i = ((i as f64) + 0.65) / nu_f;
         alpha0 += x;
         alpha1 += (1.0 - p_i) * x;
     }
@@ -102,12 +102,19 @@ pub fn evt_var_es(fit: &GpdFit, alpha: f64) -> Result<(f64, f64), AnalyticsError
     if !alpha.is_finite()
         || alpha <= 0.0
         || alpha >= 1.0
+        || !fit.xi.is_finite()
+        || !fit.beta.is_finite()
+        || !fit.threshold.is_finite()
+        || !fit.exceedance_prob.is_finite()
         || fit.beta <= 0.0
         || fit.xi >= 1.0
         || fit.exceedance_prob <= 0.0
+        || fit.exceedance_prob > 1.0
+        || alpha <= 1.0 - fit.exceedance_prob
+        || (1.0 - alpha) >= fit.exceedance_prob
     {
         return Err(AnalyticsError::InvalidInput(
-            "invalid GPD fit or alpha for EVT VaR/ES",
+            "invalid GPD fit or alpha <= 1 - exceedance_prob for EVT VaR/ES",
         ));
     }
     let tail_ratio = (1.0 - alpha) / fit.exceedance_prob;

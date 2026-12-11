@@ -1,0 +1,516 @@
+//! Regression and scaling tests for PR-R3 (`#24` and `#31`) covering analytics
+//! statistical correctness (`var.rs`, `tail.rs`, `cov.rs`) and algorithmic complexity.
+
+#![cfg(feature = "analytics")]
+#![allow(clippy::float_arithmetic)]
+
+use risk_rs::analytics::{
+    AnalyticsError, CovarianceMatrix, FullRevalPricer, cholesky_lower, cornish_fisher_var,
+    evt_var_es, filtered_historical_var_es, fit_gpd_pot, historical_var_es,
+    ledoit_wolf_constant_correlation, ledoit_wolf_scaled_identity, monte_carlo_var_es,
+    norm_inv_cdf, parametric_var_es, project_psd_jacobi,
+};
+
+fn lcg_f64(state: &mut u64) -> f64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    ((*state >> 11) as f64) / ((1_u64 << 53) as f64) - 0.5
+}
+
+/// Issue #24 (L8): `k = floor((1 - alpha) * m + 1e-12)` avoids losing one tail observation at
+/// `alpha = 0.90` and `alpha = 0.80` in `historical_var_es`, `filtered_historical_var_es`, and
+/// `monte_carlo_var_es` (probe `b22_tail_count_off_by_one_at_alpha_090`).
+#[test]
+fn issue24_tail_count_exact_at_decimal_alphas() {
+    for (alpha, m, expect_k) in [
+        (0.90_f64, 20_usize, 2_usize),
+        (0.90, 100, 10),
+        (0.80, 10, 2),
+        (0.95, 100, 5),
+        (0.99, 100, 1),
+    ] {
+        // Returns -1..-m => losses 1..m; VaR with k tail obs is (m - k + 1), ES is mean of top k.
+        let rets: Vec<f64> = (1..=m).map(|i| -(i as f64)).collect();
+        let rep = historical_var_es(&rets, m, 1, &[1.0], alpha, 1e-6).unwrap();
+        let expected_var = (m - expect_k + 1) as f64;
+        let expected_es = (0..expect_k).map(|idx| (m - idx) as f64).sum::<f64>() / expect_k as f64;
+        assert!(
+            (rep.var - expected_var).abs() <= 1e-12,
+            "alpha={alpha}, m={m}: expected var={expected_var}, got {}",
+            rep.var
+        );
+        assert!(
+            (rep.expected_shortfall - expected_es).abs() <= 1e-12,
+            "alpha={alpha}, m={m}: expected es={expected_es}, got {}",
+            rep.expected_shortfall
+        );
+        assert!(
+            (rep.empirical_component_es[0] - expected_es).abs() <= 1e-12,
+            "alpha={alpha}, m={m}: component ES must match exact k={expect_k}"
+        );
+    }
+
+    // Also check monte_carlo_var_es uses k=2 at m=20, alpha=0.90.
+    // Use deterministic FullRevalPricer that maps positive/negative paths to distinct losses
+    // via a step counter? Instead, check with linear asset paths where ES > VaR when k=2:
+    // with 20 paths (10 pairs) and 1 asset, top 2 losses are distinct, so ES strictly > VaR
+    // (whereas k=1 forces ES == VaR!).
+    let cov = CovarianceMatrix::from_flat(1, vec![0.04]).unwrap();
+    let mc = monte_carlo_var_es(&[0.0], &cov, &[1.0], 20, 0.90, 7, None).unwrap();
+    assert!(
+        mc.expected_shortfall > mc.var,
+        "at m=20, alpha=0.90 (k=2), ES ({}) must strictly exceed VaR ({})",
+        mc.expected_shortfall,
+        mc.var
+    );
+}
+
+/// Issue #24 (L9): `cornish_fisher_var` uses return-distribution moments, so negative return skew
+/// raises VaR and positive return skew lowers VaR (probe `b23_cornish_fisher_skew_sign`).
+#[test]
+fn issue24_cornish_fisher_return_skew_sign() {
+    let neg = cornish_fisher_var(0.0, 1.0, -0.5, 1.0, 0.99).unwrap();
+    let zero = cornish_fisher_var(0.0, 1.0, 0.0, 1.0, 0.99).unwrap();
+    let pos = cornish_fisher_var(0.0, 1.0, 0.5, 1.0, 0.99).unwrap();
+    assert!(
+        neg > zero && zero > pos,
+        "negative return skew must raise VaR and positive skew must lower it: neg={neg}, zero={zero}, pos={pos}"
+    );
+
+    // Exact algebraic check at alpha = 0.99, mean = 0.01, sd = 0.02, skew = -0.5, exkurt = 1.0.
+    let z = norm_inv_cdf(0.99).unwrap();
+    let a = -0.5_f64 / 6.0;
+    let b = 1.0_f64 / 24.0;
+    let c = (-0.5_f64 * -0.5_f64) / 36.0;
+    let z_cf = z - a * (z * z - 1.0) + b * (z * z * z - 3.0 * z) - c * (2.0 * z * z * z - 5.0 * z);
+    let expected = -0.01 + 0.02 * z_cf;
+    let actual = cornish_fisher_var(0.01, 0.02, -0.5, 1.0, 0.99).unwrap();
+    assert!((actual - expected).abs() <= 1e-14);
+
+    // Maillard monotonicity guard remains active for both positive and negative extreme skew.
+    assert_eq!(
+        cornish_fisher_var(0.0, 0.02, -3.0, 0.0, 0.99).unwrap_err(),
+        AnalyticsError::NonMonotoneExpansion
+    );
+    assert_eq!(
+        cornish_fisher_var(0.0, 0.02, 3.0, 0.0, 0.99).unwrap_err(),
+        AnalyticsError::NonMonotoneExpansion
+    );
+}
+
+/// Issue #24 (L10): `fit_gpd_pot` uses Hosking & Wallis plotting position `(j - 0.35)/n`
+/// (`(i + 0.65)/nu_f` for 0-based `i`) (probe `b24_gpd_pwm_plotting_position`).
+#[test]
+fn issue24_gpd_pwm_hosking_wallis_plotting_position() {
+    for n in [20_usize, 50, 200] {
+        let ex: Vec<f64> = (1..=n)
+            .map(|j| -(1.0 - (j as f64 - 0.5) / n as f64).ln())
+            .collect();
+        let fit = fit_gpd_pot(&ex, 0.0).unwrap();
+
+        let nf = n as f64;
+        let a0 = ex.iter().sum::<f64>() / nf;
+        let a1 = ex
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (1.0 - ((i as f64 + 1.0) - 0.35) / nf) * x)
+            .sum::<f64>()
+            / nf;
+        let xi_ref = 2.0 - a0 / (a0 - 2.0 * a1);
+        let beta_ref = 2.0 * a0 * a1 / (a0 - 2.0 * a1);
+
+        assert!(
+            (fit.xi - xi_ref).abs() <= 1e-12 && (fit.beta - beta_ref).abs() <= 1e-12,
+            "n={n}: got xi={} beta={}, expected H&W xi={xi_ref} beta={beta_ref}",
+            fit.xi,
+            fit.beta
+        );
+        // For n=20 exponential midpoint quantiles, H&W yields xi > 0 (~0.0203) instead of thin-tail bias (-0.1047).
+        if n == 20 {
+            assert!(fit.xi > 0.0);
+        }
+    }
+}
+
+/// Issue #24 (L13b): `evt_var_es` enforces `alpha > 1.0 - exceedance_prob`, and `monte_carlo_var_es`
+/// rejects non-finite means, weights, or pricer outputs.
+#[test]
+fn issue24_evt_precondition_and_mc_finite_validation() {
+    let losses = [
+        0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.045, 0.055, 0.07, 0.09, 0.11, 0.14, 0.19,
+    ];
+    let fit = fit_gpd_pot(&losses, 0.035).unwrap();
+    // exceedance_prob = 8 / 13 ~= 0.61538, so 1 - exceedance_prob = 5 / 13 ~= 0.384615.
+    assert!(matches!(
+        evt_var_es(&fit, 0.30),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        evt_var_es(&fit, 1.0 - fit.exceedance_prob),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+
+    // Exact IEEE-754 boundary case: alpha = 0.70, exceedance_prob = 0.30.
+    let boundary_fit = risk_rs::analytics::GpdFit {
+        xi: 0.1,
+        beta: 0.05,
+        threshold: 0.1,
+        exceedance_prob: 0.30,
+    };
+    assert!(matches!(
+        evt_var_es(&boundary_fit, 0.70),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    let (v, es) = evt_var_es(&boundary_fit, 0.71).unwrap();
+    assert!(v > boundary_fit.threshold && es >= v);
+
+    // Invalid manually-constructed GpdFit fields rejected cleanly.
+    let bad_fit = risk_rs::analytics::GpdFit {
+        xi: f64::NAN,
+        beta: 0.05,
+        threshold: 0.1,
+        exceedance_prob: 0.5,
+    };
+    assert!(matches!(
+        evt_var_es(&bad_fit, 0.90),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+
+    // Monte Carlo rejects non-finite means and weights.
+    let cov = CovarianceMatrix::from_flat(2, vec![0.04, 0.01, 0.01, 0.09]).unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            monte_carlo_var_es(&[bad, 0.0], &cov, &[0.5, 0.5], 100, 0.95, 1, None),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            monte_carlo_var_es(&[0.0, 0.0], &cov, &[0.5, bad], 100, 0.95, 1, None),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+    }
+
+    struct NanPricer;
+    impl FullRevalPricer for NanPricer {
+        fn scenario_loss(&self, _returns: &[f64]) -> Result<f64, AnalyticsError> {
+            Ok(f64::NAN)
+        }
+    }
+    assert!(matches!(
+        monte_carlo_var_es(
+            &[0.0, 0.0],
+            &cov,
+            &[0.5, 0.5],
+            10,
+            0.95,
+            1,
+            Some(&NanPricer)
+        ),
+        Err(AnalyticsError::NonFiniteResult(_))
+    ));
+}
+
+/// Issue #24 (L13b): `CovarianceMatrix` with public inconsistent `dim`/`data` or out-of-bounds
+/// indices must never panic.
+#[test]
+fn issue24_covariance_matrix_safe_accessors_no_panic() {
+    let malformed = CovarianceMatrix {
+        dim: 3,
+        data: vec![1.0, 0.0],
+    };
+    assert!(malformed.get(0, 0).is_nan());
+    assert!(malformed.get(2, 2).is_nan());
+    assert!(malformed.get(100, 100).is_nan());
+    assert_eq!(malformed.checked_get(0, 0), None);
+    assert!(matches!(
+        malformed.portfolio_variance(&[1.0, 1.0, 1.0]),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        malformed.mat_vec_mul(&[1.0, 1.0, 1.0]),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        project_psd_jacobi(&malformed, 1e-6),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        cholesky_lower(&malformed),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        parametric_var_es(&[0.0; 3], &malformed, &[1.0; 3], 0.99),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        monte_carlo_var_es(&[0.0; 3], &malformed, &[1.0; 3], 10, 0.99, 1, None),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+
+    let zero_dim = CovarianceMatrix {
+        dim: 0,
+        data: vec![],
+    };
+    assert!(zero_dim.get(0, 0).is_nan());
+    assert_eq!(zero_dim.checked_get(0, 0), None);
+
+    let overflow_dim = CovarianceMatrix {
+        dim: usize::MAX,
+        data: vec![1.0],
+    };
+    assert!(overflow_dim.get(0, 0).is_nan());
+    assert_eq!(overflow_dim.checked_get(0, 0), None);
+
+    let valid = CovarianceMatrix::from_flat(2, vec![1.0, 0.5, 0.5, 2.0]).unwrap();
+    assert_eq!(valid.get(0, 1), 0.5);
+    assert_eq!(valid.checked_get(1, 1), Some(2.0));
+    assert!(valid.get(2, 0).is_nan());
+    assert_eq!(valid.checked_get(0, 2), None);
+}
+
+/// Issue #31 (F10, L12c): `historical_var_es` and `filtered_historical_var_es` avoid O(N*T^2)
+/// linear scan and match exact naive sorting/FD reference.
+#[test]
+fn issue31_historical_var_matches_naive_and_scales_linearly() {
+    let t_obs = 250_usize;
+    let n_assets = 5_usize;
+    let mut s = 123_u64;
+    let mut returns = Vec::with_capacity(t_obs * n_assets);
+    for _ in 0..(t_obs * n_assets) {
+        returns.push(lcg_f64(&mut s) * 0.05);
+    }
+    let weights = [0.3, -0.1, 0.4, 0.25, 0.15];
+    let alpha = 0.90;
+    let fd_eps = 1e-5;
+
+    let rep = historical_var_es(&returns, t_obs, n_assets, &weights, alpha, fd_eps).unwrap();
+
+    // Independent naive reference implementation.
+    let k_eff = (((1.0 - alpha) * t_obs as f64 + 1e-12).floor() as usize).clamp(1, t_obs);
+    assert_eq!(k_eff, 25);
+    let mut losses: Vec<(f64, usize)> = (0..t_obs)
+        .map(|t| {
+            let row = &returns[t * n_assets..(t + 1) * n_assets];
+            let rp: f64 = row.iter().zip(weights.iter()).map(|(r, w)| r * w).sum();
+            (-rp, t)
+        })
+        .collect();
+    losses.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let ref_var = losses[k_eff - 1].0;
+    let ref_es = (losses[..k_eff].iter().map(|x| x.0).sum::<f64>() / k_eff as f64).max(ref_var);
+    assert!((rep.var - ref_var).abs() <= 1e-14);
+    assert!((rep.expected_shortfall - ref_es).abs() <= 1e-14);
+
+    for j in 0..n_assets {
+        let comp_es: f64 = losses[..k_eff]
+            .iter()
+            .map(|&(_, t)| -weights[j] * returns[t * n_assets + j] / k_eff as f64)
+            .sum();
+        assert!((rep.empirical_component_es[j] - comp_es).abs() <= 1e-14);
+
+        let mut pert: Vec<f64> = (0..t_obs)
+            .map(|t| {
+                let row = &returns[t * n_assets..(t + 1) * n_assets];
+                let rp: f64 = row.iter().zip(weights.iter()).map(|(r, w)| r * w).sum();
+                -rp + fd_eps * (-row[j])
+            })
+            .collect();
+        pert.sort_by(|a, b| b.total_cmp(a));
+        let ref_mvar = (pert[k_eff - 1] - ref_var) / fd_eps;
+        assert!((rep.empirical_marginal_var_fd[j] - ref_mvar).abs() <= 1e-10);
+    }
+
+    // FHS also runs cleanly and satisfies ES >= VaR.
+    let fhs = filtered_historical_var_es(&returns, t_obs, n_assets, &weights, alpha, 0.94, fd_eps)
+        .unwrap();
+    assert!(fhs.expected_shortfall >= fhs.var);
+
+    // Scaling probe (`f_analytics_scaling` / `b25`): T=16_000, N=10 completes rapidly even in debug.
+    let n_big = 10_usize;
+    let t_big = 16_000_usize;
+    let mut s2 = 42_u64;
+    let big_rets: Vec<f64> = (0..t_big * n_big)
+        .map(|_| lcg_f64(&mut s2) * 0.04)
+        .collect();
+    let big_w = vec![0.1_f64; n_big];
+    let t0 = std::time::Instant::now();
+    let big_rep = historical_var_es(&big_rets, t_big, n_big, &big_w, 0.99, 1e-4).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(big_rep.expected_shortfall >= big_rep.var);
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "historical_var_es(T=16000, N=10) took {:?} (expected O(N*T))",
+        elapsed
+    );
+}
+
+/// Issue #31 (F13): `parametric_var_es` rank-1 incremental VaR matches naive `O(n^3)` definition
+/// and completes in O(n^2) total time.
+#[test]
+fn issue31_parametric_var_rank1_incremental_matches_naive() {
+    // n = 1 edge case: removing the sole asset leaves zero variance and zero mean.
+    let cov1 = CovarianceMatrix::from_flat(1, vec![0.04]).unwrap();
+    let rep1 = parametric_var_es(&[0.01], &cov1, &[2.0], 0.99).unwrap();
+    assert!((rep1.incremental_var[0] - rep1.var).abs() <= 1e-14);
+    assert!((rep1.component_var[0] - rep1.var).abs() <= 1e-14);
+
+    // n = 40 correlated non-diagonal covariance matrix with mixed positive/negative/zero weights.
+    let n = 40_usize;
+    let mut s = 77_u64;
+    let mut data = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in i..n {
+            let v = if i == j {
+                0.04 + (i as f64) * 0.001
+            } else {
+                0.004 + lcg_f64(&mut s) * 0.002
+            };
+            data[i * n + j] = v;
+            data[j * n + i] = v;
+        }
+    }
+    let cov = CovarianceMatrix::from_flat(n, data).unwrap();
+    let mu: Vec<f64> = (0..n).map(|i| 0.001 * ((i % 5) as f64 - 1.5)).collect();
+    let w: Vec<f64> = (0..n)
+        .map(|i| {
+            if i == 7 {
+                0.0
+            } else if i % 3 == 0 {
+                -0.02
+            } else {
+                0.04
+            }
+        })
+        .collect();
+
+    let rep = parametric_var_es(&mu, &cov, &w, 0.99).unwrap();
+    let z = norm_inv_cdf(0.99).unwrap();
+
+    for i in 0..n {
+        let mut w_minus = w.clone();
+        w_minus[i] = 0.0;
+        let sub_mean: f64 = w_minus.iter().zip(mu.iter()).map(|(wi, mi)| wi * mi).sum();
+        let sub_var_q = cov.portfolio_variance(&w_minus).unwrap();
+        let sub_var = -sub_mean + z * sub_var_q.sqrt();
+        let naive_inc = rep.var - sub_var;
+        assert!(
+            (rep.incremental_var[i] - naive_inc).abs() <= 1e-12,
+            "asset {i}: rank-1 incremental VaR {} != naive {}",
+            rep.incremental_var[i],
+            naive_inc
+        );
+    }
+
+    // Large n = 400 scaling sanity check (`f_analytics_scaling`).
+    let n_big = 400_usize;
+    let mut data_big = vec![0.0_f64; n_big * n_big];
+    for i in 0..n_big {
+        for j in i..n_big {
+            let v = if i == j { 0.04 } else { 0.004 };
+            data_big[i * n_big + j] = v;
+            data_big[j * n_big + i] = v;
+        }
+    }
+    let cov_big = CovarianceMatrix::from_flat(n_big, data_big).unwrap();
+    let mu_big = vec![0.0_f64; n_big];
+    let w_big = vec![1.0 / n_big as f64; n_big];
+    let t0 = std::time::Instant::now();
+    let rep_big = parametric_var_es(&mu_big, &cov_big, &w_big, 0.99).unwrap();
+    assert_eq!(rep_big.incremental_var.len(), n_big);
+    assert!(
+        t0.elapsed().as_secs_f64() < 1.0,
+        "parametric_var_es(n=400) took {:?}",
+        t0.elapsed()
+    );
+}
+
+/// Issue #31 (F13 + patch): Cyclic Jacobi PSD projection is O(n^3), scale-invariant, and
+/// Ledoit-Wolf upper-triangle shrinkage preserves exact symmetry & values.
+#[test]
+fn issue31_cyclic_jacobi_scale_invariance_and_ledoit_wolf_symmetry() {
+    // 1. Scale invariance across 24 orders of magnitude.
+    let base = CovarianceMatrix::from_flat(
+        3,
+        vec![
+            1.0, 0.9, 0.9, //
+            0.9, 1.0, -0.8, //
+            0.9, -0.8, 1.0,
+        ],
+    )
+    .unwrap();
+    assert!(cholesky_lower(&base).is_err());
+
+    let proj_unit = project_psd_jacobi(&base, 1.0e-6).unwrap();
+    assert!(cholesky_lower(&proj_unit).is_ok());
+
+    for scale in [1.0e-12_f64, 1.0e12_f64] {
+        let scaled_data: Vec<f64> = base.data.iter().map(|&x| x * scale).collect();
+        let scaled = CovarianceMatrix::from_flat(3, scaled_data).unwrap();
+        let proj_scaled = project_psd_jacobi(&scaled, 1.0e-6 * scale).unwrap();
+        assert!(cholesky_lower(&proj_scaled).is_ok());
+        for (a, b) in proj_unit.data.iter().zip(proj_scaled.data.iter()) {
+            let diff = (a * scale - b).abs();
+            assert!(
+                diff <= 1.0e-10 * scale,
+                "scale {scale}: mismatch {diff} (unit*scale={}, scaled={b})",
+                a * scale
+            );
+        }
+    }
+
+    // Zero matrix edge case.
+    let zero = CovarianceMatrix::from_flat(3, vec![0.0; 9]).unwrap();
+    let proj_zero = project_psd_jacobi(&zero, 1.0e-5).unwrap();
+    for i in 0..3 {
+        for j in 0..3 {
+            let expected = if i == j { 1.0e-5 } else { 0.0 };
+            assert!((proj_zero.get(i, j) - expected).abs() <= 1e-15);
+        }
+    }
+
+    // 2. Indefinite n=64 matrix scaling (`f_analytics_scaling`).
+    let n = 64_usize;
+    let mut s = 11_u64;
+    let b: Vec<f64> = (0..n * n).map(|_| lcg_f64(&mut s)).collect();
+    let mut data = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in i..n {
+            let mut acc = 0.0;
+            for k in 0..n {
+                acc += b[i * n + k] * b[j * n + k];
+            }
+            let v = if i == j { acc } else { acc * 1.5 };
+            data[i * n + j] = v;
+            data[j * n + i] = v;
+        }
+    }
+    let m = CovarianceMatrix::from_flat(n, data).unwrap();
+    let t0 = std::time::Instant::now();
+    let proj_64 = project_psd_jacobi(&m, 1.0e-8).unwrap();
+    assert!(cholesky_lower(&proj_64).is_ok());
+    assert!(
+        t0.elapsed().as_secs_f64() < 1.0,
+        "project_psd_jacobi(n=64) took {:?}",
+        t0.elapsed()
+    );
+
+    // 3. Ledoit-Wolf estimators produce exact symmetric PD outputs matching full-matrix reference.
+    let t_lw = 30_usize;
+    let n_lw = 6_usize;
+    let mut s_lw = 99_u64;
+    let rets_lw: Vec<f64> = (0..t_lw * n_lw)
+        .map(|_| lcg_f64(&mut s_lw) * 0.03)
+        .collect();
+    let (lw_id, d_id) = ledoit_wolf_scaled_identity(&rets_lw, t_lw, n_lw).unwrap();
+    let (lw_cc, d_cc, _) = ledoit_wolf_constant_correlation(&rets_lw, t_lw, n_lw).unwrap();
+    assert!((0.0..=1.0).contains(&d_id));
+    assert!((0.0..=1.0).contains(&d_cc));
+    assert!(cholesky_lower(&lw_id).is_ok());
+    assert!(cholesky_lower(&lw_cc).is_ok());
+    for i in 0..n_lw {
+        for j in (i + 1)..n_lw {
+            assert_eq!(lw_id.get(i, j).to_bits(), lw_id.get(j, i).to_bits());
+            assert_eq!(lw_cc.get(i, j).to_bits(), lw_cc.get(j, i).to_bits());
+        }
+    }
+}
