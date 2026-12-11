@@ -7,32 +7,54 @@ use std::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use risk_rs::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    FeeTreatment, FillSubsetSemantics, HierarchicalGate, IncrementalAccountCache, InstrumentId,
-    InstrumentKind, KillSwitchMode, LinearTierTable, NewOrderInput, OrderCheckInput, OrderId,
-    OrderLimits, PositionEntry, PreTradeGate, RiskContext, RiskError, ScaledTokenBucket,
-    ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side,
-    StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
+    DenseScenarioCache, DenseScenarioConfig, FeeTreatment, FillSubsetSemantics, HierarchicalGate,
+    IncrementalAccountCache, InstrumentId, InstrumentKind, KillSwitchMode, LinearMarginTier,
+    LinearTierTable, NewOrderInput, OrderCheckInput, OrderId, OrderLimits, PositionEntry,
+    PreTradeGate, RiskContext, RiskError, ScaledTokenBucket, ScopeAggregateThresholds,
+    ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side, StrategyId, TimestampNs,
+    UnderlyingId, VenueId, ZeroFeeModel,
 };
 
 #[cfg(feature = "analytics")]
 use risk_rs::analytics::{CovarianceMatrix, ledoit_wolf_scaled_identity, monte_carlo_var_es};
 
+#[cfg(feature = "decimal")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "decimal")]
+use risk_rs::{
+    Decimal, Delta, ExpiryBucket, Gamma, GreeksLimits, GreeksPosition, PortfolioGreeks,
+    RhoPerRatePoint, StressEngine, StressPosition, StressScenario, ThetaPerDay, UnderlyingShock,
+    UnitGreeks, Vanna, VegaPerVolPoint, Volga,
+};
+
 struct BenchHost {
-    pos: [PositionEntry; 1],
+    pos: Vec<PositionEntry>,
+    collateral: i128,
+}
+
+impl BenchHost {
+    fn new(pos: Vec<PositionEntry>, collateral: i128) -> Self {
+        Self { pos, collateral }
+    }
 }
 
 impl AccountExposureView for BenchHost {
     fn cash_quanta(&self, _: AccountId) -> Result<i128, RiskError> {
-        Ok(1_000_000)
+        Ok(self.collateral)
     }
     fn collateral_quanta(&self, _: AccountId) -> Result<i128, RiskError> {
-        Ok(1_000_000)
+        Ok(self.collateral)
     }
     fn base_quanta(&self, _: AccountId, _: u64) -> Result<i128, RiskError> {
-        Ok(1_000_000)
+        Ok(self.collateral)
     }
-    fn position_lots(&self, _: AccountId, _: InstrumentId) -> Result<i64, RiskError> {
-        Ok(10)
+    fn position_lots(&self, _: AccountId, inst: InstrumentId) -> Result<i64, RiskError> {
+        Ok(self
+            .pos
+            .iter()
+            .find(|p| p.instrument_id == inst)
+            .map_or(0, |p| p.position_lots))
     }
     fn basis_quanta(&self, _: AccountId, _: InstrumentId) -> Result<i128, RiskError> {
         Ok(1_000)
@@ -53,7 +75,49 @@ impl ScopeExposureView for BenchHost {
         Ok(1_000)
     }
     fn scope_equity_quanta(&self, _: ScopeKey) -> Result<Option<i128>, RiskError> {
-        Ok(Some(1_000_000))
+        Ok(Some(self.collateral))
+    }
+}
+
+fn perp_pos(inst: u64, lots: i64, mark: u128) -> PositionEntry {
+    PositionEntry {
+        instrument_id: InstrumentId(inst),
+        kind: InstrumentKind::LinearFutureOrPerp,
+        position_lots: lots,
+        basis_quanta: 1_000,
+        mark_price_ticks: mark,
+        index_price_ticks: mark,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        tick_size: 1,
+    }
+}
+
+fn perp_order(inst: u64, side: Side, qty: u64, px: u128) -> NewOrderInput {
+    NewOrderInput {
+        instrument_id: InstrumentId(inst),
+        kind: InstrumentKind::LinearFutureOrPerp,
+        side,
+        qty_lots: qty,
+        limit_price_ticks: px,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        mark_price_ticks: px,
+        index_price_ticks: px,
+        tick_size: 1,
+        is_cancel: false,
+    }
+}
+
+fn make_ctx(account: u64, inst: u64) -> RiskContext {
+    RiskContext {
+        venue: VenueId(1),
+        account: AccountId(account),
+        strategy: StrategyId(1),
+        underlying: UnderlyingId(1),
+        instrument: InstrumentId(inst),
     }
 }
 
@@ -70,6 +134,50 @@ fn build_gate(base_id: u64, count: u64) -> PreTradeGate {
     gate
 }
 
+fn build_realistic_hierarchy() -> (HierarchicalGate, ScopeOrderLedger) {
+    let lim = ScopeLimits {
+        max_order_qty: Some(1_000),
+        max_order_notional: Some(10_u128.pow(12)),
+        aggregates: ScopeAggregateThresholds {
+            max_open_orders: Some(1_000_000),
+            max_position_abs: Some(1_000_000),
+            max_gross_notional: Some(10_u128.pow(15)),
+            max_net_notional: Some(10_u128.pow(15)),
+            max_leverage_bps: None,
+        },
+        ..ScopeLimits::default()
+    };
+    let mut h_gate = HierarchicalGate::new();
+    let mut ledger = ScopeOrderLedger::new();
+    h_gate.set_scope_limits(ScopeKey::Global, lim).unwrap();
+    h_gate
+        .set_scope_limits(ScopeKey::Venue(VenueId(1)), lim)
+        .unwrap();
+    ledger.register_scope(ScopeKey::Global);
+    ledger.register_scope(ScopeKey::Venue(VenueId(1)));
+    for a in 0..100_000_u64 {
+        let k = ScopeKey::Account(AccountId(a));
+        h_gate.set_scope_limits(k, lim).unwrap();
+        ledger.register_scope(k);
+    }
+    for s in 0..10_000_u64 {
+        let k = ScopeKey::Strategy(StrategyId(s));
+        h_gate.set_scope_limits(k, lim).unwrap();
+        ledger.register_scope(k);
+    }
+    for u in 0..1_000_u64 {
+        let k = ScopeKey::Underlying(UnderlyingId(u));
+        h_gate.set_scope_limits(k, lim).unwrap();
+        ledger.register_scope(k);
+    }
+    for i in 0..10_000_u64 {
+        let k = ScopeKey::Instrument(InstrumentId(1_000_000 + i));
+        h_gate.set_scope_limits(k, lim).unwrap();
+        ledger.register_scope(k);
+    }
+    (h_gate, ledger)
+}
+
 fn bench_evaluate_approve_dense_1024(c: &mut Criterion) {
     let gate = build_gate(0, 1_024);
     let mut idx = 0_u64;
@@ -84,7 +192,7 @@ fn bench_evaluate_approve_dense_1024(c: &mut Criterion) {
                 open_orders: 4,
                 resting_reducing: 0,
             };
-            black_box(gate.evaluate(black_box(&input)))
+            black_box(black_box(&gate).evaluate(black_box(&input)))
         });
     });
 }
@@ -104,7 +212,7 @@ fn bench_evaluate_approve_sparse_1024(c: &mut Criterion) {
                 open_orders: 4,
                 resting_reducing: 0,
             };
-            black_box(gate.evaluate(black_box(&input)))
+            black_box(black_box(&gate).evaluate(black_box(&input)))
         });
     });
 }
@@ -120,7 +228,7 @@ fn bench_evaluate_reject_position_limit(c: &mut Criterion) {
         resting_reducing: 0,
     };
     c.bench_function("evaluate_reject_position_limit", |b| {
-        b.iter(|| black_box(gate.evaluate(black_box(&input))));
+        b.iter(|| black_box(black_box(&gate).evaluate(black_box(&input))));
     });
 }
 
@@ -148,7 +256,7 @@ fn bench_evaluate_reduce_only(c: &mut Criterion) {
         b.iter(|| {
             toggle = !toggle;
             let input = if toggle { &reducing } else { &increasing };
-            black_box(gate.evaluate(black_box(input)))
+            black_box(black_box(&gate).evaluate(black_box(input)))
         });
     });
 }
@@ -165,74 +273,270 @@ fn bench_evaluate_kill_switch_halted(c: &mut Criterion) {
         resting_reducing: 0,
     };
     c.bench_function("evaluate_kill_switch_halted", |b| {
-        b.iter(|| black_box(gate.evaluate(black_box(&input))));
+        b.iter(|| black_box(black_box(&gate).evaluate(black_box(&input))));
+    });
+}
+
+fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
+    let ctx = make_ctx(1, 1);
+    let ord = perp_order(1, Side::Buy, 5, 100);
+    let host_1pos = BenchHost::new(vec![perp_pos(1, 10, 100)], 1_000_000_000_000);
+
+    // 1) Baseline: 1 position, 0 resting, dense OrderId(1).
+    let (mut adm_dense, _) =
+        AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone()).unwrap();
+    adm_dense.pre_register(AccountId(1), &ctx.scope_chain());
+    c.bench_function("admission_reserve_commit_release", |b| {
+        b.iter(|| {
+            let hold = adm_dense
+                .reserve(
+                    &ctx,
+                    black_box(&ord),
+                    &host_1pos,
+                    &host_1pos,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(1),
+                )
+                .unwrap();
+            adm_dense.commit(hold, OrderId(1));
+            adm_dense.release(OrderId(1));
+        });
+    });
+
+    // 2) Sparse OrderId >= 1_000_000: 1 position, 0 resting.
+    let (mut adm_sparse, _) =
+        AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone()).unwrap();
+    adm_sparse.pre_register(AccountId(1), &ctx.scope_chain());
+    let mut next_oid = 1_000_000_u64;
+    c.bench_function("admission_reserve_commit_release_sparse_id", |b| {
+        b.iter(|| {
+            next_oid += 1;
+            let hold = adm_sparse
+                .reserve(
+                    &ctx,
+                    black_box(&ord),
+                    &host_1pos,
+                    &host_1pos,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(1),
+                )
+                .unwrap();
+            adm_sparse.commit(hold, OrderId(next_oid));
+            adm_sparse.release(OrderId(next_oid));
+        });
+    });
+
+    // 3) Design target: 1 position, 100 resting orders, sparse OrderId >= 1_000_000.
+    let (mut adm_100r, _) =
+        AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone()).unwrap();
+    adm_100r.pre_register(AccountId(1), &ctx.scope_chain());
+    for k in 0..100_u64 {
+        let h = adm_100r
+            .reserve(
+                &ctx,
+                &ord,
+                &host_1pos,
+                &host_1pos,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        adm_100r.commit(h, OrderId(1_000_000 + k));
+    }
+    let mut oid_100r = 2_000_000_u64;
+    c.bench_function("admission_reserve_commit_100_resting", |b| {
+        b.iter(|| {
+            oid_100r += 1;
+            let hold = adm_100r
+                .reserve(
+                    &ctx,
+                    black_box(&ord),
+                    &host_1pos,
+                    &host_1pos,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(2),
+                )
+                .unwrap();
+            adm_100r.commit(hold, OrderId(oid_100r));
+            adm_100r.release(OrderId(oid_100r));
+        });
+    });
+
+    // 4) 32 positions, 0 resting orders, sparse OrderId >= 1_000_000.
+    let host_32pos = BenchHost::new(
+        (1..=32_u64).map(|id| perp_pos(id, 10, 100)).collect(),
+        1_000_000_000_000,
+    );
+    let (mut adm_32p_0r, _) =
+        AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone()).unwrap();
+    adm_32p_0r.pre_register(AccountId(1), &ctx.scope_chain());
+    let mut oid_32p_0r = 2_000_000_u64;
+    c.bench_function("admission_reserve_commit_32pos_0_resting", |b| {
+        b.iter(|| {
+            oid_32p_0r += 1;
+            let hold = adm_32p_0r
+                .reserve(
+                    &ctx,
+                    black_box(&ord),
+                    &host_32pos,
+                    &host_32pos,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(2),
+                )
+                .unwrap();
+            adm_32p_0r.commit(hold, OrderId(oid_32p_0r));
+            adm_32p_0r.release(OrderId(oid_32p_0r));
+        });
+    });
+
+    // 5) 32 positions, 100 resting orders across instruments, sparse OrderId >= 1_000_000.
+    let (mut adm_32p_100r, _) =
+        AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone()).unwrap();
+    adm_32p_100r.pre_register(AccountId(1), &ctx.scope_chain());
+    for k in 0..100_u64 {
+        let inst = (k % 32) + 1;
+        let o = perp_order(inst, Side::Buy, 5, 100);
+        let c_inst = make_ctx(1, inst);
+        let h = adm_32p_100r
+            .reserve(
+                &c_inst,
+                &o,
+                &host_32pos,
+                &host_32pos,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        adm_32p_100r.commit(h, OrderId(1_000_000 + k));
+    }
+    let mut oid_32p_100r = 2_000_000_u64;
+    c.bench_function("admission_reserve_commit_32pos_100_resting", |b| {
+        b.iter(|| {
+            oid_32p_100r += 1;
+            let hold = adm_32p_100r
+                .reserve(
+                    &ctx,
+                    black_box(&ord),
+                    &host_32pos,
+                    &host_32pos,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(2),
+                )
+                .unwrap();
+            adm_32p_100r.commit(hold, OrderId(oid_32p_100r));
+            adm_32p_100r.release(OrderId(oid_32p_100r));
+        });
+    });
+
+    // 6) Scaling benchmark (#2 / #27): 4,096 peak slab with 1,000 unrelated accounts + sparse IDs.
+    let mut big_adm = AdmissionGate::new(
+        AdmissionGateConfig {
+            initial_order_capacity: 4_096,
+            ..AdmissionGateConfig::default()
+        },
+        tiers.clone(),
+    )
+    .unwrap()
+    .0;
+    let mut to_release = Vec::with_capacity(3_096);
+    for slot_i in 0..4_096_u64 {
+        let acct = AccountId(100 + (slot_i % 1_000));
+        let ctx_u = make_ctx(acct.0, 1);
+        big_adm.pre_register(acct, &ctx_u.scope_chain());
+        let h = big_adm
+            .reserve(
+                &ctx_u,
+                &ord,
+                &host_1pos,
+                &host_1pos,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        let oid = OrderId(1_000_000 + slot_i);
+        big_adm.commit(h, oid);
+        if slot_i >= 1_000 {
+            to_release.push(oid);
+        }
+    }
+    for oid in to_release {
+        big_adm.release(oid);
+    }
+    big_adm.pre_register(AccountId(1), &ctx.scope_chain());
+    let h1 = big_adm
+        .reserve(
+            &ctx,
+            &ord,
+            &host_1pos,
+            &host_1pos,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .unwrap();
+    big_adm.commit(h1, OrderId(2_000_000));
+    c.bench_function("reserve_4096_peak_slab_1000_unrelated", |b| {
+        b.iter(|| {
+            let hold = big_adm
+                .reserve(
+                    &ctx,
+                    black_box(&ord),
+                    &host_1pos,
+                    &host_1pos,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(2),
+                )
+                .unwrap();
+            big_adm.rollback(hold);
+        });
     });
 }
 
 fn bench_v02_hot_paths(c: &mut Criterion) {
-    let mut h_gate = HierarchicalGate::new();
-    h_gate
-        .set_scope_limits(
-            ScopeKey::Account(AccountId(1)),
-            ScopeLimits {
-                max_order_qty: Some(100),
-                aggregates: ScopeAggregateThresholds {
-                    max_open_orders: Some(32),
-                    ..ScopeAggregateThresholds::default()
-                },
-                ..ScopeLimits::default()
-            },
-        )
-        .unwrap();
-    let ctx = RiskContext {
-        venue: VenueId(1),
-        account: AccountId(1),
-        strategy: StrategyId(1),
-        underlying: UnderlyingId(1),
-        instrument: InstrumentId(1),
-    };
-    let ord = NewOrderInput {
-        instrument_id: InstrumentId(1),
-        kind: InstrumentKind::LinearFutureOrPerp,
-        side: Side::Buy,
-        qty_lots: 5,
-        limit_price_ticks: 100,
-        lot_size: 1,
-        contract_num: 1,
-        contract_den: 1,
-        mark_price_ticks: 100,
-        index_price_ticks: 100,
-        tick_size: 1,
-        is_cancel: false,
-    };
-    let host = BenchHost {
-        pos: [PositionEntry {
-            instrument_id: InstrumentId(1),
-            kind: InstrumentKind::LinearFutureOrPerp,
-            position_lots: 10,
-            basis_quanta: 1_000,
-            mark_price_ticks: 100,
-            index_price_ticks: 100,
-            lot_size: 1,
-            contract_num: 1,
-            contract_den: 1,
-            tick_size: 1,
-        }],
-    };
-    let mut ledger = ScopeOrderLedger::new();
-    for s in ctx.scope_chain() {
-        ledger.register_scope(s);
-    }
-
+    let (h_gate, ledger) = build_realistic_hierarchy();
+    let host_1pos = BenchHost::new(vec![perp_pos(1, 10, 100)], 1_000_000_000_000);
+    let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64;
     c.bench_function("hierarchical_gate_6level", |b| {
         b.iter(|| {
-            black_box(h_gate.evaluate(
-                black_box(&ctx),
-                black_box(&ord),
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let r = rng_state >> 16;
+            let inst = 1_000_000 + (r % 10_000);
+            let cx = RiskContext {
+                venue: VenueId(1),
+                account: AccountId((r >> 8) % 100_000),
+                strategy: StrategyId((r >> 20) % 10_000),
+                underlying: UnderlyingId((r >> 30) % 1_000),
+                instrument: InstrumentId(inst),
+            };
+            let o = perp_order(inst, Side::Buy, 5, 100);
+            black_box(black_box(&h_gate).evaluate(
+                black_box(&cx),
+                black_box(&o),
                 10,
                 0,
-                &host,
-                &ledger,
+                &host_1pos,
+                black_box(&ledger),
                 None,
                 TimestampNs(10),
             ))
@@ -251,6 +555,7 @@ fn bench_v02_hot_paths(c: &mut Criterion) {
         });
     });
 
+    let ord = perp_order(1, Side::Buy, 5, 100);
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let mut cache = IncrementalAccountCache::new(
         AccountId(1),
@@ -259,14 +564,14 @@ fn bench_v02_hot_paths(c: &mut Criterion) {
         tiers.clone(),
     )
     .unwrap();
-    cache.rebuild(&host.pos, &[], 0);
+    cache.rebuild(&host_1pos.pos, &[], 0);
     c.bench_function("incremental_cache_evaluate", |b| {
         b.iter(|| {
             black_box(
                 cache
                     .evaluate_candidate(
                         1_000_000,
-                        &host.pos,
+                        &host_1pos.pos,
                         &[],
                         black_box(&ord),
                         &ZeroFeeModel,
@@ -277,29 +582,192 @@ fn bench_v02_hot_paths(c: &mut Criterion) {
         });
     });
 
-    let (mut adm, _) = AdmissionGate::new(AdmissionGateConfig::default(), tiers).unwrap();
-    adm.pre_register(AccountId(1), &ctx.scope_chain());
-    c.bench_function("admission_reserve_commit_release", |b| {
+    // Realistic 18-dp scale, 5 tiers, contract_den = 3.
+    let tiers_18dp = LinearTierTable::new(
+        (0..5)
+            .map(|i| LinearMarginTier {
+                floor_notional: (i as u128) * 10_u128.pow(24),
+                im_bps: 500 + 250 * i,
+                mm_bps: 250 + 125 * i,
+            })
+            .collect(),
+        1,
+    )
+    .unwrap();
+    let mut cache_18dp = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers_18dp,
+    )
+    .unwrap();
+    let mut pos_18dp = perp_pos(0, 1_000, 6_500_000);
+    pos_18dp.contract_num = 10_u128.pow(13);
+    pos_18dp.contract_den = 3;
+    let mut ord_18dp = perp_order(0, Side::Buy, 250, 6_500_100);
+    ord_18dp.mark_price_ticks = 6_500_000;
+    ord_18dp.index_price_ticks = 6_500_000;
+    ord_18dp.contract_num = 10_u128.pow(13);
+    ord_18dp.contract_den = 3;
+    let positions_18dp = [pos_18dp];
+    cache_18dp.rebuild(&positions_18dp, &[], 0);
+    c.bench_function("incremental_cache_evaluate_18dp_5tier", |b| {
         b.iter(|| {
-            let hold = adm
-                .reserve(
-                    &ctx,
-                    black_box(&ord),
-                    &host,
-                    &host,
-                    &ZeroFeeModel,
-                    None,
-                    None,
-                    TimestampNs(1),
-                )
-                .unwrap();
-            adm.commit(hold, OrderId(1));
-            adm.release(OrderId(1));
+            black_box(
+                cache_18dp
+                    .evaluate_candidate(
+                        10_i128.pow(30),
+                        &positions_18dp,
+                        &[],
+                        black_box(&ord_18dp),
+                        &ZeroFeeModel,
+                        None,
+                    )
+                    .unwrap(),
+            )
         });
     });
 
+    // DenseScenarioCache S = 15 (20 legs, 20 orders).
+    let ds_cfg = DenseScenarioConfig {
+        cash_dp: 8,
+        product_scale_k: 16,
+        num_scenarios: 15,
+        short_option_floor_bps: 100,
+        linear_floor_bps: 100,
+        fee_treatment: FeeTreatment::RestingFeesIncluded,
+        grid_moves_bps: (0..15).map(|i| -700 + 100 * i).collect(),
+    };
+    let mut ds_cache = DenseScenarioCache::new(ds_cfg).unwrap();
+    let ds_legs: Vec<i128> = (0..20 * 15)
+        .map(|k| (k as i128 % 37) * 1_000 - 15_000)
+        .collect();
+    let ds_orders: Vec<i128> = (0..20 * 15)
+        .map(|k| (k as i128 % 23) * 500 - 4_000)
+        .collect();
+    let ds_d: Vec<i128> = (0..20).map(|k| k as i128 * 10).collect();
+    c.bench_function("dense_scenario_cache_s15", |b| {
+        b.iter(|| {
+            black_box(
+                ds_cache
+                    .evaluate_portfolio_b(
+                        black_box(&ds_legs),
+                        black_box(&ds_orders),
+                        black_box(&ds_d),
+                        100,
+                        100,
+                    )
+                    .unwrap(),
+            )
+        });
+    });
+
+    bench_admission_gates(c, &tiers);
+
+    #[cfg(feature = "decimal")]
+    bench_decimal(c);
+
     #[cfg(feature = "analytics")]
     bench_analytics(c);
+}
+
+#[cfg(feature = "decimal")]
+fn bench_decimal(c: &mut Criterion) {
+    let ug = UnitGreeks {
+        delta: Delta(Decimal::new(55, 2)),
+        gamma: Gamma(Decimal::new(12, 4)),
+        vega: VegaPerVolPoint(Decimal::new(1234, 2)),
+        theta: ThetaPerDay(Decimal::new(-321, 2)),
+        rho: RhoPerRatePoint(Decimal::new(77, 2)),
+        vanna: Vanna(Decimal::new(3, 3)),
+        volga: Volga(Decimal::new(4, 3)),
+    };
+
+    let greeks_positions: Vec<GreeksPosition> = (0..500_u64)
+        .map(|i| GreeksPosition {
+            instrument_id: InstrumentId(i),
+            underlying_id: UnderlyingId(i % 10),
+            bucket: ExpiryBucket::from_days((i % 120) as u32),
+            contracts: Decimal::new(if i % 2 == 0 { 10 } else { -7 }, 0),
+            multiplier: Decimal::new(100, 0),
+            underlying_price: Decimal::new(6_512_345, 2),
+            beta: Decimal::new(11, 1),
+            unit_greeks: ug,
+        })
+        .collect();
+    let pg = PortfolioGreeks::from_positions(&greeks_positions).unwrap();
+    let mut limits = GreeksLimits {
+        max_abs_delta: Some(Decimal::new(1_000_000_000, 0)),
+        max_abs_vega: Some(Decimal::new(1_000_000_000, 0)),
+        ..GreeksLimits::default()
+    };
+    limits.bucket_limits.insert(
+        ExpiryBucket::OneToSevenDays,
+        (
+            Some(Decimal::new(1_000_000_000, 0)),
+            Some(Decimal::new(1_000_000_000, 0)),
+        ),
+    );
+    c.bench_function("portfolio_greeks_evaluate", |b| {
+        b.iter(|| {
+            black_box(
+                black_box(&pg)
+                    .evaluate_with_greeks(
+                        black_box(&limits),
+                        UnderlyingId(1),
+                        ExpiryBucket::OneToSevenDays,
+                        Side::Buy,
+                        Decimal::new(3, 0),
+                        Decimal::new(100, 0),
+                        Decimal::new(6_512_345, 2),
+                        Decimal::new(11, 1),
+                        black_box(&ug),
+                    )
+                    .is_ok(),
+            )
+        });
+    });
+
+    let scenarios: Vec<StressScenario> = (0..15_u64)
+        .map(|s| {
+            let mut shocks = BTreeMap::new();
+            for u in 0..10_u64 {
+                shocks.insert(
+                    UnderlyingId(u),
+                    UnderlyingShock {
+                        spot_return: Decimal::new(-15 + 2 * (s as i64), 2),
+                        vol_point_shift: Decimal::new(5, 0),
+                    },
+                );
+            }
+            StressScenario {
+                scenario_id: s,
+                underlying_shocks: shocks,
+                full_repriced_values: BTreeMap::new(),
+            }
+        })
+        .collect();
+    let stress_engine = StressEngine::new(scenarios);
+    let stress_positions: Vec<StressPosition> = (0..500_u64)
+        .map(|i| StressPosition {
+            instrument_id: InstrumentId(i),
+            underlying_id: UnderlyingId(i % 10),
+            contracts: Decimal::new(if i % 2 == 0 { 10 } else { -7 }, 0),
+            multiplier: Decimal::new(100, 0),
+            current_value: Decimal::new(1234, 2),
+            spot_price: Decimal::new(6_512_345, 2),
+            unit_greeks: ug,
+        })
+        .collect();
+    c.bench_function("stress_grid_500_options_15_scenarios", |b| {
+        b.iter(|| {
+            black_box(
+                black_box(&stress_engine)
+                    .evaluate(black_box(&stress_positions))
+                    .unwrap(),
+            )
+        });
+    });
 }
 
 #[cfg(feature = "analytics")]
@@ -314,20 +782,48 @@ fn bench_analytics(c: &mut Criterion) {
         b.iter(|| black_box(ledoit_wolf_scaled_identity(black_box(&returns), t_obs, n).unwrap()));
     });
 
-    let mut data = vec![0.0_f64; 10 * 10];
+    let mut data_10 = vec![0.0_f64; 10 * 10];
     for i in 0..10 {
-        data[i * 10 + i] = 0.04;
+        data_10[i * 10 + i] = 0.04;
     }
-    let cov = CovarianceMatrix::from_flat(10, data).unwrap();
-    let mu = vec![0.0_f64; 10];
-    let w = vec![0.1_f64; 10];
+    let cov_10 = CovarianceMatrix::from_flat(10, data_10).unwrap();
+    let mu_10 = vec![0.0_f64; 10];
+    let w_10 = vec![0.1_f64; 10];
     c.bench_function("mc_var_10k_paths_10_assets", |b| {
         b.iter(|| {
             black_box(
                 monte_carlo_var_es(
-                    black_box(&mu),
-                    black_box(&cov),
-                    black_box(&w),
+                    black_box(&mu_10),
+                    black_box(&cov_10),
+                    black_box(&w_10),
+                    10_000,
+                    0.99,
+                    42,
+                    None,
+                )
+                .unwrap(),
+            )
+        });
+    });
+
+    // 50 assets, 10k paths, dense non-diagonal covariance (design target).
+    let n_50 = 50_usize;
+    let mut data_50 = vec![0.0_f64; n_50 * n_50];
+    for i in 0..n_50 {
+        for j in 0..n_50 {
+            data_50[i * n_50 + j] = if i == j { 0.04 } else { 0.01 };
+        }
+    }
+    let cov_50 = CovarianceMatrix::from_flat(n_50, data_50).unwrap();
+    let mu_50 = vec![0.0_f64; n_50];
+    let w_50 = vec![1.0 / (n_50 as f64); n_50];
+    c.bench_function("mc_var_10k_paths_50_assets", |b| {
+        b.iter(|| {
+            black_box(
+                monte_carlo_var_es(
+                    black_box(&mu_50),
+                    black_box(&cov_50),
+                    black_box(&w_50),
                     10_000,
                     0.99,
                     42,
