@@ -428,6 +428,63 @@ mod tests {
             })
             .collect();
 
+        // Issue #158 (N14-01) & #159 (N14-02): P2/P3 positioned 2-node promotion/collapse +
+        // bottom-up materialize under reservation (ascending, descending, scrambled).
+        let mut cache_n14_p3 = IncrementalAccountCache::new(
+            AccountId(81),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_n14_p3.reserve_resting_capacity_with_mark_pairs(1_280, 16);
+        let mut init_p3 = uniform_1k.clone();
+        init_p3.push(quote_hi_r12);
+        cache_n14_p3.rebuild(&[], &init_p3, 1);
+        let quote_sell_r12 = RestingOrderExposure {
+            side: Side::Sell,
+            limit_price_ticks: 140,
+            ..quote_hi_r12
+        };
+
+        let mut cache_n14_mat = IncrementalAccountCache::new(
+            AccountId(82),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_n14_mat
+            .try_reserve_resting_capacity_with_mark_pairs(1_024, 1_024)
+            .unwrap();
+        let mat_asc: Vec<RestingOrderExposure> = (0..512_usize)
+            .map(|i| RestingOrderExposure {
+                instrument_id: InstrumentId(1),
+                kind: InstrumentKind::LinearFutureOrPerp,
+                side: Side::Buy,
+                qty_lots: 1,
+                limit_price_ticks: 80,
+                mark_price_ticks: 100 + (i as u128),
+                index_price_ticks: 100 + (i as u128),
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                tick_size: 1,
+                frag_loss_quanta: 0,
+                raw_loss_quanta: 0,
+                res_excluded: false,
+                res_quanta: 0,
+            })
+            .collect();
+        let mat_desc: Vec<RestingOrderExposure> = mat_asc.iter().copied().rev().collect();
+        let mut mat_scrambled: Vec<RestingOrderExposure> = (0..512_usize)
+            .map(|i| {
+                let k_idx = ((i.wrapping_mul(2_654_435_761)) ^ (i >> 3)) % 511;
+                mat_asc[k_idx]
+            })
+            .collect();
+        mat_scrambled.push(mat_asc[511]);
+
         let _ = BTreeMap::<u64, u64>::new();
 
         let start = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -758,6 +815,33 @@ mod tests {
         for ord in &n13_offmark {
             cache_n13_multiline.remove_order(ord).unwrap();
         }
+
+        // Issue #158 (N14-01): 0 allocations for P2 (apply quote -> remove_position -> cancel quote ->
+        // on_position_entry) and P3 (fill open -> apply sell quote -> fill close -> apply buy quote).
+        for _ in 0..16_u32 {
+            cache_r12_positioned.apply_order(&quote_hi_r12).unwrap();
+            cache_r12_positioned
+                .remove_position(InstrumentId(1))
+                .unwrap();
+            cache_r12_positioned.remove_order(&quote_hi_r12).unwrap();
+            cache_r12_positioned
+                .on_position_entry(&host.pos[0])
+                .unwrap();
+
+            cache_n14_p3.on_fill(&quote_hi_r12, None, 1).unwrap();
+            cache_n14_p3.apply_order(&quote_sell_r12).unwrap();
+            cache_n14_p3.on_fill(&quote_sell_r12, None, 1).unwrap();
+            cache_n14_p3.apply_order(&quote_hi_r12).unwrap();
+        }
+
+        // Issue #159 (N14-02): 0 allocations for bottom-up materialize_line_mark_heap across
+        // ascending, descending, and scrambled distinct marks under reservation.
+        cache_n14_mat.rebuild(&[], &mat_asc, 1);
+        cache_n14_mat.remove_order(&mat_asc[511]).unwrap();
+        cache_n14_mat.rebuild(&[], &mat_desc, 2);
+        cache_n14_mat.remove_order(&mat_desc[0]).unwrap();
+        cache_n14_mat.rebuild(&[], &mat_scrambled, 3);
+        cache_n14_mat.remove_order(&mat_asc[511]).unwrap();
 
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
         adm_scoped.rollback(active_bg_hold);

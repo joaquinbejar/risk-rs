@@ -3518,6 +3518,63 @@ fn bench_incremental_resting_index(
             },
         );
 
+        let mut cache_p2 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_p2.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+        cache_p2.rebuild(&single_pos, &uniform_10k, 1);
+        c.bench_function(
+            "incremental_cache_uniform_book_quote_close_position_p2_10000r",
+            |b| {
+                b.iter(|| {
+                    cache_p2.apply_order(black_box(&quote_hi)).unwrap();
+                    cache_p2.remove_position(InstrumentId(0)).unwrap();
+                    cache_p2.remove_order(black_box(&quote_hi)).unwrap();
+                    cache_p2
+                        .on_position_entry(black_box(&single_pos[0]))
+                        .unwrap();
+                });
+            },
+        );
+
+        let quote_sell_hi = resting_order_with_fee(
+            0,
+            Side::Sell,
+            1,
+            140,
+            101,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let mut init_p3 = uniform_10k.clone();
+        init_p3.push(quote_hi);
+        let mut cache_p3 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_p3.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+        cache_p3.rebuild(&[], &init_p3, 1);
+        c.bench_function(
+            "incremental_cache_uniform_book_fill_roundtrip_p3_10000r",
+            |b| {
+                b.iter(|| {
+                    cache_p3.on_fill(black_box(&quote_hi), None, 1).unwrap();
+                    cache_p3.apply_order(black_box(&quote_sell_hi)).unwrap();
+                    cache_p3
+                        .on_fill(black_box(&quote_sell_hi), None, 1)
+                        .unwrap();
+                    cache_p3.apply_order(black_box(&quote_hi)).unwrap();
+                });
+            },
+        );
+
         let k_100k = 100_000_usize;
         let asc_100k: Vec<RestingOrderExposure> = (0..k_100k)
             .map(|i| {
@@ -3531,6 +3588,9 @@ fn bench_incremental_resting_index(
                     prop_fee,
                 )
             })
+            .collect();
+        let scr_100k: Vec<RestingOrderExposure> = (0..k_100k)
+            .map(|i| asc_100k[(i.wrapping_mul(2_654_435_761)) % k_100k])
             .collect();
         let top1 = asc_100k[k_100k - 1];
         let top2 = asc_100k[k_100k - 2];
@@ -3566,7 +3626,138 @@ fn bench_incremental_resting_index(
                 });
             },
         );
+        group_top.bench_function(
+            "incremental_cache_first_and_second_top_cancel_unreserved_100kr",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        let mut cold = IncrementalAccountCache::new(
+                            AccountId(1),
+                            FillSubsetSemantics::WorstCaseFillSubset,
+                            FeeTreatment::RestingFeesIncluded,
+                            tiers.clone(),
+                        )
+                        .unwrap();
+                        cold.rebuild(&[], &asc_100k, 1);
+                        let t0 = std::time::Instant::now();
+                        cold.remove_order(black_box(&top1)).unwrap();
+                        cold.remove_order(black_box(&top2)).unwrap();
+                        total += t0.elapsed();
+                        black_box(&cold);
+                    }
+                    total
+                });
+            },
+        );
+        group_top.bench_function(
+            "incremental_cache_first_top_cancel_scrambled_reserved_100kr",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver_100k = ver_100k.wrapping_add(1);
+                        cache_top_100k.rebuild(&[], &scr_100k, ver_100k);
+                        let t0 = std::time::Instant::now();
+                        cache_top_100k.remove_order(black_box(&top1)).unwrap();
+                        total += t0.elapsed();
+                        black_box(&cache_top_100k);
+                    }
+                    total
+                });
+            },
+        );
         group_top.finish();
+
+        let k_1m = 1_000_000_usize;
+        let asc_1m: Vec<RestingOrderExposure> = (0..k_1m)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    100 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let scr_1m: Vec<RestingOrderExposure> = (0..k_1m)
+            .map(|i| asc_1m[(i.wrapping_mul(2_654_435_761)) % k_1m])
+            .collect();
+        let top1_1m = asc_1m[k_1m - 1];
+        let mut cache_top_1m = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_top_1m.reserve_resting_capacity(k_1m + 4);
+        let mut ver_1m = 1_u64;
+        let mut group_top_1m = c.benchmark_group("incremental_cache_first_top_cancel_1m");
+        group_top_1m.sample_size(10);
+        group_top_1m.warm_up_time(std::time::Duration::from_millis(1));
+        group_top_1m.measurement_time(std::time::Duration::from_millis(1));
+        group_top_1m.bench_function(
+            "incremental_cache_first_top_cancel_after_rebuild_reserved_1m",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver_1m = ver_1m.wrapping_add(1);
+                        cache_top_1m.rebuild(&[], &asc_1m, ver_1m);
+                        let t0 = std::time::Instant::now();
+                        cache_top_1m.remove_order(black_box(&top1_1m)).unwrap();
+                        total += t0.elapsed();
+                        black_box(&cache_top_1m);
+                    }
+                    total
+                });
+            },
+        );
+        group_top_1m.bench_function(
+            "incremental_cache_first_top_cancel_after_rebuild_scrambled_reserved_1m",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver_1m = ver_1m.wrapping_add(1);
+                        cache_top_1m.rebuild(&[], &scr_1m, ver_1m);
+                        let t0 = std::time::Instant::now();
+                        cache_top_1m.remove_order(black_box(&top1_1m)).unwrap();
+                        total += t0.elapsed();
+                        black_box(&cache_top_1m);
+                    }
+                    total
+                });
+            },
+        );
+        group_top_1m.bench_function(
+            "incremental_cache_first_top_cancel_after_rebuild_unreserved_1m",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        let mut cold = IncrementalAccountCache::new(
+                            AccountId(1),
+                            FillSubsetSemantics::WorstCaseFillSubset,
+                            FeeTreatment::RestingFeesIncluded,
+                            tiers.clone(),
+                        )
+                        .unwrap();
+                        cold.rebuild(&[], &asc_1m, 1);
+                        let t0 = std::time::Instant::now();
+                        cold.remove_order(black_box(&top1_1m)).unwrap();
+                        total += t0.elapsed();
+                        black_box(&cold);
+                    }
+                    total
+                });
+            },
+        );
+        group_top_1m.finish();
     }
 
     // 13) Issue #155 (R13-01): Q6 trending anchor cancel (K=100k falling churn) and Q1b

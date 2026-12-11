@@ -3628,6 +3628,63 @@ fn bench_incremental_resting_index(
             },
         ));
 
+        let mut cache_p2 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_p2.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+        cache_p2.rebuild(&single_pos, &uniform_10k, 1);
+        rows.push(measure_custom(
+            "incremental_cache_uniform_book_quote_close_position_p2_10000r",
+            128,
+            500,
+            || {
+                cache_p2.apply_order(black_box(&quote_hi)).unwrap();
+                cache_p2.remove_position(InstrumentId(0)).unwrap();
+                cache_p2.remove_order(black_box(&quote_hi)).unwrap();
+                cache_p2
+                    .on_position_entry(black_box(&single_pos[0]))
+                    .unwrap();
+            },
+        ));
+
+        let quote_sell_hi = resting_order_with_fee(
+            0,
+            Side::Sell,
+            1,
+            140,
+            101,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let mut init_p3 = uniform_10k.clone();
+        init_p3.push(quote_hi);
+        let mut cache_p3 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_p3.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+        cache_p3.rebuild(&[], &init_p3, 1);
+        rows.push(measure_custom(
+            "incremental_cache_uniform_book_fill_roundtrip_p3_10000r",
+            128,
+            500,
+            || {
+                cache_p3.on_fill(black_box(&quote_hi), None, 1).unwrap();
+                cache_p3.apply_order(black_box(&quote_sell_hi)).unwrap();
+                cache_p3
+                    .on_fill(black_box(&quote_sell_hi), None, 1)
+                    .unwrap();
+                cache_p3.apply_order(black_box(&quote_hi)).unwrap();
+            },
+        ));
+
         let k_100k = 100_000_usize;
         let asc_100k: Vec<RestingOrderExposure> = (0..k_100k)
             .map(|i| {
@@ -3641,6 +3698,9 @@ fn bench_incremental_resting_index(
                     prop_fee,
                 )
             })
+            .collect();
+        let scr_100k: Vec<RestingOrderExposure> = (0..k_100k)
+            .map(|i| asc_100k[(i.wrapping_mul(2_654_435_761)) % k_100k])
             .collect();
         let top1 = asc_100k[k_100k - 1];
         let top2 = asc_100k[k_100k - 2];
@@ -3665,6 +3725,120 @@ fn bench_incremental_resting_index(
                 cache.remove_order(black_box(&top1)).unwrap();
                 cache.remove_order(black_box(&top2)).unwrap();
                 black_box(cache);
+            },
+        ));
+
+        let mut cold_100k_state: Option<IncrementalAccountCache> = None;
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_first_and_second_top_cancel_unreserved_100kr",
+            8,
+            &mut cold_100k_state,
+            |slot| {
+                let mut cold = IncrementalAccountCache::new(
+                    AccountId(1),
+                    FillSubsetSemantics::WorstCaseFillSubset,
+                    FeeTreatment::RestingFeesIncluded,
+                    tiers.clone(),
+                )
+                .unwrap();
+                cold.rebuild(&[], &asc_100k, 1);
+                *slot = Some(cold);
+            },
+            |slot| {
+                let cold = slot.as_mut().unwrap();
+                cold.remove_order(black_box(&top1)).unwrap();
+                cold.remove_order(black_box(&top2)).unwrap();
+                black_box(cold);
+            },
+        ));
+
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_first_top_cancel_scrambled_reserved_100kr",
+            8,
+            &mut state_top,
+            |(cache, ver)| {
+                *ver = ver.wrapping_add(1);
+                cache.rebuild(&[], &scr_100k, *ver);
+            },
+            |(cache, _ver)| {
+                cache.remove_order(black_box(&top1)).unwrap();
+                black_box(cache);
+            },
+        ));
+
+        let k_1m = 1_000_000_usize;
+        let asc_1m: Vec<RestingOrderExposure> = (0..k_1m)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    100 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let scr_1m: Vec<RestingOrderExposure> = (0..k_1m)
+            .map(|i| asc_1m[(i.wrapping_mul(2_654_435_761)) % k_1m])
+            .collect();
+        let top1_1m = asc_1m[k_1m - 1];
+        let mut cache_top_1m = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_top_1m.reserve_resting_capacity(k_1m + 4);
+        let mut state_top_1m = (cache_top_1m, 1_u64);
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_first_top_cancel_after_rebuild_reserved_1m",
+            5,
+            &mut state_top_1m,
+            |(cache, ver)| {
+                *ver = ver.wrapping_add(1);
+                cache.rebuild(&[], &asc_1m, *ver);
+            },
+            |(cache, _ver)| {
+                cache.remove_order(black_box(&top1_1m)).unwrap();
+                black_box(cache);
+            },
+        ));
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_first_top_cancel_after_rebuild_scrambled_reserved_1m",
+            5,
+            &mut state_top_1m,
+            |(cache, ver)| {
+                *ver = ver.wrapping_add(1);
+                cache.rebuild(&[], &scr_1m, *ver);
+            },
+            |(cache, _ver)| {
+                cache.remove_order(black_box(&top1_1m)).unwrap();
+                black_box(cache);
+            },
+        ));
+        let mut cold_1m_state: Option<IncrementalAccountCache> = None;
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_first_top_cancel_after_rebuild_unreserved_1m",
+            5,
+            &mut cold_1m_state,
+            |slot| {
+                let mut cold = IncrementalAccountCache::new(
+                    AccountId(1),
+                    FillSubsetSemantics::WorstCaseFillSubset,
+                    FeeTreatment::RestingFeesIncluded,
+                    tiers.clone(),
+                )
+                .unwrap();
+                cold.rebuild(&[], &asc_1m, 1);
+                *slot = Some(cold);
+            },
+            |slot| {
+                let cold = slot.as_mut().unwrap();
+                cold.remove_order(black_box(&top1_1m)).unwrap();
+                black_box(cold);
             },
         ));
     }
