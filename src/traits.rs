@@ -135,6 +135,60 @@ pub trait MarginOracle {
     fn evaluate_margin(&self, query: &MarginQuery<'_>) -> Result<MarginResult, RiskError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FeeScheduleKey {
+    Zero,
+    Proportional(ProportionalFeeModel),
+    UnderlyingCapped(UnderlyingCappedFeeModel),
+    Custom { namespace: u128, revision: u64 },
+}
+
+/// Opaque identity for a [`FeeModel`] schedule and all of its output-affecting parameters.
+///
+/// Returned by [`FeeModel::schedule_identity`] to opt a fee schedule into
+/// [`IncrementalAccountCache`](crate::IncrementalAccountCache) differing-mark overlay memoization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FeeScheduleIdentity(FeeScheduleKey);
+
+impl FeeScheduleIdentity {
+    /// Constructs a custom fee schedule identity from a unique `namespace` and `revision`.
+    ///
+    /// - `namespace` identifies the schedule family or instance (use a domain-separated 128-bit
+    ///   identifier unique to the `FeeModel` implementation or schedule instance so independent
+    ///   schedules never collide).
+    /// - `revision` MUST change whenever any output-affecting fee parameter changes (including
+    ///   changes via interior mutability on the same instance).
+    /// - Equal [`FeeScheduleIdentity`] values MUST guarantee identical outputs across all
+    ///   [`FeeModel`] methods for all inputs. If this cannot be guaranteed, leave
+    ///   [`FeeModel::schedule_identity`] returning `None`.
+    #[must_use]
+    #[inline]
+    pub const fn custom(namespace: u128, revision: u64) -> Self {
+        Self(FeeScheduleKey::Custom {
+            namespace,
+            revision,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) const fn zero() -> Self {
+        Self(FeeScheduleKey::Zero)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) const fn proportional(model: ProportionalFeeModel) -> Self {
+        Self(FeeScheduleKey::Proportional(model))
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) const fn underlying_capped(model: UnderlyingCappedFeeModel) -> Self {
+        Self(FeeScheduleKey::UnderlyingCapped(model))
+    }
+}
+
 /// Relative-to-limit host fee contract with explicit sell-side price monotonicity regime
 /// (ADR 0003 §2, Review Rounds 4–5).
 pub trait FeeModel {
@@ -181,10 +235,25 @@ pub trait FeeModel {
         mark_ticks: u128,
         index_ticks: u128,
     ) -> Result<Option<i128>, RiskError>;
+
+    /// Optional sound identity for this fee schedule and all output-affecting parameters.
+    ///
+    /// Returning `Some(id)` opts this schedule into differing-mark overlay memoization in
+    /// [`IncrementalAccountCache`](crate::IncrementalAccountCache). Implementations returning
+    /// `Some(id)` MUST guarantee that equal [`FeeScheduleIdentity`] values produce identical
+    /// outputs across all [`FeeModel`] methods for all inputs, and MUST update the identity
+    /// whenever any output-affecting parameter changes.
+    ///
+    /// Returning `None` (the default) disables cross-call fee-dependent overlay memoization so
+    /// differing-mark overlays with resting orders recompute conservatively on every call.
+    #[inline]
+    fn schedule_identity(&self) -> Option<FeeScheduleIdentity> {
+        None
+    }
 }
 
 /// Zero-fee host schedule (`0` across all methods; `SellFeeBound::NonIncreasing`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ZeroFeeModel;
 
 impl FeeModel for ZeroFeeModel {
@@ -232,6 +301,11 @@ impl FeeModel for ZeroFeeModel {
     ) -> Result<Option<i128>, RiskError> {
         Ok(None)
     }
+
+    #[inline]
+    fn schedule_identity(&self) -> Option<FeeScheduleIdentity> {
+        Some(FeeScheduleIdentity::zero())
+    }
 }
 
 /// Helpers for checked integer fee division (`ceil` vs `truncate`).
@@ -278,7 +352,7 @@ pub(crate) fn quantize_fee_quanta(
 
 /// Linear notional/premium fee schedule (`rate_bps <= 10_000`) plus optional flat per-fill
 /// fee `flat_per_fill_quanta`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProportionalFeeModel {
     /// Worst-case `max(maker_bps, taker_bps)` in basis points (`<= 10_000`).
@@ -380,11 +454,16 @@ impl FeeModel for ProportionalFeeModel {
     ) -> Result<Option<i128>, RiskError> {
         Ok(None)
     }
+
+    #[inline]
+    fn schedule_identity(&self) -> Option<FeeScheduleIdentity> {
+        Some(FeeScheduleIdentity::proportional(*self))
+    }
 }
 
 /// Option underlying-notional fee capped at a fraction of option premium (Xynthex
 /// `UnderlyingCapped` scheme): `min(rate_bps * index, cap_bps * premium) * qty * l * M + f_flat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnderlyingCappedFeeModel {
     /// Rate on underlying index in basis points (`<= 10_000`).
@@ -504,5 +583,10 @@ impl FeeModel for UnderlyingCappedFeeModel {
         _index_ticks: u128,
     ) -> Result<Option<i128>, RiskError> {
         Ok(None)
+    }
+
+    #[inline]
+    fn schedule_identity(&self) -> Option<FeeScheduleIdentity> {
+        Some(FeeScheduleIdentity::underlying_capped(*self))
     }
 }
