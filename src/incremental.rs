@@ -1340,6 +1340,7 @@ impl InstSlotMap {
 
 const EMPTY_NODE: u32 = u32::MAX;
 const INITIAL_RESTING_BUCKETS: usize = 128;
+const MAX_RESERVABLE_NODES: usize = (u32::MAX as usize) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineSyncedMark {
@@ -1680,13 +1681,22 @@ struct LineOverlayMemo {
 /// Order-mark tracking maintains `(posless_top_pair, posless_top_count, posless_total_orders)`
 /// lazily across [`Self::rebuild`] (`O(1)` per order, `0 B` `mark_pair_arena` allocated). Adding a
 /// distinct `(mark, index)` pair on a uniform/clean line via [`Self::apply_order`] or
-/// [`Self::on_fill`] promotes in `O(1)` to a 2-node intrusive pairing max-heap (and collapses back
-/// in `O(1)`). On a mixed-mark line from [`Self::rebuild`], removing/replacing the unique top-mark
-/// order triggers at most once per line per rebuild a balanced `O(R_line + D)` binomial-forest
-/// `materialize_line_mark_heap` scan on position-less lines (`0` heap allocations when
-/// [`Self::reserve_resting_capacity`] or [`Self::reserve_resting_capacity_with_mark_pairs`] is
-/// sized; allocates on unreserved caches; deferred on positioned lines until transitioning to
-/// position-less), with subsequent top removals running in `O(log D)`.
+/// [`Self::on_fill`] promotes in `O(1)` to a 2-node intrusive pairing max-heap (consuming
+/// **2 `MarkPairNode`s** for that line, and collapsing back in `O(1)`). On a mixed-mark line from
+/// [`Self::rebuild`], removing/replacing the unique top-mark order triggers at most once per line
+/// per rebuild a balanced `O(R_line + D)` binomial-forest `materialize_line_mark_heap` scan on
+/// position-less lines (`0` heap allocations when [`Self::reserve_resting_capacity`],
+/// [`Self::try_reserve_resting_capacity`], [`Self::reserve_resting_capacity_with_mark_pairs`], or
+/// [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches
+/// or if live pairs across all lines exceed `reserved_mark_pair_capacity` during
+/// `apply_order`/`on_fill` 2-node promotion or `materialize_line_mark_heap`; deferred on positioned
+/// lines until transitioning to position-less), with subsequent top removals running in `O(log D)`.
+///
+/// Note on multi-line mark-pair sizing: `max_distinct_mark_pairs` bounds total live distinct
+/// `(mark, index)` pairs **summed across all instrument lines**, including the 2 `MarkPairNode`s
+/// per line allocated by 2-node promotion whenever a uniform line receives a second distinct pair;
+/// size `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers up
+/// to `512` uniform lines each carrying one off-mark quote; `600` such lines require `>= 1_200`).
 #[derive(Debug, Clone)]
 pub struct IncrementalAccountCache {
     account: AccountId,
@@ -1814,6 +1824,147 @@ impl IncrementalAccountCache {
         })
     }
 
+    /// Fallibly preallocates the internal resting-order index arenas and power-of-two lookup buckets
+    /// to accommodate at least `max_resting_orders` distinct resting orders and
+    /// `max_distinct_mark_pairs` distinct `(mark_price_ticks, index_price_ticks)` pairs
+    /// (`max_load = 0.75`) without heap reallocation on subsequent [`Self::apply_order`],
+    /// [`Self::remove_order`], [`Self::on_fill`], or [`Self::rebuild`] calls while live distinct
+    /// counts remain within those bounds.
+    ///
+    /// **Multi-line mark-pair sizing:** `max_distinct_mark_pairs` bounds total live distinct
+    /// `(mark, index)` pairs **summed across all instrument lines**, including the **2
+    /// `MarkPairNode`s per line** allocated during [`Self::apply_order`] / [`Self::on_fill`]
+    /// 2-node promotion whenever a second distinct pair appears on a uniform line. Size
+    /// `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers up
+    /// to `512` uniform lines each carrying one off-mark quote; `600` such lines require
+    /// `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion and
+    /// `materialize_line_mark_heap` will allocate if total live pairs across all lines exceed
+    /// `reserved_mark_pair_capacity`.
+    ///
+    /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
+    /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
+    /// at `1_000_000` orders), plus one `64 B` `MarkPairNode` and `4 B` in `mark_pair_buckets` per
+    /// `max_distinct_mark_pairs`. Callers with uniform or bounded-mark books can pass a small
+    /// `max_distinct_mark_pairs` (for example `1_024`, covering up to `512` uniform lines each with
+    /// one off-mark quote and yielding `275.5 MiB` total at `1_000_000` orders, well under `300 MiB`).
+    ///
+    /// Clamps retained reservations to the peak of prior reservations so subsequent
+    /// [`Self::rebuild`] calls never shrink below the reserved capacity.
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidInput`] if either requested capacity exceeds
+    /// `(u32::MAX as usize) - 1` (`MAX_RESERVABLE_NODES`), if checked bucket sizing overflows
+    /// `usize`, or if `Vec::try_reserve` / `Vec::try_reserve_exact` fails, leaving prior
+    /// reservations and live cache state intact.
+    pub fn try_reserve_resting_capacity_with_mark_pairs(
+        &mut self,
+        max_resting_orders: usize,
+        max_distinct_mark_pairs: usize,
+    ) -> Result<(), RiskError> {
+        let target_arena = self.reserved_resting_capacity.max(max_resting_orders);
+        let target_mp_arena = self
+            .reserved_mark_pair_capacity
+            .max(max_distinct_mark_pairs);
+        if target_arena > MAX_RESERVABLE_NODES {
+            return Err(RiskError::InvalidInput(
+                "max_resting_orders exceeds u32 node arena limit",
+            ));
+        }
+        if target_mp_arena > MAX_RESERVABLE_NODES {
+            return Err(RiskError::InvalidInput(
+                "max_distinct_mark_pairs exceeds u32 node arena limit",
+            ));
+        }
+        let target_buckets =
+            if target_arena > 0 {
+                Some(Self::checked_bucket_capacity_for(target_arena).ok_or(
+                    RiskError::InvalidInput("max_resting_orders bucket capacity overflow"),
+                )?)
+            } else {
+                None
+            };
+        let target_mp_buckets = if target_mp_arena > 0 {
+            Some(Self::checked_bucket_capacity_for(target_mp_arena).ok_or(
+                RiskError::InvalidInput("max_distinct_mark_pairs bucket capacity overflow"),
+            )?)
+        } else {
+            None
+        };
+
+        let new_resting_buckets = match target_buckets {
+            Some(cap) if cap > self.resting_buckets.len() => {
+                Some(Self::try_alloc_empty_buckets(cap)?)
+            }
+            _ => None,
+        };
+        let new_shape_buckets = match target_buckets {
+            Some(cap) if cap > self.shape_buckets.len() => {
+                Some(Self::try_alloc_empty_buckets(cap)?)
+            }
+            _ => None,
+        };
+        let new_mp_buckets = match target_mp_buckets {
+            Some(cap) if cap > self.mark_pair_buckets.len() => {
+                Some(Self::try_alloc_empty_buckets(cap)?)
+            }
+            _ => None,
+        };
+
+        if target_arena > 0 {
+            if self.resting_arena.capacity() < target_arena {
+                let additional = target_arena.saturating_sub(self.resting_arena.len());
+                self.resting_arena
+                    .try_reserve(additional)
+                    .map_err(|_| RiskError::InvalidInput("resting arena reservation failed"))?;
+            }
+            if self.shape_arena.capacity() < target_arena {
+                let shape_additional = target_arena.saturating_sub(self.shape_arena.len());
+                self.shape_arena
+                    .try_reserve(shape_additional)
+                    .map_err(|_| RiskError::InvalidInput("shape arena reservation failed"))?;
+            }
+        }
+        if target_mp_arena > 0 && self.mark_pair_arena.capacity() < target_mp_arena {
+            let mp_additional = target_mp_arena.saturating_sub(self.mark_pair_arena.len());
+            self.mark_pair_arena
+                .try_reserve(mp_additional)
+                .map_err(|_| RiskError::InvalidInput("mark-pair arena reservation failed"))?;
+        }
+
+        self.reserved_resting_capacity = target_arena;
+        self.reserved_mark_pair_capacity = target_mp_arena;
+        if let Some(buckets) = new_resting_buckets {
+            self.rehash_resting_buckets_into(buckets);
+        }
+        if let Some(buckets) = new_shape_buckets {
+            self.rehash_shape_buckets_into(buckets);
+        }
+        if let Some(buckets) = new_mp_buckets {
+            self.rehash_mark_pair_buckets_into(buckets);
+        }
+        Ok(())
+    }
+
+    /// Fallibly preallocates the internal resting-order index arenas and power-of-two lookup buckets
+    /// to accommodate at least `max_resting_orders` distinct resting orders and distinct
+    /// `(mark, index)` pairs (`max_load = 0.75`) without heap reallocation on subsequent
+    /// [`Self::apply_order`], [`Self::remove_order`], [`Self::on_fill`], or [`Self::rebuild`]
+    /// calls.
+    ///
+    /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] with
+    /// `(max_resting_orders, max_resting_orders)`.
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidInput`] if `max_resting_orders` exceeds
+    /// `(u32::MAX as usize) - 1`, overflows bucket sizing, or fails allocation, leaving prior
+    /// reservations and live cache state intact.
+    pub fn try_reserve_resting_capacity(
+        &mut self,
+        max_resting_orders: usize,
+    ) -> Result<(), RiskError> {
+        self.try_reserve_resting_capacity_with_mark_pairs(max_resting_orders, max_resting_orders)
+    }
+
     /// Preallocates the internal resting-order index arenas and power-of-two lookup buckets
     /// to accommodate at least `max_resting_orders` distinct resting orders and
     /// `max_distinct_mark_pairs` distinct `(mark_price_ticks, index_price_ticks)` pairs
@@ -1821,13 +1972,28 @@ impl IncrementalAccountCache {
     /// [`Self::remove_order`], [`Self::on_fill`], or [`Self::rebuild`] calls while live distinct
     /// counts remain within those bounds.
     ///
+    /// **Multi-line mark-pair sizing:** `max_distinct_mark_pairs` bounds total live distinct
+    /// `(mark, index)` pairs **summed across all instrument lines**, including the **2
+    /// `MarkPairNode`s per line** allocated during [`Self::apply_order`] / [`Self::on_fill`]
+    /// 2-node promotion whenever a second distinct pair appears on a uniform line. Callers should
+    /// size `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers
+    /// up to `512` uniform lines each carrying one off-mark quote; `600` such lines require
+    /// `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion and
+    /// `materialize_line_mark_heap` will allocate if live pairs across all lines exceed
+    /// `reserved_mark_pair_capacity`.
+    ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
     /// at `1_000_000` orders), plus one `64 B` `MarkPairNode` and `4 B` in `mark_pair_buckets` per
     /// `max_distinct_mark_pairs`. Callers with uniform or bounded-mark books can pass a small
     /// `max_distinct_mark_pairs` (for example `1_024`, yielding `275.5 MiB` total at `1_000_000`
-    /// orders, well under `300 MiB`); materializing more than `max_distinct_mark_pairs` distinct
-    /// `(mark, index)` pairs simultaneously will grow `mark_pair_arena` / `mark_pair_buckets`.
+    /// orders, well under `300 MiB`).
+    ///
+    /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] and ignores errors so
+    /// out-of-range inputs (such as `(0, usize::MAX / 2)` or `(usize::MAX / 2, 0)`) or
+    /// unallocatable sizes return cleanly without panicking or aborting and leave prior state
+    /// intact. Callers who want explicit failure notification should use
+    /// [`Self::try_reserve_resting_capacity_with_mark_pairs`].
     ///
     /// Clamps retained reservations to the peak of prior reservations so subsequent
     /// [`Self::rebuild`] calls never shrink below the reserved capacity.
@@ -1836,52 +2002,26 @@ impl IncrementalAccountCache {
         max_resting_orders: usize,
         max_distinct_mark_pairs: usize,
     ) {
-        self.reserved_resting_capacity = self.reserved_resting_capacity.max(max_resting_orders);
-        self.reserved_mark_pair_capacity = self
-            .reserved_mark_pair_capacity
-            .max(max_distinct_mark_pairs);
-        let target_arena = self.reserved_resting_capacity;
-        if target_arena > 0 {
-            let additional = target_arena.saturating_sub(self.resting_arena.len());
-            if self.resting_arena.capacity() < target_arena {
-                self.resting_arena.reserve(additional);
-            }
-            let shape_additional = target_arena.saturating_sub(self.shape_arena.len());
-            if self.shape_arena.capacity() < target_arena {
-                self.shape_arena.reserve(shape_additional);
-            }
-            let target_buckets = Self::bucket_capacity_for(target_arena);
-            if target_buckets > self.resting_buckets.len() {
-                self.rehash_resting_buckets(target_buckets);
-            }
-            if target_buckets > self.shape_buckets.len() {
-                self.rehash_shape_buckets(target_buckets);
-            }
-        }
-        let target_mp_arena = self.reserved_mark_pair_capacity;
-        if target_mp_arena > 0 {
-            let mp_additional = target_mp_arena.saturating_sub(self.mark_pair_arena.len());
-            if self.mark_pair_arena.capacity() < target_mp_arena {
-                self.mark_pair_arena.reserve(mp_additional);
-            }
-            let target_mp_buckets = Self::bucket_capacity_for(target_mp_arena);
-            if target_mp_buckets > self.mark_pair_buckets.len() {
-                self.rehash_mark_pair_buckets(target_mp_buckets);
-            }
-        }
+        let _ = self.try_reserve_resting_capacity_with_mark_pairs(
+            max_resting_orders,
+            max_distinct_mark_pairs,
+        );
     }
 
     /// Preallocates the internal resting-order index arenas and power-of-two lookup buckets
     /// to accommodate at least `max_resting_orders` distinct resting orders and distinct
     /// `(mark, index)` pairs (`max_load = 0.75`) without heap reallocation on subsequent
     /// [`Self::apply_order`], [`Self::remove_order`], [`Self::on_fill`], or [`Self::rebuild`]
-    /// calls (including mixed-mark pairing max-heap materialization and dirty-line shape-chain
-    /// indexing).
+    /// calls (including mixed-mark pairing max-heap materialization, `apply_order` / `on_fill`
+    /// 2-node promotion, and dirty-line shape-chain indexing).
     ///
-    /// Delegates to [`Self::reserve_resting_capacity_with_mark_pairs`] with
+    /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] with
     /// `(max_resting_orders, max_resting_orders)` (`~361.2 B/order`, `344.43 MiB` at `1_000_000`
-    /// orders). Call [`Self::reserve_resting_capacity_with_mark_pairs`] directly when a smaller
-    /// distinct mark-pair bound suffices (`< 285 MiB` at `1_000_000` orders and `1_024` pairs).
+    /// orders) and ignores errors so out-of-range or unallocatable inputs return cleanly without
+    /// panicking or aborting while leaving prior state intact. Call
+    /// [`Self::reserve_resting_capacity_with_mark_pairs`] directly when a smaller distinct
+    /// mark-pair bound suffices (`< 285 MiB` at `1_000_000` orders and `1_024` pairs), or
+    /// [`Self::try_reserve_resting_capacity`] when explicit failure notification is needed.
     ///
     /// Unreserved [`Self::rebuild`] calls instead leave `shape_arena` / `shape_buckets` and
     /// `mark_pair_arena` / `mark_pair_buckets` unallocated (`236.88 MiB` at `1_000_000` orders):
@@ -1891,7 +2031,30 @@ impl IncrementalAccountCache {
     /// mixed-mark position-less line (or deferred on positioned lines until transitioning to
     /// position-less), allocating on unreserved caches.
     pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
-        self.reserve_resting_capacity_with_mark_pairs(max_resting_orders, max_resting_orders);
+        let _ = self
+            .try_reserve_resting_capacity_with_mark_pairs(max_resting_orders, max_resting_orders);
+    }
+
+    #[inline]
+    fn checked_bucket_capacity_for(distinct_orders: usize) -> Option<usize> {
+        if distinct_orders > MAX_RESERVABLE_NODES {
+            return None;
+        }
+        distinct_orders
+            .checked_mul(4)?
+            .checked_div(3)?
+            .checked_add(1)?
+            .max(INITIAL_RESTING_BUCKETS)
+            .checked_next_power_of_two()
+    }
+
+    #[cold]
+    fn try_alloc_empty_buckets(target_buckets: usize) -> Result<Vec<u32>, RiskError> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(target_buckets)
+            .map_err(|_| RiskError::InvalidInput("bucket table reservation failed"))?;
+        v.resize(target_buckets, EMPTY_NODE);
+        Ok(v)
     }
 
     #[inline]
@@ -2136,13 +2299,12 @@ impl IncrementalAccountCache {
     }
 
     #[cold]
-    fn rehash_resting_buckets(&mut self, new_cap: usize) {
-        let new_cap = new_cap.max(INITIAL_RESTING_BUCKETS).next_power_of_two();
-        if new_cap <= self.resting_buckets.len() {
+    fn rehash_resting_buckets_into(&mut self, mut new_buckets: Vec<u32>) {
+        debug_assert!(new_buckets.len().is_power_of_two());
+        if new_buckets.len() <= self.resting_buckets.len() {
             return;
         }
-        let mut new_buckets = vec![EMPTY_NODE; new_cap];
-        let mask = new_cap - 1;
+        let mask = new_buckets.len() - 1;
         for &head in &self.resting_buckets {
             let mut cur = head;
             while cur != EMPTY_NODE {
@@ -2162,13 +2324,22 @@ impl IncrementalAccountCache {
     }
 
     #[cold]
-    fn rehash_shape_buckets(&mut self, new_cap: usize) {
+    fn rehash_resting_buckets(&mut self, new_cap: usize) {
         let new_cap = new_cap.max(INITIAL_RESTING_BUCKETS).next_power_of_two();
-        if new_cap <= self.shape_buckets.len() {
+        if new_cap <= self.resting_buckets.len() {
             return;
         }
-        let mut new_buckets = vec![EMPTY_NODE; new_cap];
-        let mask = new_cap - 1;
+        let new_buckets = vec![EMPTY_NODE; new_cap];
+        self.rehash_resting_buckets_into(new_buckets);
+    }
+
+    #[cold]
+    fn rehash_shape_buckets_into(&mut self, mut new_buckets: Vec<u32>) {
+        debug_assert!(new_buckets.len().is_power_of_two());
+        if new_buckets.len() <= self.shape_buckets.len() {
+            return;
+        }
+        let mask = new_buckets.len() - 1;
         for &head in &self.shape_buckets {
             let mut cur = head;
             while cur != EMPTY_NODE {
@@ -2188,13 +2359,22 @@ impl IncrementalAccountCache {
     }
 
     #[cold]
-    fn rehash_mark_pair_buckets(&mut self, new_cap: usize) {
+    fn rehash_shape_buckets(&mut self, new_cap: usize) {
         let new_cap = new_cap.max(INITIAL_RESTING_BUCKETS).next_power_of_two();
-        if new_cap <= self.mark_pair_buckets.len() {
+        if new_cap <= self.shape_buckets.len() {
             return;
         }
-        let mut new_buckets = vec![EMPTY_NODE; new_cap];
-        let mask = new_cap - 1;
+        let new_buckets = vec![EMPTY_NODE; new_cap];
+        self.rehash_shape_buckets_into(new_buckets);
+    }
+
+    #[cold]
+    fn rehash_mark_pair_buckets_into(&mut self, mut new_buckets: Vec<u32>) {
+        debug_assert!(new_buckets.len().is_power_of_two());
+        if new_buckets.len() <= self.mark_pair_buckets.len() {
+            return;
+        }
+        let mask = new_buckets.len() - 1;
         for &head in &self.mark_pair_buckets {
             let mut cur = head;
             while cur != EMPTY_NODE {
@@ -2213,6 +2393,16 @@ impl IncrementalAccountCache {
             }
         }
         self.mark_pair_buckets = new_buckets;
+    }
+
+    #[cold]
+    fn rehash_mark_pair_buckets(&mut self, new_cap: usize) {
+        let new_cap = new_cap.max(INITIAL_RESTING_BUCKETS).next_power_of_two();
+        if new_cap <= self.mark_pair_buckets.len() {
+            return;
+        }
+        let new_buckets = vec![EMPTY_NODE; new_cap];
+        self.rehash_mark_pair_buckets_into(new_buckets);
     }
 
     #[inline]
@@ -3779,6 +3969,13 @@ impl IncrementalAccountCache {
     /// lots remain). On a dirty synced position-less line (`pos_count == 0`,
     /// `resting_marks_dirty == true`), off-mark orders are rejected with [`RiskError::InvalidInput`].
     ///
+    /// Adding a distinct `(mark, index)` pair on a uniform/clean line promotes that line's
+    /// mark tracker in `O(1)` to a 2-node pairing max-heap, allocating **2 `MarkPairNode`s**
+    /// counted toward `reserved_mark_pair_capacity` summed across all lines (`0` heap allocations
+    /// when `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes`, e.g. `1_024` for up to
+    /// `512` lines or `>= 1_200` for `600` lines; allocates if live pairs across all lines exceed
+    /// `reserved_mark_pair_capacity`).
+    ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
     ///
@@ -3952,13 +4149,18 @@ impl IncrementalAccountCache {
     ///   when [`Self::reserve_resting_capacity`] is sized; allocates on unreserved caches), while all
     ///   subsequent fills/removals on that line run in `O(1)`.
     /// - Adding/promoting a distinct mark on a uniform/clean line runs in `O(1)` via 2-node pairing
-    ///   heap promotion; on a mixed-mark line built by [`Self::rebuild`], filling/replacing the
-    ///   unique top-mark order with a lower mark or `None` on a position-less line runs a one-off
-    ///   `O(R_line + D)` balanced binomial-forest `materialize_line_mark_heap` scan at most once per
-    ///   line per rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches;
-    ///   deferred in `O(1)` on positioned lines until transitioning to position-less), with
-    ///   subsequent top operations in `O(log D)`.
+    ///   heap promotion (allocating **2 `MarkPairNode`s** counted toward
+    ///   `reserved_mark_pair_capacity` summed across all lines, allocating if live pairs across all
+    ///   lines exceed `reserved_mark_pair_capacity`); on a mixed-mark line built by [`Self::rebuild`],
+    ///   filling/replacing the unique top-mark order with a lower mark or `None` on a position-less
+    ///   line runs a one-off `O(R_line + D)` balanced binomial-forest `materialize_line_mark_heap`
+    ///   scan at most once per line per rebuild (`0` heap allocations when
+    ///   [`Self::reserve_resting_capacity`] / [`Self::try_reserve_resting_capacity`] /
+    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] /
+    ///   [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized for all live pairs summed
+    ///   across lines; allocates on unreserved caches or if live pairs exceed
+    ///   `reserved_mark_pair_capacity`; deferred in `O(1)` on positioned lines until transitioning
+    ///   to position-less), with subsequent top operations in `O(log D)`.
     ///
     /// Updates tracked position and resting hashes incrementally (when `pos_count == 1`) and
     /// preserves [`Self::evaluate_candidate_versioned`]'s tracked state version.
@@ -6837,5 +7039,78 @@ mod tests {
         assert_eq!(pos_cache.lines.posless_top_count[p_line], 1);
         assert_eq!(pos_cache.lines.posless_total_orders[p_line], 99);
         assert_eq!(pos_cache.lines.get_by_idx(p_line).mark_price_ticks, 198);
+    }
+
+    #[test]
+    fn issue154_checked_bucket_capacity_and_try_reserve_bounds() {
+        assert_eq!(
+            IncrementalAccountCache::checked_bucket_capacity_for(0),
+            Some(INITIAL_RESTING_BUCKETS)
+        );
+        assert_eq!(
+            IncrementalAccountCache::checked_bucket_capacity_for(1_024),
+            Some(2_048)
+        );
+        assert_eq!(
+            IncrementalAccountCache::checked_bucket_capacity_for(MAX_RESERVABLE_NODES + 1),
+            None
+        );
+        assert_eq!(
+            IncrementalAccountCache::checked_bucket_capacity_for(u32::MAX as usize),
+            None
+        );
+        assert_eq!(
+            IncrementalAccountCache::checked_bucket_capacity_for(usize::MAX / 2),
+            None
+        );
+        assert_eq!(
+            IncrementalAccountCache::checked_bucket_capacity_for(usize::MAX),
+            None
+        );
+
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(9),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers,
+        )
+        .unwrap();
+        cache
+            .try_reserve_resting_capacity_with_mark_pairs(64, 16)
+            .unwrap();
+        assert_eq!(cache.reserved_resting_capacity, 64);
+        assert_eq!(cache.reserved_mark_pair_capacity, 16);
+
+        // Out-of-range reservations fail cleanly and preserve prior reservation counts.
+        assert!(matches!(
+            cache.try_reserve_resting_capacity_with_mark_pairs(0, usize::MAX / 2),
+            Err(RiskError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cache.try_reserve_resting_capacity_with_mark_pairs(usize::MAX / 2, 0),
+            Err(RiskError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cache.try_reserve_resting_capacity_with_mark_pairs(u32::MAX as usize, 0),
+            Err(RiskError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cache.try_reserve_resting_capacity_with_mark_pairs(0, u32::MAX as usize),
+            Err(RiskError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cache.try_reserve_resting_capacity(usize::MAX / 2),
+            Err(RiskError::InvalidInput(_))
+        ));
+        assert_eq!(cache.reserved_resting_capacity, 64);
+        assert_eq!(cache.reserved_mark_pair_capacity, 16);
+
+        // Infallible wrappers ignore out-of-range requests without panicking or mutating state.
+        cache.reserve_resting_capacity_with_mark_pairs(0, usize::MAX / 2);
+        cache.reserve_resting_capacity_with_mark_pairs(usize::MAX / 2, 0);
+        cache.reserve_resting_capacity(usize::MAX / 2);
+        assert_eq!(cache.reserved_resting_capacity, 64);
+        assert_eq!(cache.reserved_mark_pair_capacity, 16);
     }
 }

@@ -4027,3 +4027,145 @@ fn issue148_n12_02_reserve_with_mark_pairs_and_default_bounds() {
             .unwrap()
     );
 }
+
+#[test]
+fn issue154_n13_02_checked_try_reserve_and_non_panicking_reserve() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::Adr0014;
+
+    // 1) Infallible reserve_* wrappers with out-of-range inputs do NOT panic and leave cache functional.
+    let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    cache.reserve_resting_capacity_with_mark_pairs(0, usize::MAX / 2);
+    cache.reserve_resting_capacity_with_mark_pairs(usize::MAX / 2, 0);
+    cache.reserve_resting_capacity(usize::MAX / 2);
+
+    let pos = vec![perp_pos(0, 2, 100)];
+    let ord0 = make_resting(0, Side::Buy, 3, 95, 100, ft, &ZeroFeeModel);
+    let ord1 = make_resting(0, Side::Buy, 4, 96, 100, ft, &ZeroFeeModel);
+    cache.rebuild(&pos, &[ord0], 1);
+    cache.apply_order(&ord1).unwrap();
+
+    let mut truth = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    truth.rebuild(&pos, &[ord0, ord1], 1);
+    let cand = perp_cand(0, Side::Buy, 1, 100, 100);
+    assert_eq!(
+        cache.evaluate_cached(10_000, &cand, &ZeroFeeModel).unwrap(),
+        truth.evaluate_cached(10_000, &cand, &ZeroFeeModel).unwrap()
+    );
+
+    // 2) Fallible try_reserve_* methods reject out-of-range capacities with Err(RiskError::InvalidInput(_))
+    //    without corrupting prior reservations or live orders.
+    let mut populated = IncrementalAccountCache::new(AccountId(2), sem, ft, tiers.clone()).unwrap();
+    populated
+        .try_reserve_resting_capacity_with_mark_pairs(64, 16)
+        .unwrap();
+    populated.rebuild(&pos, &[ord0, ord1], 1);
+
+    for bad_call in [
+        populated.try_reserve_resting_capacity_with_mark_pairs(0, usize::MAX / 2),
+        populated.try_reserve_resting_capacity_with_mark_pairs(usize::MAX / 2, 0),
+        populated.try_reserve_resting_capacity_with_mark_pairs(u32::MAX as usize, 0),
+        populated.try_reserve_resting_capacity_with_mark_pairs(0, u32::MAX as usize),
+        populated.try_reserve_resting_capacity(usize::MAX / 2),
+        populated.try_reserve_resting_capacity(u32::MAX as usize),
+    ] {
+        assert!(matches!(bad_call, Err(RiskError::InvalidInput(_))));
+    }
+
+    // Prior reservation and live orders remain intact: remove, apply, on_fill, and evaluate parity hold.
+    populated
+        .try_reserve_resting_capacity_with_mark_pairs(128, 32)
+        .unwrap();
+    populated.try_reserve_resting_capacity(256).unwrap();
+    populated.remove_order(&ord0).unwrap();
+    let ord2 = make_resting(0, Side::Sell, 2, 105, 100, ft, &ZeroFeeModel);
+    populated.apply_order(&ord2).unwrap();
+    let ord2_rem = make_resting(0, Side::Sell, 1, 105, 100, ft, &ZeroFeeModel);
+    populated.on_fill(&ord2, Some(&ord2_rem), 1).unwrap();
+
+    let pos_after = vec![perp_pos(0, 1, 100)];
+    let mut fresh_after = IncrementalAccountCache::new(AccountId(2), sem, ft, tiers).unwrap();
+    fresh_after.rebuild(&pos_after, &[ord1, ord2_rem], 1);
+    assert_eq!(
+        populated
+            .evaluate_cached(10_000, &cand, &ZeroFeeModel)
+            .unwrap(),
+        fresh_after
+            .evaluate_cached(10_000, &cand, &ZeroFeeModel)
+            .unwrap()
+    );
+}
+
+#[test]
+fn issue148_n13_01_multiline_600_uniform_plus_offmark_1200_pairs() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::Adr0014;
+
+    let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    cache
+        .try_reserve_resting_capacity_with_mark_pairs(4_096, 1_200)
+        .unwrap();
+
+    let mut initial = Vec::with_capacity(3_000);
+    for line_i in 0..600_u64 {
+        for k in 0..5_u128 {
+            initial.push(make_resting(
+                1_000 + line_i,
+                Side::Buy,
+                1,
+                90 + k,
+                100,
+                ft,
+                &ZeroFeeModel,
+            ));
+        }
+    }
+    cache.rebuild(&[], &initial, 1);
+
+    let offmark: Vec<RestingOrderExposure> = (0..600_u64)
+        .map(|line_i| make_resting(1_000 + line_i, Side::Buy, 1, 99, 101, ft, &ZeroFeeModel))
+        .collect();
+    for ord in &offmark {
+        cache.apply_order(ord).unwrap();
+    }
+
+    let mut all_orders = initial.clone();
+    all_orders.extend_from_slice(&offmark);
+    let mut truth_promoted =
+        IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    truth_promoted.rebuild(&[], &all_orders, 1);
+
+    for line_i in [0_u64, 1, 299, 512, 599] {
+        let cand = perp_cand(1_000 + line_i, Side::Buy, 1, 95, 101);
+        assert_eq!(
+            cache
+                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            truth_promoted
+                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            "promoted parity mismatch on line {line_i}"
+        );
+    }
+
+    // Remove the off-mark quote on every line (collapsing 1,200 -> 0 live pairs) and verify parity.
+    for ord in &offmark {
+        cache.remove_order(ord).unwrap();
+    }
+    let mut truth_collapsed = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers).unwrap();
+    truth_collapsed.rebuild(&[], &initial, 1);
+    for line_i in [0_u64, 1, 299, 512, 599] {
+        let cand = perp_cand(1_000 + line_i, Side::Buy, 1, 95, 100);
+        assert_eq!(
+            cache
+                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            truth_collapsed
+                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            "collapsed parity mismatch on line {line_i}"
+        );
+    }
+}

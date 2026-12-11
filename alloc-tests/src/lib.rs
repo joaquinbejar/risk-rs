@@ -12,8 +12,8 @@ mod tests {
         IncrementalAccountCache, InstrumentId, InstrumentKind, LinearTierTable, NewOrderInput,
         OrderCheckInput, OrderId, OrderLimits, OrderShape, PositionEntry, PreTradeGate,
         RestingOrderExposure, RingSlidingWindow, RiskContext, RiskError, ScaledTokenBucket,
-        ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
-        Side, StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
+        ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side,
+        StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
     };
 
     struct CountingAllocator;
@@ -375,6 +375,59 @@ mod tests {
         cache_r12_posless.rebuild(&[], &uniform_1k, 1);
         cache_r12_positioned.rebuild(&host.pos, &uniform_1k, 1);
 
+        // Issue #148 (N13-01): 600 uniform position-less lines x 5 buys at mark 100, then
+        // apply_order one Buy at mark 101 per line -> 1,200 live MarkPairNodes across all lines.
+        let mut cache_n13_multiline = IncrementalAccountCache::new(
+            AccountId(80),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_n13_multiline.reserve_resting_capacity_with_mark_pairs(4_096, 1_200);
+        let mut n13_initial: Vec<RestingOrderExposure> = Vec::with_capacity(3_000);
+        for line_i in 0..600_u64 {
+            for k in 0..5_u128 {
+                n13_initial.push(RestingOrderExposure {
+                    instrument_id: InstrumentId(1_000 + line_i),
+                    kind: InstrumentKind::LinearFutureOrPerp,
+                    side: Side::Buy,
+                    qty_lots: 1,
+                    limit_price_ticks: 90 + k,
+                    mark_price_ticks: 100,
+                    index_price_ticks: 100,
+                    lot_size: 1,
+                    contract_num: 1,
+                    contract_den: 1,
+                    tick_size: 1,
+                    frag_loss_quanta: 0,
+                    raw_loss_quanta: 0,
+                    res_excluded: false,
+                    res_quanta: 0,
+                });
+            }
+        }
+        cache_n13_multiline.rebuild(&[], &n13_initial, 1);
+        let n13_offmark: Vec<RestingOrderExposure> = (0..600_u64)
+            .map(|line_i| RestingOrderExposure {
+                instrument_id: InstrumentId(1_000 + line_i),
+                kind: InstrumentKind::LinearFutureOrPerp,
+                side: Side::Buy,
+                qty_lots: 1,
+                limit_price_ticks: 99,
+                mark_price_ticks: 101,
+                index_price_ticks: 101,
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                tick_size: 1,
+                frag_loss_quanta: 0,
+                raw_loss_quanta: 0,
+                res_excluded: false,
+                res_quanta: 0,
+            })
+            .collect();
+
         let _ = BTreeMap::<u64, u64>::new();
 
         let start = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -695,6 +748,15 @@ mod tests {
                 .unwrap();
             cache_r12_positioned.apply_order(&quote_hi_r12).unwrap();
             cache_r12_positioned.remove_order(&quote_hi_r12).unwrap();
+        }
+
+        // Issue #148 (N13-01): 600 uniform lines x 5 buys at mark 100 + 1 off-mark Buy at mark 101
+        // per line = 1,200 live MarkPairNodes across all lines -> 0 heap allocations.
+        for ord in &n13_offmark {
+            cache_n13_multiline.apply_order(ord).unwrap();
+        }
+        for ord in &n13_offmark {
+            cache_n13_multiline.remove_order(ord).unwrap();
         }
 
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
