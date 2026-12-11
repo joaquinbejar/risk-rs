@@ -4516,6 +4516,104 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
                 .unwrap()
         );
     }
+
+    // N15-02: release-only latency guard on 100_000-order reserved rebuild + first-top-cancel
+    // covering ascending, descending, and scrambled `(i * 7919) % 100_000` books so a return
+    // to O(D log D) per-pair AVL inserts (~7.5-8.8 ms) fails CI.
+    #[cfg(not(debug_assertions))]
+    {
+        let k = 100_000_usize;
+        let mut perf_cache =
+            IncrementalAccountCache::new(AccountId(3), sem, ft, tiers.clone()).unwrap();
+        perf_cache.reserve_resting_capacity(k + 8);
+        let mut fresh_truth = IncrementalAccountCache::new(AccountId(4), sem, ft, tiers).unwrap();
+        fresh_truth.reserve_resting_capacity(k + 8);
+        let mut ver = 1_u64;
+        let mut medians_ns = [0_u128; 3];
+
+        for pattern in 0..3_usize {
+            let orders: Vec<RestingOrderExposure> = (0..k)
+                .map(|i| {
+                    let key_idx = match pattern {
+                        0 => i,
+                        1 => k - 1 - i,
+                        _ => (i.wrapping_mul(7_919)) % k,
+                    };
+                    make_resting(
+                        0,
+                        Side::Buy,
+                        1,
+                        90,
+                        100 + (key_idx as u128),
+                        ft,
+                        &ZeroFeeModel,
+                    )
+                })
+                .collect();
+            let top_ord = make_resting(
+                0,
+                Side::Buy,
+                1,
+                90,
+                100 + ((k - 1) as u128),
+                ft,
+                &ZeroFeeModel,
+            );
+            let remaining: Vec<RestingOrderExposure> = (0..(k - 1))
+                .map(|i| make_resting(0, Side::Buy, 1, 90, 100 + (i as u128), ft, &ZeroFeeModel))
+                .collect();
+            let second_top_mark = 100 + ((k - 2) as u128);
+
+            // Warmup + 7 timed samples; take median so transient host jitter does not flake.
+            ver = ver.wrapping_add(1);
+            perf_cache.rebuild(&[], &orders, ver);
+            perf_cache.remove_order(&top_ord).unwrap();
+
+            let mut samples_ns = [0_u128; 7];
+            for slot in &mut samples_ns {
+                ver = ver.wrapping_add(1);
+                perf_cache.rebuild(&[], &orders, ver);
+                let t0 = Instant::now();
+                perf_cache.remove_order(&top_ord).unwrap();
+                *slot = t0.elapsed().as_nanos();
+            }
+            samples_ns.sort_unstable();
+            medians_ns[pattern] = samples_ns[3];
+
+            // Verify exact evaluation parity against a fresh rebuild after first-top-cancel.
+            fresh_truth.rebuild(&[], &remaining, ver);
+            let cand = perp_cand(0, Side::Buy, 1, 90, second_top_mark);
+            assert_eq!(
+                perf_cache
+                    .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                    .unwrap(),
+                fresh_truth
+                    .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                    .unwrap(),
+                "N15-02 parity mismatch on pattern={pattern}"
+            );
+        }
+
+        eprintln!(
+            "N15-02 100k first-top-cancel medians (ns): asc={}, desc={}, scrambled={}",
+            medians_ns[0], medians_ns[1], medians_ns[2]
+        );
+        assert!(
+            medians_ns[0] < 3_500_000,
+            "N15-02 asc 100k first-top-cancel took {} ns (expected < 3_500_000 ns)",
+            medians_ns[0]
+        );
+        assert!(
+            medians_ns[1] < 3_500_000,
+            "N15-02 desc 100k first-top-cancel took {} ns (expected < 3_500_000 ns)",
+            medians_ns[1]
+        );
+        assert!(
+            medians_ns[2] < 4_500_000,
+            "N15-02 scrambled 100k first-top-cancel took {} ns (expected < 4_500_000 ns)",
+            medians_ns[2]
+        );
+    }
 }
 
 #[test]
