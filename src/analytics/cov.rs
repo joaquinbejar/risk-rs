@@ -6,11 +6,28 @@ use crate::analytics::AnalyticsError;
 /// Row-major `dim x dim` symmetric covariance matrix over flat `Vec<f64>` storage.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "CovarianceMatrixRaw"))]
 pub struct CovarianceMatrix {
     /// Dimension `N` (number of assets/factors).
     pub dim: usize,
     /// Flat row-major `dim * dim` matrix entries.
     pub data: Vec<f64>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct CovarianceMatrixRaw {
+    dim: usize,
+    data: Vec<f64>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<CovarianceMatrixRaw> for CovarianceMatrix {
+    type Error = AnalyticsError;
+
+    fn try_from(raw: CovarianceMatrixRaw) -> Result<Self, Self::Error> {
+        Self::from_flat(raw.dim, raw.data)
+    }
 }
 
 impl CovarianceMatrix {
@@ -51,7 +68,7 @@ impl CovarianceMatrix {
     }
 
     /// Validates internal `dim * dim == data.len()`, non-zero dimension, and finiteness.
-    fn validate_matrix(&self) -> Result<(), AnalyticsError> {
+    pub(crate) fn validate_matrix(&self) -> Result<(), AnalyticsError> {
         if self.dim == 0 || self.dim.checked_mul(self.dim) != Some(self.data.len()) {
             return Err(AnalyticsError::InvalidInput(
                 "covariance matrix dimensions do not match backing storage",
