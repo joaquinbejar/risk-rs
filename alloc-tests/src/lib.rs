@@ -10,10 +10,10 @@ mod tests {
         AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
         BucketedSlidingWindow, FeeTreatment, FillSubsetSemantics, HierarchicalGate,
         IncrementalAccountCache, InstrumentId, InstrumentKind, LinearTierTable, NewOrderInput,
-        OrderCheckInput, OrderId, OrderLimits, PositionEntry, PreTradeGate, RingSlidingWindow,
-        RiskContext, RiskError, ScaledTokenBucket, ScopeAggregateThresholds, ScopeExposureView,
-        ScopeKey, ScopeLimits, ScopeOrderLedger, Side, StrategyId, TimestampNs, UnderlyingId,
-        VenueId, ZeroFeeModel,
+        OrderCheckInput, OrderId, OrderLimits, OrderShape, PositionEntry, PreTradeGate,
+        RingSlidingWindow, RiskContext, RiskError, ScaledTokenBucket, ScopeAggregateThresholds,
+        ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side, StrategyId, TimestampNs,
+        UnderlyingId, VenueId, ZeroFeeModel,
     };
 
     struct CountingAllocator;
@@ -167,8 +167,58 @@ mod tests {
         .unwrap();
         cache.rebuild(&host.pos, &[], 0);
 
-        let (mut adm, _cap) = AdmissionGate::new(AdmissionGateConfig::default(), tiers).unwrap();
+        let (mut adm, _cap) =
+            AdmissionGate::new(AdmissionGateConfig::default(), tiers.clone()).unwrap();
         adm.pre_register(AccountId(1), &ctx.scope_chain());
+
+        // Scoped AdmissionGate with dense + sparse pre-registered scopes and active pending holds.
+        let (mut adm_scoped, _cap_s) =
+            AdmissionGate::new(AdmissionGateConfig::default(), tiers).unwrap();
+        let dense_ctx = ctx;
+        let sparse_ctx = RiskContext {
+            venue: VenueId(5_000),
+            account: AccountId(5_000),
+            strategy: StrategyId(5_000),
+            underlying: UnderlyingId(5_000),
+            instrument: InstrumentId(5_000),
+        };
+        let sparse_ord = NewOrderInput {
+            instrument_id: InstrumentId(5_000),
+            ..ord
+        };
+        for &(c, a) in &[(dense_ctx, AccountId(1)), (sparse_ctx, AccountId(5_000))] {
+            let scope_lim = ScopeLimits {
+                max_order_qty: Some(1_000),
+                aggregates: ScopeAggregateThresholds {
+                    max_open_orders: Some(1_000),
+                    max_position_abs: Some(10_000),
+                    max_gross_notional: Some(1_000_000_000),
+                    max_net_notional: Some(1_000_000_000),
+                    max_leverage_bps: Some(100_000),
+                },
+                ..ScopeLimits::default()
+            };
+            for s in c.scope_chain() {
+                adm_scoped
+                    .hierarchy_mut()
+                    .set_scope_limits(s, scope_lim)
+                    .unwrap();
+            }
+            adm_scoped.pre_register(a, &c.scope_chain());
+        }
+        // Keep an active pending hold on dense_ctx before measuring so check_pending_scope_aggregates runs.
+        let active_bg_hold = adm_scoped
+            .reserve(
+                &dense_ctx,
+                &ord,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
         let _ = BTreeMap::<u64, u64>::new();
 
         let start = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -190,7 +240,16 @@ mod tests {
         );
 
         let hold = adm
-            .reserve(&ctx, &ord, &host, &host, &ZeroFeeModel, None, None, TimestampNs(1))
+            .reserve(
+                &ctx,
+                &ord,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
             .unwrap();
         adm.commit(hold, OrderId(1));
         adm.on_fill(OrderId(1), 5, 0, 0);
@@ -200,7 +259,16 @@ mod tests {
         for k in 0..1_000_u64 {
             let oid = OrderId(1_000_000 + k);
             let h = adm
-                .reserve(&ctx, &ord, &host, &host, &ZeroFeeModel, None, None, TimestampNs(1))
+                .reserve(
+                    &ctx,
+                    &ord,
+                    &host,
+                    &host,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(1),
+                )
                 .unwrap();
             adm.commit(h, oid);
             adm.on_fill(oid, 5, 0, 0);
@@ -211,7 +279,16 @@ mod tests {
         for k in 0..10_000_u64 {
             let oid = OrderId(2_000_000 + k);
             let h = adm
-                .reserve(&ctx, &ord, &host, &host, &ZeroFeeModel, None, None, TimestampNs(1))
+                .reserve(
+                    &ctx,
+                    &ord,
+                    &host,
+                    &host,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(1),
+                )
                 .unwrap();
             adm.commit(h, oid);
             if k >= 64 {
@@ -222,7 +299,76 @@ mod tests {
             adm.release(OrderId(2_000_000 + k));
         }
 
+        // Issue #41: zero allocations on scoped reserve/resize/commit/on_fill/rollback/release
+        // across both dense and sparse pre-registered scopes while pending holds remain active.
+        for &(c, o, base_oid) in &[
+            (dense_ctx, ord, 3_000_000_u64),
+            (sparse_ctx, sparse_ord, 4_000_000_u64),
+        ] {
+            for k in 0..64_u64 {
+                let h_rb = adm_scoped
+                    .reserve(
+                        &c,
+                        &o,
+                        &host,
+                        &host,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(1),
+                    )
+                    .unwrap();
+                adm_scoped.rollback(h_rb);
+
+                let oid = OrderId(base_oid + k);
+                let h = adm_scoped
+                    .reserve(
+                        &c,
+                        &o,
+                        &host,
+                        &host,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(1),
+                    )
+                    .unwrap();
+                adm_scoped.commit(h, oid);
+
+                // Partial fill + resize while pending + in-place commit + release.
+                let old_shape = OrderShape {
+                    side: Side::Buy,
+                    qty_lots: 5,
+                    limit_price_ticks: 100,
+                };
+                let new_shape = OrderShape {
+                    side: Side::Buy,
+                    qty_lots: 8,
+                    limit_price_ticks: 100,
+                };
+                let h_res = adm_scoped
+                    .resize(
+                        &c,
+                        oid,
+                        &old_shape,
+                        &new_shape,
+                        &host,
+                        &host,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm_scoped.on_fill(oid, 2, 0, 0);
+                adm_scoped.commit(h_res, oid);
+                adm_scoped.on_fill(oid, 3, 0, 0);
+                adm_scoped.release(oid);
+            }
+        }
+
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
+        adm_scoped.rollback(active_bg_hold);
         assert_eq!(end, start, "expected 0 heap allocations on fast paths");
     }
 }

@@ -509,6 +509,142 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
             big_adm.rollback(hold);
         });
     });
+
+    // 7) Issue #41: scoped_reserve_unrelated_pending_and_freed_slab
+    for &(label, unrelated_pending, freed_slab) in &[
+        (
+            "scoped_reserve_unrelated_pending_and_freed_slab_0_unrelated_0_freed",
+            0_usize,
+            0_usize,
+        ),
+        (
+            "scoped_reserve_unrelated_pending_and_freed_slab_1000_unrelated_0_freed",
+            1_000_usize,
+            0_usize,
+        ),
+        (
+            "scoped_reserve_unrelated_pending_and_freed_slab_1000_unrelated_4096_freed",
+            1_000_usize,
+            4_096_usize,
+        ),
+    ] {
+        let mut adm = AdmissionGate::new(
+            AdmissionGateConfig {
+                initial_order_capacity: 6_144,
+                ..AdmissionGateConfig::default()
+            },
+            tiers.clone(),
+        )
+        .unwrap()
+        .0;
+        adm.hierarchy_mut()
+            .set_scope_limits(
+                ScopeKey::Global,
+                ScopeLimits {
+                    aggregates: ScopeAggregateThresholds {
+                        max_open_orders: Some(1_000_000),
+                        max_position_abs: Some(1_000_000_000),
+                        max_gross_notional: Some(10_u128.pow(15)),
+                        max_net_notional: Some(10_u128.pow(15)),
+                        max_leverage_bps: Some(100_000),
+                    },
+                    ..ScopeLimits::default()
+                },
+            )
+            .unwrap();
+        adm.hierarchy_mut()
+            .set_scope_limits(
+                ScopeKey::Account(AccountId(1)),
+                ScopeLimits {
+                    aggregates: ScopeAggregateThresholds {
+                        max_open_orders: Some(100_000),
+                        max_position_abs: Some(1_000_000),
+                        max_gross_notional: Some(10_u128.pow(12)),
+                        max_net_notional: Some(10_u128.pow(12)),
+                        max_leverage_bps: Some(50_000),
+                    },
+                    ..ScopeLimits::default()
+                },
+            )
+            .unwrap();
+        adm.pre_register(AccountId(1), &ctx.scope_chain());
+        let h_rel_live = adm
+            .reserve(
+                &ctx,
+                &ord,
+                &host_1pos,
+                &host_1pos,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        adm.commit(h_rel_live, OrderId(9_000_000));
+        let h_rel_pend = adm
+            .reserve(
+                &ctx,
+                &ord,
+                &host_1pos,
+                &host_1pos,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+
+        let mut kept_holds = Vec::with_capacity(unrelated_pending + 1);
+        kept_holds.push(h_rel_pend);
+        let mut to_rollback = Vec::with_capacity(freed_slab);
+        for i in 0..(unrelated_pending + freed_slab) {
+            let acct = AccountId(100 + ((i as u64) % 1_000));
+            let ctx_u = make_ctx(acct.0, 1);
+            adm.pre_register(acct, &ctx_u.scope_chain());
+            let h = adm
+                .reserve(
+                    &ctx_u,
+                    &ord,
+                    &host_1pos,
+                    &host_1pos,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(1),
+                )
+                .unwrap();
+            if i < unrelated_pending {
+                kept_holds.push(h);
+            } else {
+                to_rollback.push(h);
+            }
+        }
+        for h in to_rollback {
+            adm.rollback(h);
+        }
+
+        c.bench_function(label, |b| {
+            b.iter(|| {
+                let hold = adm
+                    .reserve(
+                        &ctx,
+                        black_box(&ord),
+                        &host_1pos,
+                        &host_1pos,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm.rollback(hold);
+            });
+        });
+
+        for h in kept_holds {
+            adm.rollback(h);
+        }
+    }
 }
 
 fn bench_v02_hot_paths(c: &mut Criterion) {
