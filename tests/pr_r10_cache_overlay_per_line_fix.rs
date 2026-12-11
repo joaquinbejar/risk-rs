@@ -1043,7 +1043,7 @@ fn issue45_on_mark_with_losses_fallback_and_adr0014_all_orders_filled_parity() {
         .unwrap();
     assert_eq!(fm.take_calls(), 2);
 
-    // Move line 0 via on_mark_with_losses -> invalidates line 0 resting index, keeps line 1 intact.
+    // Move line 0 via on_mark_with_losses -> marks line 0 resting_marks_dirty = true in O(1), keeps line 1 intact.
     let ord0_a_102 = make_resting(0, Side::Buy, 2, 105, 102, ft, &prop);
     let ord0_b_102 = make_resting(0, Side::Buy, 3, 110, 102, ft, &prop);
     positions[0].mark_price_ticks = 102;
@@ -1067,7 +1067,7 @@ fn issue45_on_mark_with_losses_fallback_and_adr0014_all_orders_filled_parity() {
         .unwrap();
     assert_eq!(fm.take_calls(), 1);
 
-    // Line 0 differing-mark safely falls back to slice scan and matches fresh cache:
+    // Line 0 differing-mark reprices via per-line resting index in O(R_line) and matches fresh cache:
     let cand0_105 = perp_cand(0, Side::Buy, 1, 105, 105);
     let mut truth = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
     truth.rebuild(&positions, &resting, 2);
@@ -1089,7 +1089,7 @@ fn issue45_on_mark_with_losses_fallback_and_adr0014_all_orders_filled_parity() {
     );
     assert_eq!(fm.take_calls(), 1);
 
-    // Remove all orders on line 0 -> clears index cleanly and restores resting_index_valid = true:
+    // Remove all orders on line 0 -> clears index cleanly and resets resting_marks_dirty = false:
     cache.remove_order(&ord0_a_102).unwrap();
     cache.remove_order(&ord0_b_102).unwrap();
     resting.retain(|o| o.instrument_id != InstrumentId(0));
