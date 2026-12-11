@@ -163,6 +163,7 @@ struct OraclePending {
     order: NewOrderInput,
     order_notional: u128,
     replaces_order: Option<OrderId>,
+    target_alive: bool,
     delta_open_orders: u32,
     delta_buys: u64,
     delta_sells: u64,
@@ -230,9 +231,12 @@ impl FullScanOracle {
         };
 
         let rule = gate.hierarchy().compile_rule(ctx);
-        let base_verdict = gate.hierarchy().evaluate_compiled(
-            &rule,
+        let replaced_info = replaces_order
+            .and_then(|old_id| self.live.get(&old_id))
+            .map(|o| (o.order.side, o.remaining_lots, o.remaining_notional));
+        let base_verdict = gate.hierarchy().evaluate_compiled_with_replaced(
             ctx,
+            &rule,
             order,
             i128::from(cur_pos),
             resting_reducing,
@@ -240,7 +244,7 @@ impl FullScanOracle {
             gate.scope_orders(),
             quote,
             now,
-            replaces_order.is_some(),
+            replaced_info,
         );
         if let RiskVerdict::Rejected(reason) = base_verdict {
             return Err(reason);
@@ -292,17 +296,20 @@ impl FullScanOracle {
                         pend_inst_sells = pend_inst_sells.saturating_add(ph.delta_sells);
                     }
                     if let Some(old_id) = ph.replaces_order {
-                        if let Some(old_live) = self.live.get(&old_id) {
-                            let extra_not = ph
-                                .order_notional
-                                .saturating_sub(old_live.remaining_notional);
-                            match ph.order.side {
-                                Side::Buy => {
-                                    pend_buy_notional = pend_buy_notional.saturating_add(extra_not);
-                                }
-                                Side::Sell => {
-                                    pend_sell_notional =
-                                        pend_sell_notional.saturating_add(extra_not);
+                        if ph.target_alive {
+                            if let Some(old_live) = self.live.get(&old_id) {
+                                let extra_not = ph
+                                    .order_notional
+                                    .saturating_sub(old_live.remaining_notional);
+                                match ph.order.side {
+                                    Side::Buy => {
+                                        pend_buy_notional =
+                                            pend_buy_notional.saturating_add(extra_not);
+                                    }
+                                    Side::Sell => {
+                                        pend_sell_notional =
+                                            pend_sell_notional.saturating_add(extra_not);
+                                    }
                                 }
                             }
                         }
@@ -522,6 +529,7 @@ impl FullScanOracle {
             order: *order,
             order_notional,
             replaces_order: None,
+            target_alive: false,
             delta_open_orders: 1,
             delta_buys: db,
             delta_sells: ds,
@@ -559,6 +567,7 @@ impl FullScanOracle {
             order: *new_order,
             order_notional,
             replaces_order: Some(old_id),
+            target_alive: true,
             delta_open_orders: 0,
             delta_buys: db,
             delta_sells: ds,
@@ -568,8 +577,10 @@ impl FullScanOracle {
     fn settle(&mut self, idx: usize) -> OraclePending {
         let p = self.pending.remove(idx);
         if let Some(old_id) = p.replaces_order {
-            if let Some(old) = self.live.get_mut(&old_id) {
-                old.pending_resize = false;
+            if p.target_alive {
+                if let Some(old) = self.live.get_mut(&old_id) {
+                    old.pending_resize = false;
+                }
             }
         }
         p
@@ -579,6 +590,9 @@ impl FullScanOracle {
         let p = self.settle(idx);
         gate.commit(p.hold, order_id);
         if let Some(old_id) = p.replaces_order {
+            if !p.target_alive || !self.live.contains_key(&old_id) {
+                return;
+            }
             if old_id == order_id {
                 if let Some(old) = self.live.get_mut(&old_id) {
                     old.scope_chain = p.scope_chain;
@@ -591,7 +605,17 @@ impl FullScanOracle {
                     return;
                 }
             } else {
+                for ph in &mut self.pending {
+                    if ph.replaces_order == Some(old_id) {
+                        ph.target_alive = false;
+                    }
+                }
                 self.live.remove(&old_id);
+            }
+        }
+        for ph in &mut self.pending {
+            if ph.replaces_order == Some(order_id) {
+                ph.target_alive = false;
             }
         }
         self.live.remove(&order_id);
@@ -616,9 +640,12 @@ impl FullScanOracle {
         order_id: OrderId,
         gate: &mut AdmissionGate,
     ) -> Result<(), RejectReason> {
+        let missing_target = self.pending[idx].replaces_order.is_some_and(|old_id| {
+            !self.pending[idx].target_alive || !self.live.contains_key(&old_id)
+        });
         let is_dup =
             self.pending[idx].replaces_order != Some(order_id) && self.live.contains_key(&order_id);
-        if is_dup {
+        if missing_target || is_dup {
             let p = self.settle(idx);
             let res = gate.try_commit(p.hold, order_id);
             assert_eq!(res, Err(RejectReason::InvalidState));
@@ -639,6 +666,11 @@ impl FullScanOracle {
                     return Ok(());
                 }
             } else {
+                for ph in &mut self.pending {
+                    if ph.replaces_order == Some(old_id) {
+                        ph.target_alive = false;
+                    }
+                }
                 self.live.remove(&old_id);
             }
         }
@@ -681,6 +713,11 @@ impl FullScanOracle {
 
     fn release(&mut self, order_id: OrderId, gate: &mut AdmissionGate) {
         gate.release(order_id);
+        for ph in &mut self.pending {
+            if ph.replaces_order == Some(order_id) {
+                ph.target_alive = false;
+            }
+        }
         self.live.remove(&order_id);
     }
 }
