@@ -2,6 +2,7 @@
 //! 6-level `HierarchicalGate` (ADR 0004).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::limits::{
     CompiledScopeRule, EffectiveOrderRule, ScopeAggregateThresholds, ScopeLimits, ScopeOrderLedger,
@@ -16,6 +17,13 @@ use crate::types::{
 
 /// Maximum instrument ID stored in the O(1) dense lookup table.
 const DENSE_LIMIT: usize = 4_096;
+
+static NEXT_HIERARCHY_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_global_epoch() -> u64 {
+    NEXT_HIERARCHY_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Combined per-instrument kill switch and limits for single-lookup hot-path evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -206,8 +214,8 @@ pub fn is_per_instrument_reducing(
 /// IDs `< 4_096` across all scope tiers with SplitMix64 open-addressing hash tables for
 /// sparse IDs, and evaluates each scope's aggregate limits independently against that
 /// scope's own exposure (`ScopeExposureView` + `ScopeOrderLedger`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct HierarchicalGate {
     global: ScopeLimits,
     dense_venues: Vec<Option<ScopeLimits>>,
@@ -225,10 +233,104 @@ pub struct HierarchicalGate {
     aggregate_tiers: u8,
 }
 
+impl Default for HierarchicalGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for HierarchicalGate {
+    fn clone(&self) -> Self {
+        Self {
+            global: self.global,
+            dense_venues: self.dense_venues.clone(),
+            dense_accounts: self.dense_accounts.clone(),
+            dense_strategies: self.dense_strategies.clone(),
+            dense_underlyings: self.dense_underlyings.clone(),
+            dense_instruments: self.dense_instruments.clone(),
+            sparse_venues: self.sparse_venues.clone(),
+            sparse_accounts: self.sparse_accounts.clone(),
+            sparse_strategies: self.sparse_strategies.clone(),
+            sparse_underlyings: self.sparse_underlyings.clone(),
+            sparse_instruments: self.sparse_instruments.clone(),
+            config_epoch: next_global_epoch(),
+            configured_tiers: self.configured_tiers,
+            aggregate_tiers: self.aggregate_tiers,
+        }
+    }
+}
+
+impl PartialEq for HierarchicalGate {
+    fn eq(&self, other: &Self) -> bool {
+        self.global == other.global
+            && self.dense_venues == other.dense_venues
+            && self.dense_accounts == other.dense_accounts
+            && self.dense_strategies == other.dense_strategies
+            && self.dense_underlyings == other.dense_underlyings
+            && self.dense_instruments == other.dense_instruments
+            && self.sparse_venues == other.sparse_venues
+            && self.sparse_accounts == other.sparse_accounts
+            && self.sparse_strategies == other.sparse_strategies
+            && self.sparse_underlyings == other.sparse_underlyings
+            && self.sparse_instruments == other.sparse_instruments
+            && self.configured_tiers == other.configured_tiers
+            && self.aggregate_tiers == other.aggregate_tiers
+    }
+}
+
+impl Eq for HierarchicalGate {}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for HierarchicalGate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "HierarchicalGate")]
+        struct Wire {
+            global: ScopeLimits,
+            dense_venues: Vec<Option<ScopeLimits>>,
+            dense_accounts: Vec<Option<ScopeLimits>>,
+            dense_strategies: Vec<Option<ScopeLimits>>,
+            dense_underlyings: Vec<Option<ScopeLimits>>,
+            dense_instruments: Vec<Option<ScopeLimits>>,
+            sparse_venues: SlotMap<u64, ScopeLimits>,
+            sparse_accounts: SlotMap<u64, ScopeLimits>,
+            sparse_strategies: SlotMap<u64, ScopeLimits>,
+            sparse_underlyings: SlotMap<u64, ScopeLimits>,
+            sparse_instruments: SlotMap<u64, ScopeLimits>,
+            #[serde(default)]
+            config_epoch: u64,
+            configured_tiers: u8,
+            aggregate_tiers: u8,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        let _ = wire.config_epoch;
+        Ok(Self {
+            global: wire.global,
+            dense_venues: wire.dense_venues,
+            dense_accounts: wire.dense_accounts,
+            dense_strategies: wire.dense_strategies,
+            dense_underlyings: wire.dense_underlyings,
+            dense_instruments: wire.dense_instruments,
+            sparse_venues: wire.sparse_venues,
+            sparse_accounts: wire.sparse_accounts,
+            sparse_strategies: wire.sparse_strategies,
+            sparse_underlyings: wire.sparse_underlyings,
+            sparse_instruments: wire.sparse_instruments,
+            config_epoch: next_global_epoch(),
+            configured_tiers: wire.configured_tiers,
+            aggregate_tiers: wire.aggregate_tiers,
+        })
+    }
+}
+
 impl HierarchicalGate {
     /// Creates an empty [`HierarchicalGate`].
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             global: ScopeLimits {
                 kill_switch: KillSwitchMode::Active,
@@ -256,7 +358,7 @@ impl HierarchicalGate {
             sparse_strategies: SlotMap::new(),
             sparse_underlyings: SlotMap::new(),
             sparse_instruments: SlotMap::new(),
-            config_epoch: 1,
+            config_epoch: next_global_epoch(),
             configured_tiers: 0,
             aggregate_tiers: 0,
         }
@@ -303,7 +405,8 @@ impl HierarchicalGate {
             + self.sparse_instruments.len()
     }
 
-    /// Returns the monotonic configuration epoch incremented on every rule change.
+    /// Returns the globally unique configuration epoch updated on every
+    /// construction, clone, deserialization, or rule change.
     #[must_use]
     pub const fn config_epoch(&self) -> u64 {
         self.config_epoch
@@ -353,7 +456,7 @@ impl HierarchicalGate {
         limits: ScopeLimits,
     ) -> Result<(), RiskError> {
         limits.validate()?;
-        self.config_epoch = self.config_epoch.wrapping_add(1);
+        self.config_epoch = next_global_epoch();
         let tier_bit = match scope {
             ScopeKey::Global => 1_u8 << 0,
             ScopeKey::Venue(_) => 1_u8 << 1,
