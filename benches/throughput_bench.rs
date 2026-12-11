@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use risk_rs::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    CompiledScopeRule, DenseScenarioCache, DenseScenarioConfig, FeeTreatment, FillSubsetSemantics,
-    HierarchicalGate, IncrementalAccountCache, InstrumentId, InstrumentKind, KillSwitchMode,
-    LinearMarginTier, LinearTierTable, NewOrderInput, OrderCheckInput, OrderId, OrderLimits,
-    PositionEntry, PreTradeGate, RestingOrderExposure, RiskContext, RiskError, ScaledTokenBucket,
-    ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side,
-    StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
+    CompiledScopeRule, DenseScenarioCache, DenseScenarioConfig, FeeModel, FeeTreatment,
+    FillSubsetSemantics, HierarchicalGate, IncrementalAccountCache, InstrumentId, InstrumentKind,
+    KillSwitchMode, LinearMarginTier, LinearTierTable, NewOrderInput, OrderCheckInput, OrderId,
+    OrderLimits, PositionEntry, PreTradeGate, ProportionalFeeModel, RestingOrderExposure,
+    RiskContext, RiskError, ScaledTokenBucket, ScopeAggregateThresholds, ScopeExposureView,
+    ScopeKey, ScopeLimits, ScopeOrderLedger, SellFeeBound, Side, StrategyId, TimestampNs,
+    UnderlyingId, VenueId, ZeroFeeModel, compute_order_risk_terms,
 };
 
 #[cfg(feature = "analytics")]
@@ -200,6 +201,138 @@ fn resting_order(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> Re
         res_excluded: false,
         res_quanta: (qty as i128) * (limit as i128) / 10,
     }
+}
+
+fn bench_prop_fee() -> ProportionalFeeModel {
+    ProportionalFeeModel {
+        max_rate_bps: 10,
+        flat_per_fill_quanta: 1,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        cash_quantum: 1,
+        truncate_whole_order: false,
+    }
+}
+
+/// Custom forwarding `FeeModel` inheriting default `schedule_identity() -> None` (`#107`).
+struct NoIdForwardingFeeModel(ProportionalFeeModel);
+
+impl FeeModel for NoIdForwardingFeeModel {
+    fn max_fee_order(
+        &self,
+        instrument: InstrumentId,
+        side: Side,
+        price_ticks: u128,
+        qty_lots: u64,
+        index_ticks: u128,
+    ) -> Result<i128, RiskError> {
+        self.0
+            .max_fee_order(instrument, side, price_ticks, qty_lots, index_ticks)
+    }
+
+    fn max_fee_per_lot_index_independent(
+        &self,
+        instrument: InstrumentId,
+        side: Side,
+        price_ticks: u128,
+    ) -> Result<i128, RiskError> {
+        self.0
+            .max_fee_per_lot_index_independent(instrument, side, price_ticks)
+    }
+
+    fn max_fee_per_lot_at_index(
+        &self,
+        instrument: InstrumentId,
+        side: Side,
+        price_ticks: u128,
+        index_ticks: u128,
+    ) -> Result<i128, RiskError> {
+        self.0
+            .max_fee_per_lot_at_index(instrument, side, price_ticks, index_ticks)
+    }
+
+    fn sell_fee_bound(&self, instrument: InstrumentId) -> SellFeeBound {
+        self.0.sell_fee_bound(instrument)
+    }
+
+    fn certified_max_loss_plus_fee_per_lot(
+        &self,
+        instrument: InstrumentId,
+        side: Side,
+        limit_ticks: u128,
+        mark_ticks: u128,
+        index_ticks: u128,
+    ) -> Result<Option<i128>, RiskError> {
+        self.0.certified_max_loss_plus_fee_per_lot(
+            instrument,
+            side,
+            limit_ticks,
+            mark_ticks,
+            index_ticks,
+        )
+    }
+}
+
+fn resting_order_with_fee(
+    inst: u64,
+    side: Side,
+    qty: u64,
+    limit: u128,
+    mark: u128,
+    fee_treatment: FeeTreatment,
+    fee_model: &dyn FeeModel,
+) -> RestingOrderExposure {
+    let (fl, rl, res, _, _) = compute_order_risk_terms(
+        InstrumentId(inst),
+        InstrumentKind::LinearFutureOrPerp,
+        side,
+        qty,
+        limit,
+        mark,
+        mark,
+        1,
+        1,
+        1,
+        1,
+        fee_treatment,
+        fee_model,
+    )
+    .unwrap();
+    RestingOrderExposure {
+        instrument_id: InstrumentId(inst),
+        kind: InstrumentKind::LinearFutureOrPerp,
+        side,
+        qty_lots: qty,
+        limit_price_ticks: limit,
+        mark_price_ticks: mark,
+        index_price_ticks: mark,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        tick_size: 1,
+        frag_loss_quanta: fl,
+        raw_loss_quanta: rl,
+        res_excluded: false,
+        res_quanta: res,
+    }
+}
+
+fn build_cache_pr_distinct(
+    p: usize,
+    r: usize,
+    fee_treatment: FeeTreatment,
+    fee_model: &dyn FeeModel,
+) -> (Vec<PositionEntry>, Vec<RestingOrderExposure>) {
+    let positions: Vec<PositionEntry> = (0..p as u64).map(|id| perp_pos(id, 10, 100)).collect();
+    let resting: Vec<RestingOrderExposure> = (0..r)
+        .map(|k| {
+            let inst = (k % p) as u64;
+            let limit = 100 + ((k / p) as u128);
+            resting_order_with_fee(inst, Side::Buy, 5, limit, 100, fee_treatment, fee_model)
+        })
+        .collect();
+    (positions, resting)
 }
 
 fn setup_admission_pr(
@@ -923,6 +1056,242 @@ fn main() {
         },
     ));
 
+    // Issue #45 (R6P-01) & #107 (R6P-02) / #109 (R6P-05):
+    // Realistic differing-mark overlay flows (Flows C, D, E) and forwarding FeeModel without `schedule_identity`.
+    let prop_fee = bench_prop_fee();
+    let no_id_fee = NoIdForwardingFeeModel(prop_fee);
+    let (pos_100_10k, rest_100_10k) =
+        build_cache_pr_distinct(100, 10_000, FeeTreatment::RestingFeesIncluded, &prop_fee);
+
+    // Flow C: inst 0 differing-mark memo hit interleaved with apply_order + remove_order on inst 1 (O(1)).
+    let mut cache_flow_c = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_flow_c.rebuild(&pos_100_10k, &rest_100_10k, 1);
+    let extra_inst1 = resting_order_with_fee(
+        1,
+        Side::Buy,
+        5,
+        250,
+        100,
+        FeeTreatment::RestingFeesIncluded,
+        &prop_fee,
+    );
+    let _ = cache_flow_c
+        .evaluate_candidate_versioned(
+            1_000_000_000,
+            &pos_100_10k,
+            &rest_100_10k,
+            1,
+            &cand_diff_line0,
+            &prop_fee,
+            None,
+        )
+        .unwrap();
+    rows.push(measure_custom(
+        "incremental_cache_evaluate_versioned_diff_mark_flow_c_other_inst_mut_100p_10000r",
+        128,
+        1_000,
+        || {
+            cache_flow_c.apply_order(black_box(&extra_inst1)).unwrap();
+            let _ = black_box(
+                cache_flow_c
+                    .evaluate_candidate_versioned(
+                        1_000_000_000,
+                        &pos_100_10k,
+                        &rest_100_10k,
+                        1,
+                        black_box(&cand_diff_line0),
+                        &prop_fee,
+                        None,
+                    )
+                    .unwrap(),
+            );
+            cache_flow_c.remove_order(black_box(&extra_inst1)).unwrap();
+        },
+    ));
+
+    // Flow D: alternating differing-mark evaluations across inst 0 and inst 1 (both lines stay memoized O(1)).
+    let mut cache_flow_d = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_flow_d.rebuild(&pos_100_10k, &rest_100_10k, 1);
+    let cand_diff_line1 = perp_order(1, Side::Buy, 5, 101);
+    let mut alt_inst_flip = false;
+    rows.push(measure_custom(
+        "incremental_cache_evaluate_versioned_diff_mark_flow_d_alt_insts_100p_10000r",
+        512,
+        2_000,
+        || {
+            alt_inst_flip = !alt_inst_flip;
+            let cand = if alt_inst_flip {
+                &cand_diff_line0
+            } else {
+                &cand_diff_line1
+            };
+            let _ = black_box(
+                cache_flow_d
+                    .evaluate_candidate_versioned(
+                        1_000_000_000,
+                        &pos_100_10k,
+                        &rest_100_10k,
+                        1,
+                        black_box(cand),
+                        &prop_fee,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        },
+    ));
+
+    // Flow E (P=100, R=10_000, R_line=100): mark ticking 101 <-> 102 on line 0 (O(R_line) per-line index miss).
+    let mut cache_flow_e_10k = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_flow_e_10k.rebuild(&pos_100_10k, &rest_100_10k, 1);
+    let cand_diff_line0_102 = perp_order(0, Side::Buy, 5, 102);
+    let mut tick_10k_flip = false;
+    rows.push(measure_custom(
+        "incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_100p_10000r",
+        64,
+        1_000,
+        || {
+            tick_10k_flip = !tick_10k_flip;
+            let cand = if tick_10k_flip {
+                &cand_diff_line0
+            } else {
+                &cand_diff_line0_102
+            };
+            let _ = black_box(
+                cache_flow_e_10k
+                    .evaluate_candidate_versioned(
+                        1_000_000_000,
+                        &pos_100_10k,
+                        &rest_100_10k,
+                        1,
+                        black_box(cand),
+                        &prop_fee,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        },
+    ));
+
+    // Flow E (P=1_000, R=100_000, R_line=100): mark ticking 101 <-> 102 scales with R_line, not R_total.
+    let (pos_1000_100k, rest_1000_100k) =
+        build_cache_pr_distinct(1_000, 100_000, FeeTreatment::RestingFeesIncluded, &prop_fee);
+    let mut cache_flow_e_100k = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_flow_e_100k.rebuild(&pos_1000_100k, &rest_1000_100k, 1);
+    let mut tick_100k_flip = false;
+    rows.push(measure_custom(
+        "incremental_cache_evaluate_versioned_diff_mark_flow_e_mark_tick_1000p_100000r",
+        64,
+        1_000,
+        || {
+            tick_100k_flip = !tick_100k_flip;
+            let cand = if tick_100k_flip {
+                &cand_diff_line0
+            } else {
+                &cand_diff_line0_102
+            };
+            let _ = black_box(
+                cache_flow_e_100k
+                    .evaluate_candidate_versioned(
+                        1_000_000_000,
+                        &pos_1000_100k,
+                        &rest_1000_100k,
+                        1,
+                        black_box(cand),
+                        &prop_fee,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        },
+    ));
+
+    // #107: Forwarding FeeModel without schedule_identity under RestingFeesIncluded (O(R_line) unmemoizable miss).
+    let mut cache_noid_resting = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_noid_resting.rebuild(&pos_100_10k, &rest_100_10k, 1);
+    rows.push(measure_custom(
+        "incremental_cache_evaluate_versioned_diff_mark_noid_resting_fees_100p_10000r",
+        64,
+        1_000,
+        || {
+            let _ = black_box(
+                cache_noid_resting
+                    .evaluate_candidate_versioned(
+                        1_000_000_000,
+                        &pos_100_10k,
+                        &rest_100_10k,
+                        1,
+                        black_box(&cand_diff_line0),
+                        &no_id_fee,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        },
+    ));
+
+    // #107: Same forwarding FeeModel without schedule_identity under Adr0014 (O(1) fee-free overlay memo hit).
+    let (pos_100_10k_adr, rest_100_10k_adr) =
+        build_cache_pr_distinct(100, 10_000, FeeTreatment::Adr0014, &no_id_fee);
+    let mut cache_noid_adr = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::Adr0014,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_noid_adr.rebuild(&pos_100_10k_adr, &rest_100_10k_adr, 1);
+    rows.push(measure_custom(
+        "incremental_cache_evaluate_versioned_diff_mark_noid_adr0014_100p_10000r",
+        512,
+        2_000,
+        || {
+            let _ = black_box(
+                cache_noid_adr
+                    .evaluate_candidate_versioned(
+                        1_000_000_000,
+                        &pos_100_10k_adr,
+                        &rest_100_10k_adr,
+                        1,
+                        black_box(&cand_diff_line0),
+                        &no_id_fee,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        },
+    ));
+
     let mut cache_fresh = IncrementalAccountCache::new(
         AccountId(1),
         FillSubsetSemantics::WorstCaseFillSubset,
@@ -1514,10 +1883,9 @@ fn main() {
             },
         ));
 
-        let mut adm_6lvl =
-            AdmissionGate::new(AdmissionGateConfig::with_capacities(4_096), tiers.clone())
-                .unwrap()
-                .0;
+        let (mut adm_6lvl, cap_6lvl) =
+            AdmissionGate::new(AdmissionGateConfig::with_capacities(4_096), tiers.clone()).unwrap();
+        let cap_6lvl = cap_6lvl.unwrap();
         adm_6lvl.reserve_rule_cache_with_bodies(65_536, 16_384);
         let lim_6 = ScopeLimits {
             max_order_qty: Some(1_000),
@@ -1675,6 +2043,32 @@ fn main() {
                 .unwrap();
             adm_6lvl.rollback(hold);
         }
+        // Issue #108 (R6P-04): standby failover via `clone_with_cap` preserves rule-cache and
+        // body-pool capacities across 16,384 distinct contexts without cache thrashing.
+        let (mut adm_standby, _standby_cap) = adm_6lvl.clone_with_cap(&cap_6lvl).unwrap();
+        let mut idx_standby = 0_usize;
+        rows.push(measure_custom(
+            "admission_clone_with_cap_16k_contexts_reserve_rollback",
+            64,
+            1_000,
+            || {
+                let c_k = &contexts_16k[idx_standby];
+                idx_standby = (idx_standby + 1) & 16_383;
+                let hold = adm_standby
+                    .reserve(
+                        c_k,
+                        black_box(&new_ord),
+                        &host_1pos,
+                        &host_1pos,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm_standby.rollback(hold);
+            },
+        ));
         let mut epoch_toggle = false;
         let mut epoch_base = 0_usize;
         rows.push(measure_custom(
