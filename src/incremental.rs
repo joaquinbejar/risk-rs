@@ -1676,6 +1676,17 @@ struct LineOverlayMemo {
 /// per line per rebuild in `ensure_line_shape_indexed`: that first lookup on a dirty line pays a
 /// one-off `O(R_line)` scan (`0` heap allocations when [`Self::reserve_resting_capacity`] is sized;
 /// allocates on unreserved caches), while all subsequent removals/fills on that line are `O(1)`.
+///
+/// Order-mark tracking maintains `(posless_top_pair, posless_top_count, posless_total_orders)`
+/// lazily across [`Self::rebuild`] (`O(1)` per order, `0 B` `mark_pair_arena` allocated). Adding a
+/// distinct `(mark, index)` pair on a uniform/clean line via [`Self::apply_order`] or
+/// [`Self::on_fill`] promotes in `O(1)` to a 2-node intrusive pairing max-heap (and collapses back
+/// in `O(1)`). On a mixed-mark line from [`Self::rebuild`], removing/replacing the unique top-mark
+/// order triggers at most once per line per rebuild a balanced `O(R_line + D)` binomial-forest
+/// `materialize_line_mark_heap` scan on position-less lines (`0` heap allocations when
+/// [`Self::reserve_resting_capacity`] or [`Self::reserve_resting_capacity_with_mark_pairs`] is
+/// sized; allocates on unreserved caches; deferred on positioned lines until transitioning to
+/// position-less), with subsequent top removals running in `O(log D)`.
 #[derive(Debug, Clone)]
 pub struct IncrementalAccountCache {
     account: AccountId,
@@ -1696,6 +1707,7 @@ pub struct IncrementalAccountCache {
     mark_pair_buckets: Vec<u32>,
     mark_pair_distinct_len: usize,
     reserved_resting_capacity: usize,
+    reserved_mark_pair_capacity: usize,
     total_res: i128,
     total_req_lines: i128,
     abs_sum: u128,
@@ -1782,6 +1794,7 @@ impl IncrementalAccountCache {
             mark_pair_buckets: Vec::new(),
             mark_pair_distinct_len: 0,
             reserved_resting_capacity: 0,
+            reserved_mark_pair_capacity: 0,
             total_res: 0,
             total_req_lines: 0,
             abs_sum: 0,
@@ -1802,55 +1815,83 @@ impl IncrementalAccountCache {
     }
 
     /// Preallocates the internal resting-order index arenas and power-of-two lookup buckets
-    /// to accommodate at least `max_resting_orders` distinct resting orders (`max_load = 0.75`)
-    /// without heap reallocation on subsequent [`Self::apply_order`], [`Self::remove_order`],
-    /// [`Self::on_fill`], or [`Self::rebuild`] calls (including mixed-mark pairing max-heap
-    /// materialization and dirty-line shape-chain indexing).
+    /// to accommodate at least `max_resting_orders` distinct resting orders and
+    /// `max_distinct_mark_pairs` distinct `(mark_price_ticks, index_price_ticks)` pairs
+    /// (`max_load = 0.75`) without heap reallocation on subsequent [`Self::apply_order`],
+    /// [`Self::remove_order`], [`Self::on_fill`], or [`Self::rebuild`] calls while live distinct
+    /// counts remain within those bounds.
     ///
-    /// **Per-order byte footprint:** preallocates one `240 B` `RestingNode`, one `32 B`
-    /// `ShapeNode`, one `64 B` `MarkPairNode`, and `4 B` each in `resting_buckets`,
-    /// `shape_buckets`, and `mark_pair_buckets` (sized to the next power of two at `0.75` max load,
-    /// `~361.2 B/order` at `1_000_000` orders). Unreserved [`Self::rebuild`] calls instead leave
-    /// `shape_arena` / `shape_buckets` and `mark_pair_arena` / `mark_pair_buckets` unallocated:
-    /// shape chains are built lazily on the first dirty-line shape-fallback lookup per line per
-    /// rebuild (a one-off `O(R_line)` scan that allocates on unreserved caches, followed by `O(1)`
-    /// subsequent lookups), and pairing max-heaps are materialized lazily only when the unique
-    /// top-mark order is removed while lower-mark orders remain (`236.88 MiB` unreserved `1M`
-    /// rebuild footprint).
+    /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
+    /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
+    /// at `1_000_000` orders), plus one `64 B` `MarkPairNode` and `4 B` in `mark_pair_buckets` per
+    /// `max_distinct_mark_pairs`. Callers with uniform or bounded-mark books can pass a small
+    /// `max_distinct_mark_pairs` (for example `1_024`, yielding `275.5 MiB` total at `1_000_000`
+    /// orders, well under `300 MiB`); materializing more than `max_distinct_mark_pairs` distinct
+    /// `(mark, index)` pairs simultaneously will grow `mark_pair_arena` / `mark_pair_buckets`.
     ///
-    /// Clamps the retained reservation to `reserved_resting_capacity.max(max_resting_orders)` so
-    /// subsequent [`Self::rebuild`] calls never shrink below the reserved capacity. Bucket array
-    /// capacity follows the peak reservation, while [`Self::rebuild`] clears only live bucket slots
-    /// via `lines.active_lines` in strict `O(old_live_nodes + live_lines + R)` time whenever the
-    /// tables are sparsely populated.
-    pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
+    /// Clamps retained reservations to the peak of prior reservations so subsequent
+    /// [`Self::rebuild`] calls never shrink below the reserved capacity.
+    pub fn reserve_resting_capacity_with_mark_pairs(
+        &mut self,
+        max_resting_orders: usize,
+        max_distinct_mark_pairs: usize,
+    ) {
         self.reserved_resting_capacity = self.reserved_resting_capacity.max(max_resting_orders);
+        self.reserved_mark_pair_capacity = self
+            .reserved_mark_pair_capacity
+            .max(max_distinct_mark_pairs);
         let target_arena = self.reserved_resting_capacity;
-        if target_arena == 0 {
-            return;
+        if target_arena > 0 {
+            let additional = target_arena.saturating_sub(self.resting_arena.len());
+            if self.resting_arena.capacity() < target_arena {
+                self.resting_arena.reserve(additional);
+            }
+            let shape_additional = target_arena.saturating_sub(self.shape_arena.len());
+            if self.shape_arena.capacity() < target_arena {
+                self.shape_arena.reserve(shape_additional);
+            }
+            let target_buckets = Self::bucket_capacity_for(target_arena);
+            if target_buckets > self.resting_buckets.len() {
+                self.rehash_resting_buckets(target_buckets);
+            }
+            if target_buckets > self.shape_buckets.len() {
+                self.rehash_shape_buckets(target_buckets);
+            }
         }
-        let additional = target_arena.saturating_sub(self.resting_arena.len());
-        if self.resting_arena.capacity() < target_arena {
-            self.resting_arena.reserve(additional);
+        let target_mp_arena = self.reserved_mark_pair_capacity;
+        if target_mp_arena > 0 {
+            let mp_additional = target_mp_arena.saturating_sub(self.mark_pair_arena.len());
+            if self.mark_pair_arena.capacity() < target_mp_arena {
+                self.mark_pair_arena.reserve(mp_additional);
+            }
+            let target_mp_buckets = Self::bucket_capacity_for(target_mp_arena);
+            if target_mp_buckets > self.mark_pair_buckets.len() {
+                self.rehash_mark_pair_buckets(target_mp_buckets);
+            }
         }
-        let shape_additional = target_arena.saturating_sub(self.shape_arena.len());
-        if self.shape_arena.capacity() < target_arena {
-            self.shape_arena.reserve(shape_additional);
-        }
-        let mp_additional = target_arena.saturating_sub(self.mark_pair_arena.len());
-        if self.mark_pair_arena.capacity() < target_arena {
-            self.mark_pair_arena.reserve(mp_additional);
-        }
-        let target_buckets = Self::bucket_capacity_for(target_arena);
-        if target_buckets > self.resting_buckets.len() {
-            self.rehash_resting_buckets(target_buckets);
-        }
-        if target_buckets > self.shape_buckets.len() {
-            self.rehash_shape_buckets(target_buckets);
-        }
-        if target_buckets > self.mark_pair_buckets.len() {
-            self.rehash_mark_pair_buckets(target_buckets);
-        }
+    }
+
+    /// Preallocates the internal resting-order index arenas and power-of-two lookup buckets
+    /// to accommodate at least `max_resting_orders` distinct resting orders and distinct
+    /// `(mark, index)` pairs (`max_load = 0.75`) without heap reallocation on subsequent
+    /// [`Self::apply_order`], [`Self::remove_order`], [`Self::on_fill`], or [`Self::rebuild`]
+    /// calls (including mixed-mark pairing max-heap materialization and dirty-line shape-chain
+    /// indexing).
+    ///
+    /// Delegates to [`Self::reserve_resting_capacity_with_mark_pairs`] with
+    /// `(max_resting_orders, max_resting_orders)` (`~361.2 B/order`, `344.43 MiB` at `1_000_000`
+    /// orders). Call [`Self::reserve_resting_capacity_with_mark_pairs`] directly when a smaller
+    /// distinct mark-pair bound suffices (`< 285 MiB` at `1_000_000` orders and `1_024` pairs).
+    ///
+    /// Unreserved [`Self::rebuild`] calls instead leave `shape_arena` / `shape_buckets` and
+    /// `mark_pair_arena` / `mark_pair_buckets` unallocated (`236.88 MiB` at `1_000_000` orders):
+    /// shape chains are built lazily on the first dirty-line shape-fallback lookup per line per
+    /// rebuild (a one-off `O(R_line)` scan), and pairing max-heaps are materialized lazily at
+    /// most once per line per rebuild when removing the unique top-mark order on a rebuilt
+    /// mixed-mark position-less line (or deferred on positioned lines until transitioning to
+    /// position-less), allocating on unreserved caches.
+    pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
+        self.reserve_resting_capacity_with_mark_pairs(max_resting_orders, max_resting_orders);
     }
 
     #[inline]
@@ -2415,6 +2456,25 @@ impl IncrementalAccountCache {
         }
     }
 
+    #[inline]
+    fn binomial_insert(&mut self, trees: &mut [u32; 32], node: u32) {
+        let slot = &mut self.mark_pair_arena[node as usize];
+        slot.heap_child = EMPTY_NODE;
+        slot.heap_next_sib = EMPTY_NODE;
+        slot.heap_prev = EMPTY_NODE;
+        let mut cur = node;
+        for slot_tree in trees.iter_mut() {
+            if *slot_tree == EMPTY_NODE {
+                *slot_tree = cur;
+                return;
+            }
+            let existing = *slot_tree;
+            *slot_tree = EMPTY_NODE;
+            cur = self.pairing_meld(cur, existing);
+        }
+        trees[31] = cur;
+    }
+
     fn materialize_line_mark_heap(&mut self, line_idx: usize) {
         self.free_line_mark_heap(line_idx);
         self.lines.posless_top_pair[line_idx] = (0, 0);
@@ -2436,7 +2496,8 @@ impl IncrementalAccountCache {
 
         let mut single_pair: Option<(u128, u128)> = None;
         let mut single_count: u64 = 0;
-        let mut heap_root = EMPTY_NODE;
+        let mut trees = [EMPTY_NODE; 32];
+        let mut has_multiple_pairs = false;
         let mut total_orders: u64 = 0;
 
         let mut cur = self.lines.resting_heads[line_idx];
@@ -2461,7 +2522,7 @@ impl IncrementalAccountCache {
                     continue;
                 }
                 total_orders = total_orders.saturating_add(count);
-                if heap_root == EMPTY_NODE {
+                if !has_multiple_pairs {
                     match single_pair {
                         None => {
                             single_pair = Some(pair);
@@ -2473,26 +2534,89 @@ impl IncrementalAccountCache {
                             continue;
                         }
                         Some(sp) => {
-                            self.heap_insert_or_inc(line_u32, &mut heap_root, sp, single_count);
+                            has_multiple_pairs = true;
+                            let sp_h = Self::mark_pair_hash(line_u32, sp.0, sp.1);
+                            if let Some(sp_node) = self.insert_mark_pair_node_with_hash(
+                                line_u32,
+                                sp.0,
+                                sp.1,
+                                single_count,
+                                sp_h,
+                            ) {
+                                self.binomial_insert(&mut trees, sp_node);
+                            }
                         }
                     }
                 }
-                self.heap_insert_or_inc(line_u32, &mut heap_root, pair, count);
+                let h = Self::mark_pair_hash(line_u32, pair.0, pair.1);
+                if let Some(existing) = self.find_mark_pair_node(line_u32, pair.0, pair.1, h) {
+                    self.mark_pair_arena[existing as usize].count = self.mark_pair_arena
+                        [existing as usize]
+                        .count
+                        .saturating_add(count);
+                } else if let Some(new_node) =
+                    self.insert_mark_pair_node_with_hash(line_u32, pair.0, pair.1, count, h)
+                {
+                    self.binomial_insert(&mut trees, new_node);
+                }
             }
             cur = node.line_next;
         }
 
         self.lines.posless_total_orders[line_idx] = total_orders;
-        if heap_root != EMPTY_NODE {
-            self.lines.posless_heap_root[line_idx] = heap_root;
-            let top_node = self.mark_pair_arena[heap_root as usize];
-            self.lines.posless_top_pair[line_idx] = (top_node.mark, top_node.index);
-            self.lines.posless_top_count[line_idx] = top_node.count;
+        if has_multiple_pairs {
+            let mut heap_root = EMPTY_NODE;
+            for tree_root in trees {
+                if tree_root != EMPTY_NODE {
+                    heap_root = self.pairing_meld(heap_root, tree_root);
+                }
+            }
+            if heap_root != EMPTY_NODE {
+                self.lines.posless_heap_root[line_idx] = heap_root;
+                let top_node = self.mark_pair_arena[heap_root as usize];
+                self.lines.posless_top_pair[line_idx] = (top_node.mark, top_node.index);
+                self.lines.posless_top_count[line_idx] = top_node.count;
+            }
         } else if let Some(sp) = single_pair {
             self.lines.posless_heap_root[line_idx] = EMPTY_NODE;
             self.lines.posless_top_pair[line_idx] = sp;
             self.lines.posless_top_count[line_idx] = single_count;
         }
+    }
+
+    #[inline]
+    fn posless_add_order_lazy(
+        &mut self,
+        line_idx: usize,
+        pair: (u128, u128),
+        count: u64,
+    ) -> (u128, u128) {
+        if count == 0 {
+            return self.lines.posless_top_pair[line_idx];
+        }
+        let total = self.lines.posless_total_orders[line_idx];
+        if total == 0 {
+            self.lines.posless_top_pair[line_idx] = pair;
+            self.lines.posless_top_count[line_idx] = count;
+            self.lines.posless_total_orders[line_idx] = count;
+            self.lines.posless_heap_root[line_idx] = EMPTY_NODE;
+            return pair;
+        }
+        let top_pair = self.lines.posless_top_pair[line_idx];
+        if pair == top_pair {
+            self.lines.posless_top_count[line_idx] =
+                self.lines.posless_top_count[line_idx].saturating_add(count);
+            self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+            return top_pair;
+        }
+        if pair > top_pair {
+            self.lines.posless_top_pair[line_idx] = pair;
+            self.lines.posless_top_count[line_idx] = count;
+            self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+            return pair;
+        }
+        self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+        top_pair
     }
 
     #[inline]
@@ -2515,12 +2639,32 @@ impl IncrementalAccountCache {
         }
         let root = self.lines.posless_heap_root[line_idx];
         if root == EMPTY_NODE {
+            let top_count = self.lines.posless_top_count[line_idx];
             let top_pair = self.lines.posless_top_pair[line_idx];
-            if pair == top_pair {
-                self.lines.posless_top_count[line_idx] =
-                    self.lines.posless_top_count[line_idx].saturating_add(count);
+            if top_count == 0 {
                 self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
                 return top_pair;
+            }
+            if pair == top_pair {
+                self.lines.posless_top_count[line_idx] = top_count.saturating_add(count);
+                self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+                return top_pair;
+            }
+            if top_count == total
+                && let Ok(line_u32) = u32::try_from(line_idx)
+            {
+                let mut cur_root = EMPTY_NODE;
+                self.heap_insert_or_inc(line_u32, &mut cur_root, top_pair, top_count);
+                self.heap_insert_or_inc(line_u32, &mut cur_root, pair, count);
+                if cur_root != EMPTY_NODE {
+                    self.lines.posless_heap_root[line_idx] = cur_root;
+                    self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
+                    let top_node = self.mark_pair_arena[cur_root as usize];
+                    let new_top = (top_node.mark, top_node.index);
+                    self.lines.posless_top_pair[line_idx] = new_top;
+                    self.lines.posless_top_count[line_idx] = top_node.count;
+                    return new_top;
+                }
             }
             if pair > top_pair {
                 self.lines.posless_top_pair[line_idx] = pair;
@@ -2551,6 +2695,7 @@ impl IncrementalAccountCache {
         &mut self,
         line_idx: usize,
         pair: (u128, u128),
+        defer_materialize: bool,
     ) -> Option<(u128, u128)> {
         let total = self.lines.posless_total_orders[line_idx];
         if total == 0 {
@@ -2566,8 +2711,12 @@ impl IncrementalAccountCache {
         let next_total = total - 1;
         let root = self.lines.posless_heap_root[line_idx];
         if root == EMPTY_NODE {
-            let top_pair = self.lines.posless_top_pair[line_idx];
             let top_count = self.lines.posless_top_count[line_idx];
+            if top_count == 0 {
+                self.lines.posless_total_orders[line_idx] = next_total;
+                return None;
+            }
+            let top_pair = self.lines.posless_top_pair[line_idx];
             if pair != top_pair {
                 self.lines.posless_total_orders[line_idx] = next_total;
                 return Some(top_pair);
@@ -2576,6 +2725,11 @@ impl IncrementalAccountCache {
                 self.lines.posless_top_count[line_idx] = top_count - 1;
                 self.lines.posless_total_orders[line_idx] = next_total;
                 return Some(top_pair);
+            }
+            if defer_materialize {
+                self.lines.posless_top_count[line_idx] = 0;
+                self.lines.posless_total_orders[line_idx] = next_total;
+                return None;
             }
             self.materialize_line_mark_heap(line_idx);
             if self.lines.posless_total_orders[line_idx] == 0 {
@@ -2630,14 +2784,28 @@ impl IncrementalAccountCache {
         line: &mut LineAggregate,
         line_idx: usize,
     ) -> bool {
-        let total = self.lines.posless_total_orders[line_idx];
+        let mut total = self.lines.posless_total_orders[line_idx];
         if total == 0 {
             return false;
+        }
+        if self.lines.posless_top_count[line_idx] == 0 {
+            self.materialize_line_mark_heap(line_idx);
+            total = self.lines.posless_total_orders[line_idx];
+            if total == 0 {
+                return false;
+            }
         }
         let top_pair = self.lines.posless_top_pair[line_idx];
         let top_count = self.lines.posless_top_count[line_idx];
         if self.lines.resting_marks_dirty[line_idx] {
-            if top_count < total || top_pair != (line.mark_price_ticks, line.index_price_ticks) {
+            let synced_ok = matches!(
+                self.lines.resting_synced_mark[line_idx],
+                LineSyncedMark::Known { mark, index } if (mark, index) == top_pair
+            );
+            if top_count < total
+                || top_pair != (line.mark_price_ticks, line.index_price_ticks)
+                || !synced_ok
+            {
                 line.orders_stale = true;
                 return true;
             }
@@ -3253,7 +3421,7 @@ impl IncrementalAccountCache {
                 self.free_line_resting_nodes(line_idx);
             } else {
                 let ord_pair = (ord.mark_price_ticks, ord.index_price_ticks);
-                let top_pair = self.posless_add_order(line_idx, ord_pair, 1);
+                let top_pair = self.posless_add_order_lazy(line_idx, ord_pair, 1);
                 if is_posless && existed && top_pair != prev_pair.unwrap_or(top_pair) {
                     let line_mut = &mut self.lines.slab[line_idx].line;
                     line_mut.mark_price_ticks = top_pair.0;
@@ -3676,11 +3844,20 @@ impl IncrementalAccountCache {
     /// Incrementally removes a resting order (cancel or release) from its single instrument line,
     /// adjusting cache totals by delta.
     ///
-    /// Note on dirty-line shape-fallback complexity: the first shape-fallback removal/fill on a
-    /// dirty line (`resting_marks_dirty`) after a `rebuild` lazily builds that line's shape chains
-    /// in a one-off `O(R_line)` scan (`0` heap allocations when [`Self::reserve_resting_capacity`]
-    /// is sized; allocates on unreserved caches), while all subsequent removals/fills on that line
-    /// run in `O(1)`.
+    /// Note on dirty-line shape-fallback and mixed-mark heap complexity:
+    /// - The first shape-fallback removal/fill on a dirty line (`resting_marks_dirty`) after a
+    ///   `rebuild` lazily builds that line's shape chains in a one-off `O(R_line)` scan (`0` heap
+    ///   allocations when [`Self::reserve_resting_capacity`] is sized; allocates on unreserved
+    ///   caches), while all subsequent removals/fills on that line run in `O(1)`.
+    /// - On a clean/uniform line, removing an order runs in `O(1)` (or `O(log D)` when a pairing
+    ///   max-heap is active, collapsing back to `O(1)` when down to 1 pair). On a mixed-mark line
+    ///   built by [`Self::rebuild`], removing the unique top-mark order on a position-less line
+    ///   runs a one-off `O(R_line + D)` balanced binomial-forest `materialize_line_mark_heap` scan
+    ///   at most once per line per rebuild (`0` heap allocations when
+    ///   [`Self::reserve_resting_capacity`] / [`Self::reserve_resting_capacity_with_mark_pairs`] is
+    ///   sized; allocates on unreserved caches; deferred in `O(1)` on positioned lines until
+    ///   [`Self::remove_position`] / transition to position-less), with subsequent top removals in
+    ///   `O(log D)`.
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
@@ -3737,7 +3914,8 @@ impl IncrementalAccountCache {
                 self.lines.posless_top_count[cur_line_idx] = 0;
                 self.lines.posless_total_orders[cur_line_idx] = 0;
             } else {
-                let next_top = self.posless_remove_order(cur_line_idx, eff_pair);
+                let next_top =
+                    self.posless_remove_order(cur_line_idx, eff_pair, !l.is_positionless());
                 if l.is_positionless()
                     && let Some((next_mark, next_index)) = next_top
                     && !l.is_stale()
@@ -3768,11 +3946,19 @@ impl IncrementalAccountCache {
     /// rebuilds automatically until [`Self::on_position_entry`] (or a closing fill returning
     /// `q_lots` to `0`) clears it.
     ///
-    /// Note on dirty-line shape-fallback complexity: the first shape-fallback lookup on a dirty
-    /// line (`resting_marks_dirty`) after a `rebuild` lazily builds that line's shape chains in
-    /// a one-off `O(R_line)` scan (`0` heap allocations when [`Self::reserve_resting_capacity`] is
-    /// sized; allocates on unreserved caches), while all subsequent fills/removals on that line run
-    /// in `O(1)`.
+    /// Note on dirty-line shape-fallback and mixed-mark heap complexity:
+    /// - The first shape-fallback lookup on a dirty line (`resting_marks_dirty`) after a `rebuild`
+    ///   lazily builds that line's shape chains in a one-off `O(R_line)` scan (`0` heap allocations
+    ///   when [`Self::reserve_resting_capacity`] is sized; allocates on unreserved caches), while all
+    ///   subsequent fills/removals on that line run in `O(1)`.
+    /// - Adding/promoting a distinct mark on a uniform/clean line runs in `O(1)` via 2-node pairing
+    ///   heap promotion; on a mixed-mark line built by [`Self::rebuild`], filling/replacing the
+    ///   unique top-mark order with a lower mark or `None` on a position-less line runs a one-off
+    ///   `O(R_line + D)` balanced binomial-forest `materialize_line_mark_heap` scan at most once per
+    ///   line per rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
+    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches;
+    ///   deferred in `O(1)` on positioned lines until transitioning to position-less), with
+    ///   subsequent top operations in `O(log D)`.
     ///
     /// Updates tracked position and resting hashes incrementally (when `pos_count == 1`) and
     /// preserves [`Self::evaluate_candidate_versioned`]'s tracked state version.
@@ -3857,6 +4043,7 @@ impl IncrementalAccountCache {
 
         line.remove_resting_order_checked(self.tier_table.cash_quantum, old_ord)?;
         line.rest_entry_hash = line.rest_entry_hash.wrapping_sub(old_rh);
+        let emptied_before_replace = line.buys_lots == 0 && line.sells_lots == 0;
         if let Some(next_ord) = new_ord {
             line.apply_resting_order_checked(self.tier_table.cash_quantum, next_ord)?;
             if let Some(rh) = new_rh {
@@ -3904,20 +4091,52 @@ impl IncrementalAccountCache {
                 self.lines.posless_top_count[cur_line_idx] = 0;
                 self.lines.posless_total_orders[cur_line_idx] = 0;
             } else {
-                let new_ord_pair = new_ord.map(|n| (n.mark_price_ticks, n.index_price_ticks));
-                if new_ord_pair != Some(old_eff_pair) {
-                    if self.lines.posless_heap_root[cur_line_idx] == EMPTY_NODE
-                        && new_ord_pair
-                            .is_some_and(|np| np >= self.lines.posless_top_pair[cur_line_idx])
-                    {
-                        if let Some(np) = new_ord_pair {
-                            let _ = self.posless_add_order(cur_line_idx, np, 1);
-                        }
-                        let _ = self.posless_remove_order(cur_line_idx, old_eff_pair);
-                    } else {
-                        let _ = self.posless_remove_order(cur_line_idx, old_eff_pair);
-                        if let Some(np) = new_ord_pair {
-                            let _ = self.posless_add_order(cur_line_idx, np, 1);
+                if emptied_before_replace && let Some(next_ord) = new_ord {
+                    self.lines.resting_marks_dirty[cur_line_idx] = false;
+                    self.lines.resting_synced_mark[cur_line_idx] = LineSyncedMark::Clean;
+                    self.lines.shape_indexed[cur_line_idx] = false;
+                    self.free_line_mark_heap(cur_line_idx);
+                    self.lines.posless_top_pair[cur_line_idx] =
+                        (next_ord.mark_price_ticks, next_ord.index_price_ticks);
+                    self.lines.posless_top_count[cur_line_idx] = 1;
+                    self.lines.posless_total_orders[cur_line_idx] = 1;
+                } else {
+                    let defer_materialize = !l.is_positionless();
+                    let new_ord_pair = new_ord.map(|n| (n.mark_price_ticks, n.index_price_ticks));
+                    if new_ord_pair != Some(old_eff_pair) {
+                        if self.lines.posless_heap_root[cur_line_idx] == EMPTY_NODE
+                            && self.lines.posless_top_count[cur_line_idx] == 0
+                            && self.lines.posless_total_orders[cur_line_idx] > 0
+                        {
+                            let _ = self.posless_remove_order(
+                                cur_line_idx,
+                                old_eff_pair,
+                                defer_materialize,
+                            );
+                            if let Some(np) = new_ord_pair {
+                                let _ = self.posless_add_order(cur_line_idx, np, 1);
+                            }
+                        } else if self.lines.posless_heap_root[cur_line_idx] == EMPTY_NODE
+                            && new_ord_pair
+                                .is_some_and(|np| np >= self.lines.posless_top_pair[cur_line_idx])
+                        {
+                            if let Some(np) = new_ord_pair {
+                                let _ = self.posless_add_order(cur_line_idx, np, 1);
+                            }
+                            let _ = self.posless_remove_order(
+                                cur_line_idx,
+                                old_eff_pair,
+                                defer_materialize,
+                            );
+                        } else {
+                            let _ = self.posless_remove_order(
+                                cur_line_idx,
+                                old_eff_pair,
+                                defer_materialize,
+                            );
+                            if let Some(np) = new_ord_pair {
+                                let _ = self.posless_add_order(cur_line_idx, np, 1);
+                            }
                         }
                     }
                 }
@@ -4133,9 +4352,14 @@ impl IncrementalAccountCache {
     /// - If `instrument` is absent or has `pos_count == 0`, returns `Ok(())`.
     /// - If `pos_count == 1` and no resting orders remain, removes the instrument line.
     /// - If `pos_count == 1` and resting orders remain, transitions the line to position-less
-    ///   (`pos_count = 0, q_lots = 0`), initializes position-less mark tracking from the live
-    ///   resting orders, and (when `!orders_stale && !resting_marks_dirty`) updates the line
-    ///   mark to the lexicographic maximum across those live resting orders.
+    ///   (`pos_count = 0, q_lots = 0`), resolves position-less mark tracking from the live
+    ///   resting orders (running the one-off `O(R_line + D)` balanced binomial-forest
+    ///   `materialize_line_mark_heap` scan if top-mark tracking was deferred on a rebuilt
+    ///   mixed-mark positioned line; `0` heap allocations when [`Self::reserve_resting_capacity`] /
+    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized), and (when
+    ///   `!orders_stale && !resting_marks_dirty`) updates the line mark to the lexicographic
+    ///   maximum across those live resting orders, or marks `orders_stale = true` if a dirty line
+    ///   holds mixed or off-mark resting orders.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] if `pos_count > 1` (multiple [`PositionEntry`] rows
@@ -5433,7 +5657,7 @@ impl IncrementalAccountCache {
                             for ord in resting {
                                 if ord.instrument_id == cand.instrument_id {
                                     let rh = Self::resting_entry_hash(ord);
-                                    let _ = self.posless_add_order(
+                                    let _ = self.posless_add_order_lazy(
                                         line_idx,
                                         (ord.mark_price_ticks, ord.index_price_ticks),
                                         1,
@@ -6256,6 +6480,32 @@ mod tests {
                 .is_ok()
         );
 
+        // Verify exact byte footprint for reserve_resting_capacity_with_mark_pairs(1_000_000, 1_024)
+        // (< 300 MiB) and reserve_resting_capacity(1_000_000) (< 350 MiB).
+        let mut reserved_bounded_1m = IncrementalAccountCache::new(
+            AccountId(20),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        reserved_bounded_1m.reserve_resting_capacity_with_mark_pairs(1_000_000, 1_024);
+        let bounded_bytes = reserved_bounded_1m.resting_arena.capacity()
+            * core::mem::size_of::<RestingNode>()
+            + reserved_bounded_1m.resting_buckets.capacity() * core::mem::size_of::<u32>()
+            + reserved_bounded_1m.shape_arena.capacity() * core::mem::size_of::<ShapeNode>()
+            + reserved_bounded_1m.shape_buckets.capacity() * core::mem::size_of::<u32>()
+            + reserved_bounded_1m.mark_pair_arena.capacity() * core::mem::size_of::<MarkPairNode>()
+            + reserved_bounded_1m.mark_pair_buckets.capacity() * core::mem::size_of::<u32>();
+        assert!(
+            bounded_bytes < 300 * 1024 * 1024,
+            "expected reserve_resting_capacity_with_mark_pairs(1_000_000, 1_024) footprint < 300 MiB, got {bounded_bytes} B"
+        );
+        assert!(
+            bounded_bytes < 285 * 1024 * 1024,
+            "expected reserve_resting_capacity_with_mark_pairs(1_000_000, 1_024) footprint < 285 MiB, got {bounded_bytes} B"
+        );
+
         // Verify exact byte footprint for reserve_resting_capacity(1_000_000) and collapsed 1M rebuild.
         let mut reserved_1m = IncrementalAccountCache::new(
             AccountId(2),
@@ -6482,5 +6732,110 @@ mod tests {
         assert_eq!(node.total_mult(), 1_000);
         cache.remove_order(&ord).unwrap();
         assert_eq!(cache.resting_arena[node_idx as usize].total_mult(), 999);
+    }
+
+    #[test]
+    fn issue139_r12_01_2node_promote_collapse_and_issue152_deferred_state() {
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache.reserve_resting_capacity_with_mark_pairs(1_024, 16);
+
+        let uniform: Vec<RestingOrderExposure> = (0..500_usize)
+            .map(|i| RestingOrderExposure {
+                instrument_id: InstrumentId(0),
+                kind: InstrumentKind::LinearFutureOrPerp,
+                side: Side::Buy,
+                qty_lots: 1,
+                limit_price_ticks: 50 + (i as u128),
+                mark_price_ticks: 100,
+                index_price_ticks: 100,
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                tick_size: 1,
+                frag_loss_quanta: 0,
+                raw_loss_quanta: 0,
+                res_excluded: false,
+                res_quanta: 0,
+            })
+            .collect();
+        cache.rebuild(&[], &uniform, 1);
+        let line_idx = cache.lines.get_idx(InstrumentId(0)).unwrap();
+        assert_eq!(cache.lines.posless_heap_root[line_idx], EMPTY_NODE);
+        assert_eq!(cache.lines.posless_top_count[line_idx], 500);
+        assert_eq!(cache.lines.posless_total_orders[line_idx], 500);
+        assert_eq!(cache.mark_pair_distinct_len, 0);
+
+        // Adding a higher-mark quote promotes to a 2-node pairing heap in O(1), then collapses cleanly.
+        let quote_hi = RestingOrderExposure {
+            limit_price_ticks: 60,
+            mark_price_ticks: 101,
+            index_price_ticks: 101,
+            ..uniform[0]
+        };
+        cache.apply_order(&quote_hi).unwrap();
+        assert_ne!(cache.lines.posless_heap_root[line_idx], EMPTY_NODE);
+        assert_eq!(cache.mark_pair_distinct_len, 2);
+        assert_eq!(cache.lines.posless_top_pair[line_idx], (101, 101));
+        assert_eq!(cache.lines.posless_top_count[line_idx], 1);
+        assert_eq!(cache.lines.posless_total_orders[line_idx], 501);
+
+        cache.remove_order(&quote_hi).unwrap();
+        assert_eq!(cache.lines.posless_heap_root[line_idx], EMPTY_NODE);
+        assert_eq!(cache.mark_pair_distinct_len, 0);
+        assert_eq!(cache.lines.posless_top_pair[line_idx], (100, 100));
+        assert_eq!(cache.lines.posless_top_count[line_idx], 500);
+        assert_eq!(cache.lines.posless_total_orders[line_idx], 500);
+
+        // Positioned mixed-mark rebuild defers materialization until remove_position.
+        let pos = PositionEntry {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            position_lots: 5,
+            basis_quanta: 0,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+        };
+        let mixed: Vec<RestingOrderExposure> = (0..100_usize)
+            .map(|i| RestingOrderExposure {
+                mark_price_ticks: 100 + (i as u128),
+                index_price_ticks: 100 + (i as u128),
+                ..uniform[0]
+            })
+            .collect();
+        let mut pos_cache = IncrementalAccountCache::new(
+            AccountId(2),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers,
+        )
+        .unwrap();
+        pos_cache.rebuild(&[pos], &mixed, 1);
+        let p_line = pos_cache.lines.get_idx(InstrumentId(0)).unwrap();
+        pos_cache.remove_order(&mixed[99]).unwrap();
+        assert_eq!(pos_cache.lines.posless_heap_root[p_line], EMPTY_NODE);
+        assert_eq!(pos_cache.lines.posless_top_count[p_line], 0);
+        assert_eq!(pos_cache.lines.posless_total_orders[p_line], 99);
+        assert_eq!(pos_cache.mark_pair_distinct_len, 0);
+
+        // Transitioning to position-less materializes once and resolves top_pair == (198, 198).
+        pos_cache.on_position(InstrumentId(0), 0).unwrap();
+        pos_cache.remove_position(InstrumentId(0)).unwrap();
+        let p_line = pos_cache.lines.get_idx(InstrumentId(0)).unwrap();
+        assert_ne!(pos_cache.lines.posless_heap_root[p_line], EMPTY_NODE);
+        assert_eq!(pos_cache.lines.posless_top_pair[p_line], (198, 198));
+        assert_eq!(pos_cache.lines.posless_top_count[p_line], 1);
+        assert_eq!(pos_cache.lines.posless_total_orders[p_line], 99);
+        assert_eq!(pos_cache.lines.get_by_idx(p_line).mark_price_ticks, 198);
     }
 }
