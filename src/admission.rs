@@ -203,17 +203,12 @@ pub struct AdmissionHold {
     order: NewOrderInput,
     reserved_cash: i128,
     reserved_base: u128,
-    frag_loss_quanta: i128,
-    raw_loss_quanta: i128,
     res_excluded: bool,
     per_lot_reserved_cash: i128,
-    d_lot: i128,
-    per_lot_frag_loss: i128,
     per_lot_fee_slack: i128,
     sell_fee_bound: SellFeeBound,
     fee_reserve_ceiling: i128,
     order_notional: u128,
-    mark_seq: u64,
     is_resize: bool,
     replaces_order: Option<OrderId>,
 }
@@ -880,6 +875,7 @@ struct AcctLineState {
     next_line: Option<usize>,
     prev_in_inst: Option<usize>,
     next_in_inst: Option<usize>,
+    inst_watch: InstWatchState,
     mark_dirty: bool,
     prev_dirty_line: Option<usize>,
     next_dirty_line: Option<usize>,
@@ -888,15 +884,24 @@ struct AcctLineState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum InstWatchState {
+    #[default]
+    Unlinked,
+    Clean,
+    Dirty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct MarkEntry {
     mark_price_ticks: u128,
     index_price_ticks: u128,
     seq: u64,
     set: bool,
-    head_line_for_inst: Option<usize>,
+    clean_head_line: Option<usize>,
+    dirty_head_line: Option<usize>,
 }
 
-const RULE_CACHE_SIZE: usize = 64;
+const DEFAULT_RULE_CACHE_SETS: usize = 2_048;
 
 #[derive(Debug, Clone, Copy)]
 struct CachedRuleEntry {
@@ -1044,6 +1049,35 @@ pub trait AdmissionEngine {
         now: TimestampNs,
     ) -> Result<AdmissionHold, RejectReason>;
 
+    /// Reserves collateral/limits for a candidate new order, skipping the host
+    /// `open_positions` sweep when `positions_version` matches the last synced version.
+    ///
+    /// Default implementation forwards to [`AdmissionEngine::reserve`].
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_with_positions_version(
+        &mut self,
+        ctx: &RiskContext,
+        order: &NewOrderInput,
+        account_exposure: &dyn AccountExposureView,
+        scope_exposure: &dyn ScopeExposureView,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        _positions_version: u64,
+    ) -> Result<AdmissionHold, RejectReason> {
+        self.reserve(
+            ctx,
+            order,
+            account_exposure,
+            scope_exposure,
+            fee_model,
+            oracle,
+            quote,
+            now,
+        )
+    }
+
     /// Evaluates an in-flight replace from host-supplied `old` shape to `new_shape`.
     #[allow(clippy::too_many_arguments)]
     fn resize(
@@ -1059,6 +1093,40 @@ pub trait AdmissionEngine {
         quote: Option<&ReferenceQuote>,
         now: TimestampNs,
     ) -> Result<AdmissionHold, RejectReason>;
+
+    /// Evaluates an in-flight replace from host-supplied `old` shape to `new_shape`,
+    /// skipping the host `open_positions` sweep when `positions_version` matches the
+    /// last synced version.
+    ///
+    /// Default implementation forwards to [`AdmissionEngine::resize`].
+    #[allow(clippy::too_many_arguments)]
+    fn resize_with_positions_version(
+        &mut self,
+        ctx: &RiskContext,
+        order_id: OrderId,
+        old: &OrderShape,
+        new_shape: &OrderShape,
+        account_exposure: &dyn AccountExposureView,
+        scope_exposure: &dyn ScopeExposureView,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        _positions_version: u64,
+    ) -> Result<AdmissionHold, RejectReason> {
+        self.resize(
+            ctx,
+            order_id,
+            old,
+            new_shape,
+            account_exposure,
+            scope_exposure,
+            fee_model,
+            oracle,
+            quote,
+            now,
+        )
+    }
 
     /// Commits a settled [`AdmissionHold`] into resting state under `order_id`.
     fn commit(&mut self, hold: AdmissionHold, order_id: OrderId);
@@ -1145,6 +1213,8 @@ pub struct AdmissionGate {
     next_token: u64,
     resting_scratch: Vec<RestingOrderExposure>,
     rule_cache: Vec<CachedRuleEntry>,
+    rule_cache_lru: Vec<u8>,
+    rule_cache_mask: usize,
 }
 
 impl Clone for AdmissionGate {
@@ -1181,6 +1251,8 @@ impl Clone for AdmissionGate {
             next_token: 1,
             resting_scratch: Vec::with_capacity(self.resting_scratch.capacity()),
             rule_cache: self.rule_cache.clone(),
+            rule_cache_lru: self.rule_cache_lru.clone(),
+            rule_cache_mask: self.rule_cache_mask,
         };
         for acct in &mut cloned.accounts {
             acct.pending_reserved_cash = 0;
@@ -1258,6 +1330,12 @@ impl AdmissionGate {
         let cap_lines = lines.max(16);
         let cap_orders = orders.max(config.initial_order_capacity).max(16);
         let cap_pending = pending_holds.max(16);
+        let rule_cache_sets = accounts
+            .max(lines)
+            .max(orders)
+            .max(config.initial_order_capacity)
+            .next_power_of_two()
+            .clamp(DEFAULT_RULE_CACHE_SETS, 8_192);
         let gate = Self {
             gate_id,
             config,
@@ -1291,7 +1369,9 @@ impl AdmissionGate {
             next_mark_seq: 0,
             next_token: 1,
             resting_scratch: Vec::with_capacity(cap_orders.min(256)),
-            rule_cache: vec![CachedRuleEntry::default(); RULE_CACHE_SIZE],
+            rule_cache: vec![CachedRuleEntry::default(); rule_cache_sets * 2],
+            rule_cache_lru: vec![0_u8; rule_cache_sets],
+            rule_cache_mask: rule_cache_sets - 1,
         };
         Ok((gate, cap))
     }
@@ -1307,6 +1387,23 @@ impl AdmissionGate {
         self.free_pending_slots.reserve(additional_orders);
         self.resting_scratch.reserve(additional_orders);
         self.scope_orders.reserve_inst_exposures(additional_orders);
+    }
+
+    /// Pre-sizes the 2-way set-associative [`RiskContext`] rule cache to hold at least
+    /// `min_slots` compiled rules (rounded up to a power-of-two set count) so hot-path
+    /// evaluations across many distinct contexts avoid thrashing and perform zero heap
+    /// allocations (**I10**, #64).
+    pub fn reserve_rule_cache_capacity(&mut self, min_slots: usize) {
+        let min_sets = min_slots.div_ceil(2).max(1).next_power_of_two();
+        if min_sets <= self.rule_cache_lru.len() {
+            return;
+        }
+        let new_len = min_sets.saturating_mul(2);
+        self.rule_cache.clear();
+        self.rule_cache.resize(new_len, CachedRuleEntry::default());
+        self.rule_cache_lru.clear();
+        self.rule_cache_lru.resize(min_sets, 0);
+        self.rule_cache_mask = min_sets - 1;
     }
 
     /// Returns this gate's unique identifier bound to its minted [`PrivilegedCap`].
@@ -1382,10 +1479,19 @@ impl AdmissionGate {
     }
 
     #[inline]
-    fn get_or_create_mark_head_mut(&mut self, instrument: InstrumentId) -> &mut Option<usize> {
+    const fn is_line_non_empty(l: &AcctLineState) -> bool {
+        l.pos_lots != 0
+            || l.live_order_count != 0
+            || l.pending_order_count != 0
+            || l.committed_base != 0
+            || l.pending_base != 0
+    }
+
+    #[inline]
+    fn get_or_create_mark_entry_mut(&mut self, instrument: InstrumentId) -> &mut MarkEntry {
         if let Ok(u) = usize::try_from(instrument.0) {
             if u < DENSE_LIMIT {
-                return &mut self.dense_marks[u].head_line_for_inst;
+                return &mut self.dense_marks[u];
             }
         }
         let slot = if let Some(s) = self.sparse_mark_map.get(instrument.0) {
@@ -1396,7 +1502,7 @@ impl AdmissionGate {
             self.sparse_mark_map.insert(instrument.0, s);
             s
         };
-        &mut self.sparse_marks[slot].head_line_for_inst
+        &mut self.sparse_marks[slot]
     }
 
     #[inline]
@@ -1409,6 +1515,90 @@ impl AdmissionGate {
         self.sparse_mark_map
             .get(instrument.0)
             .map(|slot| &mut self.sparse_marks[slot])
+    }
+
+    #[inline]
+    fn unlink_line_from_inst(&mut self, line_slot: usize) {
+        let (watch, prev_i, next_i, inst) = {
+            let l = &mut self.acct_lines[line_slot];
+            let out = (
+                l.inst_watch,
+                l.prev_in_inst,
+                l.next_in_inst,
+                l.instrument_id,
+            );
+            l.inst_watch = InstWatchState::Unlinked;
+            l.prev_in_inst = None;
+            l.next_in_inst = None;
+            out
+        };
+        if watch == InstWatchState::Unlinked {
+            return;
+        }
+        if let Some(p) = prev_i {
+            self.acct_lines[p].next_in_inst = next_i;
+        } else if let Some(me) = self.get_mark_entry_mut(inst) {
+            match watch {
+                InstWatchState::Clean => me.clean_head_line = next_i,
+                InstWatchState::Dirty => me.dirty_head_line = next_i,
+                InstWatchState::Unlinked => {}
+            }
+        }
+        if let Some(n) = next_i {
+            self.acct_lines[n].prev_in_inst = prev_i;
+        }
+    }
+
+    #[inline]
+    fn link_line_to_inst(&mut self, line_slot: usize, dirty: bool) {
+        let inst = self.acct_lines[line_slot].instrument_id;
+        let old_head = {
+            let me = self.get_or_create_mark_entry_mut(inst);
+            if dirty {
+                let h = me.dirty_head_line;
+                me.dirty_head_line = Some(line_slot);
+                h
+            } else {
+                let h = me.clean_head_line;
+                me.clean_head_line = Some(line_slot);
+                h
+            }
+        };
+        {
+            let l = &mut self.acct_lines[line_slot];
+            l.inst_watch = if dirty {
+                InstWatchState::Dirty
+            } else {
+                InstWatchState::Clean
+            };
+            l.prev_in_inst = None;
+            l.next_in_inst = old_head;
+        }
+        if let Some(h) = old_head {
+            self.acct_lines[h].prev_in_inst = Some(line_slot);
+        }
+    }
+
+    #[inline]
+    fn sync_line_inst_watch(&mut self, line_slot: usize) {
+        let (active, non_empty, mark_dirty, watch) = {
+            let l = &self.acct_lines[line_slot];
+            (
+                l.active,
+                Self::is_line_non_empty(l),
+                l.mark_dirty,
+                l.inst_watch,
+            )
+        };
+        if !active || !non_empty {
+            if watch != InstWatchState::Unlinked {
+                self.unlink_line_from_inst(line_slot);
+            }
+            return;
+        }
+        if watch == InstWatchState::Unlinked {
+            self.link_line_to_inst(line_slot, mark_dirty);
+        }
     }
 
     #[inline]
@@ -1464,19 +1654,12 @@ impl AdmissionGate {
         self.accounts[acct_slot].head_line = Some(slot);
         self.accounts[acct_slot].last_line = Some((instrument, slot));
         self.line_map.insert((account.0, instrument.0), slot);
-
-        // Subscribe this line to `instrument`'s intrusive mark-watcher list (#27 N2).
-        let old_inst_head = *self.get_or_create_mark_head_mut(instrument);
-        *self.get_or_create_mark_head_mut(instrument) = Some(slot);
-        self.acct_lines[slot].next_in_inst = old_inst_head;
-        if let Some(prev_ih) = old_inst_head {
-            self.acct_lines[prev_ih].prev_in_inst = Some(slot);
-        }
+        let _ = self.get_or_create_mark_entry_mut(instrument);
         slot
     }
 
     #[inline]
-    fn mark_line_dirty(&mut self, acct_slot: usize, line_slot: usize) {
+    fn mark_line_dirty_acct_only(&mut self, acct_slot: usize, line_slot: usize) {
         if self.acct_lines[line_slot].mark_dirty {
             return;
         }
@@ -1488,7 +1671,21 @@ impl AdmissionGate {
             self.acct_lines[h].prev_dirty_line = Some(line_slot);
         }
         self.accounts[acct_slot].head_dirty_line = Some(line_slot);
-        self.accounts[acct_slot].cached_total_valid = false;
+    }
+
+    #[inline]
+    fn mark_line_dirty(&mut self, acct_slot: usize, line_slot: usize) {
+        self.mark_line_dirty_acct_only(acct_slot, line_slot);
+        let (active, non_empty, watch) = {
+            let l = &self.acct_lines[line_slot];
+            (l.active, Self::is_line_non_empty(l), l.inst_watch)
+        };
+        if active && non_empty && watch != InstWatchState::Dirty {
+            if watch == InstWatchState::Clean {
+                self.unlink_line_from_inst(line_slot);
+            }
+            self.link_line_to_inst(line_slot, true);
+        }
     }
 
     #[inline]
@@ -1509,60 +1706,45 @@ impl AdmissionGate {
         if let Some(n) = next {
             self.acct_lines[n].prev_dirty_line = prev;
         }
+        if self.acct_lines[line_slot].inst_watch == InstWatchState::Dirty {
+            self.unlink_line_from_inst(line_slot);
+            let (active, non_empty) = {
+                let l = &self.acct_lines[line_slot];
+                (l.active, Self::is_line_non_empty(l))
+            };
+            if active && non_empty {
+                self.link_line_to_inst(line_slot, false);
+            }
+        }
     }
 
     #[inline]
     fn maybe_free_line(&mut self, acct_slot: usize, line_slot: usize) {
-        let (
-            active,
-            pre_registered,
-            pos_lots,
-            live_cnt,
-            pend_cnt,
-            comm_base,
-            pend_base,
-            prev_line,
-            next_line,
-            prev_in_inst,
-            next_in_inst,
-            account,
-            inst,
-        ) = {
+        let (active, pre_registered, non_empty, prev_line, next_line, account, inst) = {
             let l = &self.acct_lines[line_slot];
             (
                 l.active,
                 l.pre_registered,
-                l.pos_lots,
-                l.live_order_count,
-                l.pending_order_count,
-                l.committed_base,
-                l.pending_base,
+                Self::is_line_non_empty(l),
                 l.prev_line,
                 l.next_line,
-                l.prev_in_inst,
-                l.next_in_inst,
                 l.account,
                 l.instrument_id,
             )
         };
-        if !active
-            || pre_registered
-            || pos_lots != 0
-            || live_cnt != 0
-            || pend_cnt != 0
-            || comm_base != 0
-            || pend_base != 0
-        {
+        if !active || non_empty {
             return;
         }
         self.clear_line_dirty(acct_slot, line_slot);
+        self.unlink_line_from_inst(line_slot);
+        if pre_registered {
+            return;
+        }
         {
             let l_mut = &mut self.acct_lines[line_slot];
             l_mut.active = false;
             l_mut.prev_line = None;
             l_mut.next_line = None;
-            l_mut.prev_in_inst = None;
-            l_mut.next_in_inst = None;
             l_mut.head_order_in_line = None;
             l_mut.head_pending_in_line = None;
         }
@@ -1573,14 +1755,6 @@ impl AdmissionGate {
         }
         if let Some(next_s) = next_line {
             self.acct_lines[next_s].prev_line = prev_line;
-        }
-        if let Some(prev_i) = prev_in_inst {
-            self.acct_lines[prev_i].next_in_inst = next_in_inst;
-        } else if let Some(me) = self.get_mark_entry_mut(inst) {
-            me.head_line_for_inst = next_in_inst;
-        }
-        if let Some(next_i) = next_in_inst {
-            self.acct_lines[next_i].prev_in_inst = prev_in_inst;
         }
         if self.accounts[acct_slot].last_line == Some((inst, line_slot)) {
             self.accounts[acct_slot].last_line = None;
@@ -1614,7 +1788,7 @@ impl AdmissionGate {
     /// operations on that `(account, instrument)` perform zero heap allocations (**I10**, #53).
     pub fn pre_register_account_line(&mut self, account: AccountId, instrument: InstrumentId) {
         let acct_slot = self.get_or_create_account_slot(account);
-        let _ = self.get_or_create_mark_head_mut(instrument);
+        let _ = self.get_or_create_mark_entry_mut(instrument);
         let line_slot = self.get_or_create_line_slot(
             acct_slot,
             account,
@@ -1661,7 +1835,7 @@ impl AdmissionGate {
             .register_scope(ScopeKey::Account(account));
 
         for &inst in instruments {
-            let _ = self.get_or_create_mark_head_mut(inst);
+            let _ = self.get_or_create_mark_entry_mut(inst);
             let line_slot = self.get_or_create_line_slot(
                 acct_slot,
                 account,
@@ -1768,7 +1942,7 @@ impl AdmissionGate {
         mark_price_ticks: u128,
         index_price_ticks: u128,
     ) -> u64 {
-        let (changed, seq, head_line) = if let Ok(u) = usize::try_from(instrument.0) {
+        let (changed, seq, clean_head) = if let Ok(u) = usize::try_from(instrument.0) {
             if u < DENSE_LIMIT {
                 let entry = &mut self.dense_marks[u];
                 if entry.set
@@ -1783,7 +1957,7 @@ impl AdmissionGate {
                 entry.index_price_ticks = index_price_ticks;
                 entry.seq = seq;
                 entry.set = true;
-                (true, seq, entry.head_line_for_inst)
+                (true, seq, entry.clean_head_line.take())
             } else {
                 self.record_sparse_mark(instrument, mark_price_ticks, index_price_ticks)
             }
@@ -1792,26 +1966,20 @@ impl AdmissionGate {
         };
 
         if changed {
-            let mut cursor = head_line;
+            let mut cursor = clean_head;
             while let Some(line_slot) = cursor {
-                let (next_in_inst, active, mark_dirty, non_empty, acct_slot) = {
-                    let l = &self.acct_lines[line_slot];
-                    let non_empty = l.pos_lots != 0
-                        || l.live_order_count != 0
-                        || l.pending_order_count != 0
-                        || l.committed_base != 0
-                        || l.pending_base != 0;
-                    (
-                        l.next_in_inst,
-                        l.active,
-                        l.mark_dirty,
-                        non_empty,
-                        l.acct_slot,
-                    )
+                let (next_in_inst, active, non_empty, acct_slot) = {
+                    let l = &mut self.acct_lines[line_slot];
+                    let next = l.next_in_inst;
+                    l.inst_watch = InstWatchState::Unlinked;
+                    l.prev_in_inst = None;
+                    l.next_in_inst = None;
+                    (next, l.active, Self::is_line_non_empty(l), l.acct_slot)
                 };
                 cursor = next_in_inst;
-                if active && !mark_dirty && non_empty {
-                    self.mark_line_dirty(acct_slot, line_slot);
+                if active && non_empty {
+                    self.link_line_to_inst(line_slot, true);
+                    self.mark_line_dirty_acct_only(acct_slot, line_slot);
                 }
             }
         }
@@ -1839,7 +2007,7 @@ impl AdmissionGate {
             entry.index_price_ticks = index_price_ticks;
             entry.seq = seq;
             entry.set = true;
-            (true, seq, entry.head_line_for_inst)
+            (true, seq, entry.clean_head_line.take())
         } else {
             self.next_mark_seq = self.next_mark_seq.wrapping_add(1);
             let seq = self.next_mark_seq;
@@ -1849,7 +2017,8 @@ impl AdmissionGate {
                 index_price_ticks,
                 seq,
                 set: true,
-                head_line_for_inst: None,
+                clean_head_line: None,
+                dirty_head_line: None,
             });
             self.sparse_mark_map.insert(instrument.0, slot);
             (true, seq, None)
@@ -2118,10 +2287,8 @@ impl AdmissionGate {
                 l.mark_price_ticks = new_mark;
                 l.index_price_ticks = new_index;
                 l.last_mark_seq = new_mark_seq;
-                l.cached_req_valid = false;
                 l.pos_only_req_valid = false;
             }
-            self.accounts[acct_slot].cached_total_valid = false;
             self.clear_line_dirty(acct_slot, line_slot);
             return Ok(());
         }
@@ -2173,9 +2340,10 @@ impl AdmissionGate {
                 continue;
             }
             let (d_lot, frag, raw) = if cur_mark == new_mark && cur_index == new_index {
+                self.live_orders[slot].mark_seq = new_mark_seq;
                 (old_d_lot, old_frag, old_raw)
             } else {
-                let (d_lot, frag, raw) = self.recompute_order_loss_at_mark(
+                let (d_lot, frag, raw) = match self.recompute_order_loss_at_mark(
                     inst,
                     kind,
                     side,
@@ -2189,7 +2357,14 @@ impl AdmissionGate {
                     per_lot_fee_slack,
                     sell_fee_bound,
                     fee_model,
-                )?;
+                ) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        self.acct_lines[line_slot].cached_req_valid = false;
+                        self.accounts[acct_slot].cached_total_valid = false;
+                        return Err(e);
+                    }
+                };
                 let mut_ord = &mut self.live_orders[slot];
                 mut_ord.d_lot = d_lot;
                 mut_ord.frag_loss_quanta = frag;
@@ -2213,7 +2388,7 @@ impl AdmissionGate {
                 .ok_or(RejectReason::ArithmeticOverflow)?;
         }
 
-        // Refresh pending holds on this instrument (for non-resize holds; resize delta stays bounded).
+        // Refresh pending holds on this instrument (both new and resize holds, #6).
         let mut pend_frag = 0_i128;
         let mut pend_raw_pos = 0_i128;
         let mut pcursor = head_pending;
@@ -2238,6 +2413,7 @@ impl AdmissionGate {
                 is_new,
                 delta_frag,
                 delta_raw,
+                linked_live_slot,
             ) = {
                 let ph = &self.pending_holds[pslot];
                 (
@@ -2260,6 +2436,7 @@ impl AdmissionGate {
                     ph.replaces_order.is_none(),
                     ph.delta_frag_loss,
                     ph.delta_raw_loss_pos,
+                    ph.linked_live_slot,
                 )
             };
             pcursor = next_in_line;
@@ -2268,9 +2445,10 @@ impl AdmissionGate {
             }
             if is_new {
                 let (d_lot, frag, raw) = if cur_mark == new_mark && cur_index == new_index {
+                    self.pending_holds[pslot].mark_seq = new_mark_seq;
                     (old_d_lot, old_frag, old_raw)
                 } else {
-                    let (d_lot, frag, raw) = self.recompute_order_loss_at_mark(
+                    let (d_lot, frag, raw) = match self.recompute_order_loss_at_mark(
                         inst,
                         kind,
                         side,
@@ -2284,7 +2462,14 @@ impl AdmissionGate {
                         per_lot_fee_slack,
                         sell_fee_bound,
                         fee_model,
-                    )?;
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            self.acct_lines[line_slot].cached_req_valid = false;
+                            self.accounts[acct_slot].cached_total_valid = false;
+                            return Err(e);
+                        }
+                    };
                     let mut_ph = &mut self.pending_holds[pslot];
                     mut_ph.d_lot = d_lot;
                     mut_ph.frag_loss_quanta = frag;
@@ -2304,11 +2489,68 @@ impl AdmissionGate {
                     .checked_add(raw.max(0))
                     .ok_or(RejectReason::ArithmeticOverflow)?;
             } else {
+                let (new_df, new_dr) = if cur_mark == new_mark && cur_index == new_index {
+                    self.pending_holds[pslot].mark_seq = new_mark_seq;
+                    (delta_frag, delta_raw)
+                } else {
+                    let (d_lot, frag, raw) = match self.recompute_order_loss_at_mark(
+                        inst,
+                        kind,
+                        side,
+                        qty_lots,
+                        limit_price_ticks,
+                        new_mark,
+                        new_index,
+                        lot_size,
+                        contract_num,
+                        contract_den,
+                        per_lot_fee_slack,
+                        sell_fee_bound,
+                        fee_model,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            self.acct_lines[line_slot].cached_req_valid = false;
+                            self.accounts[acct_slot].cached_total_valid = false;
+                            return Err(e);
+                        }
+                    };
+                    let (new_df, new_dr) = if let Some(live_slot) = linked_live_slot {
+                        if self.live_orders[live_slot].active {
+                            let live = &self.live_orders[live_slot];
+                            if side == live.order.side {
+                                (
+                                    frag.checked_sub(live.frag_loss_quanta)
+                                        .map_or(0, |v| v.max(0)),
+                                    raw.max(0)
+                                        .checked_sub(live.raw_loss_quanta.max(0))
+                                        .map_or(0, |v| v.max(0)),
+                                )
+                            } else {
+                                (frag, raw.max(0))
+                            }
+                        } else {
+                            (delta_frag, delta_raw)
+                        }
+                    } else {
+                        (delta_frag, delta_raw)
+                    };
+                    let mut_ph = &mut self.pending_holds[pslot];
+                    mut_ph.d_lot = d_lot;
+                    mut_ph.frag_loss_quanta = frag;
+                    mut_ph.raw_loss_quanta = raw;
+                    mut_ph.delta_frag_loss = new_df;
+                    mut_ph.delta_raw_loss_pos = new_dr;
+                    mut_ph.mark_price_ticks = new_mark;
+                    mut_ph.index_price_ticks = new_index;
+                    mut_ph.mark_seq = new_mark_seq;
+                    (new_df, new_dr)
+                };
                 pend_frag = pend_frag
-                    .checked_add(delta_frag)
+                    .checked_add(new_df)
                     .ok_or(RejectReason::ArithmeticOverflow)?;
                 pend_raw_pos = pend_raw_pos
-                    .checked_add(delta_raw)
+                    .checked_add(new_dr)
                     .ok_or(RejectReason::ArithmeticOverflow)?;
             }
         }
@@ -2322,10 +2564,8 @@ impl AdmissionGate {
             line.mark_price_ticks = new_mark;
             line.index_price_ticks = new_index;
             line.last_mark_seq = new_mark_seq;
-            line.cached_req_valid = false;
             line.pos_only_req_valid = false;
         }
-        self.accounts[acct_slot].cached_total_valid = false;
         self.clear_line_dirty(acct_slot, line_slot);
         Ok(())
     }
@@ -2787,6 +3027,7 @@ impl AdmissionGate {
                 if specs_changed || mark_changed {
                     line_mut.pos_only_req_valid = false;
                 }
+                self.sync_line_inst_watch(line_slot);
                 self.update_line_cached_req(acct_slot, line_slot);
             }
         }
@@ -2809,8 +3050,6 @@ impl AdmissionGate {
                     self.accounts[acct_slot].non_zero_pos_count = self.accounts[acct_slot]
                         .non_zero_pos_count
                         .saturating_sub(1);
-                    self.acct_lines[line_slot].cached_req_valid = false;
-                    self.accounts[acct_slot].cached_total_valid = false;
                     self.update_line_cached_req(acct_slot, line_slot);
                     self.maybe_free_line(acct_slot, line_slot);
                 }
@@ -3363,6 +3602,7 @@ impl AdmissionGate {
         is_privileged: bool,
         replaces_order: Option<OrderId>,
         positions_version: Option<u64>,
+        prefetched_positions: Option<&[PositionEntry]>,
     ) -> Result<AdmissionHold, RejectReason> {
         if order.is_cancel || ctx.instrument != order.instrument_id {
             return Err(RejectReason::InvalidState);
@@ -3387,6 +3627,8 @@ impl AdmissionGate {
             });
         let positions_opt = if can_skip_positions_read {
             None
+        } else if let Some(prefetched) = prefetched_positions {
+            Some(prefetched)
         } else {
             Some(
                 account_exposure
@@ -4123,11 +4365,6 @@ impl AdmissionGate {
                 .ok_or(RejectReason::ArithmeticOverflow)?;
         }
 
-        let per_lot_frag_loss = if order.qty_lots > 0 {
-            cand_frag_loss / i128::from(order.qty_lots)
-        } else {
-            0
-        };
         let per_lot_reserved_cash =
             if is_spot_buy || self.config.fee_treatment == FeeTreatment::RestingFeesIncluded {
                 if order.qty_lots > 0 {
@@ -4167,13 +4404,16 @@ impl AdmissionGate {
             l.pending_base += delta_reserved_base;
             l.pending_order_count = l.pending_order_count.saturating_add(1);
             l.kind = order.kind;
-            l.mark_price_ticks = order.mark_price_ticks;
-            l.index_price_ticks = order.index_price_ticks;
             l.lot_size = order.lot_size;
             l.contract_num = order.contract_num;
             l.contract_den = order.contract_den;
-            l.last_mark_seq = cand_mark_seq;
+            if cand_mark_seq >= l.last_mark_seq {
+                l.mark_price_ticks = order.mark_price_ticks;
+                l.index_price_ticks = order.index_price_ticks;
+                l.last_mark_seq = cand_mark_seq;
+            }
         }
+        self.sync_line_inst_watch(line_slot);
         if let Some((tot, l_req)) = precomputed_line_req {
             self.acct_lines[line_slot].cached_req = l_req;
             self.acct_lines[line_slot].cached_req_valid = true;
@@ -4289,17 +4529,12 @@ impl AdmissionGate {
             order: *order,
             reserved_cash,
             reserved_base,
-            frag_loss_quanta: cand_frag_loss,
-            raw_loss_quanta: cand_raw_loss,
             res_excluded,
             per_lot_reserved_cash,
-            d_lot,
-            per_lot_frag_loss,
             per_lot_fee_slack,
             sell_fee_bound,
             fee_reserve_ceiling,
             order_notional,
-            mark_seq: cand_mark_seq,
             is_resize: replaces_order.is_some(),
             replaces_order,
         })
@@ -4773,12 +5008,14 @@ impl AdmissionGate {
                     l.resting_raw_loss_pos += raw_loss_quanta.max(0);
                 }
                 l.kind = kind;
-                l.mark_price_ticks = mark_price_ticks;
-                l.index_price_ticks = index_price_ticks;
                 l.lot_size = lot_size;
                 l.contract_num = contract_num;
                 l.contract_den = contract_den;
-                l.last_mark_seq = mark_seq;
+                if mark_seq >= l.last_mark_seq {
+                    l.mark_price_ticks = mark_price_ticks;
+                    l.index_price_ticks = index_price_ticks;
+                    l.last_mark_seq = mark_seq;
+                }
             } else {
                 l.live_order_count = l.live_order_count.saturating_sub(1);
                 l.committed_base = l.committed_base.saturating_sub(reserved_base);
@@ -4798,6 +5035,9 @@ impl AdmissionGate {
                 }
             }
         }
+        if add {
+            self.sync_line_inst_watch(line_slot);
+        }
         if update_cache {
             self.update_line_cached_req(acct_slot, line_slot);
         }
@@ -4807,7 +5047,7 @@ impl AdmissionGate {
     }
 
     #[inline]
-    fn ctx_cache_slot(ctx: &RiskContext) -> usize {
+    fn ctx_cache_set(ctx: &RiskContext, mask: usize) -> usize {
         let h = mix_u64(
             ctx.venue.0
                 ^ mix_u64(ctx.account.0).rotate_left(13)
@@ -4815,28 +5055,54 @@ impl AdmissionGate {
                 ^ mix_u64(ctx.underlying.0).rotate_left(41)
                 ^ mix_u64(ctx.instrument.0).rotate_left(53),
         );
-        (h as usize) & (RULE_CACHE_SIZE - 1)
+        (h as usize) & mask
     }
 
     #[inline]
     fn get_or_compile_rule(&mut self, ctx: &RiskContext) -> usize {
-        let idx = Self::ctx_cache_slot(ctx);
+        let set = Self::ctx_cache_set(ctx, self.rule_cache_mask);
+        let base = set << 1;
         let epoch = self.hierarchy.config_epoch();
-        let entry = &mut self.rule_cache[idx];
-        if !(entry.valid && entry.ctx == *ctx && entry.rule.epoch == epoch) {
-            let compiled = self.hierarchy.compile_rule(ctx);
-            let is_noop = compiled.scalar.kill_switch == KillSwitchMode::Active
-                && !compiled.scalar.restricted
-                && compiled.scalar.max_order_qty.is_none()
-                && compiled.scalar.max_order_notional.is_none()
-                && compiled.scalar.price_band_bps.is_none()
-                && compiled.scalar.max_md_age_ns.is_none()
-                && compiled.aggregates.as_slice().is_empty();
-            entry.ctx = *ctx;
-            entry.rule = compiled;
-            entry.is_noop = is_noop;
-            entry.valid = true;
+        {
+            let e0 = &self.rule_cache[base];
+            if e0.valid && e0.ctx == *ctx && e0.rule.epoch == epoch {
+                self.rule_cache_lru[set] = 1;
+                return base;
+            }
         }
+        {
+            let e1 = &self.rule_cache[base + 1];
+            if e1.valid && e1.ctx == *ctx && e1.rule.epoch == epoch {
+                self.rule_cache_lru[set] = 0;
+                return base + 1;
+            }
+        }
+        let victim_way = {
+            let e0 = &self.rule_cache[base];
+            let e1 = &self.rule_cache[base + 1];
+            if !e0.valid || e0.rule.epoch != epoch {
+                0
+            } else if !e1.valid || e1.rule.epoch != epoch {
+                1
+            } else {
+                usize::from(self.rule_cache_lru[set] & 1)
+            }
+        };
+        let compiled = self.hierarchy.compile_rule(ctx);
+        let is_noop = compiled.scalar.kill_switch == KillSwitchMode::Active
+            && !compiled.scalar.restricted
+            && compiled.scalar.max_order_qty.is_none()
+            && compiled.scalar.max_order_notional.is_none()
+            && compiled.scalar.price_band_bps.is_none()
+            && compiled.scalar.max_md_age_ns.is_none()
+            && compiled.aggregates.as_slice().is_empty();
+        let idx = base + victim_way;
+        let entry = &mut self.rule_cache[idx];
+        entry.ctx = *ctx;
+        entry.rule = compiled;
+        entry.is_noop = is_noop;
+        entry.valid = true;
+        self.rule_cache_lru[set] = (victim_way as u8) ^ 1;
         idx
     }
 
@@ -4871,7 +5137,165 @@ impl AdmissionGate {
             false,
             None,
             Some(positions_version),
+            None,
         )
+    }
+
+    /// Evaluates an in-flight replace from host-supplied `old` shape to `new_shape`,
+    /// skipping the host `open_positions` sweep when `positions_version` matches the
+    /// account's last synchronized version (**I10**, #27).
+    ///
+    /// # Errors
+    /// Returns [`RejectReason`] when risk, collateral, or input invariants reject the resize.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resize_with_positions_version(
+        &mut self,
+        ctx: &RiskContext,
+        order_id: OrderId,
+        old: &OrderShape,
+        new_shape: &OrderShape,
+        account_exposure: &dyn AccountExposureView,
+        scope_exposure: &dyn ScopeExposureView,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        positions_version: u64,
+    ) -> Result<AdmissionHold, RejectReason> {
+        self.resize_inner(
+            ctx,
+            order_id,
+            old,
+            new_shape,
+            account_exposure,
+            scope_exposure,
+            fee_model,
+            oracle,
+            quote,
+            now,
+            Some(positions_version),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resize_inner(
+        &mut self,
+        ctx: &RiskContext,
+        order_id: OrderId,
+        old: &OrderShape,
+        new_shape: &OrderShape,
+        account_exposure: &dyn AccountExposureView,
+        scope_exposure: &dyn ScopeExposureView,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        positions_version: Option<u64>,
+    ) -> Result<AdmissionHold, RejectReason> {
+        let Some(slot) = self.find_slot(order_id) else {
+            return Err(RejectReason::InvalidState);
+        };
+        let (
+            prev,
+            live_active,
+            has_pending_resize,
+            live_acct,
+            live_acct_slot,
+            live_line_slot,
+            live_mark_seq,
+            live_rem_lots,
+        ) = {
+            let live = &self.live_orders[slot];
+            (
+                live.order,
+                live.active,
+                live.has_pending_resize(),
+                live.account,
+                live.acct_slot,
+                live.line_slot,
+                live.mark_seq,
+                live.remaining_lots,
+            )
+        };
+        if !live_active
+            || has_pending_resize
+            || ctx.account != live_acct
+            || ctx.instrument != prev.instrument_id
+            || old.side != prev.side
+            || old.qty_lots != live_rem_lots
+            || old.limit_price_ticks != prev.limit_price_ticks
+            || new_shape.qty_lots == 0
+        {
+            return Err(RejectReason::InvalidState);
+        }
+
+        let can_skip_positions_read = oracle.is_none()
+            && positions_version.is_some_and(|ver| {
+                self.accounts[live_acct_slot].last_positions_version == Some(ver)
+            });
+        let (cur_mark, cur_index, prefetched_positions) = if let Some(q) = quote {
+            (q.mark_ticks.unwrap_or(q.index_ticks), q.index_ticks, None)
+        } else if can_skip_positions_read {
+            let (m, idx) = if let Some(me) = self.get_mark(prev.instrument_id) {
+                (me.mark_price_ticks, me.index_price_ticks)
+            } else if let Some(l) = self.acct_lines.get(live_line_slot).filter(|l| {
+                l.active
+                    && l.account == live_acct
+                    && l.instrument_id == prev.instrument_id
+                    && l.last_mark_seq >= live_mark_seq
+                    && (l.kind == InstrumentKind::Option || l.mark_price_ticks != 0)
+            }) {
+                (l.mark_price_ticks, l.index_price_ticks)
+            } else {
+                (prev.mark_price_ticks, prev.index_price_ticks)
+            };
+            (m, idx, None)
+        } else {
+            let positions = account_exposure
+                .open_positions(ctx.account)
+                .map_err(|_| RejectReason::InvalidState)?;
+            let pos_for_inst = positions
+                .iter()
+                .find(|p| p.instrument_id == prev.instrument_id);
+            let (m, idx) = if let Some(pos) = pos_for_inst.filter(|p| {
+                p.mark_price_ticks != prev.mark_price_ticks
+                    || p.index_price_ticks != prev.index_price_ticks
+            }) {
+                (pos.mark_price_ticks, pos.index_price_ticks)
+            } else if let Some(me) = self.get_mark(prev.instrument_id) {
+                (me.mark_price_ticks, me.index_price_ticks)
+            } else if let Some(pos) = pos_for_inst {
+                (pos.mark_price_ticks, pos.index_price_ticks)
+            } else {
+                (prev.mark_price_ticks, prev.index_price_ticks)
+            };
+            (m, idx, Some(positions))
+        };
+
+        let next_order = NewOrderInput {
+            side: new_shape.side,
+            qty_lots: new_shape.qty_lots,
+            limit_price_ticks: new_shape.limit_price_ticks,
+            mark_price_ticks: cur_mark,
+            index_price_ticks: cur_index,
+            ..prev
+        };
+        let hold = self.evaluate_and_build_hold(
+            ctx,
+            &next_order,
+            account_exposure,
+            Some(scope_exposure),
+            fee_model,
+            oracle,
+            quote,
+            now,
+            false,
+            Some(order_id),
+            positions_version,
+            prefetched_positions,
+        )?;
+        self.scope_orders.record_message(&ctx.scope_chain());
+        Ok(hold)
     }
 }
 
@@ -4899,6 +5323,33 @@ impl AdmissionEngine for AdmissionGate {
             false,
             None,
             None,
+            None,
+        )
+    }
+
+    fn reserve_with_positions_version(
+        &mut self,
+        ctx: &RiskContext,
+        order: &NewOrderInput,
+        account_exposure: &dyn AccountExposureView,
+        scope_exposure: &dyn ScopeExposureView,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        positions_version: u64,
+    ) -> Result<AdmissionHold, RejectReason> {
+        AdmissionGate::reserve_with_positions_version(
+            self,
+            ctx,
+            order,
+            account_exposure,
+            scope_exposure,
+            fee_model,
+            oracle,
+            quote,
+            now,
+            positions_version,
         )
     }
 
@@ -4915,74 +5366,49 @@ impl AdmissionEngine for AdmissionGate {
         quote: Option<&ReferenceQuote>,
         now: TimestampNs,
     ) -> Result<AdmissionHold, RejectReason> {
-        let Some(slot) = self.find_slot(order_id) else {
-            return Err(RejectReason::InvalidState);
-        };
-        let (prev, live_active, has_pending_resize, live_acct, live_rem_lots) = {
-            let live = &self.live_orders[slot];
-            (
-                live.order,
-                live.active,
-                live.has_pending_resize(),
-                live.account,
-                live.remaining_lots,
-            )
-        };
-        if !live_active
-            || has_pending_resize
-            || ctx.account != live_acct
-            || ctx.instrument != prev.instrument_id
-            || old.side != prev.side
-            || old.qty_lots != live_rem_lots
-            || old.limit_price_ticks != prev.limit_price_ticks
-            || new_shape.qty_lots == 0
-        {
-            return Err(RejectReason::InvalidState);
-        }
-        let positions = account_exposure
-            .open_positions(ctx.account)
-            .map_err(|_| RejectReason::InvalidState)?;
-        let pos_for_inst = positions
-            .iter()
-            .find(|p| p.instrument_id == prev.instrument_id);
-        let (cur_mark, cur_index) = if let Some(q) = quote {
-            (q.mark_ticks.unwrap_or(q.index_ticks), q.index_ticks)
-        } else if let Some(pos) = pos_for_inst.filter(|p| {
-            p.mark_price_ticks != prev.mark_price_ticks
-                || p.index_price_ticks != prev.index_price_ticks
-        }) {
-            (pos.mark_price_ticks, pos.index_price_ticks)
-        } else if let Some(me) = self.get_mark(prev.instrument_id) {
-            (me.mark_price_ticks, me.index_price_ticks)
-        } else if let Some(pos) = pos_for_inst {
-            (pos.mark_price_ticks, pos.index_price_ticks)
-        } else {
-            (prev.mark_price_ticks, prev.index_price_ticks)
-        };
-
-        let next_order = NewOrderInput {
-            side: new_shape.side,
-            qty_lots: new_shape.qty_lots,
-            limit_price_ticks: new_shape.limit_price_ticks,
-            mark_price_ticks: cur_mark,
-            index_price_ticks: cur_index,
-            ..prev
-        };
-        let hold = self.evaluate_and_build_hold(
+        self.resize_inner(
             ctx,
-            &next_order,
+            order_id,
+            old,
+            new_shape,
             account_exposure,
-            Some(scope_exposure),
+            scope_exposure,
             fee_model,
             oracle,
             quote,
             now,
-            false,
-            Some(order_id),
             None,
-        )?;
-        self.scope_orders.record_message(&ctx.scope_chain());
-        Ok(hold)
+        )
+    }
+
+    fn resize_with_positions_version(
+        &mut self,
+        ctx: &RiskContext,
+        order_id: OrderId,
+        old: &OrderShape,
+        new_shape: &OrderShape,
+        account_exposure: &dyn AccountExposureView,
+        scope_exposure: &dyn ScopeExposureView,
+        fee_model: &dyn FeeModel,
+        oracle: Option<&dyn MarginOracle>,
+        quote: Option<&ReferenceQuote>,
+        now: TimestampNs,
+        positions_version: u64,
+    ) -> Result<AdmissionHold, RejectReason> {
+        AdmissionGate::resize_with_positions_version(
+            self,
+            ctx,
+            order_id,
+            old,
+            new_shape,
+            account_exposure,
+            scope_exposure,
+            fee_model,
+            oracle,
+            quote,
+            now,
+            positions_version,
+        )
     }
 
     fn commit(&mut self, hold: AdmissionHold, order_id: OrderId) {
@@ -5010,13 +5436,34 @@ impl AdmissionEngine for AdmissionGate {
             }
         }
 
+        // Copy refreshed mark, loss, and mark_seq from `pending_holds[pslot]` before settling (#6).
+        let (eff_d_lot, eff_frag_loss, eff_raw_loss, eff_mark, eff_index, eff_mark_seq) = {
+            let ph = &self.pending_holds[pslot];
+            (
+                ph.d_lot,
+                ph.frag_loss_quanta,
+                ph.raw_loss_quanta,
+                ph.mark_price_ticks,
+                ph.index_price_ticks,
+                ph.mark_seq,
+            )
+        };
+        let eff_per_lot_frag_loss = if hold.order.qty_lots > 0 {
+            eff_frag_loss / i128::from(hold.order.qty_lots)
+        } else {
+            0
+        };
+        let mut eff_order = hold.order;
+        eff_order.mark_price_ticks = eff_mark;
+        eff_order.index_price_ticks = eff_index;
+
         let same_mark_unchanged =
             hold.replaces_order.is_none() && self.find_slot(order_id).is_none() && {
                 let l = &self.acct_lines[hold.line_slot];
                 l.active
                     && l.account == hold.account
                     && l.instrument_id == hold.instrument
-                    && l.last_mark_seq == hold.mark_seq
+                    && l.last_mark_seq == eff_mark_seq
                     && l.cached_req_valid
             };
         let _ = self.settle_pending_hold(pslot, hold.token, !same_mark_unchanged, false);
@@ -5138,26 +5585,26 @@ impl AdmissionEngine for AdmissionGate {
                             acct_slot: prev_acct_slot,
                             line_slot: prev_line_slot,
                             scope_chain: hold.scope_chain,
-                            order: hold.order,
-                            remaining_lots: hold.order.qty_lots,
-                            initial_qty_lots: hold.order.qty_lots,
+                            order: eff_order,
+                            remaining_lots: eff_order.qty_lots,
+                            initial_qty_lots: eff_order.qty_lots,
                             reserved_cash: hold.reserved_cash,
                             reserved_base: hold.reserved_base,
                             per_lot_reserved_cash: hold.per_lot_reserved_cash,
-                            d_lot: hold.d_lot,
-                            per_lot_frag_loss: hold.per_lot_frag_loss,
+                            d_lot: eff_d_lot,
+                            per_lot_frag_loss: eff_per_lot_frag_loss,
                             per_lot_fee_slack: hold.per_lot_fee_slack,
                             sell_fee_bound: hold.sell_fee_bound,
                             initial_fee_reserve: hold.fee_reserve_ceiling,
                             initial_order_notional: hold.order_notional,
                             remaining_notional: hold.order_notional,
-                            frag_loss_quanta: hold.frag_loss_quanta,
-                            raw_loss_quanta: hold.raw_loss_quanta,
+                            frag_loss_quanta: eff_frag_loss,
+                            raw_loss_quanta: eff_raw_loss,
                             cash_net_quanta,
                             res_excluded: hold.res_excluded,
                             booked_cash_and_fees: 0,
                             initial_reserved_total: hold.reserved_cash,
-                            mark_seq: hold.mark_seq,
+                            mark_seq: eff_mark_seq,
                             pending_cancel: false,
                             pending_resize_head: None,
                             active: true,
@@ -5167,31 +5614,36 @@ impl AdmissionEngine for AdmissionGate {
                         self.apply_live_order_to_line_slot(
                             prev_acct_slot,
                             prev_line_slot,
-                            hold.order.kind,
-                            hold.order.side,
-                            hold.order.qty_lots,
+                            eff_order.kind,
+                            eff_order.side,
+                            eff_order.qty_lots,
                             hold.reserved_base,
-                            hold.frag_loss_quanta,
-                            hold.raw_loss_quanta,
+                            eff_frag_loss,
+                            eff_raw_loss,
                             cash_net_quanta,
-                            hold.order.mark_price_ticks,
-                            hold.order.index_price_ticks,
-                            hold.order.lot_size,
-                            hold.order.contract_num,
-                            hold.order.contract_den,
-                            hold.mark_seq,
+                            eff_order.mark_price_ticks,
+                            eff_order.index_price_ticks,
+                            eff_order.lot_size,
+                            eff_order.contract_num,
+                            eff_order.contract_den,
+                            eff_mark_seq,
                             true,
                             true,
                             false,
                         );
+                        if let Some(me) = self.get_mark(hold.instrument) {
+                            if self.acct_lines[prev_line_slot].last_mark_seq != me.seq {
+                                self.mark_line_dirty(prev_acct_slot, prev_line_slot);
+                            }
+                        }
                         self.scope_orders.record_replace_order(
                             &hold.scope_chain,
                             hold.instrument,
                             prev_side,
                             prev_rem_lots,
                             prev_rem_notional,
-                            hold.order.side,
-                            hold.order.qty_lots,
+                            eff_order.side,
+                            eff_order.qty_lots,
                             hold.order_notional,
                         );
                         core::mem::forget(hold);
@@ -5220,12 +5672,12 @@ impl AdmissionEngine for AdmissionGate {
                 acct_slot,
                 hold.account,
                 hold.instrument,
-                hold.order.kind,
-                hold.order.mark_price_ticks,
-                hold.order.index_price_ticks,
-                hold.order.lot_size,
-                hold.order.contract_num,
-                hold.order.contract_den,
+                eff_order.kind,
+                eff_order.mark_price_ticks,
+                eff_order.index_price_ticks,
+                eff_order.lot_size,
+                eff_order.contract_num,
+                eff_order.contract_den,
             )
         };
         let old_head = self.acct_lines[line_slot].head_order_in_line;
@@ -5235,26 +5687,26 @@ impl AdmissionEngine for AdmissionGate {
             acct_slot,
             line_slot,
             scope_chain: hold.scope_chain,
-            order: hold.order,
-            remaining_lots: hold.order.qty_lots,
-            initial_qty_lots: hold.order.qty_lots,
+            order: eff_order,
+            remaining_lots: eff_order.qty_lots,
+            initial_qty_lots: eff_order.qty_lots,
             reserved_cash: hold.reserved_cash,
             reserved_base: hold.reserved_base,
             per_lot_reserved_cash: hold.per_lot_reserved_cash,
-            d_lot: hold.d_lot,
-            per_lot_frag_loss: hold.per_lot_frag_loss,
+            d_lot: eff_d_lot,
+            per_lot_frag_loss: eff_per_lot_frag_loss,
             per_lot_fee_slack: hold.per_lot_fee_slack,
             sell_fee_bound: hold.sell_fee_bound,
             initial_fee_reserve: hold.fee_reserve_ceiling,
             initial_order_notional: hold.order_notional,
             remaining_notional: hold.order_notional,
-            frag_loss_quanta: hold.frag_loss_quanta,
-            raw_loss_quanta: hold.raw_loss_quanta,
+            frag_loss_quanta: eff_frag_loss,
+            raw_loss_quanta: eff_raw_loss,
             cash_net_quanta,
             res_excluded: hold.res_excluded,
             booked_cash_and_fees: 0,
             initial_reserved_total: hold.reserved_cash,
-            mark_seq: hold.mark_seq,
+            mark_seq: eff_mark_seq,
             pending_cancel: false,
             pending_resize_head: None,
             active: true,
@@ -5277,28 +5729,33 @@ impl AdmissionEngine for AdmissionGate {
         self.apply_live_order_to_line_slot(
             acct_slot,
             line_slot,
-            hold.order.kind,
-            hold.order.side,
-            hold.order.qty_lots,
+            eff_order.kind,
+            eff_order.side,
+            eff_order.qty_lots,
             hold.reserved_base,
-            hold.frag_loss_quanta,
-            hold.raw_loss_quanta,
+            eff_frag_loss,
+            eff_raw_loss,
             cash_net_quanta,
-            hold.order.mark_price_ticks,
-            hold.order.index_price_ticks,
-            hold.order.lot_size,
-            hold.order.contract_num,
-            hold.order.contract_den,
-            hold.mark_seq,
+            eff_order.mark_price_ticks,
+            eff_order.index_price_ticks,
+            eff_order.lot_size,
+            eff_order.contract_num,
+            eff_order.contract_den,
+            eff_mark_seq,
             true,
             !same_mark_unchanged,
             false,
         );
+        if let Some(me) = self.get_mark(hold.instrument) {
+            if self.acct_lines[line_slot].last_mark_seq != me.seq {
+                self.mark_line_dirty(acct_slot, line_slot);
+            }
+        }
         self.scope_orders.record_commit_order(
             &hold.scope_chain,
             hold.instrument,
-            hold.order.side,
-            hold.order.qty_lots,
+            eff_order.side,
+            eff_order.qty_lots,
             hold.order_notional,
         );
         self.insert_order_slot(order_id, slot);
@@ -5749,6 +6206,7 @@ impl AdmissionEngine for AdmissionGate {
             None,
             TimestampNs(0),
             true,
+            None,
             None,
             None,
         )
