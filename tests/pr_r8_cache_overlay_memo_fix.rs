@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use risk_rs::{
-    AccountId, FeeModel, FeeTreatment, FillSubsetSemantics, IncrementalAccountCache, InstrumentId,
-    InstrumentKind, LinearTierTable, NewOrderInput, PositionEntry, ProportionalFeeModel,
-    RestingOrderExposure, RiskError, SellFeeBound, Side, ZeroFeeModel, compute_order_risk_terms,
+    AccountId, FeeModel, FeeScheduleIdentity, FeeTreatment, FillSubsetSemantics,
+    IncrementalAccountCache, InstrumentId, InstrumentKind, LinearTierTable, NewOrderInput,
+    PositionEntry, ProportionalFeeModel, RestingOrderExposure, RiskError, SellFeeBound, Side,
+    ZeroFeeModel, compute_order_risk_terms,
 };
 
 fn perp_pos(inst: u64, lots: i64, mark: u128) -> PositionEntry {
@@ -164,6 +165,11 @@ impl<F: FeeModel> FeeModel for CountingFeeModel<F> {
             index_ticks,
         )
     }
+
+    // Metadata query (like `sell_fee_bound`): forwards inner identity without incrementing `calls`.
+    fn schedule_identity(&self) -> Option<FeeScheduleIdentity> {
+        self.inner.schedule_identity()
+    }
 }
 
 struct CertifiedSellFeeModel {
@@ -293,7 +299,7 @@ fn issue45_r5p02_overlay_memo_is_o1_on_repeat_calls_with_and_without_resting_ord
         assert_eq!(first, expected);
         let first_calls = fee_model.take_calls();
         if line0_has_resting {
-            // 100 resting orders on line 0 + candidate + fingerprint probe
+            // 100 resting orders on line 0 + 1 candidate
             assert!(
                 first_calls >= 100,
                 "expected O(R_line) scan on first differing-mark overlay, got {first_calls} fee calls"
@@ -316,7 +322,7 @@ fn issue45_r5p02_overlay_memo_is_o1_on_repeat_calls_with_and_without_resting_ord
             assert_eq!(got, expected, "repeat call {iter} diverged");
         }
         let repeat_calls = fee_model.take_calls();
-        let max_expected_per_call = if line0_has_resting { 2 } else { 1 };
+        let max_expected_per_call = 1;
         assert!(
             repeat_calls <= 200 * max_expected_per_call,
             "expected O(1) memoized fee calls (<= {}), got {repeat_calls}",

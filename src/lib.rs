@@ -68,9 +68,9 @@ pub use rust_decimal::Decimal;
 #[cfg(feature = "decimal")]
 pub use stress::{StressEngine, StressPosition, StressReport, StressScenario, UnderlyingShock};
 pub use traits::{
-    AccountExposureView, FeeModel, MarginOracle, MarginQuery, MarginResult, PriceSource,
-    ProportionalFeeModel, RestingOrderExposure, ScopeExposureView, UnderlyingCappedFeeModel,
-    ZeroFeeModel,
+    AccountExposureView, FeeModel, FeeScheduleIdentity, MarginOracle, MarginQuery, MarginResult,
+    PriceSource, ProportionalFeeModel, RestingOrderExposure, ScopeExposureView,
+    UnderlyingCappedFeeModel, ZeroFeeModel,
 };
 pub use types::{
     AccountId, AssetId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind,
