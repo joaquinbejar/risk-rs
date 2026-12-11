@@ -1349,6 +1349,7 @@ enum ReserveStep {
     ShapeArena,
     MarkPairArena,
     MarkPairMaterializeBuf,
+    MarkPairMaterializeScratch,
     RestingBucketsReserve,
     ShapeBucketsReserve,
     MarkPairBucketsReserve,
@@ -1410,27 +1411,100 @@ const AVL_BF_BALANCED: u32 = 0;
 const AVL_BF_LEFT_HEAVY: u32 = 1;
 const AVL_BF_RIGHT_HEAVY: u32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MsdPhase {
-    Mark,
-    Index,
+const SAMPLE_SORT_SAMPLES: usize = 2_048;
+const SAMPLE_SORT_BUCKETS: usize = 256;
+const SAMPLE_SORT_LANES: usize = 16;
+const SAMPLE_SORT_HEADS_LEN: usize = SAMPLE_SORT_BUCKETS * SAMPLE_SORT_LANES;
+const SAMPLE_SORT_LEAF_U64_CAP: usize = 8_192;
+const SAMPLE_SORT_LEAF_U128_CAP: usize = 4_096;
+const SAMPLE_SORT_RADIX_HIST_LEN: usize = 8 * 256;
+
+#[derive(Debug, Clone, Default)]
+struct MaterializeSortScratch {
+    samples: Vec<(u128, u128)>,
+    sorted_splitters: Vec<(u128, u128)>,
+    eytzinger_u64: Vec<u64>,
+    eytzinger_u128: Vec<u128>,
+    eytzinger_pair: Vec<(u128, u128)>,
+    heads_16: Vec<u32>,
+    counts: Vec<u32>,
+    leaf_u64: Vec<(u64, u32)>,
+    leaf_u64_tmp: Vec<(u64, u32)>,
+    radix_hist: Vec<u16>,
+    leaf_u128: Vec<(u128, u128, u32)>,
 }
 
-struct MsdSortCtx<'a> {
-    arena: &'a mut [MarkPairNode],
-    mark_diff_mask: u128,
-    index_diff_mask: u128,
-    direct: &'a mut [u32; 1024],
-    local_u64: &'a mut [(u64, u32); 2048],
+impl MaterializeSortScratch {
+    fn is_reserved(&self) -> bool {
+        self.samples.capacity() >= SAMPLE_SORT_SAMPLES
+            && self.sorted_splitters.capacity() >= SAMPLE_SORT_BUCKETS
+            && self.eytzinger_u64.capacity() >= SAMPLE_SORT_BUCKETS
+            && self.eytzinger_u128.capacity() >= SAMPLE_SORT_BUCKETS
+            && self.eytzinger_pair.capacity() >= SAMPLE_SORT_BUCKETS
+            && self.heads_16.capacity() >= SAMPLE_SORT_HEADS_LEN
+            && self.counts.capacity() >= SAMPLE_SORT_BUCKETS
+            && self.leaf_u64.capacity() >= SAMPLE_SORT_LEAF_U64_CAP
+            && self.leaf_u64_tmp.capacity() >= SAMPLE_SORT_LEAF_U64_CAP
+            && self.radix_hist.capacity() >= SAMPLE_SORT_RADIX_HIST_LEN
+            && self.leaf_u128.capacity() >= SAMPLE_SORT_LEAF_U128_CAP
+    }
+
+    fn try_reserve_exact_vec<T>(v: &mut Vec<T>, target: usize) -> Result<(), RiskError> {
+        if v.capacity() < target {
+            v.try_reserve_exact(target.saturating_sub(v.len()))
+                .map_err(|_| {
+                    RiskError::InvalidInput("materialize sort scratch reservation failed")
+                })?;
+        }
+        Ok(())
+    }
+
+    fn try_reserve_all(&mut self) -> Result<(), RiskError> {
+        Self::try_reserve_exact_vec(&mut self.samples, SAMPLE_SORT_SAMPLES)?;
+        Self::try_reserve_exact_vec(&mut self.sorted_splitters, SAMPLE_SORT_BUCKETS)?;
+        Self::try_reserve_exact_vec(&mut self.eytzinger_u64, SAMPLE_SORT_BUCKETS)?;
+        Self::try_reserve_exact_vec(&mut self.eytzinger_u128, SAMPLE_SORT_BUCKETS)?;
+        Self::try_reserve_exact_vec(&mut self.eytzinger_pair, SAMPLE_SORT_BUCKETS)?;
+        Self::try_reserve_exact_vec(&mut self.heads_16, SAMPLE_SORT_HEADS_LEN)?;
+        Self::try_reserve_exact_vec(&mut self.counts, SAMPLE_SORT_BUCKETS)?;
+        Self::try_reserve_exact_vec(&mut self.leaf_u64, SAMPLE_SORT_LEAF_U64_CAP)?;
+        Self::try_reserve_exact_vec(&mut self.leaf_u64_tmp, SAMPLE_SORT_LEAF_U64_CAP)?;
+        Self::try_reserve_exact_vec(&mut self.radix_hist, SAMPLE_SORT_RADIX_HIST_LEN)?;
+        Self::try_reserve_exact_vec(&mut self.leaf_u128, SAMPLE_SORT_LEAF_U128_CAP)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_reserved(&mut self) {
+        if !self.is_reserved() {
+            let _ = self.try_reserve_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.samples.capacity() * core::mem::size_of::<(u128, u128)>()
+            + self.sorted_splitters.capacity() * core::mem::size_of::<(u128, u128)>()
+            + self.eytzinger_u64.capacity() * core::mem::size_of::<u64>()
+            + self.eytzinger_u128.capacity() * core::mem::size_of::<u128>()
+            + self.eytzinger_pair.capacity() * core::mem::size_of::<(u128, u128)>()
+            + (self.heads_16.capacity() + self.counts.capacity()) * core::mem::size_of::<u32>()
+            + (self.leaf_u64.capacity() + self.leaf_u64_tmp.capacity())
+                * core::mem::size_of::<(u64, u32)>()
+            + self.radix_hist.capacity() * core::mem::size_of::<u16>()
+            + self.leaf_u128.capacity() * core::mem::size_of::<(u128, u128, u32)>()
+    }
 }
 
 struct MaterializeOrderState {
     prev_pair: Option<(u128, u128)>,
-    first_pair: Option<(u128, u128)>,
-    mark_diff_mask: u128,
-    index_diff_mask: u128,
+    min_mark: u128,
+    max_mark: u128,
+    min_index: u128,
+    max_index: u128,
     is_asc: bool,
     is_desc: bool,
+    all_index_eq_mark: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1767,21 +1841,22 @@ struct LineOverlayMemo {
 /// materialization in `O(1)` (`top_count = 0`, `0` `MarkPairNode`s allocated) until transitioning
 /// to position-less; removing/replacing the unique top-mark order on a position-less mixed-mark
 /// line (or transitioning a deferred positioned line to position-less) triggers at most once per
-/// line per rebuild a one-off bottom-up balanced AVL build in `materialize_line_mark_heap`
-/// (`O(R_line + D)` when monotonic, or `O(R_line + D)` via 2-pass 16-lane intrusive MSD radix
-/// sort on `(mark, index)` using `MarkPairNode::avl_left` as a temporary bucket link with `O(1)`
-/// direct-table / inline L1 `u64` / full `u128` fast paths and bounded-stack 8-bit recursive
-/// fallback for skewed buckets, with `0` rotations and `0` heap allocations when
+/// line per rebuild a one-off iterative bottom-up balanced AVL build in `materialize_line_mark_heap`
+/// (`O(R_line + D)` when monotonic, or cache-owned heap-scratch 256-bucket Eytzinger sample sort
+/// with 16-lane intrusive gather and L2-local LSB-radix/full-`u128` leaf sort on `(mark, index)`
+/// using `MarkPairNode::avl_left` as a temporary lane link, keeping caller thread stack usage
+/// `< 16 KiB` even in debug builds, with `0` rotations and `0` heap allocations when
 /// [`Self::reserve_resting_capacity`], [`Self::try_reserve_resting_capacity`],
 /// [`Self::reserve_resting_capacity_with_mark_pairs`], or
 /// [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches
 /// or if live pairs across all lines exceed `reserved_mark_pair_capacity`), with subsequent top
 /// removals running in worst-case `O(log D)`. On a `1M`-record distinct-mark line, first-top-cancel
-/// materialization measures `~36.6–38.4 ms` reserved monotonic (`~50.8–53.2 ms` scrambled) vs
-/// `~73.1–74.9 ms` cold unreserved (`100k`: `~1.48 ms` reserved monotonic, `~1.73–1.74 ms`
-/// scrambled, `~4.45–4.56 ms` unreserved); preallocate via [`Self::reserve_resting_capacity`] or
-/// [`Self::reserve_resting_capacity_with_mark_pairs`] whenever first-top-cancel tail latency
-/// matters. Calling [`Self::on_mark_with_losses`] on a line frees its mark-pair AVL tree in
+/// materialization measures `~37.7 ms` reserved monotonic, `~51.8 ms` dense scrambled, `~54.9 ms`
+/// sparse 40-bit `random_wide`, and `~51.3 ms` `2^43 + i` + outlier vs `~72.8 ms` cold unreserved
+/// (`100k`: `~1.51 ms` reserved monotonic, `~2.36 ms` scrambled, `~4.44 ms` unreserved); preallocate
+/// via [`Self::reserve_resting_capacity`] or [`Self::reserve_resting_capacity_with_mark_pairs`]
+/// whenever first-top-cancel tail latency matters. Calling [`Self::on_mark_with_losses`] on a line
+/// frees its mark-pair AVL tree in
 /// `free_line_mark_heap` (whole-arena bulk `memset` or dense sequential arena reset when that
 /// line owns all active mark-pair nodes, or single-pass `O(D_line)` preorder unlink in multi-line
 /// books — amortized `O(1)` per distinct pair placed since the previous sync).
@@ -1812,6 +1887,7 @@ pub struct IncrementalAccountCache {
     mark_pair_buckets: Vec<u32>,
     mark_pair_distinct_len: usize,
     mark_pair_materialize_buf: Vec<u32>,
+    materialize_scratch: MaterializeSortScratch,
     reserved_resting_capacity: usize,
     reserved_mark_pair_capacity: usize,
     total_res: i128,
@@ -1900,6 +1976,7 @@ impl IncrementalAccountCache {
             mark_pair_buckets: Vec::new(),
             mark_pair_distinct_len: 0,
             mark_pair_materialize_buf: Vec::new(),
+            materialize_scratch: MaterializeSortScratch::default(),
             reserved_resting_capacity: 0,
             reserved_mark_pair_capacity: 0,
             total_res: 0,
@@ -1937,16 +2014,17 @@ impl IncrementalAccountCache {
     /// such lines require `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node
     /// promotion and `materialize_line_mark_heap` will allocate if total live pairs across all
     /// lines exceed `reserved_mark_pair_capacity` (on a `1M`-record distinct-mark line, first
-    /// materialization measures `~36.6–38.4 ms` reserved monotonic / `~50.8–53.2 ms` scrambled vs
-    /// `~73.1–74.9 ms` cold unreserved).
+    /// materialization measures `~37.7 ms` reserved monotonic / `~51.3–54.9 ms` scrambled, sparse
+    /// `random_wide`, and outlier vs `~72.8 ms` cold unreserved).
     ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
     /// at `1_000_000` orders), plus one `64 B` `MarkPairNode`, `4 B` in `mark_pair_buckets`, and
-    /// `4 B` in `mark_pair_materialize_buf` per `max_distinct_mark_pairs`. Callers with uniform or
+    /// `4 B` in `mark_pair_materialize_buf` per `max_distinct_mark_pairs` (plus fixed `~0.54 MiB`
+    /// `materialize_scratch` when `max_distinct_mark_pairs > 64`). Callers with uniform or
     /// bounded-mark books can pass a small `max_distinct_mark_pairs` (for example `1_024`, covering
-    /// up to `512` uniform lines each with one off-mark quote and yielding `275.5 MiB` total at
-    /// `1_000_000` orders, well under `300 MiB`).
+    /// up to `512` uniform lines each with one off-mark quote and yielding `276.01 MiB` total at
+    /// `1_000_000` orders, well under `285 MiB`).
     ///
     /// Clamps retained reservations to the peak of prior reservations so subsequent
     /// [`Self::rebuild`] calls never shrink below the reserved capacity.
@@ -1958,8 +2036,9 @@ impl IncrementalAccountCache {
     /// reservations and live cache state intact.
     ///
     /// Reservations proceed virtual-first in strict order: arenas and scratch buffers
-    /// (`resting_arena`, `shape_arena`, `mark_pair_arena`, `mark_pair_materialize_buf`) are
-    /// reserved before any bucket tables, then `resting_buckets`, `shape_buckets`, and
+    /// (`resting_arena`, `shape_arena`, `mark_pair_arena`, `mark_pair_materialize_buf`,
+    /// `materialize_scratch`) are reserved before any bucket tables, then `resting_buckets`,
+    /// `shape_buckets`, and
     /// `mark_pair_buckets` are reserved unfilled via `Vec::try_reserve_exact`, and only after
     /// all reservations succeed are the bucket tables resized/filled with `EMPTY_NODE` and
     /// rehashed. Thus an arena reservation failure allocates and faults zero bucket tables
@@ -2098,6 +2177,20 @@ impl IncrementalAccountCache {
                     RiskError::InvalidInput("mark-pair materialize buffer reservation failed")
                 })?;
         }
+        if target_mp_arena > 64 && !self.materialize_scratch.is_reserved() {
+            #[cfg(test)]
+            {
+                if let Some(ref mut log) = trace {
+                    log.push(ReserveStep::MarkPairMaterializeScratch);
+                }
+                if fail_on_step == Some(ReserveStep::MarkPairMaterializeScratch) {
+                    return Err(RiskError::InvalidInput(
+                        "materialize sort scratch reservation failed",
+                    ));
+                }
+            }
+            self.materialize_scratch.try_reserve_all()?;
+        }
 
         // 2. Reserve bucket tables unfilled (`len == 0`, zero page writes).
         let new_resting_buckets = match target_buckets {
@@ -2207,15 +2300,16 @@ impl IncrementalAccountCache {
     /// `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion and
     /// `materialize_line_mark_heap` will allocate if live pairs across all lines exceed
     /// `reserved_mark_pair_capacity` (on a `1M`-record distinct-mark line, first materialization
-    /// measures `~36.6–38.4 ms` reserved monotonic / `~50.8–53.2 ms` scrambled vs `~73.1–74.9 ms`
-    /// cold unreserved).
+    /// measures `~37.7 ms` reserved monotonic / `~51.3–54.9 ms` scrambled, sparse `random_wide`,
+    /// and outlier vs `~72.8 ms` cold unreserved).
     ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
     /// at `1_000_000` orders), plus one `64 B` `MarkPairNode`, `4 B` in `mark_pair_buckets`, and
-    /// `4 B` in `mark_pair_materialize_buf` per `max_distinct_mark_pairs`. Callers with uniform or
+    /// `4 B` in `mark_pair_materialize_buf` per `max_distinct_mark_pairs` (plus fixed `~0.54 MiB`
+    /// `materialize_scratch` when `max_distinct_mark_pairs > 64`). Callers with uniform or
     /// bounded-mark books can pass a small `max_distinct_mark_pairs` (for example `1_024`, yielding
-    /// `275.5 MiB` total at `1_000_000` orders, well under `300 MiB`).
+    /// `276.01 MiB` total at `1_000_000` orders, well under `285 MiB`).
     ///
     /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] and ignores errors so
     /// out-of-range inputs (such as `(0, usize::MAX / 2)` or `(usize::MAX / 2, 0)`) or
@@ -2244,24 +2338,24 @@ impl IncrementalAccountCache {
     /// 2-node promotion, and dirty-line shape-chain indexing).
     ///
     /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] with
-    /// `(max_resting_orders, max_resting_orders)` (`~365.2 B/order`, `348.25 MiB` at `1_000_000`
+    /// `(max_resting_orders, max_resting_orders)` (`~365.7 B/order`, `348.79 MiB` at `1_000_000`
     /// orders) and ignores errors so out-of-range or unallocatable inputs return cleanly without
     /// panicking or aborting while leaving prior state intact. Call
     /// [`Self::reserve_resting_capacity_with_mark_pairs`] directly when a smaller distinct
-    /// mark-pair bound suffices (`< 285 MiB` at `1_000_000` orders and `1_024` pairs), or
+    /// mark-pair bound suffices (`276.01 MiB`, `< 285 MiB` at `1_000_000` orders and `1_024` pairs), or
     /// [`Self::try_reserve_resting_capacity`] when explicit failure notification is needed.
     ///
     /// Unreserved [`Self::rebuild`] calls instead leave `shape_arena` / `shape_buckets` and
-    /// `mark_pair_arena` / `mark_pair_buckets` / `mark_pair_materialize_buf` unallocated
-    /// (`236.88 MiB` at `1_000_000` orders): shape chains are built lazily on the first dirty-line
-    /// shape-fallback lookup per line per rebuild (a one-off `O(R_line)` scan), and balanced AVL
-    /// trees are materialized lazily bottom-up at most once per line per rebuild when removing the
-    /// unique top-mark order on a rebuilt mixed-mark position-less line (or deferred on positioned
-    /// lines until transitioning to position-less), allocating on unreserved caches (`1M`
-    /// distinct-mark first materialization measures `~73.1–74.9 ms` cold unreserved vs `~36.6–38.4 ms`
-    /// reserved monotonic / `~50.8–53.2 ms` reserved scrambled; `100k`: `~4.45–4.56 ms` unreserved vs
-    /// `~1.48 ms` reserved monotonic / `~1.73–1.74 ms` reserved scrambled; preallocate when
-    /// first-top-cancel tail latency matters).
+    /// `mark_pair_arena` / `mark_pair_buckets` / `mark_pair_materialize_buf` /
+    /// `materialize_scratch` unallocated (`236.88 MiB` at `1_000_000` orders): shape chains are
+    /// built lazily on the first dirty-line shape-fallback lookup per line per rebuild (a one-off
+    /// `O(R_line)` scan), and balanced AVL trees are materialized lazily bottom-up at most once per
+    /// line per rebuild when removing the unique top-mark order on a rebuilt mixed-mark position-less
+    /// line (or deferred on positioned lines until transitioning to position-less), allocating on
+    /// unreserved caches (`1M` distinct-mark first materialization measures `~72.8 ms` cold
+    /// unreserved vs `~37.7 ms` reserved monotonic / `~51.3–54.9 ms` reserved scrambled, sparse
+    /// `random_wide`, and outlier; `100k`: `~4.44 ms` unreserved vs `~1.51 ms` reserved monotonic /
+    /// `~2.36 ms` reserved scrambled; preallocate when first-top-cancel tail latency matters).
     pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
         let _ = self
             .try_reserve_resting_capacity_with_mark_pairs(max_resting_orders, max_resting_orders);
@@ -3157,781 +3251,980 @@ impl IncrementalAccountCache {
         hi: usize,
         parent: u32,
     ) -> u32 {
-        let n = hi - lo;
-        debug_assert!(n > 0);
-        if n == 1 {
-            let node_idx = sorted[lo];
-            let slot = &mut arena[node_idx as usize];
-            slot.avl_left = EMPTY_NODE;
-            slot.avl_right = EMPTY_NODE;
-            slot.avl_parent = parent;
-            slot.set_bf(0);
-            return node_idx;
-        }
-        if n == 2 {
-            let left_idx = sorted[lo];
-            let root_idx = sorted[lo + 1];
-            {
-                let left_slot = &mut arena[left_idx as usize];
-                left_slot.avl_left = EMPTY_NODE;
-                left_slot.avl_right = EMPTY_NODE;
-                left_slot.avl_parent = root_idx;
-                left_slot.set_bf(0);
-            }
-            {
-                let root_slot = &mut arena[root_idx as usize];
-                root_slot.avl_left = left_idx;
-                root_slot.avl_right = EMPTY_NODE;
-                root_slot.avl_parent = parent;
-                root_slot.set_bf(-1);
-            }
-            return root_idx;
-        }
-        if n == 3 {
-            let left_idx = sorted[lo];
-            let root_idx = sorted[lo + 1];
-            let right_idx = sorted[lo + 2];
-            {
-                let left_slot = &mut arena[left_idx as usize];
-                left_slot.avl_left = EMPTY_NODE;
-                left_slot.avl_right = EMPTY_NODE;
-                left_slot.avl_parent = root_idx;
-                left_slot.set_bf(0);
-            }
-            {
-                let right_slot = &mut arena[right_idx as usize];
-                right_slot.avl_left = EMPTY_NODE;
-                right_slot.avl_right = EMPTY_NODE;
-                right_slot.avl_parent = root_idx;
-                right_slot.set_bf(0);
-            }
-            {
-                let root_slot = &mut arena[root_idx as usize];
-                root_slot.avl_left = left_idx;
-                root_slot.avl_right = right_idx;
-                root_slot.avl_parent = parent;
-                root_slot.set_bf(0);
-            }
-            return root_idx;
-        }
-        let mid = lo + (n >> 1);
-        let nl = mid - lo;
-        let nr = hi - (mid + 1);
-        let node_idx = sorted[mid];
-        let bf = Self::complete_avl_height(nr) - Self::complete_avl_height(nl);
-        let left = Self::link_sorted_mark_pair_avl(arena, sorted, lo, mid, node_idx);
-        let right = Self::link_sorted_mark_pair_avl(arena, sorted, mid + 1, hi, node_idx);
-        let slot = &mut arena[node_idx as usize];
-        slot.avl_left = left;
-        slot.avl_right = right;
-        slot.avl_parent = parent;
-        slot.set_bf(bf);
-        node_idx
-    }
-
-    #[inline]
-    const fn msd_key_of(node: &MarkPairNode, phase: MsdPhase) -> u128 {
-        match phase {
-            MsdPhase::Mark => node.mark,
-            MsdPhase::Index => node.index,
-        }
-    }
-
-    #[inline]
-    fn sort_2_mark_pairs_pair(arena: &[MarkPairNode], n0: u32, n1: u32, out: &mut [u32]) {
-        let a0 = &arena[n0 as usize];
-        let a1 = &arena[n1 as usize];
-        if (a0.mark, a0.index) <= (a1.mark, a1.index) {
-            out[0] = n0;
-            out[1] = n1;
-        } else {
-            out[0] = n1;
-            out[1] = n0;
-        }
-    }
-
-    #[inline]
-    fn sort_2_mark_pairs(arena: &[MarkPairNode], head: u32, out: &mut [u32]) {
-        let n0 = head;
-        let n1 = arena[n0 as usize].avl_left;
-        Self::sort_2_mark_pairs_pair(arena, n0, n1, out);
-    }
-
-    #[inline]
-    fn drain_bucket_chain(arena: &[MarkPairNode], head: u32, out: &mut [u32]) {
-        let mut cur = head;
-        for dst in out.iter_mut() {
-            *dst = cur;
-            cur = arena[cur as usize].avl_left;
-        }
-        debug_assert_eq!(cur, EMPTY_NODE);
-    }
-
-    #[inline]
-    fn drain_bucket_lanes(arena: &[MarkPairNode], lanes: &[u32], cnt: usize, out: &mut [u32]) {
-        let mut w = 0_usize;
-        for &head in &lanes[..cnt.min(16)] {
-            let mut cur = head;
-            while cur != EMPTY_NODE {
-                if w < out.len() {
-                    out[w] = cur;
+        let total = hi - lo;
+        debug_assert!(total > 0);
+        let root_idx = sorted[lo + (total >> 1)];
+        let mut stack = [(0_usize, 0_usize, EMPTY_NODE); 36];
+        let mut sp = 0_usize;
+        let mut cur = (lo, hi, parent);
+        loop {
+            let (c_lo, c_hi, c_parent) = cur;
+            let n = c_hi - c_lo;
+            debug_assert!(n > 0);
+            if n == 1 {
+                let node_idx = sorted[c_lo];
+                let slot = &mut arena[node_idx as usize];
+                slot.avl_left = EMPTY_NODE;
+                slot.avl_right = EMPTY_NODE;
+                slot.avl_parent = c_parent;
+                slot.set_bf(0);
+            } else if n == 2 {
+                let left_idx = sorted[c_lo];
+                let r_idx = sorted[c_lo + 1];
+                {
+                    let left_slot = &mut arena[left_idx as usize];
+                    left_slot.avl_left = EMPTY_NODE;
+                    left_slot.avl_right = EMPTY_NODE;
+                    left_slot.avl_parent = r_idx;
+                    left_slot.set_bf(0);
                 }
-                w += 1;
-                cur = arena[cur as usize].avl_left;
-            }
-        }
-        debug_assert_eq!(w, cnt);
-    }
+                {
+                    let root_slot = &mut arena[r_idx as usize];
+                    root_slot.avl_left = left_idx;
+                    root_slot.avl_right = EMPTY_NODE;
+                    root_slot.avl_parent = c_parent;
+                    root_slot.set_bf(-1);
+                }
+            } else if n == 3 {
+                let left_idx = sorted[c_lo];
+                let r_idx = sorted[c_lo + 1];
+                let right_idx = sorted[c_lo + 2];
+                {
+                    let left_slot = &mut arena[left_idx as usize];
+                    left_slot.avl_left = EMPTY_NODE;
+                    left_slot.avl_right = EMPTY_NODE;
+                    left_slot.avl_parent = r_idx;
+                    left_slot.set_bf(0);
+                }
+                {
+                    let right_slot = &mut arena[right_idx as usize];
+                    right_slot.avl_left = EMPTY_NODE;
+                    right_slot.avl_right = EMPTY_NODE;
+                    right_slot.avl_parent = r_idx;
+                    right_slot.set_bf(0);
+                }
+                {
+                    let root_slot = &mut arena[r_idx as usize];
+                    root_slot.avl_left = left_idx;
+                    root_slot.avl_right = right_idx;
+                    root_slot.avl_parent = c_parent;
+                    root_slot.set_bf(0);
+                }
+            } else {
+                let mid = c_lo + (n >> 1);
+                let nl = mid - c_lo;
+                let nr = c_hi - (mid + 1);
+                let node_idx = sorted[mid];
+                let left = sorted[c_lo + (nl >> 1)];
+                let right = sorted[mid + 1 + (nr >> 1)];
+                let bf = Self::complete_avl_height(nr) - Self::complete_avl_height(nl);
+                let slot = &mut arena[node_idx as usize];
+                slot.avl_left = left;
+                slot.avl_right = right;
+                slot.avl_parent = c_parent;
+                slot.set_bf(bf);
 
-    #[inline]
-    fn try_direct_table_sort_bucket(
-        arena: &[MarkPairNode],
-        direct: &mut [u32; 1024],
-        head: u32,
-        cnt: usize,
-        out: &mut [u32],
-        phase: MsdPhase,
-        rem_bits: u32,
-    ) -> bool {
-        debug_assert!((1..=10).contains(&rem_bits));
-        let table_len = 1_usize << rem_bits;
-        let low_mask = (table_len as u128) - 1;
-        let mut cur = head;
-        let mut collision = false;
-        while cur != EMPTY_NODE {
-            let node = &arena[cur as usize];
-            let key = Self::msd_key_of(node, phase);
-            let slot = ((key & low_mask) as usize) & 1023;
-            if direct[slot] != EMPTY_NODE {
-                collision = true;
+                if nl >= nr {
+                    stack[sp] = (c_lo, mid, node_idx);
+                    sp += 1;
+                    cur = (mid + 1, c_hi, node_idx);
+                } else {
+                    stack[sp] = (mid + 1, c_hi, node_idx);
+                    sp += 1;
+                    cur = (c_lo, mid, node_idx);
+                }
+                continue;
+            }
+            if sp == 0 {
                 break;
             }
-            direct[slot] = cur;
-            cur = node.avl_left;
+            sp -= 1;
+            cur = stack[sp];
         }
-        if collision {
-            let mut p = head;
-            while p != cur {
-                let node = &arena[p as usize];
-                let key = Self::msd_key_of(node, phase);
-                let slot = ((key & low_mask) as usize) & 1023;
-                direct[slot] = EMPTY_NODE;
-                p = node.avl_left;
-            }
-            return false;
-        }
-        let mut w = 0_usize;
-        for slot_ref in &mut direct[..table_len] {
-            let idx = *slot_ref;
-            if idx != EMPTY_NODE {
-                if w < out.len() {
-                    out[w] = idx;
-                }
-                w += 1;
-                *slot_ref = EMPTY_NODE;
-            }
-        }
-        debug_assert_eq!(w, cnt);
-        true
+        root_idx
     }
 
     #[inline]
-    fn try_direct_table_sort_lanes(
-        arena: &[MarkPairNode],
-        direct: &mut [u32; 1024],
-        lanes: &[u32],
-        cnt: usize,
-        out: &mut [u32],
-        phase: MsdPhase,
-        rem_bits: u32,
+    fn sort_2_mark_pairs_slice(arena: &[MarkPairNode], slice: &mut [u32]) {
+        let i0 = slice[0];
+        let i1 = slice[1];
+        let a = &arena[i0 as usize];
+        let b = &arena[i1 as usize];
+        if (a.mark, a.index) > (b.mark, b.index) {
+            slice[0] = i1;
+            slice[1] = i0;
+        }
+    }
+
+    #[inline]
+    fn sort_small_mark_pairs_slice(arena: &[MarkPairNode], slice: &mut [u32]) {
+        slice.sort_unstable_by(|&a, &b| {
+            let na = &arena[a as usize];
+            let nb = &arena[b as usize];
+            (na.mark, na.index).cmp(&(nb.mark, nb.index))
+        });
+    }
+
+    #[inline]
+    const fn can_use_leaf_u64(
+        len: usize,
+        min_mark: u128,
+        max_mark: u128,
+        min_idx: u128,
+        max_idx: u128,
     ) -> bool {
-        debug_assert!((1..=10).contains(&rem_bits));
-        let table_len = 1_usize << rem_bits;
-        if cnt > table_len {
+        if len > SAMPLE_SORT_LEAF_U64_CAP {
             return false;
         }
-        let low_mask = (table_len as u128) - 1;
-        let q = cnt >> 4;
-        let rem = cnt & 15;
-
-        let mut c: [u32; 16] = [
-            lanes[0], lanes[1], lanes[2], lanes[3], lanes[4], lanes[5], lanes[6], lanes[7],
-            lanes[8], lanes[9], lanes[10], lanes[11], lanes[12], lanes[13], lanes[14], lanes[15],
-        ];
-
-        for _ in 0..q {
-            let n0 = &arena[c[0] as usize];
-            let n1 = &arena[c[1] as usize];
-            let n2 = &arena[c[2] as usize];
-            let n3 = &arena[c[3] as usize];
-            let n4 = &arena[c[4] as usize];
-            let n5 = &arena[c[5] as usize];
-            let n6 = &arena[c[6] as usize];
-            let n7 = &arena[c[7] as usize];
-            let n8 = &arena[c[8] as usize];
-            let n9 = &arena[c[9] as usize];
-            let n10 = &arena[c[10] as usize];
-            let n11 = &arena[c[11] as usize];
-            let n12 = &arena[c[12] as usize];
-            let n13 = &arena[c[13] as usize];
-            let n14 = &arena[c[14] as usize];
-            let n15 = &arena[c[15] as usize];
-
-            let slots = [
-                ((Self::msd_key_of(n0, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n1, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n2, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n3, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n4, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n5, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n6, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n7, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n8, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n9, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n10, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n11, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n12, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n13, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n14, phase) & low_mask) as usize) & 1023,
-                ((Self::msd_key_of(n15, phase) & low_mask) as usize) & 1023,
-            ];
-            let nexts = [
-                n0.avl_left,
-                n1.avl_left,
-                n2.avl_left,
-                n3.avl_left,
-                n4.avl_left,
-                n5.avl_left,
-                n6.avl_left,
-                n7.avl_left,
-                n8.avl_left,
-                n9.avl_left,
-                n10.avl_left,
-                n11.avl_left,
-                n12.avl_left,
-                n13.avl_left,
-                n14.avl_left,
-                n15.avl_left,
-            ];
-            for k in 0..16 {
-                let slot = slots[k];
-                if direct[slot] != EMPTY_NODE {
-                    direct[..table_len].fill(EMPTY_NODE);
-                    return false;
-                }
-                direct[slot] = c[k];
-            }
-            c = nexts;
+        if min_mark == max_mark {
+            max_idx - min_idx <= u64::MAX as u128
+        } else {
+            max_mark - min_mark <= u64::MAX as u128
         }
-
-        for &cur in &c[..rem] {
-            let key = Self::msd_key_of(&arena[cur as usize], phase);
-            let slot = ((key & low_mask) as usize) & 1023;
-            if direct[slot] != EMPTY_NODE {
-                direct[..table_len].fill(EMPTY_NODE);
-                return false;
-            }
-            direct[slot] = cur;
-        }
-
-        let mut w = 0_usize;
-        for slot_ref in &mut direct[..table_len] {
-            let idx = *slot_ref;
-            if idx != EMPTY_NODE {
-                if w < out.len() {
-                    out[w] = idx;
-                }
-                w += 1;
-                *slot_ref = EMPTY_NODE;
-            }
-        }
-        debug_assert_eq!(w, cnt);
-        true
     }
 
-    #[inline]
-    fn finish_u64_slice_sort(
+    #[allow(clippy::too_many_arguments)]
+    fn sort_leaf_u64(
         arena: &[MarkPairNode],
-        slice: &mut [(u64, u32)],
-        out: &mut [u32],
-        phase: MsdPhase,
-        need_index_tiebreak: bool,
+        slice: &mut [u32],
+        leaf: &mut Vec<(u64, u32)>,
+        min_mark: u128,
+        max_mark: u128,
+        min_idx: u128,
+        max_idx: u128,
+        all_index_eq_mark: bool,
     ) {
-        slice.sort_unstable();
-        if phase == MsdPhase::Mark && need_index_tiebreak {
-            let len = slice.len();
+        let len = slice.len();
+        if leaf.len() < len {
+            leaf.resize(len, (0, 0));
+        }
+        let dst_leaf = &mut leaf[..len];
+        let max_node = arena.len().saturating_sub(1);
+        let mark_span = max_mark - min_mark;
+        let idx_span = max_idx - min_idx;
+        if mark_span == 0 {
+            debug_assert!(idx_span <= u64::MAX as u128);
+            for (dst, &idx) in dst_leaf.iter_mut().zip(slice.iter()) {
+                *dst = (
+                    (arena[(idx as usize).min(max_node)].index - min_idx) as u64,
+                    idx,
+                );
+            }
+            dst_leaf.sort_unstable_by_key(|&(k, _)| k);
+        } else if idx_span == 0 || all_index_eq_mark {
+            debug_assert!(mark_span <= u64::MAX as u128);
+            for (dst, &idx) in dst_leaf.iter_mut().zip(slice.iter()) {
+                *dst = (
+                    (arena[(idx as usize).min(max_node)].mark - min_mark) as u64,
+                    idx,
+                );
+            }
+            dst_leaf.sort_unstable_by_key(|&(k, _)| k);
+        } else if mark_span <= u32::MAX as u128 && idx_span <= u32::MAX as u128 {
+            for (dst, &idx) in dst_leaf.iter_mut().zip(slice.iter()) {
+                let node = &arena[(idx as usize).min(max_node)];
+                let k = (((node.mark - min_mark) as u64) << 32) | ((node.index - min_idx) as u64);
+                *dst = (k, idx);
+            }
+            dst_leaf.sort_unstable_by_key(|&(k, _)| k);
+        } else {
+            debug_assert!(mark_span <= u64::MAX as u128);
+            for (dst, &idx) in dst_leaf.iter_mut().zip(slice.iter()) {
+                *dst = (
+                    (arena[(idx as usize).min(max_node)].mark - min_mark) as u64,
+                    idx,
+                );
+            }
+            dst_leaf.sort_unstable_by_key(|&(k, _)| k);
             let mut s = 0_usize;
             while s < len {
-                let k = slice[s].0;
+                let k = dst_leaf[s].0;
                 let mut e = s + 1;
-                while e < len && slice[e].0 == k {
+                while e < len && dst_leaf[e].0 == k {
                     e += 1;
                 }
-                if e - s >= 2 {
-                    slice[s..e].sort_unstable_by(|a, b| {
-                        arena[a.1 as usize].index.cmp(&arena[b.1 as usize].index)
+                if e - s == 2 {
+                    let i0 = dst_leaf[s].1;
+                    let i1 = dst_leaf[s + 1].1;
+                    if arena[(i0 as usize).min(max_node)].index
+                        > arena[(i1 as usize).min(max_node)].index
+                    {
+                        dst_leaf.swap(s, s + 1);
+                    }
+                } else if e - s > 2 {
+                    dst_leaf[s..e].sort_unstable_by(|a, b| {
+                        arena[(a.1 as usize).min(max_node)]
+                            .index
+                            .cmp(&arena[(b.1 as usize).min(max_node)].index)
                     });
                 }
                 s = e;
             }
         }
-        for (dst, &(_, idx)) in out.iter_mut().zip(slice.iter()) {
+        for (dst, &(_, idx)) in slice.iter_mut().zip(dst_leaf.iter()) {
             *dst = idx;
         }
     }
 
-    #[inline]
-    fn sort_bucket_u64_inline(
+    fn sort_leaf_u128(
         arena: &[MarkPairNode],
-        local_u64: &mut [(u64, u32); 2048],
-        head: u32,
-        cnt: usize,
-        out: &mut [u32],
-        phase: MsdPhase,
-        need_index_tiebreak: bool,
+        slice: &mut [u32],
+        leaf: &mut Vec<(u128, u128, u32)>,
     ) {
-        let mut cur = head;
-        let mut i = 0_usize;
-        while cur != EMPTY_NODE && i < cnt {
-            let node = &arena[cur as usize];
-            local_u64[i] = (Self::msd_key_of(node, phase) as u64, cur);
-            i += 1;
-            cur = node.avl_left;
+        leaf.clear();
+        for &idx in slice.iter() {
+            let node = &arena[idx as usize];
+            leaf.push((node.mark, node.index, idx));
         }
-        debug_assert_eq!(i, cnt);
-        debug_assert_eq!(cur, EMPTY_NODE);
-        Self::finish_u64_slice_sort(arena, &mut local_u64[..i], out, phase, need_index_tiebreak);
-    }
-
-    #[inline]
-    fn sort_lanes_u64_inline(
-        arena: &[MarkPairNode],
-        local_u64: &mut [(u64, u32); 2048],
-        lanes: &[u32],
-        cnt: usize,
-        out: &mut [u32],
-        phase: MsdPhase,
-        need_index_tiebreak: bool,
-    ) {
-        let mut i = 0_usize;
-        for &head in &lanes[..cnt.min(16)] {
-            let mut cur = head;
-            while cur != EMPTY_NODE && i < cnt {
-                let node = &arena[cur as usize];
-                local_u64[i] = (Self::msd_key_of(node, phase) as u64, cur);
-                i += 1;
-                cur = node.avl_left;
-            }
-        }
-        debug_assert_eq!(i, cnt);
-        Self::finish_u64_slice_sort(arena, &mut local_u64[..i], out, phase, need_index_tiebreak);
-    }
-
-    #[inline(never)]
-    fn sort_bucket_full_u128_inline(arena: &[MarkPairNode], head: u32, out: &mut [u32]) {
-        let mut local_full = [(0_u128, 0_u128, 0_u32); 512];
-        let mut cur = head;
-        let mut i = 0_usize;
-        while cur != EMPTY_NODE && i < local_full.len() {
-            let node = &arena[cur as usize];
-            local_full[i] = (node.mark, node.index, cur);
-            i += 1;
-            cur = node.avl_left;
-        }
-        debug_assert_eq!(i, out.len());
-        debug_assert_eq!(cur, EMPTY_NODE);
-        let slice = &mut local_full[..i];
-        slice.sort_unstable();
-        for (dst, &(_, _, idx)) in out.iter_mut().zip(slice.iter()) {
+        leaf.sort_unstable_by_key(|a| (a.0, a.1));
+        for (dst, &(_, _, idx)) in slice.iter_mut().zip(leaf.iter()) {
             *dst = idx;
         }
     }
 
-    #[inline(never)]
-    fn sort_lanes_full_u128_inline(
-        arena: &[MarkPairNode],
-        lanes: &[u32],
-        cnt: usize,
-        out: &mut [u32],
-    ) {
-        let mut local_full = [(0_u128, 0_u128, 0_u32); 512];
-        let mut i = 0_usize;
-        for &head in &lanes[..cnt.min(16)] {
-            let mut cur = head;
-            while cur != EMPTY_NODE && i < local_full.len() {
-                let node = &arena[cur as usize];
-                local_full[i] = (node.mark, node.index, cur);
-                i += 1;
-                cur = node.avl_left;
-            }
+    fn build_eytzinger_255_u64(sorted: &[(u128, u128)], eytz: &mut [u64], base: u128) {
+        debug_assert_eq!(sorted.len(), 255);
+        debug_assert!(eytz.len() >= 256);
+        for (p, dst) in eytz.iter_mut().enumerate().take(256_usize).skip(1) {
+            let lvl = p.ilog2();
+            let d = 7 - lvl;
+            let pos = p - (1_usize << lvl);
+            let idx = ((2 * pos + 1) << d) - 1;
+            *dst = (sorted[idx].0 - base) as u64;
         }
-        debug_assert_eq!(i, out.len());
-        let slice = &mut local_full[..i];
-        slice.sort_unstable();
-        for (dst, &(_, _, idx)) in out.iter_mut().zip(slice.iter()) {
-            *dst = idx;
+    }
+
+    fn build_eytzinger_255_u128(sorted: &[(u128, u128)], eytz: &mut [u128]) {
+        debug_assert_eq!(sorted.len(), 255);
+        debug_assert!(eytz.len() >= 256);
+        for (p, dst) in eytz.iter_mut().enumerate().take(256_usize).skip(1) {
+            let lvl = p.ilog2();
+            let d = 7 - lvl;
+            let pos = p - (1_usize << lvl);
+            let idx = ((2 * pos + 1) << d) - 1;
+            *dst = sorted[idx].0;
+        }
+    }
+
+    fn build_eytzinger_255_pair(sorted: &[(u128, u128)], eytz: &mut [(u128, u128)]) {
+        debug_assert_eq!(sorted.len(), 255);
+        debug_assert!(eytz.len() >= 256);
+        for (p, dst) in eytz.iter_mut().enumerate().take(256_usize).skip(1) {
+            let lvl = p.ilog2();
+            let d = 7 - lvl;
+            let pos = p - (1_usize << lvl);
+            let idx = ((2 * pos + 1) << d) - 1;
+            *dst = sorted[idx];
         }
     }
 
     #[inline]
-    fn resolve_active_hi(
-        mark_diff_mask: u128,
-        index_diff_mask: u128,
-        phase: MsdPhase,
-        rem_hi: u32,
-    ) -> Option<(MsdPhase, u32)> {
-        let mut cur_phase = phase;
-        let mut cur_rem_hi = rem_hi;
-        loop {
-            let diff_mask = match cur_phase {
-                MsdPhase::Mark => mark_diff_mask,
-                MsdPhase::Index => index_diff_mask,
-            };
-            let rem_mask = if cur_rem_hi >= 128 {
-                diff_mask
-            } else if cur_rem_hi == 0 {
-                0
-            } else {
-                diff_mask & ((1_u128 << cur_rem_hi) - 1)
-            };
-            if rem_mask != 0 {
-                return Some((cur_phase, 128 - rem_mask.leading_zeros()));
+    fn drain_lanes_into_slice(arena: &[MarkPairNode], lanes: &[u32], cnt: usize, out: &mut [u32]) {
+        let q = cnt >> 4;
+        let rem = cnt & 15;
+        let mut c: [u32; 16] = [
+            lanes[0], lanes[1], lanes[2], lanes[3], lanes[4], lanes[5], lanes[6], lanes[7],
+            lanes[8], lanes[9], lanes[10], lanes[11], lanes[12], lanes[13], lanes[14], lanes[15],
+        ];
+        let mut w = 0_usize;
+        for _ in 0..q {
+            let mut nexts = [0_u32; 16];
+            for k in 0..16 {
+                nexts[k] = arena[c[k] as usize].avl_left;
             }
-            match cur_phase {
-                MsdPhase::Mark if index_diff_mask != 0 => {
-                    cur_phase = MsdPhase::Index;
-                    cur_rem_hi = 128;
+            out[w..w + 16].copy_from_slice(&c);
+            w += 16;
+            c = nexts;
+        }
+        if rem > 0 {
+            out[w..w + rem].copy_from_slice(&c[..rem]);
+        }
+    }
+
+    fn radix_sort_u64_pair_slice<'a>(
+        src: &'a mut [(u64, u32)],
+        tmp: &'a mut [(u64, u32)],
+        hist: &mut [u16],
+        or_keys: u64,
+    ) -> &'a mut [(u64, u32)] {
+        let len = src.len();
+        if len <= 1 || or_keys == 0 {
+            return src;
+        }
+        if len <= 64 {
+            src.sort_unstable_by_key(|&(k, _)| k);
+            return src;
+        }
+        let active_bits = 64 - or_keys.leading_zeros();
+        let passes = ((active_bits + 7) >> 3) as usize;
+        hist[..(passes * 256)].fill(0);
+        for &(k, _) in src.iter() {
+            for p in 0..passes {
+                let b = ((k >> (p * 8)) & 255) as usize;
+                hist[p * 256 + b] += 1;
+            }
+        }
+        let mut in_src = true;
+        for p in 0..passes {
+            let h = &hist[(p * 256)..((p + 1) * 256)];
+            let first_k = if in_src { src[0].0 } else { tmp[0].0 };
+            let first_b = ((first_k >> (p * 8)) & 255) as usize;
+            if usize::from(h[first_b]) == len {
+                continue;
+            }
+            let mut offsets = [0_u16; 256];
+            let mut acc = 0_u16;
+            for b in 0..256 {
+                offsets[b] = acc;
+                acc += h[b];
+            }
+            let shift = p * 8;
+            if in_src {
+                for &item in src.iter() {
+                    let b = ((item.0 >> shift) & 255) as usize;
+                    let pos = offsets[b] as usize;
+                    offsets[b] += 1;
+                    tmp[pos] = item;
                 }
-                _ => return None,
+            } else {
+                for &item in tmp.iter() {
+                    let b = ((item.0 >> shift) & 255) as usize;
+                    let pos = offsets[b] as usize;
+                    offsets[b] += 1;
+                    src[pos] = item;
+                }
             }
+            in_src = !in_src;
         }
-    }
-
-    fn msd_sort_lanes_8bit(
-        ctx: &mut MsdSortCtx<'_>,
-        lanes: &[u32],
-        cnt: usize,
-        out: &mut [u32],
-        phase: MsdPhase,
-        rem_hi: u32,
-    ) {
-        if cnt == 0 {
-            return;
-        }
-        if cnt == 1 {
-            out[0] = lanes[0];
-            return;
-        }
-        if cnt == 2 {
-            Self::sort_2_mark_pairs_pair(ctx.arena, lanes[0], lanes[1], out);
-            return;
-        }
-
-        let Some((cur_phase, active_hi)) =
-            Self::resolve_active_hi(ctx.mark_diff_mask, ctx.index_diff_mask, phase, rem_hi)
-        else {
-            Self::drain_bucket_lanes(ctx.arena, lanes, cnt, out);
-            return;
-        };
-
-        if active_hi <= 10
-            && Self::try_direct_table_sort_lanes(
-                ctx.arena, ctx.direct, lanes, cnt, out, cur_phase, active_hi,
-            )
-        {
-            return;
-        }
-
-        if active_hi <= 64 && cnt <= 2048 {
-            Self::sort_lanes_u64_inline(
-                ctx.arena,
-                ctx.local_u64,
-                lanes,
-                cnt,
-                out,
-                cur_phase,
-                ctx.index_diff_mask != 0,
-            );
-            return;
-        }
-
-        if active_hi > 64 && cnt <= 512 {
-            Self::sort_lanes_full_u128_inline(ctx.arena, lanes, cnt, out);
-            return;
-        }
-
-        let lo = active_hi.saturating_sub(8);
-        let width = active_hi - lo;
-        let num_buckets = 1_usize << width;
-        let bucket_mask = (num_buckets as u128) - 1;
-
-        let mut heads = [EMPTY_NODE; 256];
-        let mut counts = [0_u32; 256];
-        for &head in &lanes[..cnt.min(16)] {
-            let mut cur = head;
-            while cur != EMPTY_NODE {
-                let node = &mut ctx.arena[cur as usize];
-                let next = node.avl_left;
-                let key = Self::msd_key_of(node, cur_phase);
-                let b = (((key >> lo) & bucket_mask) as usize) & 255;
-                node.avl_left = heads[b];
-                heads[b] = cur;
-                counts[b] += 1;
-                cur = next;
-            }
-        }
-
-        Self::resolve_8bit_buckets(ctx, &heads, &counts, num_buckets, out, cur_phase, lo, cnt);
-    }
-
-    fn msd_sort_bucket_8bit(
-        ctx: &mut MsdSortCtx<'_>,
-        head: u32,
-        cnt: usize,
-        out: &mut [u32],
-        phase: MsdPhase,
-        rem_hi: u32,
-    ) {
-        if cnt == 0 {
-            return;
-        }
-        if cnt == 1 {
-            out[0] = head;
-            return;
-        }
-        if cnt == 2 {
-            Self::sort_2_mark_pairs(ctx.arena, head, out);
-            return;
-        }
-
-        let Some((cur_phase, active_hi)) =
-            Self::resolve_active_hi(ctx.mark_diff_mask, ctx.index_diff_mask, phase, rem_hi)
-        else {
-            Self::drain_bucket_chain(ctx.arena, head, out);
-            return;
-        };
-
-        if active_hi <= 10
-            && Self::try_direct_table_sort_bucket(
-                ctx.arena, ctx.direct, head, cnt, out, cur_phase, active_hi,
-            )
-        {
-            return;
-        }
-
-        if active_hi <= 64 && cnt <= 2048 {
-            Self::sort_bucket_u64_inline(
-                ctx.arena,
-                ctx.local_u64,
-                head,
-                cnt,
-                out,
-                cur_phase,
-                ctx.index_diff_mask != 0,
-            );
-            return;
-        }
-
-        if active_hi > 64 && cnt <= 512 {
-            Self::sort_bucket_full_u128_inline(ctx.arena, head, out);
-            return;
-        }
-
-        let lo = active_hi.saturating_sub(8);
-        let width = active_hi - lo;
-        let num_buckets = 1_usize << width;
-        let bucket_mask = (num_buckets as u128) - 1;
-
-        let mut heads = [EMPTY_NODE; 256];
-        let mut counts = [0_u32; 256];
-        let mut cur = head;
-        while cur != EMPTY_NODE {
-            let node = &mut ctx.arena[cur as usize];
-            let next = node.avl_left;
-            let key = Self::msd_key_of(node, cur_phase);
-            let b = (((key >> lo) & bucket_mask) as usize) & 255;
-            node.avl_left = heads[b];
-            heads[b] = cur;
-            counts[b] += 1;
-            cur = next;
-        }
-
-        Self::resolve_8bit_buckets(ctx, &heads, &counts, num_buckets, out, cur_phase, lo, cnt);
+        if in_src { src } else { tmp }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn resolve_8bit_buckets(
-        ctx: &mut MsdSortCtx<'_>,
-        heads: &[u32; 256],
-        counts: &[u32; 256],
-        num_buckets: usize,
+    fn gather_lanes_leaf_u64(
+        arena: &[MarkPairNode],
+        lanes: &[u32],
+        cnt: usize,
         out: &mut [u32],
-        cur_phase: MsdPhase,
-        lo: u32,
-        total_cnt: usize,
+        leaf: &mut Vec<(u64, u32)>,
+        leaf_tmp: &mut Vec<(u64, u32)>,
+        radix_hist: &mut [u16],
+        min_mark: u128,
+        max_mark: u128,
+        min_idx: u128,
+        max_idx: u128,
+        all_index_eq_mark: bool,
     ) {
-        let mut write_pos = 0_usize;
-        for b in 0..num_buckets {
-            let c = counts[b] as usize;
-            if c == 0 {
-                continue;
-            }
-            let sub_head = heads[b];
-            let sub_out = &mut out[write_pos..write_pos + c];
-            write_pos += c;
-
-            if c == 1 {
-                sub_out[0] = sub_head;
-                continue;
-            }
-            if c == 2 {
-                Self::sort_2_mark_pairs(ctx.arena, sub_head, sub_out);
-                continue;
-            }
-
-            if lo == 0 {
-                if cur_phase == MsdPhase::Mark && ctx.index_diff_mask != 0 {
-                    Self::msd_sort_bucket_8bit(ctx, sub_head, c, sub_out, MsdPhase::Index, 128);
-                } else {
-                    Self::drain_bucket_chain(ctx.arena, sub_head, sub_out);
-                }
-            } else if lo <= 10
-                && Self::try_direct_table_sort_bucket(
-                    ctx.arena, ctx.direct, sub_head, c, sub_out, cur_phase, lo,
-                )
-            {
-                continue;
-            } else if lo <= 64 && c <= 2048 {
-                Self::sort_bucket_u64_inline(
-                    ctx.arena,
-                    ctx.local_u64,
-                    sub_head,
-                    c,
-                    sub_out,
-                    cur_phase,
-                    ctx.index_diff_mask != 0,
-                );
-            } else if lo > 64 && c <= 512 {
-                Self::sort_bucket_full_u128_inline(ctx.arena, sub_head, sub_out);
-            } else {
-                Self::msd_sort_bucket_8bit(ctx, sub_head, c, sub_out, cur_phase, lo);
-            }
+        let len = out.len();
+        if leaf.len() < len {
+            leaf.resize(len, (0, 0));
         }
-        debug_assert_eq!(write_pos, total_cnt);
+        if leaf_tmp.len() < len {
+            leaf_tmp.resize(len, (0, 0));
+        }
+        let slice = &mut leaf[..len];
+        let tmp_slice = &mut leaf_tmp[..len];
+        let max_node = arena.len().saturating_sub(1);
+        let mark_span = max_mark - min_mark;
+        let idx_span = max_idx - min_idx;
+        let q = cnt >> 4;
+        let rem = cnt & 15;
+        let mut c: [u32; 16] = [
+            lanes[0], lanes[1], lanes[2], lanes[3], lanes[4], lanes[5], lanes[6], lanes[7],
+            lanes[8], lanes[9], lanes[10], lanes[11], lanes[12], lanes[13], lanes[14], lanes[15],
+        ];
+        let mut w = 0_usize;
+        let mut or_keys = 0_u64;
+
+        let final_slice: &mut [(u64, u32)] = if mark_span == 0 {
+            debug_assert!(idx_span <= u64::MAX as u128);
+            for _ in 0..q {
+                let mut nexts = [0_u32; 16];
+                let mut keys = [0_u64; 16];
+                for k in 0..16 {
+                    let node = &arena[(c[k] as usize).min(max_node)];
+                    nexts[k] = node.avl_left;
+                    let key = (node.index - min_idx) as u64;
+                    keys[k] = key;
+                    or_keys |= key;
+                }
+                let dst = &mut slice[w..w + 16];
+                for k in 0..16 {
+                    dst[k] = (keys[k], c[k]);
+                }
+                w += 16;
+                c = nexts;
+            }
+            for &cur in &c[..rem] {
+                let key = (arena[(cur as usize).min(max_node)].index - min_idx) as u64;
+                or_keys |= key;
+                slice[w] = (key, cur);
+                w += 1;
+            }
+            Self::radix_sort_u64_pair_slice(slice, tmp_slice, radix_hist, or_keys)
+        } else if idx_span == 0 || all_index_eq_mark {
+            debug_assert!(mark_span <= u64::MAX as u128);
+            for _ in 0..q {
+                let mut nexts = [0_u32; 16];
+                let mut keys = [0_u64; 16];
+                for k in 0..16 {
+                    let node = &arena[(c[k] as usize).min(max_node)];
+                    nexts[k] = node.avl_left;
+                    let key = (node.mark - min_mark) as u64;
+                    keys[k] = key;
+                    or_keys |= key;
+                }
+                let dst = &mut slice[w..w + 16];
+                for k in 0..16 {
+                    dst[k] = (keys[k], c[k]);
+                }
+                w += 16;
+                c = nexts;
+            }
+            for &cur in &c[..rem] {
+                let key = (arena[(cur as usize).min(max_node)].mark - min_mark) as u64;
+                or_keys |= key;
+                slice[w] = (key, cur);
+                w += 1;
+            }
+            Self::radix_sort_u64_pair_slice(slice, tmp_slice, radix_hist, or_keys)
+        } else if mark_span <= u32::MAX as u128 && idx_span <= u32::MAX as u128 {
+            for _ in 0..q {
+                let mut nexts = [0_u32; 16];
+                let mut keys = [0_u64; 16];
+                for k in 0..16 {
+                    let node = &arena[(c[k] as usize).min(max_node)];
+                    nexts[k] = node.avl_left;
+                    let key =
+                        (((node.mark - min_mark) as u64) << 32) | ((node.index - min_idx) as u64);
+                    keys[k] = key;
+                    or_keys |= key;
+                }
+                let dst = &mut slice[w..w + 16];
+                for k in 0..16 {
+                    dst[k] = (keys[k], c[k]);
+                }
+                w += 16;
+                c = nexts;
+            }
+            for &cur in &c[..rem] {
+                let node = &arena[(cur as usize).min(max_node)];
+                let key = (((node.mark - min_mark) as u64) << 32) | ((node.index - min_idx) as u64);
+                or_keys |= key;
+                slice[w] = (key, cur);
+                w += 1;
+            }
+            Self::radix_sort_u64_pair_slice(slice, tmp_slice, radix_hist, or_keys)
+        } else {
+            debug_assert!(mark_span <= u64::MAX as u128);
+            for _ in 0..q {
+                let mut nexts = [0_u32; 16];
+                let mut keys = [0_u64; 16];
+                for k in 0..16 {
+                    let node = &arena[(c[k] as usize).min(max_node)];
+                    nexts[k] = node.avl_left;
+                    let key = (node.mark - min_mark) as u64;
+                    keys[k] = key;
+                    or_keys |= key;
+                }
+                let dst = &mut slice[w..w + 16];
+                for k in 0..16 {
+                    dst[k] = (keys[k], c[k]);
+                }
+                w += 16;
+                c = nexts;
+            }
+            for &cur in &c[..rem] {
+                let key = (arena[(cur as usize).min(max_node)].mark - min_mark) as u64;
+                or_keys |= key;
+                slice[w] = (key, cur);
+                w += 1;
+            }
+            let sorted = Self::radix_sort_u64_pair_slice(slice, tmp_slice, radix_hist, or_keys);
+            let mut s = 0_usize;
+            while s < len {
+                let k = sorted[s].0;
+                let mut e = s + 1;
+                while e < len && sorted[e].0 == k {
+                    e += 1;
+                }
+                if e - s == 2 {
+                    let i0 = sorted[s].1;
+                    let i1 = sorted[s + 1].1;
+                    if arena[(i0 as usize).min(max_node)].index
+                        > arena[(i1 as usize).min(max_node)].index
+                    {
+                        sorted.swap(s, s + 1);
+                    }
+                } else if e - s > 2 {
+                    sorted[s..e].sort_unstable_by(|a, b| {
+                        arena[(a.1 as usize).min(max_node)]
+                            .index
+                            .cmp(&arena[(b.1 as usize).min(max_node)].index)
+                    });
+                }
+                s = e;
+            }
+            sorted
+        };
+        debug_assert_eq!(w, len);
+        for (dst, &(_, idx)) in out.iter_mut().zip(final_slice.iter()) {
+            *dst = idx;
+        }
+    }
+
+    fn gather_lanes_leaf_u128(
+        arena: &[MarkPairNode],
+        lanes: &[u32],
+        cnt: usize,
+        out: &mut [u32],
+        leaf: &mut Vec<(u128, u128, u32)>,
+    ) {
+        leaf.clear();
+        let q = cnt >> 4;
+        let rem = cnt & 15;
+        let mut c: [u32; 16] = [
+            lanes[0], lanes[1], lanes[2], lanes[3], lanes[4], lanes[5], lanes[6], lanes[7],
+            lanes[8], lanes[9], lanes[10], lanes[11], lanes[12], lanes[13], lanes[14], lanes[15],
+        ];
+        for _ in 0..q {
+            let mut nexts = [0_u32; 16];
+            let mut marks = [0_u128; 16];
+            let mut indices = [0_u128; 16];
+            for k in 0..16 {
+                let node = &arena[c[k] as usize];
+                nexts[k] = node.avl_left;
+                marks[k] = node.mark;
+                indices[k] = node.index;
+            }
+            for k in 0..16 {
+                leaf.push((marks[k], indices[k], c[k]));
+            }
+            c = nexts;
+        }
+        for &cur in &c[..rem] {
+            let node = &arena[cur as usize];
+            leaf.push((node.mark, node.index, cur));
+        }
+        leaf.sort_unstable_by_key(|a| (a.0, a.1));
+        for (dst, &(_, _, idx)) in out.iter_mut().zip(leaf.iter()) {
+            *dst = idx;
+        }
     }
 
     #[inline(never)]
-    fn msd_sort_mark_pairs(
+    #[allow(clippy::too_many_arguments)]
+    fn sample_sort_mark_pairs(
         arena: &mut [MarkPairNode],
         buf: &mut [u32],
-        mark_diff_mask: u128,
-        index_diff_mask: u128,
+        scratch: &mut MaterializeSortScratch,
+        min_mark: u128,
+        max_mark: u128,
+        min_index: u128,
+        max_index: u128,
+        all_index_eq_mark: bool,
     ) {
+        #[derive(Clone, Copy)]
+        struct PendingRange {
+            lo: usize,
+            hi: usize,
+            min_mark: u128,
+            max_mark: u128,
+            min_idx: u128,
+            max_idx: u128,
+        }
+
         let d = buf.len();
         if d <= 1 {
             return;
         }
+        if d == 2 {
+            Self::sort_2_mark_pairs_slice(arena, buf);
+            return;
+        }
         if d <= 64 {
-            buf.sort_unstable_by(|&a, &b| {
-                let na = &arena[a as usize];
-                let nb = &arena[b as usize];
-                (na.mark, na.index).cmp(&(nb.mark, nb.index))
-            });
+            Self::sort_small_mark_pairs_slice(arena, buf);
+            return;
+        }
+        if min_mark == max_mark && min_index == max_index {
             return;
         }
 
-        let (phase, hi) = if mark_diff_mask != 0 {
-            (MsdPhase::Mark, 128 - mark_diff_mask.leading_zeros())
-        } else if index_diff_mask != 0 {
-            (MsdPhase::Index, 128 - index_diff_mask.leading_zeros())
-        } else {
-            return;
-        };
-        let lo = hi.saturating_sub(10);
-        let width = hi - lo;
-        let num_buckets = 1_usize << width;
-        let bucket_mask = (num_buckets as u128) - 1;
+        scratch.ensure_reserved();
 
-        let mut heads_16 = [EMPTY_NODE; 16_384];
-        let mut counts = [0_u32; 1024];
-        for &idx in buf.iter() {
-            let node = &mut arena[idx as usize];
-            let key = Self::msd_key_of(node, phase);
-            let b = (((key >> lo) & bucket_mask) as usize) & 1023;
-            let c = counts[b];
-            counts[b] = c + 1;
-            let head_idx = (b << 4) | ((c as usize) & 15);
-            node.avl_left = heads_16[head_idx];
-            heads_16[head_idx] = idx;
+        if scratch.leaf_u64.len() < SAMPLE_SORT_LEAF_U64_CAP {
+            scratch.leaf_u64.resize(SAMPLE_SORT_LEAF_U64_CAP, (0, 0));
+        }
+        if scratch.leaf_u64_tmp.len() < SAMPLE_SORT_LEAF_U64_CAP {
+            scratch
+                .leaf_u64_tmp
+                .resize(SAMPLE_SORT_LEAF_U64_CAP, (0, 0));
+        }
+        if scratch.radix_hist.len() < SAMPLE_SORT_RADIX_HIST_LEN {
+            scratch.radix_hist.resize(SAMPLE_SORT_RADIX_HIST_LEN, 0);
+        }
+        if Self::can_use_leaf_u64(d, min_mark, max_mark, min_index, max_index) {
+            Self::sort_leaf_u64(
+                arena,
+                buf,
+                &mut scratch.leaf_u64,
+                min_mark,
+                max_mark,
+                min_index,
+                max_index,
+                all_index_eq_mark,
+            );
+            return;
+        }
+        if d <= SAMPLE_SORT_LEAF_U128_CAP {
+            Self::sort_leaf_u128(arena, buf, &mut scratch.leaf_u128);
+            return;
         }
 
-        let mut direct = [EMPTY_NODE; 1024];
-        let mut local_u64 = [(0_u64, 0_u32); 2048];
-        let mut ctx = MsdSortCtx {
-            arena,
-            mark_diff_mask,
-            index_diff_mask,
-            direct: &mut direct,
-            local_u64: &mut local_u64,
+        scratch.counts.resize(SAMPLE_SORT_BUCKETS, 0);
+        scratch.heads_16.resize(SAMPLE_SORT_HEADS_LEN, EMPTY_NODE);
+        scratch.eytzinger_u64.resize(SAMPLE_SORT_BUCKETS, 0);
+        scratch.eytzinger_u128.resize(SAMPLE_SORT_BUCKETS, 0);
+        scratch.eytzinger_pair.resize(SAMPLE_SORT_BUCKETS, (0, 0));
+
+        let mut pending = [PendingRange {
+            lo: 0,
+            hi: 0,
+            min_mark: 0,
+            max_mark: 0,
+            min_idx: 0,
+            max_idx: 0,
+        }; 64];
+        pending[0] = PendingRange {
+            lo: 0,
+            hi: d,
+            min_mark,
+            max_mark,
+            min_idx: min_index,
+            max_idx: max_index,
         };
+        let mut sp = 1_usize;
 
-        let mut write_pos = 0_usize;
-        for b in 0..num_buckets {
-            let cnt = counts[b] as usize;
-            if cnt == 0 {
+        while sp > 0 {
+            sp -= 1;
+            let range = pending[sp];
+            let sub_lo = range.lo;
+            let sub_hi = range.hi;
+            let n = sub_hi - sub_lo;
+            if n <= 1 {
                 continue;
             }
-            let lanes = &heads_16[(b << 4)..((b << 4) + 16)];
-            let out = &mut buf[write_pos..write_pos + cnt];
-            write_pos += cnt;
-
-            if cnt == 1 {
-                out[0] = lanes[0];
+            if n == 2 {
+                Self::sort_2_mark_pairs_slice(arena, &mut buf[sub_lo..sub_hi]);
                 continue;
             }
-            if cnt == 2 {
-                Self::sort_2_mark_pairs_pair(ctx.arena, lanes[0], lanes[1], out);
+            if n <= 64 {
+                Self::sort_small_mark_pairs_slice(arena, &mut buf[sub_lo..sub_hi]);
+                continue;
+            }
+            if range.min_mark == range.max_mark && range.min_idx == range.max_idx {
+                continue;
+            }
+            if Self::can_use_leaf_u64(
+                n,
+                range.min_mark,
+                range.max_mark,
+                range.min_idx,
+                range.max_idx,
+            ) {
+                Self::sort_leaf_u64(
+                    arena,
+                    &mut buf[sub_lo..sub_hi],
+                    &mut scratch.leaf_u64,
+                    range.min_mark,
+                    range.max_mark,
+                    range.min_idx,
+                    range.max_idx,
+                    all_index_eq_mark,
+                );
+                continue;
+            }
+            if n <= SAMPLE_SORT_LEAF_U128_CAP {
+                Self::sort_leaf_u128(arena, &mut buf[sub_lo..sub_hi], &mut scratch.leaf_u128);
                 continue;
             }
 
-            if lo == 0 {
-                if phase == MsdPhase::Mark && index_diff_mask != 0 {
-                    Self::msd_sort_lanes_8bit(&mut ctx, lanes, cnt, out, MsdPhase::Index, 128);
-                } else {
-                    Self::drain_bucket_lanes(ctx.arena, lanes, cnt, out);
+            let sub = &mut buf[sub_lo..sub_hi];
+            let target_buckets = if n <= 65_536 {
+                (n / 2_048).clamp(8, 64)
+            } else {
+                SAMPLE_SORT_BUCKETS
+            };
+            let s = n.min(SAMPLE_SORT_SAMPLES);
+            scratch.samples.clear();
+            for i in 0..s {
+                let pos = (i * n) / s;
+                let node = &arena[sub[pos] as usize];
+                scratch.samples.push((node.mark, node.index));
+            }
+            scratch.samples.sort_unstable();
+
+            scratch.sorted_splitters.clear();
+            for j in 1..target_buckets {
+                let cand = scratch.samples[(j * s) / target_buckets];
+                if scratch
+                    .sorted_splitters
+                    .last()
+                    .is_none_or(|&prev| cand > prev)
+                {
+                    scratch.sorted_splitters.push(cand);
+                }
+            }
+            let k = scratch.sorted_splitters.len();
+
+            if k == 0 {
+                Self::sort_small_mark_pairs_slice(arena, sub);
+                continue;
+            }
+            if k == 1 && scratch.sorted_splitters[0] == (range.min_mark, range.min_idx) {
+                let pivot = scratch.sorted_splitters[0];
+                let mut eq_end = 0_usize;
+                for i in 0..n {
+                    let node = &arena[sub[i] as usize];
+                    if (node.mark, node.index) <= pivot {
+                        sub.swap(i, eq_end);
+                        eq_end += 1;
+                    }
+                }
+                let rem = n - eq_end;
+                if rem > 1 {
+                    let rem_lo = sub_lo + eq_end;
+                    if rem == n {
+                        Self::sort_small_mark_pairs_slice(arena, &mut buf[rem_lo..sub_hi]);
+                    } else if sp < pending.len() {
+                        pending[sp] = PendingRange {
+                            lo: rem_lo,
+                            hi: sub_hi,
+                            min_mark: range.min_mark,
+                            max_mark: range.max_mark,
+                            min_idx: range.min_idx,
+                            max_idx: range.max_idx,
+                        };
+                        sp += 1;
+                    } else {
+                        Self::sort_small_mark_pairs_slice(arena, &mut buf[rem_lo..sub_hi]);
+                    }
                 }
                 continue;
             }
 
-            if lo <= 10
-                && Self::try_direct_table_sort_lanes(
-                    ctx.arena, ctx.direct, lanes, cnt, out, phase, lo,
-                )
-            {
-                continue;
+            let num_buckets = k + 1;
+            let index_varies = !all_index_eq_mark && range.min_idx != range.max_idx;
+            let classify_mark_only = !index_varies
+                || (k == 255 && scratch.sorted_splitters.windows(2).all(|w| w[0].0 < w[1].0));
+            scratch.counts[..num_buckets].fill(0);
+            scratch.heads_16[..(num_buckets * SAMPLE_SORT_LANES)].fill(EMPTY_NODE);
+
+            // Pass 1: classify into 0..num_buckets and link round-robin across 16 lanes per bucket.
+            if k == 255 {
+                if classify_mark_only {
+                    if range.max_mark - range.min_mark <= u64::MAX as u128 {
+                        let base = range.min_mark;
+                        Self::build_eytzinger_255_u64(
+                            &scratch.sorted_splitters,
+                            &mut scratch.eytzinger_u64,
+                            base,
+                        );
+                        let eytz = &scratch.eytzinger_u64;
+                        for &idx in sub.iter() {
+                            let node = &mut arena[idx as usize];
+                            let key = (node.mark - base) as u64;
+                            let mut i = 1_usize;
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            let b = (i - 256) & 255;
+                            let c = scratch.counts[b];
+                            scratch.counts[b] = c + 1;
+                            let lane = (b << 4) | ((c as usize) & 15);
+                            node.avl_left = scratch.heads_16[lane];
+                            scratch.heads_16[lane] = idx;
+                        }
+                    } else {
+                        Self::build_eytzinger_255_u128(
+                            &scratch.sorted_splitters,
+                            &mut scratch.eytzinger_u128,
+                        );
+                        let eytz = &scratch.eytzinger_u128;
+                        for &idx in sub.iter() {
+                            let node = &mut arena[idx as usize];
+                            let key = node.mark;
+                            let mut i = 1_usize;
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                            let b = (i - 256) & 255;
+                            let c = scratch.counts[b];
+                            scratch.counts[b] = c + 1;
+                            let lane = (b << 4) | ((c as usize) & 15);
+                            node.avl_left = scratch.heads_16[lane];
+                            scratch.heads_16[lane] = idx;
+                        }
+                    }
+                } else {
+                    Self::build_eytzinger_255_pair(
+                        &scratch.sorted_splitters,
+                        &mut scratch.eytzinger_pair,
+                    );
+                    let eytz = &scratch.eytzinger_pair;
+                    for &idx in sub.iter() {
+                        let node = &mut arena[idx as usize];
+                        let key = (node.mark, node.index);
+                        let mut i = 1_usize;
+                        i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                        i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                        i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                        i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                        i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                        i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                        i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                        i = (i << 1) + usize::from(key >= eytz[i & 255]);
+                        let b = (i - 256) & 255;
+                        let c = scratch.counts[b];
+                        scratch.counts[b] = c + 1;
+                        let lane = (b << 4) | ((c as usize) & 15);
+                        node.avl_left = scratch.heads_16[lane];
+                        scratch.heads_16[lane] = idx;
+                    }
+                }
+            } else {
+                let splitters = &scratch.sorted_splitters[..k];
+                if !index_varies {
+                    for &idx in sub.iter() {
+                        let node = &mut arena[idx as usize];
+                        let key = node.mark;
+                        let b = splitters.partition_point(|s| s.0 <= key);
+                        let c = scratch.counts[b];
+                        scratch.counts[b] = c + 1;
+                        let lane = (b << 4) | ((c as usize) & 15);
+                        node.avl_left = scratch.heads_16[lane];
+                        scratch.heads_16[lane] = idx;
+                    }
+                } else {
+                    for &idx in sub.iter() {
+                        let node = &mut arena[idx as usize];
+                        let key = (node.mark, node.index);
+                        let b = splitters.partition_point(|&s| s <= key);
+                        let c = scratch.counts[b];
+                        scratch.counts[b] = c + 1;
+                        let lane = (b << 4) | ((c as usize) & 15);
+                        node.avl_left = scratch.heads_16[lane];
+                        scratch.heads_16[lane] = idx;
+                    }
+                }
             }
 
-            if lo <= 64 && cnt <= 2048 {
-                Self::sort_lanes_u64_inline(
-                    ctx.arena,
-                    ctx.local_u64,
-                    lanes,
-                    cnt,
-                    out,
-                    phase,
-                    index_diff_mask != 0,
-                );
-                continue;
-            }
+            // Pass 2: 16-way parallel gather directly into L2-local leaf buffers or drain to buf.
+            let mut write_pos = sub_lo;
+            for b in 0..num_buckets {
+                let len = scratch.counts[b] as usize;
+                if len == 0 {
+                    continue;
+                }
+                let lanes = &scratch.heads_16[(b << 4)..((b << 4) + 16)];
+                let b_lo = write_pos;
+                let b_hi = write_pos + len;
+                write_pos = b_hi;
+                let out = &mut buf[b_lo..b_hi];
 
-            if lo > 64 && cnt <= 512 {
-                Self::sort_lanes_full_u128_inline(ctx.arena, lanes, cnt, out);
-                continue;
-            }
+                if len == 1 {
+                    out[0] = lanes[0];
+                    continue;
+                }
+                if len == 2 {
+                    let i0 = lanes[0];
+                    let i1 = lanes[1];
+                    let a = &arena[i0 as usize];
+                    let b_node = &arena[i1 as usize];
+                    if (a.mark, a.index) <= (b_node.mark, b_node.index) {
+                        out[0] = i0;
+                        out[1] = i1;
+                    } else {
+                        out[0] = i1;
+                        out[1] = i0;
+                    }
+                    continue;
+                }
+                if len <= 32 {
+                    Self::drain_lanes_into_slice(arena, lanes, len, out);
+                    Self::sort_small_mark_pairs_slice(arena, out);
+                    continue;
+                }
 
-            Self::msd_sort_lanes_8bit(&mut ctx, lanes, cnt, out, phase, lo);
+                let (lo_m, lo_i) = if b == 0 {
+                    (range.min_mark, range.min_idx)
+                } else {
+                    scratch.sorted_splitters[b - 1]
+                };
+                let (hi_m, hi_i) = if b + 1 == num_buckets {
+                    (range.max_mark, range.max_idx)
+                } else {
+                    scratch.sorted_splitters[b]
+                };
+                let (b_min_idx, b_max_idx) = if !classify_mark_only && lo_m == hi_m {
+                    (lo_i, hi_i)
+                } else {
+                    (range.min_idx, range.max_idx)
+                };
+                if lo_m == hi_m && b_min_idx == b_max_idx {
+                    Self::drain_lanes_into_slice(arena, lanes, len, out);
+                    continue;
+                }
+                if len == n {
+                    Self::drain_lanes_into_slice(arena, lanes, len, out);
+                    Self::sort_small_mark_pairs_slice(arena, out);
+                    continue;
+                }
+                if Self::can_use_leaf_u64(len, lo_m, hi_m, b_min_idx, b_max_idx) {
+                    Self::gather_lanes_leaf_u64(
+                        arena,
+                        lanes,
+                        len,
+                        out,
+                        &mut scratch.leaf_u64,
+                        &mut scratch.leaf_u64_tmp,
+                        &mut scratch.radix_hist,
+                        lo_m,
+                        hi_m,
+                        b_min_idx,
+                        b_max_idx,
+                        all_index_eq_mark,
+                    );
+                } else if len <= SAMPLE_SORT_LEAF_U128_CAP {
+                    Self::gather_lanes_leaf_u128(arena, lanes, len, out, &mut scratch.leaf_u128);
+                } else {
+                    Self::drain_lanes_into_slice(arena, lanes, len, out);
+                    if sp < pending.len() {
+                        pending[sp] = PendingRange {
+                            lo: b_lo,
+                            hi: b_hi,
+                            min_mark: lo_m,
+                            max_mark: hi_m,
+                            min_idx: b_min_idx,
+                            max_idx: b_max_idx,
+                        };
+                        sp += 1;
+                    } else {
+                        Self::sort_small_mark_pairs_slice(arena, out);
+                    }
+                }
+            }
+            debug_assert_eq!(write_pos, sub_hi);
         }
-        debug_assert_eq!(write_pos, d);
     }
 
     #[inline]
@@ -3957,14 +4250,21 @@ impl IncrementalAccountCache {
                 if pair > prev {
                     order_state.is_desc = false;
                 }
+                order_state.min_mark = order_state.min_mark.min(pair.0);
+                order_state.max_mark = order_state.max_mark.max(pair.0);
+                order_state.min_index = order_state.min_index.min(pair.1);
+                order_state.max_index = order_state.max_index.max(pair.1);
+                if pair.0 != pair.1 {
+                    order_state.all_index_eq_mark = false;
+                }
+            } else {
+                order_state.min_mark = pair.0;
+                order_state.max_mark = pair.0;
+                order_state.min_index = pair.1;
+                order_state.max_index = pair.1;
+                order_state.all_index_eq_mark = pair.0 == pair.1;
             }
             order_state.prev_pair = Some(pair);
-            if let Some(fp) = order_state.first_pair {
-                order_state.mark_diff_mask |= pair.0 ^ fp.0;
-                order_state.index_diff_mask |= pair.1 ^ fp.1;
-            } else {
-                order_state.first_pair = Some(pair);
-            }
             self.mark_pair_materialize_buf.push(new_node);
         }
     }
@@ -3994,11 +4294,13 @@ impl IncrementalAccountCache {
         let mut has_multiple_pairs = false;
         let mut order_state = MaterializeOrderState {
             prev_pair: None,
-            first_pair: None,
-            mark_diff_mask: 0,
-            index_diff_mask: 0,
+            min_mark: 0,
+            max_mark: 0,
+            min_index: 0,
+            max_index: 0,
             is_asc: true,
             is_desc: true,
+            all_index_eq_mark: true,
         };
         let mut total_orders: u64 = 0;
 
@@ -4060,11 +4362,15 @@ impl IncrementalAccountCache {
                 } else if order_state.is_desc {
                     self.mark_pair_materialize_buf.reverse();
                 } else {
-                    Self::msd_sort_mark_pairs(
+                    Self::sample_sort_mark_pairs(
                         &mut self.mark_pair_arena,
                         &mut self.mark_pair_materialize_buf,
-                        order_state.mark_diff_mask,
-                        order_state.index_diff_mask,
+                        &mut self.materialize_scratch,
+                        order_state.min_mark,
+                        order_state.max_mark,
+                        order_state.min_index,
+                        order_state.max_index,
+                        order_state.all_index_eq_mark,
                     );
                 }
                 let tree_root = Self::link_sorted_mark_pair_avl(
@@ -5410,17 +5716,18 @@ impl IncrementalAccountCache {
     ///   closes). On a mixed-mark line built by [`Self::rebuild`] (`0 < top_count < total`), removing
     ///   the unique top-mark order on a positioned (`pos_count > 0 || q_lots != 0`) line defers
     ///   materialization in `O(1)` (`top_count = 0`) until [`Self::remove_position`] / transition to
-    ///   position-less; removing it on a position-less line runs a one-off bottom-up balanced AVL
-    ///   build in `materialize_line_mark_heap` (`O(R_line + D)` monotonic fast path or 2-pass
-    ///   16-lane intrusive MSD radix sort on `(mark, index)` with `O(1)` direct-table / inline
-    ///   `u64` / full `u128` fast paths and bounded-stack 8-bit recursive fallback) at most once per
-    ///   line per rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches,
-    ///   where `1M` distinct-mark first materialization measures `~73.1–74.9 ms` cold unreserved vs
-    ///   `~36.6–38.4 ms` reserved monotonic / `~50.8–53.2 ms` reserved scrambled; `100k`: `~4.45–4.56 ms`
-    ///   unreserved vs `~1.48 ms` reserved monotonic / `~1.73–1.74 ms` reserved scrambled —
-    ///   preallocate whenever first-top-cancel tail latency matters), with subsequent arbitrary and
-    ///   top-mark removals in worst-case `O(log D)`.
+    ///   position-less; removing it on a position-less line runs a one-off iterative bottom-up
+    ///   balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)` monotonic fast path or
+    ///   cache-owned heap-scratch 256-bucket Eytzinger sample sort + 16-lane intrusive gather +
+    ///   L2-local LSB-radix/full-`u128` leaf sort on `(mark, index)` with `< 16 KiB` caller stack
+    ///   even in debug builds) at most once per line per rebuild (`0` heap allocations when
+    ///   [`Self::reserve_resting_capacity`] / [`Self::reserve_resting_capacity_with_mark_pairs`] is
+    ///   sized; allocates on unreserved caches, where `1M` distinct-mark first materialization
+    ///   measures `~72.8 ms` cold unreserved vs `~37.7 ms` reserved monotonic / `~51.3–54.9 ms`
+    ///   reserved scrambled, sparse `random_wide`, and outlier; `100k`: `~4.44 ms` unreserved vs
+    ///   `~1.51 ms` reserved monotonic / `~2.36 ms` reserved scrambled — preallocate whenever
+    ///   first-top-cancel tail latency matters), with subsequent arbitrary and top-mark removals in
+    ///   worst-case `O(log D)`.
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
@@ -5521,16 +5828,17 @@ impl IncrementalAccountCache {
     ///   a mixed-mark line built by [`Self::rebuild`] (`0 < top_count < total`, or a deferred
     ///   `pos_count == 0` line whose fill closes `q_lots` back to `0`), filling/replacing the
     ///   unique top-mark order with a lower mark or `None` on a position-less line runs a one-off
-    ///   bottom-up balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)` monotonic
-    ///   fast path or 2-pass 16-lane intrusive MSD radix sort on `(mark, index)`) at most once per
-    ///   line per rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::try_reserve_resting_capacity`] /
+    ///   iterative bottom-up balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)`
+    ///   monotonic fast path or cache-owned heap-scratch 256-bucket Eytzinger sample sort + 16-lane
+    ///   intrusive gather + L2-local LSB-radix/full-`u128` leaf sort on `(mark, index)`, `< 16 KiB`
+    ///   caller stack even in debug builds) at most once per line per rebuild (`0` heap allocations
+    ///   when [`Self::reserve_resting_capacity`] / [`Self::try_reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] /
     ///   [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized for all live pairs summed
-    ///   across lines; allocates on unreserved caches — `1M` first materialization measures
-    ///   `~73.1–74.9 ms` unreserved vs `~36.6–38.4 ms` reserved monotonic / `~50.8–53.2 ms` reserved
-    ///   scrambled; `100k`: `~4.45–4.56 ms` unreserved vs `~1.48 ms` reserved monotonic /
-    ///   `~1.73–1.74 ms` reserved scrambled — or if live pairs exceed
+    ///   across lines; allocates on unreserved caches — `1M` first materialization measures `~72.8 ms`
+    ///   unreserved vs `~37.7 ms` reserved monotonic / `~51.3–54.9 ms` reserved scrambled, sparse
+    ///   `random_wide`, and outlier; `100k`: `~4.44 ms` unreserved vs `~1.51 ms` reserved monotonic /
+    ///   `~2.36 ms` reserved scrambled — or if live pairs exceed
     ///   `reserved_mark_pair_capacity`; deferred in `O(1)` on positioned lines until transitioning
     ///   to position-less), with subsequent top operations in worst-case `O(log D)`.
     ///
@@ -5927,16 +6235,18 @@ impl IncrementalAccountCache {
     /// - If `pos_count == 1` and no resting orders remain, removes the instrument line.
     /// - If `pos_count == 1` and resting orders remain, transitions the line to position-less
     ///   (`pos_count = 0, q_lots = 0`), resolves position-less mark tracking from the live
-    ///   resting orders (running the one-off bottom-up `materialize_line_mark_heap` balanced AVL
-    ///   build — `O(R_line + D)` monotonic fast path or 2-pass 16-lane intrusive MSD radix sort on
-    ///   `(mark, index)` — only if top-mark tracking was deferred on a mixed-mark positioned line; `0`
-    ///   heap allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized, whereas unreserved `1M`
-    ///   first materialization measures `~73.1–74.9 ms` vs `~36.6–38.4 ms` reserved monotonic /
-    ///   `~50.8–53.2 ms` reserved scrambled; the `O(log D)` intrusive `64 B` AVL constant factor
-    ///   applies to positioned lines carrying multiple distinct `(mark, index)` pairs just as it does
-    ///   to position-less lines, trading a modest mean constant factor for worst-case `O(log D)`
-    ///   bounds and `O(1)` position closes), and (when
+    ///   resting orders (running the one-off iterative `materialize_line_mark_heap` balanced AVL
+    ///   build — `O(R_line + D)` monotonic fast path or cache-owned heap-scratch 256-bucket Eytzinger
+    ///   sample sort + 16-lane intrusive gather + L2-local LSB-radix/full-`u128` leaf sort on
+    ///   `(mark, index)`, `< 16 KiB` caller stack even in debug builds — only if top-mark tracking
+    ///   was deferred on a mixed-mark positioned line; `0` heap allocations when
+    ///   [`Self::reserve_resting_capacity`] / [`Self::reserve_resting_capacity_with_mark_pairs`] is
+    ///   sized, whereas unreserved `1M` first materialization measures `~72.8 ms` vs `~37.7 ms`
+    ///   reserved monotonic / `~51.3–54.9 ms` reserved scrambled, sparse `random_wide`, and outlier;
+    ///   the `O(log D)` intrusive `64 B` AVL constant factor applies to positioned lines carrying
+    ///   multiple distinct `(mark, index)` pairs just as it does to position-less lines, trading a
+    ///   modest mean constant factor for worst-case `O(log D)` bounds and `O(1)` position closes),
+    ///   and (when
     ///   `!orders_stale && !resting_marks_dirty`) updates the line mark to the lexicographic
     ///   maximum across those live resting orders, or marks `orders_stale = true` if a dirty line
     ///   holds mixed or off-mark resting orders.
@@ -8023,6 +8333,7 @@ mod tests {
         assert_eq!(cache.mark_pair_arena.capacity(), 0);
         assert_eq!(cache.mark_pair_buckets.capacity(), 0);
         assert_eq!(cache.mark_pair_materialize_buf.capacity(), 0);
+        assert_eq!(cache.materialize_scratch.allocated_bytes(), 0);
 
         // Dirty-line shape fallback lazily builds ONLY line 0's shape chain (1 shape).
         cache
@@ -8086,7 +8397,8 @@ mod tests {
             + reserved_bounded_1m.mark_pair_arena.capacity() * core::mem::size_of::<MarkPairNode>()
             + reserved_bounded_1m.mark_pair_buckets.capacity() * core::mem::size_of::<u32>()
             + reserved_bounded_1m.mark_pair_materialize_buf.capacity()
-                * core::mem::size_of::<u32>();
+                * core::mem::size_of::<u32>()
+            + reserved_bounded_1m.materialize_scratch.allocated_bytes();
         assert!(
             bounded_bytes < 300 * 1024 * 1024,
             "expected reserve_resting_capacity_with_mark_pairs(1_000_000, 1_024) footprint < 300 MiB, got {bounded_bytes} B"
@@ -8119,13 +8431,15 @@ mod tests {
             reserved_1m.mark_pair_buckets.capacity() * core::mem::size_of::<u32>();
         let reserved_mp_buf_b =
             reserved_1m.mark_pair_materialize_buf.capacity() * core::mem::size_of::<u32>();
+        let reserved_scratch_b = reserved_1m.materialize_scratch.allocated_bytes();
         let reserved_bytes = reserved_r_arena_b
             + reserved_r_buckets_b
             + reserved_s_arena_b
             + reserved_s_buckets_b
             + reserved_mp_arena_b
             + reserved_mp_buckets_b
-            + reserved_mp_buf_b;
+            + reserved_mp_buf_b
+            + reserved_scratch_b;
         assert!(
             reserved_bytes < 350 * 1024 * 1024,
             "expected reserve_resting_capacity(1_000_000) footprint < 350 MiB, got {reserved_bytes} B"
@@ -8201,6 +8515,7 @@ mod tests {
             assert_eq!(c_dist.mark_pair_arena.capacity(), 0);
             assert_eq!(c_dist.mark_pair_buckets.capacity(), 0);
             assert_eq!(c_dist.mark_pair_materialize_buf.capacity(), 0);
+            assert_eq!(c_dist.materialize_scratch.allocated_bytes(), 0);
             let dist_s_arena_b = c_dist.shape_arena.capacity() * core::mem::size_of::<ShapeNode>();
             let dist_s_buckets_b = c_dist.shape_buckets.capacity() * core::mem::size_of::<u32>();
             let dist_r_arena_b =
@@ -8236,6 +8551,7 @@ mod tests {
             assert_eq!(c_posless_dist.mark_pair_arena.capacity(), 0);
             assert_eq!(c_posless_dist.mark_pair_buckets.capacity(), 0);
             assert_eq!(c_posless_dist.mark_pair_materialize_buf.capacity(), 0);
+            assert_eq!(c_posless_dist.materialize_scratch.allocated_bytes(), 0);
             let posless_total_b = c_posless_dist.resting_arena.capacity()
                 * core::mem::size_of::<RestingNode>()
                 + c_posless_dist.resting_buckets.capacity() * core::mem::size_of::<u32>()
@@ -8580,6 +8896,7 @@ mod tests {
                 ReserveStep::ShapeArena,
                 ReserveStep::MarkPairArena,
                 ReserveStep::MarkPairMaterializeBuf,
+                ReserveStep::MarkPairMaterializeScratch,
                 ReserveStep::RestingBucketsReserve,
                 ReserveStep::ShapeBucketsReserve,
                 ReserveStep::MarkPairBucketsReserve,
@@ -8602,6 +8919,7 @@ mod tests {
             ReserveStep::ShapeArena,
             ReserveStep::MarkPairArena,
             ReserveStep::MarkPairMaterializeBuf,
+            ReserveStep::MarkPairMaterializeScratch,
             ReserveStep::RestingBucketsReserve,
             ReserveStep::ShapeBucketsReserve,
             ReserveStep::MarkPairBucketsReserve,
@@ -8637,6 +8955,7 @@ mod tests {
                     | ReserveStep::ShapeArena
                     | ReserveStep::MarkPairArena
                     | ReserveStep::MarkPairMaterializeBuf
+                    | ReserveStep::MarkPairMaterializeScratch
             ) {
                 assert!(
                     !step_trace.contains(&ReserveStep::RestingBucketsReserve)
@@ -9376,59 +9695,72 @@ mod tests {
     }
 
     #[test]
-    fn issue159_n15_01_msd_sort_mark_pairs_all_branches_and_avl_invariants() {
-        let verify_msd = |label: &str, pairs: &[(u128, u128)]| {
-            let mut arena: Vec<MarkPairNode> = pairs
-                .iter()
-                .map(|&(mark, index)| MarkPairNode {
-                    mark,
-                    index,
-                    count: 1,
-                    line_idx_and_bf: 0,
-                    avl_left: EMPTY_NODE,
-                    avl_right: EMPTY_NODE,
-                    avl_parent: EMPTY_NODE,
-                    bucket_prev: EMPTY_NODE,
-                    bucket_next: EMPTY_NODE,
-                })
-                .collect();
-            let mut buf: Vec<u32> = (0..u32::try_from(pairs.len()).unwrap()).collect();
-            let mut mark_diff_mask = 0_u128;
-            let mut index_diff_mask = 0_u128;
-            if let Some(&fp) = pairs.first() {
-                for &(m, idx) in pairs.iter().skip(1) {
-                    mark_diff_mask |= m ^ fp.0;
-                    index_diff_mask |= idx ^ fp.1;
-                }
-            }
-            IncrementalAccountCache::msd_sort_mark_pairs(
-                &mut arena,
-                &mut buf,
-                mark_diff_mask,
-                index_diff_mask,
-            );
-            assert_eq!(buf.len(), pairs.len(), "{label}: length mismatch");
-            let mut seen = vec![false; pairs.len()];
-            for &idx in &buf {
-                let u = idx as usize;
-                assert!(!seen[u], "{label}: duplicate node idx {u}");
-                seen[u] = true;
-            }
-            for w in buf.windows(2) {
-                let a = &arena[w[0] as usize];
-                let b = &arena[w[1] as usize];
-                assert!(
-                    (a.mark, a.index) <= (b.mark, b.index),
-                    "{label}: out of order ({}, {}) > ({}, {})",
-                    a.mark,
-                    a.index,
-                    b.mark,
-                    b.index
+    fn issue159_n15_01_sample_sort_mark_pairs_all_branches_and_avl_invariants() {
+        let mut scratch = MaterializeSortScratch::default();
+        let verify_sort =
+            |label: &str, pairs: &[(u128, u128)], scratch: &mut MaterializeSortScratch| {
+                let mut arena: Vec<MarkPairNode> = pairs
+                    .iter()
+                    .map(|&(mark, index)| MarkPairNode {
+                        mark,
+                        index,
+                        count: 1,
+                        line_idx_and_bf: 0,
+                        avl_left: EMPTY_NODE,
+                        avl_right: EMPTY_NODE,
+                        avl_parent: EMPTY_NODE,
+                        bucket_prev: EMPTY_NODE,
+                        bucket_next: EMPTY_NODE,
+                    })
+                    .collect();
+                let mut buf: Vec<u32> = (0..u32::try_from(pairs.len()).unwrap()).collect();
+                let (min_mark, max_mark, min_index, max_index) = if let Some(&fp) = pairs.first() {
+                    let mut mm = fp.0;
+                    let mut xm = fp.0;
+                    let mut mi = fp.1;
+                    let mut xi = fp.1;
+                    for &(m, idx) in pairs.iter().skip(1) {
+                        mm = mm.min(m);
+                        xm = xm.max(m);
+                        mi = mi.min(idx);
+                        xi = xi.max(idx);
+                    }
+                    (mm, xm, mi, xi)
+                } else {
+                    (0, 0, 0, 0)
+                };
+                IncrementalAccountCache::sample_sort_mark_pairs(
+                    &mut arena,
+                    &mut buf,
+                    scratch,
+                    min_mark,
+                    max_mark,
+                    min_index,
+                    max_index,
+                    pairs.iter().all(|&(m, idx)| m == idx),
                 );
-            }
-        };
+                assert_eq!(buf.len(), pairs.len(), "{label}: length mismatch");
+                let mut seen = vec![false; pairs.len()];
+                for &idx in &buf {
+                    let u = idx as usize;
+                    assert!(!seen[u], "{label}: duplicate node idx {u}");
+                    seen[u] = true;
+                }
+                for w in buf.windows(2) {
+                    let a = &arena[w[0] as usize];
+                    let b = &arena[w[1] as usize];
+                    assert!(
+                        (a.mark, a.index) <= (b.mark, b.index),
+                        "{label}: out of order ({}, {}) > ({}, {})",
+                        a.mark,
+                        a.index,
+                        b.mark,
+                        b.index
+                    );
+                }
+            };
 
-        // 1. Small-slice fast paths (d <= 64).
+        // 1. Small-slice fast paths (d <= 64) keep scratch unallocated.
         for d in [0_usize, 1, 2, 17, 64] {
             let pairs: Vec<(u128, u128)> = (0..d)
                 .map(|i| {
@@ -9436,137 +9768,135 @@ mod tests {
                     (100 + k, 50 + (k % 5))
                 })
                 .collect();
-            verify_msd("small_slice", &pairs);
+            verify_sort("small_slice", &pairs, &mut scratch);
         }
+        assert_eq!(scratch.allocated_bytes(), 0);
 
-        // 2. All keys identical (mark_diff_mask == 0 && index_diff_mask == 0).
-        verify_msd("all_equal", &vec![(42, 99); 200]);
+        // 2. All keys identical.
+        verify_sort("all_equal", &vec![(42, 99); 200], &mut scratch);
 
-        // 3. mark_diff_mask == 0 && index_diff_mask != 0 (MsdPhase::Index at depth 0).
-        let idx_only_lo0: Vec<(u128, u128)> = (0..300_usize)
+        // 3. Equal mark, varying index (`leaf_u64` and `sample_sort` paths).
+        let idx_only_small: Vec<(u128, u128)> = (0..300_usize)
             .map(|i| (500, 100 + ((i * 7919) % 300) as u128))
             .collect();
-        verify_msd("index_only_lo0", &idx_only_lo0);
-        let idx_only_direct: Vec<(u128, u128)> = (0..5_000_usize)
-            .map(|i| (500, 100 + ((i * 7919) % 5_000) as u128))
+        verify_sort("index_only_small", &idx_only_small, &mut scratch);
+        let idx_only_large: Vec<(u128, u128)> = (0..10_000_usize)
+            .map(|i| (500, 100 + ((i * 7919) % 10_000) as u128))
             .collect();
-        verify_msd("index_only_direct", &idx_only_direct);
+        verify_sort("index_only_large", &idx_only_large, &mut scratch);
 
-        // 4. Direct-table O(1) fast path without collisions (index_diff_mask == 0 and index == mark).
-        let direct_no_idx_diff: Vec<(u128, u128)> = (0..5_000_usize)
-            .map(|i| (100 + ((i * 7919) % 5_000) as u128, 7))
+        // 4. Dense scrambled (same index & distinct index).
+        let dense_const_idx: Vec<(u128, u128)> = (0..12_000_usize)
+            .map(|i| (100 + ((i * 7919) % 12_000) as u128, 7))
             .collect();
-        verify_msd("direct_no_idx_diff", &direct_no_idx_diff);
-        let direct_eq_idx: Vec<(u128, u128)> = (0..5_000_usize)
+        verify_sort("dense_const_idx", &dense_const_idx, &mut scratch);
+        let dense_eq_idx: Vec<(u128, u128)> = (0..12_000_usize)
             .map(|i| {
-                let v = 100 + ((i * 7919) % 5_000) as u128;
+                let v = 100 + ((i * 7919) % 12_000) as u128;
                 (v, v)
             })
             .collect();
-        verify_msd("direct_eq_idx", &direct_eq_idx);
+        verify_sort("dense_eq_idx", &dense_eq_idx, &mut scratch);
 
-        // 5. Direct-table collision (same mark, distinct index) -> u64 inline fallback (cnt <= 2048).
-        let mut direct_collide_small: Vec<(u128, u128)> = (0..4_000_usize)
+        // 5. Random u64 & random_wide (40-bit sparse marks).
+        let splitmix = |mut x: u64| -> u64 {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+        let random_u64: Vec<(u128, u128)> = (0..15_000_usize)
             .map(|i| {
-                let k = (i * 7919) % 2_000;
-                (100 + (k as u128), 1_000 - ((i % 7) as u128))
+                let r = splitmix(i as u64);
+                (u128::from(r), 42)
             })
             .collect();
-        direct_collide_small.push((100, 99_999));
-        verify_msd("direct_collide_small", &direct_collide_small);
+        verify_sort("random_u64", &random_u64, &mut scratch);
 
-        // 6. lo == 0 at depth 0 with index_diff_mask != 0 (transitions Mark -> Index).
-        let lo0_mark_to_index: Vec<(u128, u128)> = (0..500_usize)
+        let random_wide_40: Vec<(u128, u128)> = (0..15_000_usize)
             .map(|i| {
-                (
-                    100 + ((i * 37) % 128) as u128,
-                    1_000 - ((i * 13) % 500) as u128,
-                )
+                let r = splitmix(i as u64) & ((1_u64 << 40) - 1);
+                (100 + u128::from(r), 100 + u128::from(r))
             })
             .collect();
-        verify_msd("lo0_mark_to_index", &lo0_mark_to_index);
+        verify_sort("random_wide_40bit", &random_wide_40, &mut scratch);
 
-        // 7. Inline u64 sort (10 < lo <= 64, cnt <= 2048) with & without colliding marks,
-        //    plus shared upper 64 bits (> 2^64 keys with hi <= 64).
-        let high_base = 7_u128 << 96;
-        let u64_with_ties: Vec<(u128, u128)> = (0..1_500_usize)
+        // 6. Random u128 marks & 1 mark + random u128 indices.
+        let random_u128: Vec<(u128, u128)> = (0..12_000_usize)
             .map(|i| {
-                let m = high_base + (((i * 7919) % 500) as u128) * (1_u128 << 20);
-                let idx = (9_u128 << 80) + (5_000 - ((i * 101) % 1_500) as u128);
+                let hi = u128::from(splitmix((i * 2) as u64));
+                let lo = u128::from(splitmix((i * 2 + 1) as u64));
+                ((hi << 64) | lo, u128::from(splitmix((i * 3) as u64)))
+            })
+            .collect();
+        verify_sort("random_u128", &random_u128, &mut scratch);
+
+        let one_mark_u128_idx: Vec<(u128, u128)> = (0..12_000_usize)
+            .map(|i| {
+                let hi = u128::from(splitmix((i * 2) as u64));
+                let lo = u128::from(splitmix((i * 2 + 1) as u64));
+                (777, (hi << 64) | lo)
+            })
+            .collect();
+        verify_sort("one_mark_random_u128_idx", &one_mark_u128_idx, &mut scratch);
+
+        // 7. 16 marks x 30-bit index.
+        let sixteen_marks_30bit_idx: Vec<(u128, u128)> = (0..16_000_usize)
+            .map(|i| {
+                let m = 1_000 + u128::from((splitmix(i as u64) >> 60) & 15);
+                let idx = 1_000 + u128::from(splitmix((i + 100_000) as u64) & ((1_u64 << 30) - 1));
                 (m, idx)
             })
             .collect();
-        verify_msd("u64_shared_upper_with_ties", &u64_with_ties);
+        verify_sort("16_marks_30bit_idx", &sixteen_marks_30bit_idx, &mut scratch);
 
-        // 8. Full u128 marks & indices (> 64 bits differing, lo > 64 && cnt <= 512).
-        let full_u128: Vec<(u128, u128)> = (0..400_usize)
+        // 8. 2^43 + i scrambled + outlier at mark = 1, and dense-mask outlier (every bit set).
+        let mut hi43_outlier: Vec<(u128, u128)> = (0..15_000_usize)
             .map(|i| {
-                let s = ((i * 7919) % 400) as u128;
-                let m = (s << 96) ^ (s.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                let idx = ((400 - i as u128) << 90) ^ (i as u128);
-                (m, idx)
+                let k = ((i * 7919) % 15_000) as u128;
+                let m = (1_u128 << 43) + k;
+                (m, m)
             })
             .collect();
-        verify_msd("full_u128", &full_u128);
+        hi43_outlier[7_500] = (1, 1);
+        verify_sort("hi43_plus_outlier", &hi43_outlier, &mut scratch);
 
-        // 9. Skewed bucket (> 2048 sharing top 10 bits) triggering recursive 8-bit MSD fallback:
-        //    (a) skewed Mark bits
-        let mut skewed_mark: Vec<(u128, u128)> = (0..3_000_usize)
+        let mut dense_mask_outlier: Vec<(u128, u128)> = (0..15_000_usize)
             .map(|i| {
-                let k = ((i * 7919) % 3_000) as u128;
-                (1_000 + k, 100 - (k % 9))
+                let k = ((i * 7919) % 15_000) as u128;
+                (100 + k, 100 + k)
             })
             .collect();
-        skewed_mark.push((1_u128 << 30, 1));
-        verify_msd("skewed_mark_recursive", &skewed_mark);
+        dense_mask_outlier[0] = (u128::MAX ^ 123, 0);
+        dense_mask_outlier[1] = (1, 1);
+        verify_sort("dense_mask_outlier", &dense_mask_outlier, &mut scratch);
 
-        //    (b) skewed Mark hitting lo == 0 and transitioning to >64-bit Index
-        let mut skewed_mark_to_index: Vec<(u128, u128)> = (0..2_600_usize)
-            .map(|i| {
-                let s = ((i * 7919) % 2_600) as u128;
-                (42, (s << 80) ^ (2_600 - s))
-            })
-            .collect();
-        skewed_mark_to_index.push((1_u128 << 30, 0));
-        verify_msd("skewed_mark_to_index", &skewed_mark_to_index);
+        // 9. Skewed buckets: many identical keys + outliers, and multi-pass > leaf cap.
+        let mut skewed_equal = vec![(42_u128, 77_u128); 10_000];
+        skewed_equal[0] = (42_u128, 1_u128 << 90);
+        skewed_equal[5_000] = (1_u128 << 80, 1);
+        verify_sort("skewed_equal_with_outliers", &skewed_equal, &mut scratch);
 
-        //    (c) skewed Index draining equal-(mark, index) elements when both phases exhaust bit 0
-        let mut skewed_equal_drain = vec![(42_u128, 77_u128); 2_600];
-        skewed_equal_drain.push((42_u128, 1_u128 << 30));
-        verify_msd("skewed_equal_drain", &skewed_equal_drain);
+        let mut skewed_heavy_min = vec![(10_u128, 10_u128); 10_000];
+        skewed_heavy_min[9_999] = (1_u128 << 90, 99);
+        verify_sort("skewed_heavy_min_one_hi", &skewed_heavy_min, &mut scratch);
 
-        //    (d) lo > 64 with cnt > 512 triggering recursive 8-bit MSD on >64-bit keys
-        let mut skewed_u128_over_512: Vec<(u128, u128)> = (0..700_usize)
-            .map(|i| {
-                let s = ((i * 7919) % 700) as u128;
-                ((1_u128 << 90) + (s << 70) + s, 700 - s)
-            })
-            .collect();
-        skewed_u128_over_512.push((1_u128 << 115, 0));
-        verify_msd("skewed_u128_over_512", &skewed_u128_over_512);
-
-        //    (e) direct-table collision with cnt > 2048 falling back to 8-bit MSD
-        let mut direct_collide_large: Vec<(u128, u128)> = (0..2_500_usize)
-            .map(|i| (100 + ((i % 64) as u128), 10_000 - (i as u128)))
-            .collect();
-        direct_collide_large.push((1_u128 << 15, 0));
-        verify_msd("direct_collide_large", &direct_collide_large);
-
-        // 10. End-to-end 10,000 scrambled `(i * 7919) % 10_000` via materialize_line_mark_heap
-        //     with full AVL invariant verification.
+        // 10. End-to-end 10,000 scrambled `(i * 7919) % 10_000` + outlier via materialize_line_mark_heap
+        //     with full AVL invariant verification (plus iterative link_sorted_mark_pair_avl).
         let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
         let k = 10_000_usize;
-        let orders: Vec<RestingOrderExposure> = (0..k)
+        let mut orders: Vec<RestingOrderExposure> = (0..k)
             .map(|i| {
                 let key = (i * 7919) % k;
+                let m = (1_u128 << 43) + (key as u128);
                 RestingOrderExposure {
                     instrument_id: InstrumentId(0),
                     kind: InstrumentKind::Spot,
                     side: Side::Buy,
                     qty_lots: 1,
                     limit_price_ticks: 50 + ((i % 17) as u128),
-                    mark_price_ticks: 100 + (key as u128),
-                    index_price_ticks: 100 + (key as u128),
+                    mark_price_ticks: m,
+                    index_price_ticks: m,
                     lot_size: 1,
                     contract_num: 1,
                     contract_den: 1,
@@ -9578,6 +9908,23 @@ mod tests {
                 }
             })
             .collect();
+        orders.push(RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::Spot,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 1,
+            mark_price_ticks: 1,
+            index_price_ticks: 1,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        });
         let mut oracle = std::collections::BTreeMap::<(u128, u128), u64>::new();
         for o in &orders {
             *oracle
@@ -9592,6 +9939,7 @@ mod tests {
         )
         .unwrap();
         cache.reserve_resting_capacity(k + 8);
+        assert!(cache.materialize_scratch.is_reserved());
         cache.rebuild(&[], &orders, 1);
         let line_idx = cache.lines.get_idx(InstrumentId(0)).unwrap();
         cache.materialize_line_mark_heap(line_idx);

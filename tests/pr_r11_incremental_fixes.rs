@@ -4535,11 +4535,17 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         );
     }
 
-    // N15-02: release-only latency guard on 100_000-order reserved rebuild + first-top-cancel
-    // covering ascending, descending, and scrambled `(i * 7919) % 100_000` books so a return
-    // to O(D log D) per-pair AVL inserts (~7.5-8.8 ms) fails CI.
+    // N15-02 & R16-03: release-only latency + host-independent ratio guards on 100_000-order
+    // reserved rebuild + first-top-cancel covering ascending, descending, dense scrambled,
+    // random_wide (40-bit), and scrambled_hi43_outlier (2^43 + i + outlier at 1).
     #[cfg(not(debug_assertions))]
     {
+        let splitmix = |mut x: u64| -> u64 {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
         let k = 100_000_usize;
         let mut perf_cache =
             IncrementalAccountCache::new(AccountId(3), sem, ft, tiers.clone()).unwrap();
@@ -4547,40 +4553,58 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         let mut fresh_truth = IncrementalAccountCache::new(AccountId(4), sem, ft, tiers).unwrap();
         fresh_truth.reserve_resting_capacity(k + 8);
         let mut ver = 1_u64;
-        let mut medians_ns = [0_u128; 3];
+        let mut medians_ns = [0_u128; 5];
 
-        for pattern in 0..3_usize {
-            let orders: Vec<RestingOrderExposure> = (0..k)
+        for pattern in 0..5_usize {
+            let mut orders: Vec<RestingOrderExposure> = (0..k)
                 .map(|i| {
-                    let key_idx = match pattern {
-                        0 => i,
-                        1 => k - 1 - i,
-                        _ => (i.wrapping_mul(7_919)) % k,
+                    let mark = match pattern {
+                        0 => 100 + (i as u128),
+                        1 => 100 + ((k - 1 - i) as u128),
+                        2 => 100 + (((i.wrapping_mul(7_919)) % k) as u128),
+                        3 => {
+                            if i == k - 1 {
+                                (1_u128 << 40) + 100
+                            } else {
+                                100 + u128::from(splitmix(i as u64) & ((1_u64 << 40) - 1))
+                            }
+                        }
+                        _ => {
+                            if i == 0 {
+                                1
+                            } else {
+                                (1_u128 << 43) + (((i.wrapping_mul(7_919)) % k) as u128)
+                            }
+                        }
                     };
-                    make_resting(
-                        0,
-                        Side::Buy,
-                        1,
-                        90,
-                        100 + (key_idx as u128),
-                        ft,
-                        &ZeroFeeModel,
-                    )
+                    make_resting(0, Side::Buy, 1, 90, mark, ft, &ZeroFeeModel)
                 })
                 .collect();
-            let top_ord = make_resting(
-                0,
-                Side::Buy,
-                1,
-                90,
-                100 + ((k - 1) as u128),
-                ft,
-                &ZeroFeeModel,
-            );
-            let remaining: Vec<RestingOrderExposure> = (0..(k - 1))
-                .map(|i| make_resting(0, Side::Buy, 1, 90, 100 + (i as u128), ft, &ZeroFeeModel))
-                .collect();
-            let second_top_mark = 100 + ((k - 2) as u128);
+            if pattern == 4 {
+                // Ensure a known unique top in pattern 4 (`0` was replaced with outlier `1`,
+                // so `k - 1` or `(1 << 43) + k` is guaranteed unique max).
+                orders.push(make_resting(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    (1_u128 << 43) + (k as u128),
+                    ft,
+                    &ZeroFeeModel,
+                ));
+            }
+
+            let mut sorted_marks: Vec<u128> = orders.iter().map(|o| o.mark_price_ticks).collect();
+            sorted_marks.sort_unstable();
+            let top_mark = *sorted_marks.last().unwrap();
+            let second_top_mark = sorted_marks[sorted_marks.len() - 2];
+            let top_pos = orders
+                .iter()
+                .position(|o| o.mark_price_ticks == top_mark)
+                .unwrap();
+            let top_ord = orders[top_pos];
+            let mut remaining = orders.clone();
+            remaining.swap_remove(top_pos);
 
             // Warmup + 7 timed samples; take median so transient host jitter does not flake.
             ver = ver.wrapping_add(1);
@@ -4608,13 +4632,13 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
                 fresh_truth
                     .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
                     .unwrap(),
-                "N15-02 parity mismatch on pattern={pattern}"
+                "N15-02/R16-03 parity mismatch on pattern={pattern}"
             );
         }
 
         eprintln!(
-            "N15-02 100k first-top-cancel medians (ns): asc={}, desc={}, scrambled={}",
-            medians_ns[0], medians_ns[1], medians_ns[2]
+            "N15-02/R16-03 100k first-top-cancel medians (ns): asc={}, desc={}, scrambled={}, random_wide={}, hi43_outlier={}",
+            medians_ns[0], medians_ns[1], medians_ns[2], medians_ns[3], medians_ns[4]
         );
         assert!(
             medians_ns[0] < 3_500_000,
@@ -4630,6 +4654,35 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
             medians_ns[2] < 4_500_000,
             "N15-02 scrambled 100k first-top-cancel took {} ns (expected < 4_500_000 ns)",
             medians_ns[2]
+        );
+        assert!(
+            medians_ns[3] < 4_500_000,
+            "R16-03 random_wide 100k first-top-cancel took {} ns (expected < 4_500_000 ns)",
+            medians_ns[3]
+        );
+        assert!(
+            medians_ns[4] < 4_500_000,
+            "R16-03 hi43_outlier 100k first-top-cancel took {} ns (expected < 4_500_000 ns)",
+            medians_ns[4]
+        );
+        // Host-independent ratios against asc (< 1.6x scrambled, < 1.8x random_wide & outlier).
+        assert!(
+            medians_ns[2].saturating_mul(10) < medians_ns[0].saturating_mul(16),
+            "R16-03 ratio guard: scrambled/asc = {} / {} >= 1.6x",
+            medians_ns[2],
+            medians_ns[0]
+        );
+        assert!(
+            medians_ns[3].saturating_mul(10) < medians_ns[0].saturating_mul(18),
+            "R16-03 ratio guard: random_wide/asc = {} / {} >= 1.8x",
+            medians_ns[3],
+            medians_ns[0]
+        );
+        assert!(
+            medians_ns[4].saturating_mul(10) < medians_ns[0].saturating_mul(18),
+            "R16-03 ratio guard: hi43_outlier/asc = {} / {} >= 1.8x",
+            medians_ns[4],
+            medians_ns[0]
         );
     }
 }
@@ -4893,5 +4946,106 @@ fn issue160_r14_03_z1_z3_z4_position_close_transitions_and_parity() {
                 .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
                 .unwrap()
         );
+    }
+}
+
+#[test]
+fn issue168_r16_02_small_thread_stack_materialize_no_overflow() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::Adr0014;
+    let d = 1_000_usize;
+
+    let splitmix = |mut x: u64| -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    };
+
+    #[cfg(not(debug_assertions))]
+    let stack_sizes: &[usize] = &[32 * 1024, 64 * 1024, 96 * 1024];
+    #[cfg(debug_assertions)]
+    let stack_sizes: &[usize] = &[64 * 1024, 96 * 1024];
+
+    for pattern in 0..3_u8 {
+        let mut orders: Vec<RestingOrderExposure> = (0..d)
+            .map(|i| {
+                let mark = match pattern {
+                    0 => 100 + (((i.wrapping_mul(7_919)) % d) as u128),
+                    1 => {
+                        if i == 0 {
+                            1
+                        } else {
+                            (1_u128 << 43) + (((i.wrapping_mul(7_919)) % d) as u128)
+                        }
+                    }
+                    _ => {
+                        let hi = u128::from(splitmix((i * 2) as u64) & ((1_u64 << 32) - 1));
+                        let lo = u128::from(splitmix((i * 2 + 1) as u64));
+                        100 + ((hi << 64) | lo)
+                    }
+                };
+                make_resting(0, Side::Buy, 1, 80, mark, ft, &ZeroFeeModel)
+            })
+            .collect();
+        let unique_top = match pattern {
+            0 => make_resting(0, Side::Buy, 1, 80, 100 + (d as u128), ft, &ZeroFeeModel),
+            1 => make_resting(
+                0,
+                Side::Buy,
+                1,
+                80,
+                (1_u128 << 43) + (d as u128),
+                ft,
+                &ZeroFeeModel,
+            ),
+            _ => make_resting(0, Side::Buy, 1, 80, 1_u128 << 97, ft, &ZeroFeeModel),
+        };
+        orders.push(unique_top);
+        let remaining: Vec<RestingOrderExposure> = orders[..d].to_vec();
+        let next_top = remaining.iter().map(|o| o.mark_price_ticks).max().unwrap();
+
+        let mut fresh = IncrementalAccountCache::new(AccountId(2), sem, ft, tiers.clone()).unwrap();
+        fresh.rebuild(&[], &remaining, 1);
+        let cand = perp_cand(0, Side::Buy, 1, 90, next_top);
+        let expected = fresh
+            .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+            .unwrap();
+
+        for &stack_bytes in stack_sizes {
+            for reserved in [true, false] {
+                let orders_clone = orders.clone();
+                let tiers_clone = tiers.clone();
+                let handle = std::thread::Builder::new()
+                    .name(format!(
+                        "r16-02-stack-{stack_bytes}-pat-{pattern}-res-{reserved}"
+                    ))
+                    .stack_size(stack_bytes)
+                    .spawn(move || {
+                        let mut cache =
+                            IncrementalAccountCache::new(AccountId(1), sem, ft, tiers_clone)
+                                .unwrap();
+                        if reserved {
+                            cache.reserve_resting_capacity(d + 16);
+                        }
+                        cache.rebuild(&[], &orders_clone, 1);
+                        cache.remove_order(&unique_top).unwrap();
+                        cache
+                            .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                            .unwrap()
+                    })
+                    .unwrap();
+                let got = handle.join().unwrap_or_else(|_| {
+                    panic!(
+                        "worker thread panicked/overflowed at stack={stack_bytes}, pattern={pattern}, reserved={reserved}"
+                    )
+                });
+                assert_eq!(
+                    got, expected,
+                    "oracle parity mismatch at stack={stack_bytes}, pattern={pattern}, reserved={reserved}"
+                );
+            }
+        }
     }
 }
