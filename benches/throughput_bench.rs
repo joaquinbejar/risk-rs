@@ -4099,5 +4099,120 @@ fn bench_incremental_resting_index(
                 },
             ));
         }
+
+        // Issue #166 (N15-P01 M2): positioned line with K=10k uniform + 10k distinct quotes
+        // followed by `on_mark_with_losses`, comparing single-line bulk reset (Tier 1) vs
+        // multi-line preorder unlink (Tier 3).
+        let k_m2 = 10_000_usize;
+        let m2_uniform: Vec<RestingOrderExposure> = (0..k_m2)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    1 + (i as u128),
+                    100,
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let m2_quotes: Vec<RestingOrderExposure> = (0..k_m2)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    101 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let m2_line1_base = resting_order_with_fee(
+            1,
+            Side::Buy,
+            1,
+            90,
+            200,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let m2_line1_quotes: Vec<RestingOrderExposure> = (0..15_usize)
+            .map(|i| {
+                resting_order_with_fee(
+                    1,
+                    Side::Buy,
+                    1,
+                    90,
+                    201 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let pos_multi = [single_pos[0], perp_pos(1, 10, 200)];
+
+        let mut template_single = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        template_single.reserve_resting_capacity(2 * k_m2 + 16);
+        template_single.rebuild(&single_pos, &m2_uniform, 1);
+        for ord in &m2_quotes {
+            template_single.apply_order(ord).unwrap();
+        }
+        let work_single = template_single.clone();
+        let mut state_single = (template_single, work_single);
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_on_mark_with_losses_positioned_10kd_quotes",
+            64,
+            &mut state_single,
+            |(template, work)| {
+                work.clone_from(template);
+            },
+            |(_template, work)| {
+                work.on_mark_with_losses(black_box(InstrumentId(0)), 100, 100, 0, 0)
+                    .unwrap();
+                black_box(work);
+            },
+        ));
+
+        let mut template_multi = IncrementalAccountCache::new(
+            AccountId(2),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        template_multi.reserve_resting_capacity(2 * k_m2 + 32);
+        let mut init_multi = m2_uniform;
+        init_multi.push(m2_line1_base);
+        template_multi.rebuild(&pos_multi, &init_multi, 1);
+        for ord in &m2_quotes {
+            template_multi.apply_order(ord).unwrap();
+        }
+        for ord in &m2_line1_quotes {
+            template_multi.apply_order(ord).unwrap();
+        }
+        let work_multi = template_multi.clone();
+        let mut state_multi = (template_multi, work_multi);
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_on_mark_with_losses_positioned_10kd_quotes_multiline",
+            64,
+            &mut state_multi,
+            |(template, work)| {
+                work.clone_from(template);
+            },
+            |(_template, work)| {
+                work.on_mark_with_losses(black_box(InstrumentId(0)), 100, 100, 0, 0)
+                    .unwrap();
+                black_box(work);
+            },
+        ));
     }
 }
