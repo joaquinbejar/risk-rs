@@ -268,7 +268,8 @@ impl Drop for AdmissionHold {
 /// (`evaluate_privileged`), bound to the [`AdmissionGate`] instance that minted it.
 ///
 /// Has no public constructor, implements neither `Copy` nor `Clone`, and is minted
-/// strictly once by [`AdmissionGate::new`] (Claude R3-2, ADR 0004 §2).
+/// strictly by [`AdmissionGate::new`] (or transferred to a clone via
+/// [`AdmissionGate::clone_with_cap`], Claude R3-2, ADR 0004 §2).
 #[must_use]
 #[derive(Debug)]
 pub struct PrivilegedCap {
@@ -425,6 +426,8 @@ struct PendingHold {
     buyback_reserved_cash: i128,
     replaces_order: Option<OrderId>,
     delta_open_orders: u32,
+    reserved_cash: i128,
+    reserved_base: u128,
     delta_reserved_cash: i128,
     delta_reserved_base: u128,
     delta_spot_res_cash: i128,
@@ -812,6 +815,90 @@ impl PendingScopeLedger {
                 Side::Buy => s.buy_notional = s.buy_notional.saturating_sub(delta_notional),
                 Side::Sell => s.sell_notional = s.sell_notional.saturating_sub(delta_notional),
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adjust_inst_lots(
+        &mut self,
+        chain: &[ScopeKey; 6],
+        instrument: InstrumentId,
+        old_buys: u64,
+        old_sells: u64,
+        new_buys: u64,
+        new_sells: u64,
+        inst_lots_slots: &mut [usize; 6],
+    ) {
+        if old_buys == new_buys && old_sells == new_sells {
+            return;
+        }
+        for (i, &scope) in chain.iter().enumerate() {
+            let cached_slot = inst_lots_slots[i];
+            if cached_slot != usize::MAX {
+                let e = &mut self.inst_lots_vec[cached_slot];
+                e.buy_lots = e.buy_lots.saturating_sub(old_buys).saturating_add(new_buys);
+                e.sell_lots = e
+                    .sell_lots
+                    .saturating_sub(old_sells)
+                    .saturating_add(new_sells);
+                continue;
+            }
+            match scope {
+                ScopeKey::Global => {
+                    if let Ok(idx) = usize::try_from(instrument.0) {
+                        if idx < DENSE_LIMIT {
+                            if idx >= self.global_inst.len() {
+                                self.global_inst
+                                    .resize(idx + 1, PendingScopeInstLots::default());
+                            }
+                            let e = &mut self.global_inst[idx];
+                            e.buy_lots =
+                                e.buy_lots.saturating_sub(old_buys).saturating_add(new_buys);
+                            e.sell_lots = e
+                                .sell_lots
+                                .saturating_sub(old_sells)
+                                .saturating_add(new_sells);
+                            continue;
+                        }
+                    }
+                }
+                ScopeKey::Instrument(id) if id == instrument => {
+                    if let Ok(idx) = usize::try_from(id.0) {
+                        if idx < DENSE_LIMIT {
+                            if idx >= self.instruments_inst.len() {
+                                self.instruments_inst
+                                    .resize(idx + 1, PendingScopeInstLots::default());
+                            }
+                            let e = &mut self.instruments_inst[idx];
+                            e.buy_lots =
+                                e.buy_lots.saturating_sub(old_buys).saturating_add(new_buys);
+                            e.sell_lots = e
+                                .sell_lots
+                                .saturating_sub(old_sells)
+                                .saturating_add(new_sells);
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let (tag, id) = scope_key_parts(scope);
+            let key = (tag, id, instrument.0);
+            let slot = if let Some(s) = self.inst_lots_map.get(key) {
+                s
+            } else {
+                let s = self.inst_lots_vec.len();
+                self.inst_lots_vec.push(PendingScopeInstLots::default());
+                self.inst_lots_map.insert(key, s);
+                s
+            };
+            inst_lots_slots[i] = slot;
+            let e = &mut self.inst_lots_vec[slot];
+            e.buy_lots = e.buy_lots.saturating_sub(old_buys).saturating_add(new_buys);
+            e.sell_lots = e
+                .sell_lots
+                .saturating_sub(old_sells)
+                .saturating_add(new_sells);
         }
     }
 }
@@ -1243,8 +1330,10 @@ pub trait AdmissionEngine {
 /// orders/holds remain within pre-sized capacities.
 ///
 /// Cloning an [`AdmissionGate`] preserves all committed orders, positions, marks, and limits,
-/// assigns a fresh monotonic `gate_id`, and clears any cloned in-flight pending holds so holds
-/// from the original gate can never settle or collide on the clone.
+/// assigns a fresh monotonic `gate_id` **without** privileged access (use
+/// [`AdmissionGate::clone_with_cap`] to obtain a matching [`PrivilegedCap`]), and clears any
+/// cloned in-flight pending holds so holds from the original gate can never settle or collide on
+/// the clone.
 #[derive(Debug)]
 pub struct AdmissionGate {
     gate_id: u64,
@@ -1285,14 +1374,19 @@ pub struct AdmissionGate {
     rule_cache_body_epoch: u64,
 }
 
+/// Plain [`Clone::clone`] assigns a fresh `gate_id` and yields a gate **without** privileged
+/// access (neither the original [`PrivilegedCap`] nor any newly minted token works on the clone).
+/// Use [`AdmissionGate::clone_with_cap`] when transferring privileged authority to a standby clone.
 impl Clone for AdmissionGate {
     fn clone(&self) -> Self {
         let gate_id = NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed);
+        let hierarchy = self.hierarchy.clone();
+        let body_epoch = hierarchy.config_epoch();
         let mut cloned = Self {
             gate_id,
             config: self.config,
             tier_table: self.tier_table.clone(),
-            hierarchy: self.hierarchy.clone(),
+            hierarchy,
             scope_orders: self.scope_orders.clone(),
             pending_scope_ledger: PendingScopeLedger::with_capacity(
                 self.pending_scope_ledger.sparse_stats.len().max(16),
@@ -1327,7 +1421,7 @@ impl Clone for AdmissionGate {
             rule_cache_body_buckets: Vec::new(),
             rule_cache_body_hashes: Vec::new(),
             rule_cache_body_live: 0,
-            rule_cache_body_epoch: self.hierarchy.config_epoch(),
+            rule_cache_body_epoch: body_epoch,
         };
         for acct in &mut cloned.accounts {
             acct.pending_reserved_cash = 0;
@@ -1492,6 +1586,28 @@ impl AdmissionGate {
     #[must_use]
     pub const fn gate_id(&self) -> u64 {
         self.gate_id
+    }
+
+    /// Clones this [`AdmissionGate`] along with a freshly minted [`PrivilegedCap`] bound to the
+    /// cloned gate, provided `cap` authorizes `self` and `enable_privileged_cap` is enabled.
+    ///
+    /// Plain [`Clone::clone`] yields a gate without privileged access.
+    ///
+    /// # Errors
+    /// Returns [`RejectReason::InvalidState`] if `enable_privileged_cap` is `false` or `cap`
+    /// does not match `self.gate_id()`.
+    pub fn clone_with_cap(
+        &self,
+        cap: &PrivilegedCap,
+    ) -> Result<(Self, PrivilegedCap), RejectReason> {
+        if !self.config.enable_privileged_cap || cap.gate_id != self.gate_id {
+            return Err(RejectReason::InvalidState);
+        }
+        let cloned = self.clone();
+        let new_cap = PrivilegedCap {
+            gate_id: cloned.gate_id,
+        };
+        Ok((cloned, new_cap))
     }
 
     /// Mutable access to underlying 6-level hierarchical limits and kill switches.
@@ -4579,6 +4695,8 @@ impl AdmissionGate {
             buyback_reserved_cash: cand_buyback_res,
             replaces_order,
             delta_open_orders,
+            reserved_cash,
+            reserved_base,
             delta_reserved_cash,
             delta_reserved_base,
             delta_spot_res_cash,
@@ -6336,45 +6454,238 @@ impl AdmissionEngine for AdmissionGate {
             contract_den,
             mark_seq,
             true,
-            true,
+            false,
             false,
         );
+        let new_spot_res = if is_spot_buy { new_reserved_cash } else { 0 };
         let mut rcursor = self.live_orders[slot].pending_resize_head;
         while let Some(pslot) = rcursor {
-            let (next_r, ph_active, ph_in_ledger, ph_notional, old_applied, ph_side, ph_chain) = {
-                let ph = &self.pending_holds[pslot];
-                (
-                    ph.next_resize_for_live,
-                    ph.active,
-                    ph.in_pending_scope_ledger,
-                    ph.order_notional,
-                    ph.applied_scope_notional,
-                    ph.side,
-                    ph.scope_chain,
-                )
-            };
-            rcursor = next_r;
-            if !ph_active {
+            let mut ph = self.pending_holds[pslot];
+            rcursor = ph.next_resize_for_live;
+            if !ph.active {
                 continue;
             }
-            let new_extra = ph_notional.saturating_sub(new_remaining_notional);
-            if ph_in_ledger {
-                if new_extra > old_applied {
+
+            let ph_is_spot_buy =
+                ph.res_excluded && ph.kind == InstrumentKind::Spot && ph.side == Side::Buy;
+            let ph_is_spot_sell = ph.kind == InstrumentKind::Spot && ph.side == Side::Sell;
+
+            let new_d_cash = ph
+                .reserved_cash
+                .checked_sub(new_reserved_cash)
+                .map_or(0, |v| v.max(0));
+            let new_d_base = ph.reserved_base.saturating_sub(new_reserved_base);
+            let new_d_spot = if ph_is_spot_buy {
+                ph.reserved_cash
+                    .checked_sub(new_spot_res)
+                    .map_or(0, |v| v.max(0))
+            } else {
+                0
+            };
+            let new_d_buyback = ph
+                .buyback_reserved_cash
+                .checked_sub(new_buyback_cash)
+                .map_or(0, |v| v.max(0));
+
+            let (new_d_buys, new_d_sells, new_d_frag, new_d_raw, new_d_cb, new_d_cs) =
+                if ph_is_spot_buy || ph_is_spot_sell {
+                    (0, 0, 0, 0, 0, 0)
+                } else {
+                    let cand_cash_move = if self.config.fill_subset_semantics
+                        == FillSubsetSemantics::AllOrdersFilled
+                    {
+                        order_cash_signed_cq(
+                            self.config.cash_quantum,
+                            ph.side,
+                            ph.qty_lots,
+                            ph.limit_price_ticks,
+                            ph.lot_size,
+                            ph.contract_num,
+                            ph.contract_den,
+                        )
+                        .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if ph.side == side {
+                        let (old_frag_at_cur, old_raw_at_cur) = if new_remaining == 0 {
+                            (0, 0)
+                        } else if mark_price_ticks == ph.mark_price_ticks
+                            && index_price_ticks == ph.index_price_ticks
+                        {
+                            (new_frag_loss, new_raw_loss)
+                        } else if is_spot_buy || is_spot_sell {
+                            (0, 0)
+                        } else {
+                            let d_lot_at_ph = per_lot_mark_delta_and_principal(
+                                side,
+                                limit_price_ticks,
+                                ph.mark_price_ticks,
+                                lot_size,
+                                contract_num,
+                                contract_den,
+                                self.config.cash_quantum,
+                            )
+                            .map_or(d_lot, |(dl, _)| dl);
+                            let raw_at_ph = i128::from(new_remaining).saturating_mul(d_lot_at_ph);
+                            let frag_at_ph = match self.config.fee_treatment {
+                                FeeTreatment::Adr0014 => raw_at_ph.max(0),
+                                FeeTreatment::RestingFeesIncluded => {
+                                    if side == Side::Sell
+                                        && self.live_orders[slot].sell_fee_bound
+                                            == SellFeeBound::RequiresCertifiedIntervalBound
+                                    {
+                                        new_frag_loss
+                                    } else {
+                                        let per_lot_comb =
+                                            d_lot_at_ph.saturating_add(per_lot_fee_slack).max(0);
+                                        i128::from(new_remaining).saturating_mul(per_lot_comb)
+                                    }
+                                }
+                            };
+                            (frag_at_ph, raw_at_ph)
+                        };
+                        let db = if ph.side == Side::Buy {
+                            ph.qty_lots.saturating_sub(new_remaining)
+                        } else {
+                            0
+                        };
+                        let ds = if ph.side == Side::Sell {
+                            ph.qty_lots.saturating_sub(new_remaining)
+                        } else {
+                            0
+                        };
+                        let df = ph
+                            .frag_loss_quanta
+                            .checked_sub(old_frag_at_cur)
+                            .map_or(0, |v| v.max(0));
+                        let dr = ph
+                            .raw_loss_quanta
+                            .max(0)
+                            .checked_sub(old_raw_at_cur.max(0))
+                            .map_or(0, |v| v.max(0));
+                        let (dcb, dcs) = if self.config.fill_subset_semantics
+                            == FillSubsetSemantics::AllOrdersFilled
+                        {
+                            let diff = cand_cash_move.saturating_sub(new_cash_net);
+                            match ph.side {
+                                Side::Buy => (
+                                    if ph.qty_lots > new_remaining {
+                                        diff
+                                    } else {
+                                        diff.min(0)
+                                    },
+                                    0,
+                                ),
+                                Side::Sell => (
+                                    0,
+                                    if ph.qty_lots > new_remaining {
+                                        diff
+                                    } else {
+                                        diff.min(0)
+                                    },
+                                ),
+                            }
+                        } else {
+                            (0, 0)
+                        };
+                        (db, ds, df, dr, dcb, dcs)
+                    } else {
+                        let db = if ph.side == Side::Buy { ph.qty_lots } else { 0 };
+                        let ds = if ph.side == Side::Sell {
+                            ph.qty_lots
+                        } else {
+                            0
+                        };
+                        let (dcb, dcs) = match ph.side {
+                            Side::Buy => (cand_cash_move, 0),
+                            Side::Sell => (0, cand_cash_move),
+                        };
+                        (
+                            db,
+                            ds,
+                            ph.frag_loss_quanta,
+                            ph.raw_loss_quanta.max(0),
+                            dcb,
+                            dcs,
+                        )
+                    }
+                };
+
+            {
+                let acct = &mut self.accounts[acct_slot];
+                acct.pending_reserved_cash =
+                    acct.pending_reserved_cash - ph.delta_reserved_cash + new_d_cash;
+                acct.pending_reserved_base = acct
+                    .pending_reserved_base
+                    .saturating_sub(ph.delta_reserved_base)
+                    .saturating_add(new_d_base);
+                acct.pending_spot_res_cash =
+                    acct.pending_spot_res_cash - ph.delta_spot_res_cash + new_d_spot;
+                acct.pending_buyback_cash =
+                    acct.pending_buyback_cash - ph.delta_buyback_cash + new_d_buyback;
+            }
+            {
+                let l = &mut self.acct_lines[line_slot];
+                l.pending_buys = l
+                    .pending_buys
+                    .saturating_sub(ph.delta_buys)
+                    .saturating_add(new_d_buys);
+                l.pending_sells = l
+                    .pending_sells
+                    .saturating_sub(ph.delta_sells)
+                    .saturating_add(new_d_sells);
+                l.pending_frag_loss = l.pending_frag_loss - ph.delta_frag_loss + new_d_frag;
+                l.pending_raw_loss_pos = l.pending_raw_loss_pos - ph.delta_raw_loss_pos + new_d_raw;
+                l.pending_cash_buy = l.pending_cash_buy - ph.delta_cash_buy + new_d_cb;
+                l.pending_cash_sell = l.pending_cash_sell - ph.delta_cash_sell + new_d_cs;
+                l.pending_base = l
+                    .pending_base
+                    .saturating_sub(ph.delta_reserved_base)
+                    .saturating_add(new_d_base);
+            }
+
+            let new_extra = ph.order_notional.saturating_sub(new_remaining_notional);
+            if ph.in_pending_scope_ledger {
+                if new_extra > ph.applied_scope_notional {
                     self.pending_scope_ledger.add_notional(
-                        &ph_chain,
-                        ph_side,
-                        new_extra - old_applied,
+                        &ph.scope_chain,
+                        ph.side,
+                        new_extra - ph.applied_scope_notional,
                     );
-                } else if new_extra < old_applied {
+                } else if new_extra < ph.applied_scope_notional {
                     self.pending_scope_ledger.sub_notional(
-                        &ph_chain,
-                        ph_side,
-                        old_applied - new_extra,
+                        &ph.scope_chain,
+                        ph.side,
+                        ph.applied_scope_notional - new_extra,
                     );
                 }
+                self.pending_scope_ledger.adjust_inst_lots(
+                    &ph.scope_chain,
+                    instrument_id,
+                    ph.delta_buys,
+                    ph.delta_sells,
+                    new_d_buys,
+                    new_d_sells,
+                    &mut ph.inst_lots_slots,
+                );
             }
-            self.pending_holds[pslot].applied_scope_notional = new_extra;
+
+            let stored_ph = &mut self.pending_holds[pslot];
+            stored_ph.delta_reserved_cash = new_d_cash;
+            stored_ph.delta_reserved_base = new_d_base;
+            stored_ph.delta_spot_res_cash = new_d_spot;
+            stored_ph.delta_buyback_cash = new_d_buyback;
+            stored_ph.delta_buys = new_d_buys;
+            stored_ph.delta_sells = new_d_sells;
+            stored_ph.delta_frag_loss = new_d_frag;
+            stored_ph.delta_raw_loss_pos = new_d_raw;
+            stored_ph.delta_cash_buy = new_d_cb;
+            stored_ph.delta_cash_sell = new_d_cs;
+            stored_ph.applied_scope_notional = new_extra;
+            stored_ph.inst_lots_slots = ph.inst_lots_slots;
         }
+        self.update_line_cached_req(acct_slot, line_slot);
 
         self.scope_orders.record_fill_order(
             &scope_chain,
