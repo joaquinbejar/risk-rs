@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use risk_rs::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    DenseScenarioCache, DenseScenarioConfig, FeeTreatment, FillSubsetSemantics, HierarchicalGate,
-    IncrementalAccountCache, InstrumentId, InstrumentKind, KillSwitchMode, LinearMarginTier,
-    LinearTierTable, NewOrderInput, OrderCheckInput, OrderId, OrderLimits, PositionEntry,
-    PreTradeGate, RiskContext, RiskError, ScaledTokenBucket, ScopeAggregateThresholds,
-    ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side, StrategyId, TimestampNs,
-    UnderlyingId, VenueId, ZeroFeeModel,
+    CompiledScopeRule, DenseScenarioCache, DenseScenarioConfig, FeeTreatment, FillSubsetSemantics,
+    HierarchicalGate, IncrementalAccountCache, InstrumentId, InstrumentKind, KillSwitchMode,
+    LinearMarginTier, LinearTierTable, NewOrderInput, OrderCheckInput, OrderId, OrderLimits,
+    PositionEntry, PreTradeGate, RestingOrderExposure, RiskContext, RiskError, ScaledTokenBucket,
+    ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side,
+    StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
 };
 
 #[cfg(feature = "analytics")]
@@ -27,9 +27,9 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "decimal")]
 use risk_rs::{
-    Decimal, Delta, ExpiryBucket, Gamma, GreeksLimits, GreeksPosition, PortfolioGreeks,
-    RhoPerRatePoint, StressEngine, StressPosition, StressScenario, ThetaPerDay, UnderlyingShock,
-    UnitGreeks, Vanna, VegaPerVolPoint, Volga,
+    Decimal, Delta, ExpiryBucket, Gamma, GreeksLimits, GreeksPosition, GreeksTotals,
+    PortfolioGreeks, RhoPerRatePoint, StressEngine, StressPosition, StressScenario, ThetaPerDay,
+    UnderlyingShock, UnitGreeks, Vanna, VegaPerVolPoint, Volga,
 };
 
 struct BenchHost {
@@ -176,6 +176,323 @@ fn perp_order(inst: u64, side: Side, qty: u64, px: u128) -> NewOrderInput {
         index_price_ticks: px,
         tick_size: 1,
         is_cancel: false,
+    }
+}
+
+fn resting_order(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> RestingOrderExposure {
+    RestingOrderExposure {
+        instrument_id: InstrumentId(inst),
+        kind: InstrumentKind::LinearFutureOrPerp,
+        side,
+        qty_lots: qty,
+        limit_price_ticks: limit,
+        mark_price_ticks: mark,
+        index_price_ticks: mark,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        tick_size: 1,
+        frag_loss_quanta: 0,
+        raw_loss_quanta: 0,
+        res_excluded: false,
+        res_quanta: (qty as i128) * (limit as i128) / 10,
+    }
+}
+
+fn setup_admission_pr(
+    p: usize,
+    r: usize,
+    tiers: &LinearTierTable,
+    init_ver: Option<u64>,
+) -> (AdmissionGate, BenchHost, BenchHost) {
+    let mut adm = AdmissionGate::new(AdmissionGateConfig::with_capacities(r + 512), tiers.clone())
+        .unwrap()
+        .0;
+    let insts: Vec<InstrumentId> = (1..=p as u64).map(InstrumentId).collect();
+    adm.pre_register_instruments(AccountId(1), &insts);
+    for inst in 1..=p as u64 {
+        adm.pre_register(AccountId(1), &make_ctx(1, inst).scope_chain());
+    }
+    adm.pre_register(AccountId(2), &make_ctx(2, 9_000_000).scope_chain());
+    let host_a = BenchHost::new(
+        (1..=p as u64).map(|id| perp_pos(id, 10, 100)).collect(),
+        1_000_000_000_000,
+    );
+    let host_b = BenchHost::new(Vec::new(), 1_000_000_000_000);
+    for k in 0..r as u64 {
+        let inst = (k % (p as u64)) + 1;
+        let o = perp_order(inst, Side::Buy, 5, 100);
+        let c_inst = make_ctx(1, inst);
+        let h = match init_ver {
+            Some(ver) => adm
+                .reserve_with_positions_version(
+                    &c_inst,
+                    &o,
+                    &host_a,
+                    &host_a,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(1),
+                    ver,
+                )
+                .unwrap(),
+            None => adm
+                .reserve(
+                    &c_inst,
+                    &o,
+                    &host_a,
+                    &host_a,
+                    &ZeroFeeModel,
+                    None,
+                    None,
+                    TimestampNs(1),
+                )
+                .unwrap(),
+        };
+        adm.commit(h, OrderId(1_000_000 + k));
+    }
+    (adm, host_a, host_b)
+}
+
+fn bench_admission_moving_marks(rows: &mut Vec<BenchStats>, tiers: &LinearTierTable) {
+    let ctx_a = make_ctx(1, 1);
+    let ctx_b = make_ctx(2, 9_000_000);
+
+    for &(
+        p,
+        r,
+        n_cand,
+        n_cand_ver,
+        n_all,
+        n_all_ver,
+        n_unrel,
+        n_unrel_ver,
+        batch_fast,
+        batch_all,
+    ) in &[
+        (
+            1_usize,
+            100_usize,
+            "admission_cand_mark_move_p1_r100",
+            "admission_cand_mark_move_versioned_p1_r100",
+            "admission_all_pos_marks_move_p1_r100",
+            "admission_all_pos_marks_move_versioned_p1_r100",
+            "admission_unrelated_acct_mark_move_p1_r100",
+            "admission_unrelated_acct_mark_move_versioned_p1_r100",
+            128_usize,
+            128_usize,
+        ),
+        (
+            32_usize,
+            100_usize,
+            "admission_cand_mark_move_p32_r100",
+            "admission_cand_mark_move_versioned_p32_r100",
+            "admission_all_pos_marks_move_p32_r100",
+            "admission_all_pos_marks_move_versioned_p32_r100",
+            "admission_unrelated_acct_mark_move_p32_r100",
+            "admission_unrelated_acct_mark_move_versioned_p32_r100",
+            64_usize,
+            32_usize,
+        ),
+        (
+            100_usize,
+            1_000_usize,
+            "admission_cand_mark_move_p100_r1000",
+            "admission_cand_mark_move_versioned_p100_r1000",
+            "admission_all_pos_marks_move_p100_r1000",
+            "admission_all_pos_marks_move_versioned_p100_r1000",
+            "admission_unrelated_acct_mark_move_p100_r1000",
+            "admission_unrelated_acct_mark_move_versioned_p100_r1000",
+            32_usize,
+            8_usize,
+        ),
+    ] {
+        // 1) Candidate mark changes every call (100 <-> 101).
+        {
+            let (mut adm, host_a, _) = setup_admission_pr(p, r, tiers, None);
+            let mut tick = 0_u128;
+            rows.push(measure_custom(n_cand, batch_fast, 500, || {
+                tick = 1 - tick;
+                let m = 100 + tick;
+                let cand = perp_order(1, Side::Buy, 5, m);
+                let hold = adm
+                    .reserve(
+                        &ctx_a,
+                        black_box(&cand),
+                        &host_a,
+                        &host_a,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm.rollback(hold);
+            }));
+        }
+
+        // 1b) Candidate mark changes every call via `reserve_with_positions_version` (constant version).
+        {
+            let (mut adm, host_a, _) = setup_admission_pr(p, r, tiers, Some(1));
+            let mut tick = 0_u128;
+            rows.push(measure_custom(n_cand_ver, batch_fast, 500, || {
+                tick = 1 - tick;
+                let m = 100 + tick;
+                let cand = perp_order(1, Side::Buy, 5, m);
+                let hold = adm
+                    .reserve_with_positions_version(
+                        &ctx_a,
+                        black_box(&cand),
+                        &host_a,
+                        &host_a,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                        1,
+                    )
+                    .unwrap();
+                adm.rollback(hold);
+            }));
+        }
+
+        // 2a) All P position marks change every call (100 <-> 101) via `reserve`.
+        {
+            let (mut adm, mut host_a, _) = setup_admission_pr(p, r, tiers, None);
+            let mut tick = 0_u128;
+            rows.push(measure_custom(n_all, batch_all, 500, || {
+                tick = 1 - tick;
+                let m = 100 + tick;
+                for pos in &mut host_a.pos {
+                    pos.mark_price_ticks = m;
+                    pos.index_price_ticks = m;
+                }
+                let cand = perp_order(1, Side::Buy, 5, m);
+                let hold = adm
+                    .reserve(
+                        &ctx_a,
+                        black_box(&cand),
+                        black_box(&host_a),
+                        &host_a,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm.rollback(hold);
+            }));
+        }
+
+        // 2b) All P position marks change every call (100 <-> 101) via `reserve_with_positions_version`.
+        {
+            let (mut adm, mut host_a, _) = setup_admission_pr(p, r, tiers, Some(1));
+            let mut tick = 0_u128;
+            let mut ver = 1_u64;
+            rows.push(measure_custom(n_all_ver, batch_all, 500, || {
+                tick = 1 - tick;
+                ver += 1;
+                let m = 100 + tick;
+                for pos in &mut host_a.pos {
+                    pos.mark_price_ticks = m;
+                    pos.index_price_ticks = m;
+                }
+                let cand = perp_order(1, Side::Buy, 5, m);
+                let hold = adm
+                    .reserve_with_positions_version(
+                        &ctx_a,
+                        black_box(&cand),
+                        black_box(&host_a),
+                        &host_a,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                        ver,
+                    )
+                    .unwrap();
+                adm.rollback(hold);
+            }));
+        }
+
+        // 3a) Unrelated Account B moves mark on InstrumentId(9_000_000) while Account A reserves on unchanged marks (`reserve`).
+        {
+            let (mut adm, host_a, host_b) = setup_admission_pr(p, r, tiers, None);
+            let mut tick = 0_u128;
+            let cand_a = perp_order(1, Side::Buy, 5, 100);
+            rows.push(measure_custom(n_unrel, batch_fast, 500, || {
+                tick = 1 - tick;
+                let m = 100 + tick;
+                let cand_b = perp_order(9_000_000, Side::Buy, 1, m);
+                let hb = adm
+                    .reserve(
+                        &ctx_b,
+                        black_box(&cand_b),
+                        &host_b,
+                        &host_b,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm.rollback(hb);
+                let ha = adm
+                    .reserve(
+                        &ctx_a,
+                        black_box(&cand_a),
+                        &host_a,
+                        &host_a,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                    )
+                    .unwrap();
+                adm.rollback(ha);
+            }));
+        }
+
+        // 3b) Same cross-account mark isolation via `reserve_with_positions_version`.
+        {
+            let (mut adm, host_a, host_b) = setup_admission_pr(p, r, tiers, Some(1));
+            let mut tick = 0_u128;
+            let cand_a = perp_order(1, Side::Buy, 5, 100);
+            rows.push(measure_custom(n_unrel_ver, batch_fast, 500, || {
+                tick = 1 - tick;
+                let m = 100 + tick;
+                let cand_b = perp_order(9_000_000, Side::Buy, 1, m);
+                let hb = adm
+                    .reserve_with_positions_version(
+                        &ctx_b,
+                        black_box(&cand_b),
+                        &host_b,
+                        &host_b,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                        1,
+                    )
+                    .unwrap();
+                adm.rollback(hb);
+                let ha = adm
+                    .reserve_with_positions_version(
+                        &ctx_a,
+                        black_box(&cand_a),
+                        &host_a,
+                        &host_a,
+                        &ZeroFeeModel,
+                        None,
+                        None,
+                        TimestampNs(2),
+                        1,
+                    )
+                    .unwrap();
+                adm.rollback(ha);
+            }));
+        }
     }
 }
 
@@ -368,6 +685,47 @@ fn main() {
         },
     ));
 
+    let compiled_entries: Vec<(RiskContext, NewOrderInput, CompiledScopeRule)> = (0..256_u64)
+        .map(|i| {
+            let mut s = 0x9E37_79B9_7F4A_7C15_u64 ^ i.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let r = s >> 16;
+            let inst = 1_000_000 + (r % 10_000);
+            let cx = RiskContext {
+                venue: VenueId(1),
+                account: AccountId((r >> 8) % 100_000),
+                strategy: StrategyId((r >> 20) % 10_000),
+                underlying: UnderlyingId((r >> 30) % 1_000),
+                instrument: InstrumentId(inst),
+            };
+            let o = perp_order(inst, Side::Buy, 5, 100);
+            let rule = h_gate.compile_rule(&cx);
+            (cx, o, rule)
+        })
+        .collect();
+    let mut comp_idx = 0_usize;
+    rows.push(measure_custom(
+        "hierarchical_gate_6level_compiled_replaced",
+        64,
+        1_000,
+        || {
+            comp_idx = (comp_idx + 1) & 255;
+            let (cx, o, rule) = &compiled_entries[comp_idx];
+            let _ = black_box(black_box(&h_gate).evaluate_compiled_with_replaced(
+                black_box(cx),
+                black_box(rule),
+                black_box(o),
+                10,
+                0,
+                &host_1pos,
+                black_box(&ledger),
+                None,
+                TimestampNs(10),
+                Some((Side::Buy, 2, 200)),
+            ));
+        },
+    ));
+
     // --- ScaledTokenBucket ---
     let mut tb = ScaledTokenBucket::new(1_000_000, 100_000, TimestampNs(0), true).unwrap();
     let mut ts = 1_u64;
@@ -458,6 +816,114 @@ fn main() {
         },
     ));
 
+    // IncrementalAccountCache: versioned O(1) vs fresh slice addresses O(P+R) vs incremental cycle.
+    let pos_100a: Vec<PositionEntry> = (1..=100_u64).map(|id| perp_pos(id, 10, 100)).collect();
+    let pos_100b = pos_100a.clone();
+    let rest_100a: Vec<RestingOrderExposure> = (1..=100_u64)
+        .map(|id| resting_order(id, Side::Buy, 5, 100, 100))
+        .collect();
+    let rest_100b = rest_100a.clone();
+    let mut cache_ver = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_ver.rebuild(&pos_100a, &rest_100a, 1);
+    rows.push(measure_custom(
+        "incremental_cache_evaluate_versioned_100p_100r",
+        512,
+        2_000,
+        || {
+            let _ = black_box(
+                cache_ver
+                    .evaluate_candidate_versioned(
+                        1_000_000_000,
+                        &pos_100a,
+                        &rest_100a,
+                        1,
+                        black_box(&new_ord),
+                        &ZeroFeeModel,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        },
+    ));
+
+    let mut cache_fresh = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_fresh.rebuild(&pos_100a, &rest_100a, 0);
+    let mut slice_flip = false;
+    rows.push(measure_custom(
+        "incremental_cache_evaluate_fresh_slice_100p_100r",
+        64,
+        1_000,
+        || {
+            slice_flip = !slice_flip;
+            let (p_slice, r_slice) = if slice_flip {
+                (&pos_100a[..], &rest_100a[..])
+            } else {
+                (&pos_100b[..], &rest_100b[..])
+            };
+            let _ = black_box(
+                cache_fresh
+                    .evaluate_candidate(
+                        1_000_000_000,
+                        black_box(p_slice),
+                        black_box(r_slice),
+                        black_box(&new_ord),
+                        &ZeroFeeModel,
+                        None,
+                    )
+                    .unwrap(),
+            );
+        },
+    ));
+
+    let mut cache_cycle = IncrementalAccountCache::new(
+        AccountId(1),
+        FillSubsetSemantics::WorstCaseFillSubset,
+        FeeTreatment::RestingFeesIncluded,
+        tiers.clone(),
+    )
+    .unwrap();
+    cache_cycle.rebuild(&pos_100a, &[], 0);
+    let cycle_buy = resting_order(1, Side::Buy, 5, 100, 100);
+    let cycle_sell = resting_order(1, Side::Sell, 5, 101, 101);
+    let mut cycle_flip = false;
+    rows.push(measure_custom(
+        "incremental_cache_incremental_cycle",
+        128,
+        1_000,
+        || {
+            cycle_flip = !cycle_flip;
+            if cycle_flip {
+                cache_cycle.apply_order(black_box(&cycle_buy)).unwrap();
+                cache_cycle
+                    .on_mark_with_losses(InstrumentId(1), 101, 101, 0, 0)
+                    .unwrap();
+                cache_cycle.on_mark(InstrumentId(2), 101, 101).unwrap();
+                cache_cycle.on_fill(black_box(&cycle_buy), None, 5).unwrap();
+            } else {
+                cache_cycle.apply_order(black_box(&cycle_sell)).unwrap();
+                cache_cycle
+                    .on_mark_with_losses(InstrumentId(1), 100, 100, 0, 0)
+                    .unwrap();
+                cache_cycle.on_mark(InstrumentId(2), 100, 100).unwrap();
+                cache_cycle
+                    .on_fill(black_box(&cycle_sell), None, 5)
+                    .unwrap();
+            }
+        },
+    ));
+
     // --- DenseScenarioCache S=15 (20 legs, 20 orders) ---
     {
         let ds_cfg = DenseScenarioConfig {
@@ -490,6 +956,55 @@ fn main() {
                             black_box(&ds_d),
                             100,
                             100,
+                        )
+                        .unwrap(),
+                );
+            },
+        ));
+
+        for leg_idx in 0..20 {
+            ds_cache
+                .add_leg_delta(&ds_legs[leg_idx * 15..(leg_idx + 1) * 15])
+                .unwrap();
+        }
+        for ord_idx in 0..20 {
+            ds_cache
+                .add_order(&ds_orders[ord_idx * 15..(ord_idx + 1) * 15], ds_d[ord_idx])
+                .unwrap();
+        }
+        ds_cache.set_floors(100, 100);
+        let leg_old: Vec<i128> = (0..15).map(|i| (i as i128 - 7) * 1_000).collect();
+        let leg_new: Vec<i128> = (0..15).map(|i| (i as i128 - 6) * 1_100).collect();
+        let mut leg_flip = false;
+        rows.push(measure_custom(
+            "dense_scenario_cache_s15_apply_leg_delta",
+            1024,
+            2_000,
+            || {
+                leg_flip = !leg_flip;
+                let (old_s, new_s) = if leg_flip {
+                    (&leg_old[..], &leg_new[..])
+                } else {
+                    (&leg_new[..], &leg_old[..])
+                };
+                ds_cache
+                    .apply_leg_delta(Some(black_box(old_s)), Some(black_box(new_s)))
+                    .unwrap();
+            },
+        ));
+        let cand_losses: Vec<i128> = (0..15).map(|i| (i as i128) * 500).collect();
+        rows.push(measure_custom(
+            "dense_scenario_cache_s15_evaluate_candidate_delta",
+            1024,
+            2_000,
+            || {
+                let _ = black_box(
+                    ds_cache
+                        .evaluate_candidate_delta(
+                            black_box(&cand_losses),
+                            black_box(250),
+                            black_box(50),
+                            black_box(25),
                         )
                         .unwrap(),
                 );
@@ -883,6 +1398,8 @@ fn main() {
         }
     }
 
+    bench_admission_moving_marks(&mut rows, &tiers);
+
     #[cfg(feature = "decimal")]
     {
         let ug = UnitGreeks {
@@ -939,6 +1456,39 @@ fn main() {
                         )
                         .is_ok(),
                 );
+            },
+        ));
+
+        let mut pg_fill = pg;
+        let fill_pos = GreeksTotals::from_scaled(
+            Decimal::new(300, 0),
+            Decimal::new(6_512_345, 2),
+            Decimal::new(11, 1),
+            &ug,
+        )
+        .unwrap();
+        let fill_neg = GreeksTotals::from_scaled(
+            Decimal::new(-300, 0),
+            Decimal::new(6_512_345, 2),
+            Decimal::new(11, 1),
+            &ug,
+        )
+        .unwrap();
+        let mut fill_flip = false;
+        rows.push(measure_custom(
+            "portfolio_greeks_apply_fill",
+            1024,
+            2_000,
+            || {
+                fill_flip = !fill_flip;
+                let delta = if fill_flip { fill_pos } else { fill_neg };
+                pg_fill
+                    .apply_fill(
+                        UnderlyingId(1),
+                        ExpiryBucket::OneToSevenDays,
+                        black_box(delta),
+                    )
+                    .unwrap();
             },
         ));
 
