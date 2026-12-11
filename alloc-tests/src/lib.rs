@@ -196,6 +196,32 @@ mod tests {
         adm.on_fill(OrderId(1), 5, 0, 0);
         adm.release(OrderId(1));
 
+        // Issue #28: zero allocations for OrderId >= 1_000_000 (single order cycles).
+        for k in 0..1_000_u64 {
+            let oid = OrderId(1_000_000 + k);
+            let h = adm
+                .reserve(&ctx, &ord, &host, &host, &ZeroFeeModel, None, None, TimestampNs(1))
+                .unwrap();
+            adm.commit(h, oid);
+            adm.on_fill(oid, 5, 0, 0);
+            adm.release(oid);
+        }
+
+        // Issue #28: zero allocations with OrderId >= 2_000_000 and sliding window of 64 live orders.
+        for k in 0..10_000_u64 {
+            let oid = OrderId(2_000_000 + k);
+            let h = adm
+                .reserve(&ctx, &ord, &host, &host, &ZeroFeeModel, None, None, TimestampNs(1))
+                .unwrap();
+            adm.commit(h, oid);
+            if k >= 64 {
+                adm.release(OrderId(2_000_000 + k - 64));
+            }
+        }
+        for k in (10_000 - 64)..10_000_u64 {
+            adm.release(OrderId(2_000_000 + k));
+        }
+
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
         assert_eq!(end, start, "expected 0 heap allocations on fast paths");
     }
