@@ -10,12 +10,16 @@
 
 pub mod admission;
 pub mod gate;
+#[cfg(feature = "decimal")]
+pub mod greeks;
 pub mod incremental;
 pub mod kill_switch;
 pub mod limits;
 #[cfg(feature = "margin")]
 pub mod margin_adapter;
 pub mod rate_limit;
+#[cfg(feature = "decimal")]
+pub mod stress;
 pub mod traits;
 pub mod types;
 
@@ -24,6 +28,13 @@ pub use admission::{
 };
 pub use gate::{
     HierarchicalGate, PreTradeGate, is_per_instrument_reducing, is_risk_reducing_input,
+};
+#[cfg(feature = "decimal")]
+pub use greeks::{
+    Delta, ExpiryBucket, Gamma, GreeksLimits, GreeksPosition, GreeksTotals, PortfolioGreeks,
+    RhoPerRatePoint, ThetaPerDay, UnitGreeks, Vanna, VegaPerVolPoint, VenueExposure,
+    VenueExposureLimits, Volga, check_days_to_liquidate, check_oi_concentration,
+    check_venue_exposure,
 };
 pub use incremental::{
     CacheStats, DenseScenarioCache, DenseScenarioConfig, IncrementalAccountCache, LinearMarginTier,
@@ -42,6 +53,8 @@ pub use rate_limit::{
 };
 #[cfg(feature = "decimal")]
 pub use rust_decimal::Decimal;
+#[cfg(feature = "decimal")]
+pub use stress::{StressEngine, StressPosition, StressReport, StressScenario, UnderlyingShock};
 pub use traits::{
     AccountExposureView, FeeModel, MarginOracle, MarginQuery, MarginResult, PriceSource,
     ProportionalFeeModel, RestingOrderExposure, ScopeExposureView, UnderlyingCappedFeeModel,
