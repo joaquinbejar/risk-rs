@@ -3575,6 +3575,125 @@ fn bench_incremental_resting_index(
             },
         );
 
+        // Issue #160 (R14-03): Z1 closing fill (q: +1 -> 0) and Z3 remove_position with an
+        // off-mark quote placed while positioned still resting on a K=10,000 uniform line.
+        let z1_x0 = resting_order_with_fee(
+            0,
+            Side::Sell,
+            1_000_000_000,
+            200,
+            100,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let z1_y0 = resting_order_with_fee(
+            0,
+            Side::Buy,
+            1_000_000_000,
+            95,
+            100,
+            FeeTreatment::RestingFeesIncluded,
+            prop_fee,
+        );
+        let mut z1_init = uniform_10k.clone();
+        z1_init.push(z1_x0);
+        z1_init.push(z1_y0);
+        let mut cache_z1 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_z1.reserve_resting_capacity_with_mark_pairs(k + 16, 16);
+        cache_z1.rebuild(&[], &z1_init, 1);
+        let mut z1_x = z1_x0;
+        let mut z1_y = z1_y0;
+
+        let mut cache_z3 = IncrementalAccountCache::new(
+            AccountId(1),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        cache_z3.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+        cache_z3.rebuild(&[], &uniform_10k, 1);
+
+        let mut group_z = c.benchmark_group("incremental_cache_z1_z3_position_close_10000r");
+        group_z.sample_size(30);
+        group_z.warm_up_time(std::time::Duration::from_millis(20));
+        group_z.measurement_time(std::time::Duration::from_millis(100));
+        group_z.bench_function(
+            "incremental_cache_z1_quote_while_positioned_closing_fill_10000r",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        if z1_x.qty_lots <= 2 || z1_y.qty_lots <= 2 {
+                            cache_z1.remove_order(&z1_x).unwrap();
+                            cache_z1.remove_order(&z1_y).unwrap();
+                            z1_x = z1_x0;
+                            z1_y = z1_y0;
+                            cache_z1.apply_order(&z1_x).unwrap();
+                            cache_z1.apply_order(&z1_y).unwrap();
+                        }
+                        let ny = resting_order_with_fee(
+                            0,
+                            Side::Buy,
+                            z1_y.qty_lots - 1,
+                            95,
+                            100,
+                            FeeTreatment::RestingFeesIncluded,
+                            prop_fee,
+                        );
+                        cache_z1.on_fill(&z1_y, Some(&ny), 1).unwrap();
+                        z1_y = ny;
+                        cache_z1.apply_order(&quote_hi).unwrap();
+                        let nx = resting_order_with_fee(
+                            0,
+                            Side::Sell,
+                            z1_x.qty_lots - 1,
+                            200,
+                            100,
+                            FeeTreatment::RestingFeesIncluded,
+                            prop_fee,
+                        );
+                        let t0 = std::time::Instant::now();
+                        cache_z1
+                            .on_fill(black_box(&z1_x), Some(black_box(&nx)), 1)
+                            .unwrap();
+                        total += t0.elapsed();
+                        z1_x = nx;
+                        cache_z1.remove_order(&quote_hi).unwrap();
+                        black_box(&cache_z1);
+                    }
+                    total
+                });
+            },
+        );
+        group_z.bench_function(
+            "incremental_cache_z3_quote_while_positioned_remove_position_10000r",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        cache_z3.on_position_entry(&single_pos[0]).unwrap();
+                        cache_z3.apply_order(&quote_hi).unwrap();
+                        let t0 = std::time::Instant::now();
+                        cache_z3
+                            .remove_position(black_box(InstrumentId(0)))
+                            .unwrap();
+                        total += t0.elapsed();
+                        cache_z3.remove_order(&quote_hi).unwrap();
+                        black_box(&cache_z3);
+                    }
+                    total
+                });
+            },
+        );
+        group_z.finish();
+
         let k_100k = 100_000_usize;
         let asc_100k: Vec<RestingOrderExposure> = (0..k_100k)
             .map(|i| {
@@ -3788,6 +3907,10 @@ fn bench_incremental_resting_index(
             })
             .collect();
 
+        let mut group_q6 = c.benchmark_group("incremental_cache_trending_anchor_cancel_100kr");
+        group_q6.sample_size(10);
+        group_q6.warm_up_time(std::time::Duration::from_micros(50));
+        group_q6.measurement_time(std::time::Duration::from_micros(50));
         for (bench_name, positioned) in [
             (
                 "incremental_cache_trending_anchor_cancel_posless_100kr",
@@ -3798,24 +3921,24 @@ fn bench_incremental_resting_index(
                 true,
             ),
         ] {
-            let mut cache_q6 = IncrementalAccountCache::new(
+            let mut template_q6 = IncrementalAccountCache::new(
                 AccountId(1),
                 FillSubsetSemantics::WorstCaseFillSubset,
                 FeeTreatment::RestingFeesIncluded,
                 tiers.clone(),
             )
             .unwrap();
-            cache_q6.reserve_resting_capacity(k_q6 + k_q6 + 16);
+            template_q6.reserve_resting_capacity(k_q6 + k_q6 + 16);
             let mut live = q6_base.clone();
             if positioned {
-                cache_q6.rebuild(&single_pos, &live, 1);
+                template_q6.rebuild(&single_pos, &live, 1);
             } else {
-                cache_q6.rebuild(&[], &live, 1);
+                template_q6.rebuild(&[], &live, 1);
             }
-            cache_q6.apply_order(&q6_anchor).unwrap();
+            template_q6.apply_order(&q6_anchor).unwrap();
             let mut cur_mark = 4_999_999_u128;
             for (step, slot) in live.iter_mut().enumerate() {
-                cache_q6.remove_order(slot).unwrap();
+                template_q6.remove_order(slot).unwrap();
                 let next_ord = resting_order_with_fee(
                     0,
                     Side::Buy,
@@ -3826,16 +3949,25 @@ fn bench_incremental_resting_index(
                     prop_fee,
                 );
                 cur_mark -= 1;
-                cache_q6.apply_order(&next_ord).unwrap();
+                template_q6.apply_order(&next_ord).unwrap();
                 *slot = next_ord;
             }
-            c.bench_function(bench_name, |b| {
-                b.iter(|| {
-                    cache_q6.remove_order(black_box(&q6_anchor)).unwrap();
-                    cache_q6.apply_order(black_box(&q6_anchor)).unwrap();
+            let mut work_q6 = template_q6.clone();
+            group_q6.bench_function(bench_name, |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        work_q6.clone_from(&template_q6);
+                        let t0 = std::time::Instant::now();
+                        work_q6.remove_order(black_box(&q6_anchor)).unwrap();
+                        total += t0.elapsed();
+                        black_box(&work_q6);
+                    }
+                    total
                 });
             });
         }
+        group_q6.finish();
 
         let b_q1b = 10_000_usize;
         let q1b_anchor = resting_order_with_fee(
@@ -3862,8 +3994,8 @@ fn bench_incremental_resting_index(
             .collect();
         let mut group_q1b = c.benchmark_group("incremental_cache_q1b_anchor_falling_burst_10kr");
         group_q1b.sample_size(10);
-        group_q1b.warm_up_time(std::time::Duration::from_millis(1));
-        group_q1b.measurement_time(std::time::Duration::from_millis(1));
+        group_q1b.warm_up_time(std::time::Duration::from_micros(50));
+        group_q1b.measurement_time(std::time::Duration::from_micros(50));
         for (bench_name, positioned) in [
             (
                 "incremental_cache_q1b_anchor_falling_burst_posless_10kr",
@@ -3884,18 +4016,24 @@ fn bench_incremental_resting_index(
             cache_q1b.reserve_resting_capacity(b_q1b + 16);
             let mut ver_q1b = 1_u64;
             group_q1b.bench_function(bench_name, |b| {
-                b.iter(|| {
-                    ver_q1b = ver_q1b.wrapping_add(1);
-                    if positioned {
-                        cache_q1b.rebuild(&single_pos, &[q1b_anchor], ver_q1b);
-                    } else {
-                        cache_q1b.rebuild(&[], &[q1b_anchor], ver_q1b);
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        ver_q1b = ver_q1b.wrapping_add(1);
+                        if positioned {
+                            cache_q1b.rebuild(&single_pos, &[q1b_anchor], ver_q1b);
+                        } else {
+                            cache_q1b.rebuild(&[], &[q1b_anchor], ver_q1b);
+                        }
+                        for ord in &q1b_falling {
+                            cache_q1b.apply_order(black_box(ord)).unwrap();
+                        }
+                        let t0 = std::time::Instant::now();
+                        cache_q1b.remove_order(black_box(&q1b_anchor)).unwrap();
+                        total += t0.elapsed();
+                        black_box(&cache_q1b);
                     }
-                    for ord in &q1b_falling {
-                        cache_q1b.apply_order(black_box(ord)).unwrap();
-                    }
-                    cache_q1b.remove_order(black_box(&q1b_anchor)).unwrap();
-                    cache_q1b.apply_order(black_box(&q1b_anchor)).unwrap();
+                    total
                 });
             });
         }

@@ -4257,60 +4257,57 @@ fn issue155_r13_01_q6_trending_anchor_cancel_and_q1b_falling_burst() {
         );
     }
 
-    // 2) Q1b: anchor quote on top + B = 10,000 falling distinct marks below + 20 rounds of top
-    //    cancel & re-place (both positioned and position-less).
+    // 2) Q1b (R14-03 strict guard): apply a fresh B = 10,000 falling-mark burst BEFORE EVERY
+    //    anchor cancel across 20 rounds and assert on the max single anchor cancel latency
+    //    (both positioned and position-less).
     let b_q1b = 10_000_usize;
     let rounds = 20_usize;
     let q1b_anchor = make_resting(0, Side::Buy, 1, 60, 10_000_000, ft, &ZeroFeeModel);
-    let q1b_falling: Vec<RestingOrderExposure> = (0..b_q1b)
-        .map(|i| {
-            make_resting(
-                0,
-                Side::Buy,
-                1,
-                60,
-                9_000_000 - (i as u128),
-                ft,
-                &ZeroFeeModel,
-            )
-        })
-        .collect();
     let pos_q1b = [perp_pos(0, 5, 9_000_000)];
 
     for positioned in [false, true] {
         let mut cache = IncrementalAccountCache::new(AccountId(3), sem, ft, tiers.clone()).unwrap();
-        cache.reserve_resting_capacity(b_q1b + 16);
+        cache.reserve_resting_capacity(b_q1b * rounds + 16);
         if positioned {
             cache.rebuild(&pos_q1b, &[q1b_anchor], 1);
         } else {
             cache.rebuild(&[], &[q1b_anchor], 1);
         }
-        for ord in &q1b_falling {
-            cache.apply_order(ord).unwrap();
-        }
 
-        let t_rounds = Instant::now();
+        let mut all_falling = Vec::with_capacity(b_q1b * rounds);
+        let mut mark = 9_000_000_u128;
+        let mut cancel_ns_samples = Vec::with_capacity(rounds);
         for _ in 0..rounds {
+            for _ in 0..b_q1b {
+                let ord = make_resting(0, Side::Buy, 1, 60, mark, ft, &ZeroFeeModel);
+                mark -= 1;
+                cache.apply_order(&ord).unwrap();
+                all_falling.push(ord);
+            }
+            let t_cancel = Instant::now();
             cache.remove_order(&q1b_anchor).unwrap();
+            cancel_ns_samples.push(t_cancel.elapsed().as_nanos());
             cache.apply_order(&q1b_anchor).unwrap();
         }
-        let per_round_ns = t_rounds.elapsed().as_nanos() as f64 / (rounds as f64);
+        cancel_ns_samples.sort_unstable();
+        let median_cancel_ns = cancel_ns_samples[rounds / 2];
+        let max_cancel_ns = *cancel_ns_samples.last().unwrap();
         eprintln!(
-            "R13-01 Q1b (positioned={positioned}, B={b_q1b}): per_round_cancel_apply={per_round_ns:.1} ns"
+            "R14-03 Q1b strict (positioned={positioned}, B={b_q1b}, rounds={rounds}): median_cancel={median_cancel_ns} ns, max_cancel={max_cancel_ns} ns"
         );
         #[cfg(not(debug_assertions))]
         assert!(
-            per_round_ns < 20_000.0,
-            "Q1b round (positioned={positioned}) took {per_round_ns:.1} ns (expected << 100_000 ns)"
+            max_cancel_ns < 50_000,
+            "Q1b max single anchor cancel (positioned={positioned}) took {max_cancel_ns} ns (expected << 100_000 ns)"
         );
 
-        // Cancel anchor once more and verify exact parity against fresh rebuild of `q1b_falling`.
+        // Cancel anchor once more and verify exact parity against fresh rebuild of all falling orders.
         cache.remove_order(&q1b_anchor).unwrap();
         let mut fresh = IncrementalAccountCache::new(AccountId(4), sem, ft, tiers.clone()).unwrap();
         if positioned {
-            fresh.rebuild(&pos_q1b, &q1b_falling, 1);
+            fresh.rebuild(&pos_q1b, &all_falling, 1);
         } else {
-            fresh.rebuild(&[], &q1b_falling, 1);
+            fresh.rebuild(&[], &all_falling, 1);
         }
         let cand = perp_cand(0, Side::Buy, 1, 60, 9_000_000);
         assert_eq!(
@@ -4516,6 +4513,268 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
                 .unwrap(),
             fresh
                 .evaluate_cached(100_000_000, &cand2, &ZeroFeeModel)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn issue160_r14_03_z1_z3_z4_position_close_transitions_and_parity() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::Adr0014;
+    let k_uniform = 20_000_usize;
+    let cycles = 51_usize;
+
+    let uniform: Vec<RestingOrderExposure> = (0..k_uniform)
+        .map(|i| make_resting(0, Side::Buy, 1 + (i as u64), 90, 100, ft, &ZeroFeeModel))
+        .collect();
+
+    // Z1: pos_count == 0 uniform line + working X (sell) and Y (buy) orders.
+    // Cycle: on_fill(Y) [q: 0 -> +1] -> apply(quote@101..107 while q != 0)
+    //     -> on_fill(X) [q: +1 -> 0 closing fill while quote is still resting] -> remove_order(quote).
+    let x0 = make_resting(0, Side::Sell, 1_000_000_000, 200, 100, ft, &ZeroFeeModel);
+    let y0 = make_resting(0, Side::Buy, 1_000_000_000, 95, 100, ft, &ZeroFeeModel);
+    let mut z1_init = uniform.clone();
+    z1_init.push(x0);
+    z1_init.push(y0);
+
+    for reserved in [true, false] {
+        let mut c = IncrementalAccountCache::new(AccountId(10), sem, ft, tiers.clone()).unwrap();
+        if reserved {
+            c.reserve_resting_capacity_with_mark_pairs(k_uniform + 16, 16);
+        }
+        c.rebuild(&[], &z1_init, 1);
+        let mut truth =
+            IncrementalAccountCache::new(AccountId(11), sem, ft, tiers.clone()).unwrap();
+
+        let (mut x, mut y) = (x0, y0);
+        let mut close_ns = Vec::with_capacity(cycles);
+        for t in 0..cycles {
+            let quote = make_resting(
+                0,
+                Side::Sell,
+                5,
+                300,
+                101 + ((t as u128) % 7),
+                ft,
+                &ZeroFeeModel,
+            );
+            let mut ny = y;
+            ny.qty_lots -= 1;
+            c.on_fill(&y, Some(&ny), 1).unwrap();
+            y = ny;
+
+            c.apply_order(&quote).unwrap();
+
+            let mut nx = x;
+            nx.qty_lots -= 1;
+            let t0 = Instant::now();
+            c.on_fill(&x, Some(&nx), 1).unwrap();
+            close_ns.push(t0.elapsed().as_nanos());
+            x = nx;
+
+            if t == 0 || t + 1 == cycles {
+                let mut snap = uniform.clone();
+                snap.push(x);
+                snap.push(y);
+                snap.push(quote);
+                truth.rebuild(&[], &snap, (t as u64) * 2 + 1);
+                let cand = perp_cand(0, Side::Buy, 1, 95, quote.mark_price_ticks);
+                assert_eq!(
+                    c.evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                        .unwrap(),
+                    truth
+                        .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                        .unwrap()
+                );
+            }
+
+            c.remove_order(&quote).unwrap();
+            if t == 0 || t + 1 == cycles {
+                let mut snap = uniform.clone();
+                snap.push(x);
+                snap.push(y);
+                truth.rebuild(&[], &snap, (t as u64) * 2 + 2);
+                let cand = perp_cand(0, Side::Buy, 1, 95, 100);
+                assert_eq!(
+                    c.evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                        .unwrap(),
+                    truth
+                        .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                        .unwrap()
+                );
+            }
+        }
+        close_ns.sort_unstable();
+        let med_close = close_ns[cycles / 2];
+        let max_close = *close_ns.last().unwrap();
+        eprintln!(
+            "R14-03 Z1 (reserved={reserved}, K={k_uniform}): closing_fill median={med_close} ns, max={max_close} ns"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            med_close < 5_000,
+            "Z1 closing fill (reserved={reserved}) median {med_close} ns (expected O(1) < 5_000 ns)"
+        );
+    }
+
+    // Z3: remove_position after a quote placed while positioned on a uniform line.
+    let pos_z3 = perp_pos(0, 10, 100);
+    for reserved in [true, false] {
+        let mut c = IncrementalAccountCache::new(AccountId(12), sem, ft, tiers.clone()).unwrap();
+        if reserved {
+            c.reserve_resting_capacity_with_mark_pairs(k_uniform + 16, 16);
+        }
+        c.rebuild(&[], &uniform, 1);
+        let mut truth =
+            IncrementalAccountCache::new(AccountId(13), sem, ft, tiers.clone()).unwrap();
+
+        let mut remove_pos_ns = Vec::with_capacity(cycles);
+        for t in 0..cycles {
+            let quote = make_resting(
+                0,
+                Side::Sell,
+                5,
+                300,
+                101 + ((t as u128) % 7),
+                ft,
+                &ZeroFeeModel,
+            );
+            c.on_position_entry(&pos_z3).unwrap();
+            c.apply_order(&quote).unwrap();
+
+            let t0 = Instant::now();
+            c.remove_position(InstrumentId(0)).unwrap();
+            remove_pos_ns.push(t0.elapsed().as_nanos());
+
+            if t == 0 || t + 1 == cycles {
+                let mut snap = uniform.clone();
+                snap.push(quote);
+                truth.rebuild(&[], &snap, (t as u64) * 2 + 1);
+                let cand = perp_cand(0, Side::Buy, 1, 95, quote.mark_price_ticks);
+                assert_eq!(
+                    c.evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                        .unwrap(),
+                    truth
+                        .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                        .unwrap()
+                );
+            }
+
+            c.remove_order(&quote).unwrap();
+            if t == 0 || t + 1 == cycles {
+                truth.rebuild(&[], &uniform, (t as u64) * 2 + 2);
+                let cand = perp_cand(0, Side::Buy, 1, 95, 100);
+                assert_eq!(
+                    c.evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                        .unwrap(),
+                    truth
+                        .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                        .unwrap()
+                );
+            }
+        }
+        remove_pos_ns.sort_unstable();
+        let med_rp = remove_pos_ns[cycles / 2];
+        let max_rp = *remove_pos_ns.last().unwrap();
+        eprintln!(
+            "R14-03 Z3 (reserved={reserved}, K={k_uniform}): remove_position median={med_rp} ns, max={max_rp} ns"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            med_rp < 5_000,
+            "Z3 remove_position (reserved={reserved}) median {med_rp} ns (expected O(1) < 5_000 ns)"
+        );
+    }
+
+    // Z4: Q6 falling-mark churn WITH a position, then anchor cancel, remove_position, and next top cancel.
+    let k_z4 = 50_000_usize;
+    let churn_z4 = 4 * k_z4;
+    let anchor_z4 = make_resting(0, Side::Buy, 1, 90, 10_000_000, ft, &ZeroFeeModel);
+    let pos_z4 = [perp_pos(0, 10, 100)];
+    for reserved in [true, false] {
+        let mut m = 5_000_000_u128;
+        let mut qty = 2_u64;
+        let mut live: Vec<RestingOrderExposure> = (0..k_z4)
+            .map(|_| {
+                let ord = make_resting(0, Side::Buy, qty, 90, m, ft, &ZeroFeeModel);
+                qty += 1;
+                ord
+            })
+            .collect();
+
+        let mut c = IncrementalAccountCache::new(AccountId(14), sem, ft, tiers.clone()).unwrap();
+        if reserved {
+            c.reserve_resting_capacity(k_z4 + 16);
+        }
+        c.rebuild(&pos_z4, &live, 1);
+        c.apply_order(&anchor_z4).unwrap();
+
+        let mut s = 7_u64;
+        for _ in 0..churn_z4 {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            m -= 1;
+            let idx = ((s >> 20) as usize) % live.len();
+            let old = live[idx];
+            let next_ord = make_resting(0, Side::Buy, qty, 90, m, ft, &ZeroFeeModel);
+            qty += 1;
+            c.remove_order(&old).unwrap();
+            c.apply_order(&next_ord).unwrap();
+            live[idx] = next_ord;
+        }
+
+        let t_anchor = Instant::now();
+        c.remove_order(&anchor_z4).unwrap();
+        let anchor_ns = t_anchor.elapsed().as_nanos();
+
+        let t_rp = Instant::now();
+        c.remove_position(InstrumentId(0)).unwrap();
+        let rp_ns = t_rp.elapsed().as_nanos();
+
+        let mut best_i = 0_usize;
+        for (i, ord) in live.iter().enumerate().skip(1) {
+            if (ord.mark_price_ticks, ord.qty_lots)
+                > (live[best_i].mark_price_ticks, live[best_i].qty_lots)
+            {
+                best_i = i;
+            }
+        }
+        let best_ord = live.swap_remove(best_i);
+        let t_next = Instant::now();
+        c.remove_order(&best_ord).unwrap();
+        let next_top_ns = t_next.elapsed().as_nanos();
+
+        eprintln!(
+            "R14-03 Z4 (reserved={reserved}, K={k_z4}, churn={churn_z4}): anchor_cancel={anchor_ns} ns, remove_position={rp_ns} ns, next_top_cancel={next_top_ns} ns"
+        );
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                anchor_ns < 50_000,
+                "Z4 anchor_cancel (reserved={reserved}) took {anchor_ns} ns"
+            );
+            assert!(
+                rp_ns < 50_000,
+                "Z4 remove_position (reserved={reserved}) took {rp_ns} ns"
+            );
+            assert!(
+                next_top_ns < 50_000,
+                "Z4 next_top_cancel (reserved={reserved}) took {next_top_ns} ns"
+            );
+        }
+
+        let mut fresh =
+            IncrementalAccountCache::new(AccountId(15), sem, ft, tiers.clone()).unwrap();
+        fresh.rebuild(&[], &live, 1);
+        let cand = perp_cand(0, Side::Buy, 1, 95, 5_000_000);
+        assert_eq!(
+            c.evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            fresh
+                .evaluate_cached(1_000_000_000, &cand, &ZeroFeeModel)
                 .unwrap()
         );
     }

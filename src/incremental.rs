@@ -1342,6 +1342,19 @@ const EMPTY_NODE: u32 = u32::MAX;
 const INITIAL_RESTING_BUCKETS: usize = 128;
 const MAX_RESERVABLE_NODES: usize = (u32::MAX as usize) - 1;
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReserveStep {
+    RestingArena,
+    ShapeArena,
+    MarkPairArena,
+    MarkPairMaterializeBuf,
+    RestingBucketsReserve,
+    ShapeBucketsReserve,
+    MarkPairBucketsReserve,
+    BucketsFillAndRehash,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineSyncedMark {
     Clean,
@@ -1905,10 +1918,47 @@ impl IncrementalAccountCache {
     /// `(u32::MAX as usize) - 1` (`MAX_RESERVABLE_NODES`), if checked bucket sizing overflows
     /// `usize`, or if `Vec::try_reserve` / `Vec::try_reserve_exact` fails, leaving prior
     /// reservations and live cache state intact.
+    ///
+    /// Reservations proceed virtual-first in strict order: arenas and scratch buffers
+    /// (`resting_arena`, `shape_arena`, `mark_pair_arena`, `mark_pair_materialize_buf`) are
+    /// reserved before any bucket tables, then `resting_buckets`, `shape_buckets`, and
+    /// `mark_pair_buckets` are reserved unfilled via `Vec::try_reserve_exact`, and only after
+    /// all reservations succeed are the bucket tables resized/filled with `EMPTY_NODE` and
+    /// rehashed. Thus an arena reservation failure allocates and faults zero bucket tables
+    /// (earlier arenas that succeeded before a later failure may retain grown virtual capacity
+    /// without page writes, while live lengths, contents, and `reserved_*` bounds stay
+    /// intact). Note that `try_reserve` / `try_reserve_exact` validate allocator / OS virtual
+    /// reservation only and cannot detect deferred overcommit exhaustion (for example under
+    /// Linux `vm.overcommit_memory = 1`).
     pub fn try_reserve_resting_capacity_with_mark_pairs(
         &mut self,
         max_resting_orders: usize,
         max_distinct_mark_pairs: usize,
+    ) -> Result<(), RiskError> {
+        #[cfg(test)]
+        {
+            self.try_reserve_resting_capacity_with_mark_pairs_inner(
+                max_resting_orders,
+                max_distinct_mark_pairs,
+                None,
+                None,
+            )
+        }
+        #[cfg(not(test))]
+        {
+            self.try_reserve_resting_capacity_with_mark_pairs_inner(
+                max_resting_orders,
+                max_distinct_mark_pairs,
+            )
+        }
+    }
+
+    fn try_reserve_resting_capacity_with_mark_pairs_inner(
+        &mut self,
+        max_resting_orders: usize,
+        max_distinct_mark_pairs: usize,
+        #[cfg(test)] fail_on_step: Option<ReserveStep>,
+        #[cfg(test)] mut trace: Option<&mut Vec<ReserveStep>>,
     ) -> Result<(), RiskError> {
         let target_arena = self.reserved_resting_capacity.max(max_resting_orders);
         let target_mp_arena = self
@@ -1940,33 +1990,33 @@ impl IncrementalAccountCache {
             None
         };
 
-        let new_resting_buckets = match target_buckets {
-            Some(cap) if cap > self.resting_buckets.len() => {
-                Some(Self::try_alloc_empty_buckets(cap)?)
-            }
-            _ => None,
-        };
-        let new_shape_buckets = match target_buckets {
-            Some(cap) if cap > self.shape_buckets.len() => {
-                Some(Self::try_alloc_empty_buckets(cap)?)
-            }
-            _ => None,
-        };
-        let new_mp_buckets = match target_mp_buckets {
-            Some(cap) if cap > self.mark_pair_buckets.len() => {
-                Some(Self::try_alloc_empty_buckets(cap)?)
-            }
-            _ => None,
-        };
-
+        // 1. Reserve arenas and scratch buffers first (virtual reservation only, no page writes).
         if target_arena > 0 {
             if self.resting_arena.capacity() < target_arena {
+                #[cfg(test)]
+                {
+                    if let Some(ref mut log) = trace {
+                        log.push(ReserveStep::RestingArena);
+                    }
+                    if fail_on_step == Some(ReserveStep::RestingArena) {
+                        return Err(RiskError::InvalidInput("resting arena reservation failed"));
+                    }
+                }
                 let additional = target_arena.saturating_sub(self.resting_arena.len());
                 self.resting_arena
                     .try_reserve(additional)
                     .map_err(|_| RiskError::InvalidInput("resting arena reservation failed"))?;
             }
             if self.shape_arena.capacity() < target_arena {
+                #[cfg(test)]
+                {
+                    if let Some(ref mut log) = trace {
+                        log.push(ReserveStep::ShapeArena);
+                    }
+                    if fail_on_step == Some(ReserveStep::ShapeArena) {
+                        return Err(RiskError::InvalidInput("shape arena reservation failed"));
+                    }
+                }
                 let shape_additional = target_arena.saturating_sub(self.shape_arena.len());
                 self.shape_arena
                     .try_reserve(shape_additional)
@@ -1974,12 +2024,34 @@ impl IncrementalAccountCache {
             }
         }
         if target_mp_arena > 0 && self.mark_pair_arena.capacity() < target_mp_arena {
+            #[cfg(test)]
+            {
+                if let Some(ref mut log) = trace {
+                    log.push(ReserveStep::MarkPairArena);
+                }
+                if fail_on_step == Some(ReserveStep::MarkPairArena) {
+                    return Err(RiskError::InvalidInput(
+                        "mark-pair arena reservation failed",
+                    ));
+                }
+            }
             let mp_additional = target_mp_arena.saturating_sub(self.mark_pair_arena.len());
             self.mark_pair_arena
                 .try_reserve(mp_additional)
                 .map_err(|_| RiskError::InvalidInput("mark-pair arena reservation failed"))?;
         }
         if target_mp_arena > 0 && self.mark_pair_materialize_buf.capacity() < target_mp_arena {
+            #[cfg(test)]
+            {
+                if let Some(ref mut log) = trace {
+                    log.push(ReserveStep::MarkPairMaterializeBuf);
+                }
+                if fail_on_step == Some(ReserveStep::MarkPairMaterializeBuf) {
+                    return Err(RiskError::InvalidInput(
+                        "mark-pair materialize buffer reservation failed",
+                    ));
+                }
+            }
             let buf_additional =
                 target_mp_arena.saturating_sub(self.mark_pair_materialize_buf.len());
             self.mark_pair_materialize_buf
@@ -1989,15 +2061,70 @@ impl IncrementalAccountCache {
                 })?;
         }
 
+        // 2. Reserve bucket tables unfilled (`len == 0`, zero page writes).
+        let new_resting_buckets = match target_buckets {
+            Some(cap) if cap > self.resting_buckets.len() => {
+                #[cfg(test)]
+                {
+                    if let Some(ref mut log) = trace {
+                        log.push(ReserveStep::RestingBucketsReserve);
+                    }
+                    if fail_on_step == Some(ReserveStep::RestingBucketsReserve) {
+                        return Err(RiskError::InvalidInput("bucket table reservation failed"));
+                    }
+                }
+                Some((cap, Self::try_reserve_unfilled_buckets(cap)?))
+            }
+            _ => None,
+        };
+        let new_shape_buckets = match target_buckets {
+            Some(cap) if cap > self.shape_buckets.len() => {
+                #[cfg(test)]
+                {
+                    if let Some(ref mut log) = trace {
+                        log.push(ReserveStep::ShapeBucketsReserve);
+                    }
+                    if fail_on_step == Some(ReserveStep::ShapeBucketsReserve) {
+                        return Err(RiskError::InvalidInput("bucket table reservation failed"));
+                    }
+                }
+                Some((cap, Self::try_reserve_unfilled_buckets(cap)?))
+            }
+            _ => None,
+        };
+        let new_mp_buckets = match target_mp_buckets {
+            Some(cap) if cap > self.mark_pair_buckets.len() => {
+                #[cfg(test)]
+                {
+                    if let Some(ref mut log) = trace {
+                        log.push(ReserveStep::MarkPairBucketsReserve);
+                    }
+                    if fail_on_step == Some(ReserveStep::MarkPairBucketsReserve) {
+                        return Err(RiskError::InvalidInput("bucket table reservation failed"));
+                    }
+                }
+                Some((cap, Self::try_reserve_unfilled_buckets(cap)?))
+            }
+            _ => None,
+        };
+
+        // 3. Only after every arena, buffer, and bucket reservation succeeded, fill & rehash.
+        #[cfg(test)]
+        if let Some(ref mut log) = trace {
+            log.push(ReserveStep::BucketsFillAndRehash);
+        }
         self.reserved_resting_capacity = target_arena;
         self.reserved_mark_pair_capacity = target_mp_arena;
-        if let Some(buckets) = new_resting_buckets {
+        if let Some((cap, mut buckets)) = new_resting_buckets {
+            buckets.resize(cap, EMPTY_NODE);
             self.rehash_resting_buckets_into(buckets);
         }
-        if let Some(buckets) = new_shape_buckets {
+        if let Some((cap, mut buckets)) = new_shape_buckets {
+            buckets.resize(cap, EMPTY_NODE);
             self.rehash_shape_buckets_into(buckets);
         }
-        if let Some(buckets) = new_mp_buckets {
+        if let Some((cap, mut buckets)) = new_mp_buckets {
+            buckets.resize(cap, EMPTY_NODE);
             self.rehash_mark_pair_buckets_into(buckets);
         }
         Ok(())
@@ -2015,7 +2142,9 @@ impl IncrementalAccountCache {
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] if `max_resting_orders` exceeds
     /// `(u32::MAX as usize) - 1`, overflows bucket sizing, or fails allocation, leaving prior
-    /// reservations and live cache state intact.
+    /// reservations and live cache state intact (see
+    /// [`Self::try_reserve_resting_capacity_with_mark_pairs`] for allocation ordering and OS
+    /// overcommit caveats).
     pub fn try_reserve_resting_capacity(
         &mut self,
         max_resting_orders: usize,
@@ -2113,11 +2242,10 @@ impl IncrementalAccountCache {
     }
 
     #[cold]
-    fn try_alloc_empty_buckets(target_buckets: usize) -> Result<Vec<u32>, RiskError> {
+    fn try_reserve_unfilled_buckets(target_buckets: usize) -> Result<Vec<u32>, RiskError> {
         let mut v = Vec::new();
         v.try_reserve_exact(target_buckets)
             .map_err(|_| RiskError::InvalidInput("bucket table reservation failed"))?;
-        v.resize(target_buckets, EMPTY_NODE);
         Ok(v)
     }
 
@@ -7563,6 +7691,185 @@ mod tests {
         cache.reserve_resting_capacity(usize::MAX / 2);
         assert_eq!(cache.reserved_resting_capacity, 64);
         assert_eq!(cache.reserved_mark_pair_capacity, 16);
+    }
+
+    #[test]
+    fn issue161_n14_01_try_reserve_order_and_failure_atomicity() {
+        let unfilled = IncrementalAccountCache::try_reserve_unfilled_buckets(256).unwrap();
+        assert_eq!(unfilled.len(), 0);
+        assert!(unfilled.capacity() >= 256);
+
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let make_order = |limit: u128, mark: u128| RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 2,
+            limit_price_ticks: limit,
+            mark_price_ticks: mark,
+            index_price_ticks: mark,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+        let cand = NewOrderInput {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 95,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            mark_price_ticks: 101,
+            index_price_ticks: 101,
+            tick_size: 1,
+            is_cancel: false,
+        };
+
+        let init_cache = |tiers: &LinearTierTable| {
+            let mut c = IncrementalAccountCache::new(
+                AccountId(7),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::Adr0014,
+                tiers.clone(),
+            )
+            .unwrap();
+            c.try_reserve_resting_capacity_with_mark_pairs(32, 16)
+                .unwrap();
+            c.rebuild(&[], &[make_order(90, 100), make_order(92, 101)], 1);
+            c
+        };
+
+        // 1. Exact reservation order: all arenas & scratch buffer -> all bucket reserves -> fill & rehash.
+        let mut ordered = init_cache(&tiers);
+        let baseline = ordered
+            .evaluate_cached(1_000_000, &cand, &ZeroFeeModel)
+            .unwrap();
+        let mut trace = Vec::new();
+        ordered
+            .try_reserve_resting_capacity_with_mark_pairs_inner(256, 128, None, Some(&mut trace))
+            .unwrap();
+        assert_eq!(
+            trace,
+            vec![
+                ReserveStep::RestingArena,
+                ReserveStep::ShapeArena,
+                ReserveStep::MarkPairArena,
+                ReserveStep::MarkPairMaterializeBuf,
+                ReserveStep::RestingBucketsReserve,
+                ReserveStep::ShapeBucketsReserve,
+                ReserveStep::MarkPairBucketsReserve,
+                ReserveStep::BucketsFillAndRehash,
+            ]
+        );
+        assert_eq!(ordered.reserved_resting_capacity, 256);
+        assert_eq!(ordered.reserved_mark_pair_capacity, 128);
+        assert_eq!(
+            ordered
+                .evaluate_cached(1_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            baseline
+        );
+
+        // 2. Failing on any arena/buffer step never allocates or replaces any bucket table,
+        //    and failing on any bucket step preserves live state, bounds, and bucket tables.
+        for fail_step in [
+            ReserveStep::RestingArena,
+            ReserveStep::ShapeArena,
+            ReserveStep::MarkPairArena,
+            ReserveStep::MarkPairMaterializeBuf,
+            ReserveStep::RestingBucketsReserve,
+            ReserveStep::ShapeBucketsReserve,
+            ReserveStep::MarkPairBucketsReserve,
+        ] {
+            let mut c = init_cache(&tiers);
+            let rb_ptr = c.resting_buckets.as_ptr();
+            let rb_len = c.resting_buckets.len();
+            let rb_cap = c.resting_buckets.capacity();
+            let sb_ptr = c.shape_buckets.as_ptr();
+            let sb_len = c.shape_buckets.len();
+            let sb_cap = c.shape_buckets.capacity();
+            let mb_ptr = c.mark_pair_buckets.as_ptr();
+            let mb_len = c.mark_pair_buckets.len();
+            let mb_cap = c.mark_pair_buckets.capacity();
+            let mut step_trace = Vec::new();
+            let res = c.try_reserve_resting_capacity_with_mark_pairs_inner(
+                256,
+                128,
+                Some(fail_step),
+                Some(&mut step_trace),
+            );
+            assert!(
+                matches!(res, Err(RiskError::InvalidInput(_))),
+                "expected Err at {fail_step:?}, got {res:?}"
+            );
+            assert!(
+                !step_trace.contains(&ReserveStep::BucketsFillAndRehash),
+                "bucket fill ran despite failure at {fail_step:?}: {step_trace:?}"
+            );
+            if matches!(
+                fail_step,
+                ReserveStep::RestingArena
+                    | ReserveStep::ShapeArena
+                    | ReserveStep::MarkPairArena
+                    | ReserveStep::MarkPairMaterializeBuf
+            ) {
+                assert!(
+                    !step_trace.contains(&ReserveStep::RestingBucketsReserve)
+                        && !step_trace.contains(&ReserveStep::ShapeBucketsReserve)
+                        && !step_trace.contains(&ReserveStep::MarkPairBucketsReserve),
+                    "bucket reservation attempted despite arena failure at {fail_step:?}: {step_trace:?}"
+                );
+            }
+            assert_eq!(c.reserved_resting_capacity, 32);
+            assert_eq!(c.reserved_mark_pair_capacity, 16);
+            assert_eq!(c.resting_distinct_len, 2);
+            assert_eq!(c.resting_buckets.as_ptr(), rb_ptr);
+            assert_eq!(c.resting_buckets.len(), rb_len);
+            assert_eq!(c.resting_buckets.capacity(), rb_cap);
+            assert_eq!(c.shape_buckets.as_ptr(), sb_ptr);
+            assert_eq!(c.shape_buckets.len(), sb_len);
+            assert_eq!(c.shape_buckets.capacity(), sb_cap);
+            assert_eq!(c.mark_pair_buckets.as_ptr(), mb_ptr);
+            assert_eq!(c.mark_pair_buckets.len(), mb_len);
+            assert_eq!(c.mark_pair_buckets.capacity(), mb_cap);
+            assert_eq!(
+                c.evaluate_cached(1_000_000, &cand, &ZeroFeeModel).unwrap(),
+                baseline
+            );
+        }
+
+        // 3. Overflow / limit failures on a populated cache leave bucket allocations untouched.
+        let mut c = init_cache(&tiers);
+        let rb_ptr = c.resting_buckets.as_ptr();
+        let sb_ptr = c.shape_buckets.as_ptr();
+        let mb_ptr = c.mark_pair_buckets.as_ptr();
+        for (req_r, req_m) in [
+            (MAX_RESERVABLE_NODES + 1, 0),
+            (0, MAX_RESERVABLE_NODES + 1),
+            (usize::MAX / 2, 128),
+            (128, usize::MAX / 2),
+        ] {
+            assert!(matches!(
+                c.try_reserve_resting_capacity_with_mark_pairs(req_r, req_m),
+                Err(RiskError::InvalidInput(_))
+            ));
+            assert_eq!(c.resting_buckets.as_ptr(), rb_ptr);
+            assert_eq!(c.shape_buckets.as_ptr(), sb_ptr);
+            assert_eq!(c.mark_pair_buckets.as_ptr(), mb_ptr);
+            assert_eq!(c.reserved_resting_capacity, 32);
+            assert_eq!(c.reserved_mark_pair_capacity, 16);
+            assert_eq!(
+                c.evaluate_cached(1_000_000, &cand, &ZeroFeeModel).unwrap(),
+                baseline
+            );
+        }
     }
 
     fn validate_avl_subtree(
