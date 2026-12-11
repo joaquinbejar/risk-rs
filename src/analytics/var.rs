@@ -181,21 +181,27 @@ pub fn parametric_var_es(
     let mut marginal_var = Vec::with_capacity(n);
     let mut component_var = Vec::with_capacity(n);
     let mut incremental_var = Vec::with_capacity(n);
-    let mut w_minus = weights.to_vec();
 
     for i in 0..n {
+        let w_i = weights[i];
         let mvar = -mean_returns[i] + z * (sigma_w[i] / portfolio_vol);
         marginal_var.push(mvar);
-        component_var.push(weights[i] * mvar);
+        component_var.push(w_i * mvar);
 
-        let orig = w_minus[i];
-        w_minus[i] = 0.0;
-        let sub_mean = portfolio_mean - orig * mean_returns[i];
-        let sub_v = cov.portfolio_variance(&w_minus)?;
+        let sub_mean = portfolio_mean - w_i * mean_returns[i];
+        let sub_v = if n == 1 {
+            0.0
+        } else {
+            (port_var - 2.0 * w_i * sigma_w[i] + w_i * w_i * cov.get(i, i)).max(0.0)
+        };
+        if !sub_v.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "incremental portfolio variance is non-finite",
+            ));
+        }
         let sub_vol = if sub_v > 0.0 { libm::sqrt(sub_v) } else { 0.0 };
         let sub_var = -sub_mean + z * sub_vol;
         incremental_var.push(var - sub_var);
-        w_minus[i] = orig;
     }
 
     Ok(ParametricVarReport {
@@ -212,7 +218,10 @@ pub fn parametric_var_es(
 /// Computes Delta-Gamma Cornish-Fisher VaR enforcing **Maillard (2018)** strict quantile
 /// monotonicity across all `z in R` (**Err(NonMonotoneExpansion)** when violated).
 ///
-/// `skew` is standardized skewness; `excess_kurtosis` is kurtosis minus `3.0`.
+/// `mean`, `std_dev`, `skew`, and `excess_kurtosis` are moments of the portfolio **return**
+/// distribution (`skew` is standardized return skewness; `excess_kurtosis` is return kurtosis
+/// minus `3.0`). Negative return skewness (`skew < 0`) thickens the left return / right loss
+/// tail and therefore increases VaR at confidence `alpha > 0.5`.
 ///
 /// # Errors
 /// Returns [`AnalyticsError::NonMonotoneExpansion`] outside the monotone region or
@@ -240,9 +249,11 @@ pub fn cornish_fisher_var(
     let b = excess_kurtosis / 24.0;
     let c = (skew * skew) / 36.0;
 
+    // For return moments, L = -R flips the sign of odd cumulants at alpha (z_loss = -z_{1-alpha}):
+    // z_cf = z - a*(z^2 - 1) + b*(z^3 - 3*z) - c*(2*z^3 - 5*z).
     // Derivative dz_cf/dz = coeff_z2 * z^2 + coeff_z1 * z + coeff_z0 >= 0 across all real z.
     let coeff_z2 = 3.0 * (b - 2.0 * c);
-    let coeff_z1 = 2.0 * a;
+    let coeff_z1 = -2.0 * a;
     let coeff_z0 = 1.0 - 3.0 * b + 5.0 * c;
 
     if coeff_z2 < 0.0 {
@@ -261,7 +272,7 @@ pub fn cornish_fisher_var(
 
     let z2 = z * z;
     let z3 = z2 * z;
-    let z_cf = z + a * (z2 - 1.0) + b * (z3 - 3.0 * z) - c * (2.0 * z3 - 5.0 * z);
+    let z_cf = z - a * (z2 - 1.0) + b * (z3 - 3.0 * z) - c * (2.0 * z3 - 5.0 * z);
     let var = -mean + z_cf * std_dev;
     if !var.is_finite() {
         return Err(AnalyticsError::NonFiniteResult(
@@ -271,24 +282,11 @@ pub fn cornish_fisher_var(
     Ok(var)
 }
 
-fn quantile_and_tail_mean(sorted_losses_desc: &[f64], alpha: f64) -> (f64, f64) {
-    let m = sorted_losses_desc.len();
+#[inline]
+fn tail_count(m: usize, alpha: f64) -> usize {
     let tail_exact = (1.0 - alpha) * (m as f64);
-    let mut k = libm::floor(tail_exact) as usize;
-    if k == 0 {
-        k = 1;
-    }
-    if k > m {
-        k = m;
-    }
-    let var_idx = (k - 1).min(m - 1);
-    let var = sorted_losses_desc[var_idx];
-    let mut tail_sum = 0.0_f64;
-    for &loss in &sorted_losses_desc[..k] {
-        tail_sum += loss;
-    }
-    let es = tail_sum / (k as f64);
-    (var, if es > var { es } else { var })
+    let k = libm::floor(tail_exact + 1.0e-12) as usize;
+    k.clamp(1, m)
 }
 
 /// Historical Simulation VaR, ES, empirical Component ES, and finite-difference Marginal VaR.
@@ -305,7 +303,7 @@ pub fn historical_var_es(
 ) -> Result<EmpiricalTailReport, AnalyticsError> {
     if t_obs == 0
         || n_assets == 0
-        || returns_row_major.len() != t_obs * n_assets
+        || t_obs.checked_mul(n_assets) != Some(returns_row_major.len())
         || weights.len() != n_assets
     {
         return Err(AnalyticsError::InvalidInput(
@@ -323,6 +321,7 @@ pub fn historical_var_es(
         }
     }
 
+    let k_eff = tail_count(t_obs, alpha);
     let mut losses_with_idx = Vec::with_capacity(t_obs);
     for t in 0..t_obs {
         let row = &returns_row_major[t * n_assets..(t + 1) * n_assets];
@@ -333,34 +332,34 @@ pub fn historical_var_es(
         losses_with_idx.push((-rp, t));
     }
 
-    losses_with_idx.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let sorted_losses: Vec<f64> = losses_with_idx.iter().map(|x| x.0).collect();
-    let (var, expected_shortfall) = quantile_and_tail_mean(&sorted_losses, alpha);
+    // O(T) selection around top k_eff losses, sorting only the small tail for determinism.
+    losses_with_idx.select_nth_unstable_by(k_eff - 1, |a, b| {
+        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    });
+    losses_with_idx[..k_eff].sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let k = ((1.0 - alpha) * (t_obs as f64)) as usize;
-    let k_eff = k.clamp(1, t_obs);
+    let var = losses_with_idx[k_eff - 1].0;
+    let mut tail_sum = 0.0_f64;
     let mut empirical_component_es = vec![0.0_f64; n_assets];
-    for &(_, t) in &losses_with_idx[..k_eff] {
+    for &(l, t) in &losses_with_idx[..k_eff] {
+        tail_sum += l;
         let row = &returns_row_major[t * n_assets..(t + 1) * n_assets];
         for j in 0..n_assets {
             empirical_component_es[j] += (-weights[j] * row[j]) / (k_eff as f64);
         }
     }
+    let raw_es = tail_sum / (k_eff as f64);
+    let expected_shortfall = if raw_es > var { raw_es } else { var };
 
     let mut empirical_marginal_var_fd = vec![0.0_f64; n_assets];
     let mut pert_losses = vec![0.0_f64; t_obs];
     for j in 0..n_assets {
-        for (dst, &(_, orig_t)) in pert_losses.iter_mut().zip(losses_with_idx.iter()) {
-            let row = &returns_row_major[orig_t * n_assets..(orig_t + 1) * n_assets];
-            let base_loss = sorted_losses
-                .iter()
-                .zip(losses_with_idx.iter())
-                .find(|&(_, &(_, t))| t == orig_t)
-                .map_or(0.0, |(&l, _)| l);
-            *dst = base_loss + fd_eps * (-row[j]);
+        for (dst, &(base_loss, orig_t)) in pert_losses.iter_mut().zip(losses_with_idx.iter()) {
+            let r_tj = returns_row_major[orig_t * n_assets + j];
+            *dst = base_loss + fd_eps * (-r_tj);
         }
-        pert_losses.sort_by(|a, b| b.total_cmp(a));
-        let (var_pert, _) = quantile_and_tail_mean(&pert_losses, alpha);
+        let (_, mid, _) = pert_losses.select_nth_unstable_by(k_eff - 1, |a, b| b.total_cmp(a));
+        let var_pert = *mid;
         empirical_marginal_var_fd[j] = (var_pert - var) / fd_eps;
     }
 
@@ -386,7 +385,7 @@ pub fn filtered_historical_var_es(
     decay_lambda: f64,
     fd_eps: f64,
 ) -> Result<EmpiricalTailReport, AnalyticsError> {
-    if t_obs < 2 || n_assets == 0 || returns_row_major.len() != t_obs * n_assets {
+    if t_obs < 2 || n_assets == 0 || t_obs.checked_mul(n_assets) != Some(returns_row_major.len()) {
         return Err(AnalyticsError::InvalidInput(
             "FHS requires T >= 2 and matching dimensions",
         ));
@@ -451,6 +450,13 @@ pub fn monte_carlo_var_es(
     if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
         return Err(AnalyticsError::InvalidInput("alpha must lie in (0, 1)"));
     }
+    for &x in mean_returns.iter().chain(weights.iter()) {
+        if !x.is_finite() {
+            return Err(AnalyticsError::InvalidInput(
+                "non-finite mean return or weight in Monte Carlo VaR",
+            ));
+        }
+    }
     let lower = cholesky_lower(cov)?;
     let pairs = num_paths / 2;
     let total_paths = pairs * 2;
@@ -504,25 +510,44 @@ pub fn monte_carlo_var_es(
             }
             (lp, ln)
         };
+        if !loss_pos.is_finite() || !loss_neg.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "Monte Carlo scenario loss became non-finite",
+            ));
+        }
         losses.push((loss_pos, 2 * p));
         losses.push((loss_neg, 2 * p + 1));
     }
 
-    losses.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let sorted_vals: Vec<f64> = losses.iter().map(|x| x.0).collect();
-    let (var, expected_shortfall) = quantile_and_tail_mean(&sorted_vals, alpha);
+    let k_eff = tail_count(total_paths, alpha);
+    // O(M) selection around top k_eff losses, sorting only the tail slice for bit-exact determinism.
+    losses.select_nth_unstable_by(k_eff - 1, |a, b| {
+        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    });
+    losses[..k_eff].sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let k = ((1.0 - alpha) * (total_paths as f64)) as usize;
-    let k_eff = k.clamp(1, total_paths);
-    let mut empirical_component_es = Vec::new();
-    if pricer.is_none() {
-        empirical_component_es = vec![0.0_f64; n];
-        for &(_, idx) in &losses[..k_eff] {
+    let var = losses[k_eff - 1].0;
+    let mut tail_sum = 0.0_f64;
+    let mut empirical_component_es = if pricer.is_none() {
+        vec![0.0_f64; n]
+    } else {
+        Vec::new()
+    };
+    for &(l, idx) in &losses[..k_eff] {
+        tail_sum += l;
+        if pricer.is_none() {
             let r_row = &path_returns[idx * n..(idx + 1) * n];
             for j in 0..n {
                 empirical_component_es[j] += (-weights[j] * r_row[j]) / (k_eff as f64);
             }
         }
+    }
+    let raw_es = tail_sum / (k_eff as f64);
+    let expected_shortfall = if raw_es > var { raw_es } else { var };
+    if !var.is_finite() || !expected_shortfall.is_finite() {
+        return Err(AnalyticsError::NonFiniteResult(
+            "Monte Carlo VaR/ES became non-finite",
+        ));
     }
 
     Ok(EmpiricalTailReport {

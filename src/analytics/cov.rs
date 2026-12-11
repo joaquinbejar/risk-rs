@@ -19,7 +19,7 @@ impl CovarianceMatrix {
     /// # Errors
     /// Returns [`AnalyticsError::InvalidInput`] on dimension mismatch or non-finite/asymmetric inputs.
     pub fn from_flat(dim: usize, data: Vec<f64>) -> Result<Self, AnalyticsError> {
-        if dim == 0 || data.len() != dim * dim {
+        if dim == 0 || dim.checked_mul(dim) != Some(data.len()) {
             return Err(AnalyticsError::InvalidInput(
                 "covariance matrix must be non-empty square N x N",
             ));
@@ -50,18 +50,47 @@ impl CovarianceMatrix {
         Ok(Self { dim, data })
     }
 
-    /// Reads matrix entry `(i, j)`.
+    /// Validates internal `dim * dim == data.len()`, non-zero dimension, and finiteness.
+    fn validate_matrix(&self) -> Result<(), AnalyticsError> {
+        if self.dim == 0 || self.dim.checked_mul(self.dim) != Some(self.data.len()) {
+            return Err(AnalyticsError::InvalidInput(
+                "covariance matrix dimensions do not match backing storage",
+            ));
+        }
+        for &x in &self.data {
+            if !x.is_finite() {
+                return Err(AnalyticsError::InvalidInput(
+                    "covariance matrix contains non-finite values",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads matrix entry `(i, j)`, returning `f64::NAN` if dimensions are inconsistent or out of bounds.
     #[inline]
     #[must_use]
     pub fn get(&self, i: usize, j: usize) -> f64 {
-        self.data[i * self.dim + j]
+        self.checked_get(i, j).unwrap_or(f64::NAN)
+    }
+
+    /// Reads matrix entry `(i, j)`, returning `None` if dimensions are inconsistent or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn checked_get(&self, i: usize, j: usize) -> Option<f64> {
+        let expected_len = self.dim.checked_mul(self.dim)?;
+        if self.dim == 0 || self.data.len() != expected_len || i >= self.dim || j >= self.dim {
+            return None;
+        }
+        Some(self.data[i * self.dim + j])
     }
 
     /// Computes quadratic form `w^T * Sigma * w` in fixed row/column order.
     ///
     /// # Errors
-    /// Returns [`AnalyticsError::InvalidInput`] if `weights.len() != self.dim`.
+    /// Returns [`AnalyticsError::InvalidInput`] if `weights.len() != self.dim` or storage is invalid.
     pub fn portfolio_variance(&self, weights: &[f64]) -> Result<f64, AnalyticsError> {
+        self.validate_matrix()?;
         if weights.len() != self.dim {
             return Err(AnalyticsError::InvalidInput(
                 "weight vector length must match covariance dimension",
@@ -74,7 +103,7 @@ impl CovarianceMatrix {
             }
             let mut row_dot = 0.0_f64;
             for (j, &wj) in weights.iter().enumerate() {
-                row_dot += self.get(i, j) * wj;
+                row_dot += self.data[i * self.dim + j] * wj;
             }
             total += wi * row_dot;
         }
@@ -89,8 +118,9 @@ impl CovarianceMatrix {
     /// Computes `Sigma * v` in fixed deterministic order.
     ///
     /// # Errors
-    /// Returns [`AnalyticsError::InvalidInput`] on length mismatch or non-finite values.
+    /// Returns [`AnalyticsError::InvalidInput`] on length mismatch, invalid matrix, or non-finite values.
     pub fn mat_vec_mul(&self, v: &[f64]) -> Result<Vec<f64>, AnalyticsError> {
+        self.validate_matrix()?;
         if v.len() != self.dim {
             return Err(AnalyticsError::InvalidInput(
                 "vector length must match covariance dimension",
@@ -103,7 +133,12 @@ impl CovarianceMatrix {
                 if !vj.is_finite() {
                     return Err(AnalyticsError::InvalidInput("non-finite vector entry"));
                 }
-                acc += self.get(i, j) * vj;
+                acc += self.data[i * self.dim + j] * vj;
+            }
+            if !acc.is_finite() {
+                return Err(AnalyticsError::NonFiniteResult(
+                    "matrix-vector product is non-finite",
+                ));
             }
             *dst = acc;
         }
@@ -117,7 +152,11 @@ fn validate_returns(
     n_assets: usize,
     min_obs: usize,
 ) -> Result<(), AnalyticsError> {
-    if t_obs < min_obs || n_assets == 0 || returns_row_major.len() != t_obs * n_assets {
+    if t_obs < min_obs
+        || n_assets == 0
+        || n_assets.checked_mul(n_assets).is_none()
+        || t_obs.checked_mul(n_assets) != Some(returns_row_major.len())
+    {
         return Err(AnalyticsError::InvalidInput(
             "invalid return panel dimensions or insufficient observations",
         ));
@@ -255,26 +294,29 @@ pub fn ledoit_wolf_scaled_identity(
         ));
     }
 
-    // Frobenius squared distance ||S - mu I||_F^2
+    // Frobenius squared distance ||S - mu I||_F^2 using symmetric upper triangle.
     let mut gamma_hat = 0.0_f64;
     for i in 0..n_assets {
-        for j in 0..n_assets {
-            let target = if i == j { mu } else { 0.0 };
-            let diff = sample_mle.get(i, j) - target;
-            gamma_hat += diff * diff;
+        let diag = sample_mle.get(i, i) - mu;
+        gamma_hat += diag * diag;
+        for j in (i + 1)..n_assets {
+            let off = sample_mle.get(i, j);
+            gamma_hat += 2.0 * (off * off);
         }
     }
 
-    // Asymptotic variance estimator pi_hat = (1/T^2) * sum_t ||y_t y_t^T - S||_F^2
+    // Asymptotic variance estimator pi_hat = (1/T^2) * sum_t ||y_t y_t^T - S||_F^2 (upper triangle).
     let mut pi_sum = 0.0_f64;
     for obs in 0..t_obs {
         let row = &returns_row_major[obs * n_assets..(obs + 1) * n_assets];
         for i in 0..n_assets {
             let di = row[i] - means[i];
-            for j in 0..n_assets {
+            let d_diag = di * di - sample_mle.get(i, i);
+            pi_sum += d_diag * d_diag;
+            for j in (i + 1)..n_assets {
                 let dj = row[j] - means[j];
-                let d = di * dj - sample_mle.get(i, j);
-                pi_sum += d * d;
+                let d_off = di * dj - sample_mle.get(i, j);
+                pi_sum += 2.0 * (d_off * d_off);
             }
         }
     }
@@ -289,9 +331,11 @@ pub fn ledoit_wolf_scaled_identity(
 
     let mut shrunk = vec![0.0_f64; n_assets * n_assets];
     for i in 0..n_assets {
-        for j in 0..n_assets {
-            let target = if i == j { mu } else { 0.0 };
-            shrunk[i * n_assets + j] = (1.0 - delta) * sample_mle.get(i, j) + delta * target;
+        shrunk[i * n_assets + i] = (1.0 - delta) * sample_mle.get(i, i) + delta * mu;
+        for j in (i + 1)..n_assets {
+            let v = (1.0 - delta) * sample_mle.get(i, j);
+            shrunk[i * n_assets + j] = v;
+            shrunk[j * n_assets + i] = v;
         }
     }
     let mat = CovarianceMatrix::from_flat(n_assets, shrunk)?;
@@ -343,20 +387,21 @@ pub fn ledoit_wolf_constant_correlation(
 
     let mut target = vec![0.0_f64; n_assets * n_assets];
     for i in 0..n_assets {
-        for j in 0..n_assets {
-            target[i * n_assets + j] = if i == j {
-                sample_mle.get(i, i)
-            } else {
-                r_bar * vols[i] * vols[j]
-            };
+        target[i * n_assets + i] = sample_mle.get(i, i);
+        for j in (i + 1)..n_assets {
+            let v = r_bar * vols[i] * vols[j];
+            target[i * n_assets + j] = v;
+            target[j * n_assets + i] = v;
         }
     }
 
     let mut gamma_hat = 0.0_f64;
     for i in 0..n_assets {
-        for j in 0..n_assets {
+        let diag = sample_mle.get(i, i) - target[i * n_assets + i];
+        gamma_hat += diag * diag;
+        for j in (i + 1)..n_assets {
             let d = sample_mle.get(i, j) - target[i * n_assets + j];
-            gamma_hat += d * d;
+            gamma_hat += 2.0 * (d * d);
         }
     }
 
@@ -366,10 +411,12 @@ pub fn ledoit_wolf_constant_correlation(
         let row = &returns_row_major[obs * n_assets..(obs + 1) * n_assets];
         for i in 0..n_assets {
             let di = row[i] - means[i];
-            for j in 0..n_assets {
+            let d_diag = di * di - sample_mle.get(i, i);
+            pi_sum += d_diag * d_diag;
+            for j in (i + 1)..n_assets {
                 let dj = row[j] - means[j];
-                let d = di * dj - sample_mle.get(i, j);
-                pi_sum += d * d;
+                let d_off = di * dj - sample_mle.get(i, j);
+                pi_sum += 2.0 * (d_off * d_off);
             }
         }
     }
@@ -382,9 +429,12 @@ pub fn ledoit_wolf_constant_correlation(
 
     let mut shrunk = vec![0.0_f64; n_assets * n_assets];
     for i in 0..n_assets {
-        for j in 0..n_assets {
-            shrunk[i * n_assets + j] =
-                (1.0 - delta) * sample_mle.get(i, j) + delta * target[i * n_assets + j];
+        shrunk[i * n_assets + i] =
+            (1.0 - delta) * sample_mle.get(i, i) + delta * target[i * n_assets + i];
+        for j in (i + 1)..n_assets {
+            let v = (1.0 - delta) * sample_mle.get(i, j) + delta * target[i * n_assets + j];
+            shrunk[i * n_assets + j] = v;
+            shrunk[j * n_assets + i] = v;
         }
     }
     let raw = CovarianceMatrix::from_flat(n_assets, shrunk)?;
@@ -405,6 +455,7 @@ pub fn project_psd_jacobi(
     mat: &CovarianceMatrix,
     floor_eig: f64,
 ) -> Result<CovarianceMatrix, AnalyticsError> {
+    mat.validate_matrix()?;
     if !floor_eig.is_finite() || floor_eig < 0.0 {
         return Err(AnalyticsError::InvalidInput(
             "eigenvalue floor must be finite and non-negative",
@@ -421,68 +472,111 @@ pub fn project_psd_jacobi(
     }
 
     let mut a = mat.data.clone();
-    let mut v = vec![0.0_f64; n * n];
+    // Store V^T in row-major so rotating eigenvector columns (p, q) operates on contiguous rows.
+    let mut v_t = vec![0.0_f64; n * n];
     for i in 0..n {
-        v[i * n + i] = 1.0;
+        v_t[i * n + i] = 1.0;
     }
 
-    let max_sweeps = 64 * n * n;
+    // Scale-invariant Frobenius norm computed without intermediate overflow/underflow.
+    let mut max_abs = 0.0_f64;
+    for i in 0..n {
+        for j in i..n {
+            let abs_ij = a[i * n + j].abs();
+            if abs_ij > max_abs {
+                max_abs = abs_ij;
+            }
+        }
+    }
+    let frob_norm = if max_abs == 0.0 {
+        0.0
+    } else {
+        let mut scaled_sq = 0.0_f64;
+        for i in 0..n {
+            let diag = a[i * n + i] / max_abs;
+            scaled_sq += diag * diag;
+            for j in (i + 1)..n {
+                let off = a[i * n + j] / max_abs;
+                scaled_sq += 2.0 * (off * off);
+            }
+        }
+        max_abs * libm::sqrt(scaled_sq)
+    };
+    if !frob_norm.is_finite() {
+        return Err(AnalyticsError::NonFiniteResult(
+            "matrix norm overflowed in Jacobi PSD projection",
+        ));
+    }
+    let tol = 1.0e-12 * frob_norm;
+    let skip_tol = 1.0e-15 * frob_norm;
+
+    let max_sweeps = 64_usize;
     let mut converged = false;
-    for _ in 0..max_sweeps {
-        let mut p = 0_usize;
-        let mut q = 1_usize;
+    for sweep in 0..=max_sweeps {
         let mut max_off = 0.0_f64;
         for i in 0..n {
             for j in (i + 1)..n {
                 let val = a[i * n + j].abs();
                 if val > max_off {
                     max_off = val;
-                    p = i;
-                    q = j;
                 }
             }
         }
-        if max_off <= 1.0e-13 {
+        if max_off <= tol {
             converged = true;
             break;
         }
-
-        let app = a[p * n + p];
-        let aqq = a[q * n + q];
-        let apq = a[p * n + q];
-        let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + libm::sqrt(1.0 + tau * tau))
-        } else {
-            -1.0 / (-tau + libm::sqrt(1.0 + tau * tau))
-        };
-        let c = 1.0 / libm::sqrt(1.0 + t * t);
-        let s = t * c;
-
-        a[p * n + p] = app - t * apq;
-        a[q * n + q] = aqq + t * apq;
-        a[p * n + q] = 0.0;
-        a[q * n + p] = 0.0;
-
-        for k in 0..n {
-            if k == p || k == q {
-                continue;
-            }
-            let akp = a[k * n + p];
-            let akq = a[k * n + q];
-            let next_p = c * akp - s * akq;
-            let next_q = s * akp + c * akq;
-            a[k * n + p] = next_p;
-            a[p * n + k] = next_p;
-            a[k * n + q] = next_q;
-            a[q * n + k] = next_q;
+        if sweep == max_sweeps {
+            break;
         }
 
-        for k in 0..n {
-            let vkp = v[k * n + p];
-            let vkq = v[k * n + q];
-            v[k * n + p] = c * vkp - s * vkq;
-            v[k * n + q] = s * vkp + c * vkq;
+        for p in 0..(n - 1) {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                if apq.abs() <= skip_tol {
+                    continue;
+                }
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau.abs() > 1.0e16 {
+                    0.5 / tau
+                } else if tau >= 0.0 {
+                    1.0 / (tau + libm::sqrt(1.0 + tau * tau))
+                } else {
+                    -1.0 / (-tau + libm::sqrt(1.0 + tau * tau))
+                };
+                let c = 1.0 / libm::sqrt(1.0 + t * t);
+                let s = t * c;
+
+                a[p * n + p] = app - t * apq;
+                a[q * n + q] = aqq + t * apq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+
+                for k in 0..n {
+                    if k == p || k == q {
+                        continue;
+                    }
+                    let akp = a[k * n + p];
+                    let akq = a[k * n + q];
+                    let next_p = c * akp - s * akq;
+                    let next_q = s * akp + c * akq;
+                    a[k * n + p] = next_p;
+                    a[p * n + k] = next_p;
+                    a[k * n + q] = next_q;
+                    a[q * n + k] = next_q;
+                }
+
+                let row_p = p * n;
+                let row_q = q * n;
+                for k in 0..n {
+                    let vkp = v_t[row_p + k];
+                    let vkq = v_t[row_q + k];
+                    v_t[row_p + k] = c * vkp - s * vkq;
+                    v_t[row_q + k] = s * vkp + c * vkq;
+                }
+            }
         }
     }
     if !converged {
@@ -498,14 +592,19 @@ pub fn project_psd_jacobi(
     }
 
     let mut reconstructed = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in i..n {
-            let mut sum = 0.0_f64;
-            for (k, &dk) in d.iter().enumerate() {
-                sum += v[i * n + k] * dk * v[j * n + k];
+    for (k, &dk) in d.iter().enumerate() {
+        let row = &v_t[k * n..(k + 1) * n];
+        for i in 0..n {
+            let w = dk * row[i];
+            let out_row = &mut reconstructed[i * n..(i + 1) * n];
+            for j in i..n {
+                out_row[j] += w * row[j];
             }
-            reconstructed[i * n + j] = sum;
-            reconstructed[j * n + i] = sum;
+        }
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            reconstructed[j * n + i] = reconstructed[i * n + j];
         }
     }
     CovarianceMatrix::from_flat(n, reconstructed)
@@ -517,11 +616,12 @@ pub fn project_psd_jacobi(
 /// # Errors
 /// Returns [`AnalyticsError::NotPositiveDefinite`] if any pivot is `<= 0.0`.
 pub fn cholesky_lower(mat: &CovarianceMatrix) -> Result<Vec<f64>, AnalyticsError> {
+    mat.validate_matrix()?;
     let n = mat.dim;
     let mut lower = vec![0.0_f64; n * n];
     for i in 0..n {
         for j in 0..=i {
-            let mut sum = mat.get(i, j);
+            let mut sum = mat.data[i * n + j];
             for k in 0..j {
                 sum -= lower[i * n + k] * lower[j * n + k];
             }
