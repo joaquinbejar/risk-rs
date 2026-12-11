@@ -228,6 +228,7 @@ pub struct HierarchicalGate {
     sparse_strategies: SlotMap<u64, ScopeLimits>,
     sparse_underlyings: SlotMap<u64, ScopeLimits>,
     sparse_instruments: SlotMap<u64, ScopeLimits>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
     config_epoch: u64,
     configured_tiers: u8,
     aggregate_tiers: u8,
@@ -300,10 +301,10 @@ impl<'de> serde::Deserialize<'de> for HierarchicalGate {
             sparse_strategies: SlotMap<u64, ScopeLimits>,
             sparse_underlyings: SlotMap<u64, ScopeLimits>,
             sparse_instruments: SlotMap<u64, ScopeLimits>,
-            #[serde(default)]
-            config_epoch: u64,
             configured_tiers: u8,
             aggregate_tiers: u8,
+            #[serde(default)]
+            config_epoch: u64,
         }
 
         let wire = Wire::deserialize(deserializer)?;
