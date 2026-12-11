@@ -4323,3 +4323,200 @@ fn issue155_r13_01_q6_trending_anchor_cancel_and_q1b_falling_burst() {
         );
     }
 }
+
+#[test]
+fn issue158_n14_01_positioned_2node_promote_p1_p2_p3_sublinear_close_and_parity() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::Adr0014;
+    let k = 10_000_usize;
+
+    let uniform: Vec<RestingOrderExposure> = (0..k)
+        .map(|i| make_resting(0, Side::Buy, 1, 50 + (i as u128), 100, ft, &ZeroFeeModel))
+        .collect();
+    let quote_buy_101 = make_resting(0, Side::Buy, 1, 60, 101, ft, &ZeroFeeModel);
+    let quote_sell_101 = make_resting(0, Side::Sell, 1, 140, 101, ft, &ZeroFeeModel);
+    let quote_lo_99 = make_resting(0, Side::Buy, 1, 61, 99, ft, &ZeroFeeModel);
+    let pos0 = perp_pos(0, 5, 100);
+
+    // 1) Exact mark overlay parity across P1 (on_position(0)), P2 (remove_position),
+    //    P3 (fill open -> off-mark quote -> fill close), and off-mark below (99).
+    let mut truth = IncrementalAccountCache::new(AccountId(99), sem, ft, tiers.clone()).unwrap();
+
+    // P1: on_position(5) -> apply(quote@101) -> on_position(0) -> cancel(quote@101)
+    let mut c_p1 = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+    c_p1.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+    c_p1.rebuild(&[], &uniform, 1);
+    c_p1.on_position_entry(&perp_pos(0, 5, 100)).unwrap();
+    c_p1.apply_order(&quote_buy_101).unwrap();
+    c_p1.on_position(InstrumentId(0), 0).unwrap();
+    c_p1.remove_position(InstrumentId(0)).unwrap();
+    let mut all_101 = uniform.clone();
+    all_101.push(quote_buy_101);
+    truth.rebuild(&[], &all_101, 1);
+    let cand_101 = perp_cand(0, Side::Buy, 1, 95, 101);
+    assert_eq!(
+        c_p1.evaluate_cached(100_000_000, &cand_101, &ZeroFeeModel)
+            .unwrap(),
+        truth
+            .evaluate_cached(100_000_000, &cand_101, &ZeroFeeModel)
+            .unwrap()
+    );
+    c_p1.remove_order(&quote_buy_101).unwrap();
+    truth.rebuild(&[], &uniform, 2);
+    let cand_100 = perp_cand(0, Side::Buy, 1, 95, 100);
+    assert_eq!(
+        c_p1.evaluate_cached(100_000_000, &cand_100, &ZeroFeeModel)
+            .unwrap(),
+        truth
+            .evaluate_cached(100_000_000, &cand_100, &ZeroFeeModel)
+            .unwrap()
+    );
+
+    // P1/P2 with lower off-mark quote (99 < 100) while positioned, then close position & cancel 99.
+    c_p1.on_position_entry(&pos0).unwrap();
+    c_p1.apply_order(&quote_lo_99).unwrap();
+    c_p1.remove_position(InstrumentId(0)).unwrap();
+    let mut all_99 = uniform.clone();
+    all_99.push(quote_lo_99);
+    truth.rebuild(&[], &all_99, 3);
+    assert_eq!(
+        c_p1.evaluate_cached(100_000_000, &cand_100, &ZeroFeeModel)
+            .unwrap(),
+        truth
+            .evaluate_cached(100_000_000, &cand_100, &ZeroFeeModel)
+            .unwrap()
+    );
+    c_p1.remove_order(&quote_lo_99).unwrap();
+    truth.rebuild(&[], &uniform, 4);
+    assert_eq!(
+        c_p1.evaluate_cached(100_000_000, &cand_100, &ZeroFeeModel)
+            .unwrap(),
+        truth
+            .evaluate_cached(100_000_000, &cand_100, &ZeroFeeModel)
+            .unwrap()
+    );
+
+    // 2) Release latency check for P1, P2, and P3 (expected O(1) / O(log D), NOT O(R_line)).
+    let rounds = 200_usize;
+
+    let mut c_p2 = IncrementalAccountCache::new(AccountId(2), sem, ft, tiers.clone()).unwrap();
+    c_p2.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+    c_p2.rebuild(&[pos0], &uniform, 1);
+    let t_p2 = Instant::now();
+    for _ in 0..rounds {
+        c_p2.apply_order(&quote_buy_101).unwrap();
+        c_p2.remove_position(InstrumentId(0)).unwrap();
+        c_p2.remove_order(&quote_buy_101).unwrap();
+        c_p2.on_position_entry(&pos0).unwrap();
+    }
+    let p2_ns = t_p2.elapsed().as_nanos() as f64 / (rounds as f64);
+
+    let mut c_p3 = IncrementalAccountCache::new(AccountId(3), sem, ft, tiers).unwrap();
+    c_p3.reserve_resting_capacity_with_mark_pairs(k + 8, 16);
+    let mut init_p3 = uniform.clone();
+    init_p3.push(quote_buy_101);
+    c_p3.rebuild(&[], &init_p3, 1);
+    let t_p3 = Instant::now();
+    for _ in 0..rounds {
+        c_p3.on_fill(&quote_buy_101, None, 1).unwrap(); // q: 0 -> 1
+        c_p3.apply_order(&quote_sell_101).unwrap();
+        c_p3.on_fill(&quote_sell_101, None, 1).unwrap(); // q: 1 -> 0
+        c_p3.apply_order(&quote_buy_101).unwrap();
+    }
+    let p3_ns = t_p3.elapsed().as_nanos() as f64 / (rounds as f64);
+    assert_eq!(
+        c_p3.evaluate_cached(100_000_000, &cand_101, &ZeroFeeModel)
+            .unwrap(),
+        {
+            truth.rebuild(&[], &init_p3, 5);
+            truth
+                .evaluate_cached(100_000_000, &cand_101, &ZeroFeeModel)
+                .unwrap()
+        }
+    );
+
+    eprintln!("N14-01 K={k}: P2_cycle={p2_ns:.1} ns, P3_cycle={p3_ns:.1} ns");
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            p2_ns < 5_000.0,
+            "N14-01 P2 cycle took {p2_ns:.1} ns (expected O(1) << 5000 ns)"
+        );
+        assert!(
+            p3_ns < 5_000.0,
+            "N14-01 P3 cycle took {p3_ns:.1} ns (expected O(1) << 5000 ns)"
+        );
+    }
+}
+
+#[test]
+fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::Adr0014;
+    let d = 5_000_usize;
+
+    for pattern in 0..3_u8 {
+        let mut orders: Vec<RestingOrderExposure> = (0..d)
+            .map(|i| {
+                let key_idx = match pattern {
+                    0 => i,
+                    1 => d - 1 - i,
+                    _ => ((i.wrapping_mul(2_654_435_761)) ^ (i >> 3)) % d,
+                };
+                make_resting(
+                    0,
+                    Side::Buy,
+                    1,
+                    80 + ((i % 13) as u128),
+                    100 + (key_idx as u128),
+                    ft,
+                    &ZeroFeeModel,
+                )
+            })
+            .collect();
+        // Ensure a known unique top mark `100 + d` sits at the end so pattern 2 also has unique max.
+        let unique_top = make_resting(0, Side::Buy, 1, 80, 100 + (d as u128), ft, &ZeroFeeModel);
+        orders.push(unique_top);
+
+        let mut cache = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+        cache.reserve_resting_capacity(d + 16);
+        cache.rebuild(&[], &orders, 1);
+
+        // First top cancel triggers bottom-up materialize_line_mark_heap.
+        cache.remove_order(&unique_top).unwrap();
+
+        let mut remaining = orders[..d].to_vec();
+        remaining.sort_by_key(|o| (o.mark_price_ticks, o.index_price_ticks));
+        let top_before = remaining.last().unwrap().mark_price_ticks;
+        let mut fresh = IncrementalAccountCache::new(AccountId(2), sem, ft, tiers.clone()).unwrap();
+        fresh.rebuild(&[], &remaining, 1);
+        let cand = perp_cand(0, Side::Buy, 1, 90, top_before);
+        assert_eq!(
+            cache
+                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            fresh
+                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                .unwrap()
+        );
+
+        // Cancel top 10 orders one by one and verify parity after removing descending tops.
+        for _ in 0..10 {
+            let rm = remaining.pop().unwrap();
+            cache.remove_order(&rm).unwrap();
+        }
+        let next_top = remaining.last().unwrap().mark_price_ticks;
+        fresh.rebuild(&[], &remaining, 2);
+        let cand2 = perp_cand(0, Side::Buy, 1, 90, next_top);
+        assert_eq!(
+            cache
+                .evaluate_cached(100_000_000, &cand2, &ZeroFeeModel)
+                .unwrap(),
+            fresh
+                .evaluate_cached(100_000_000, &cand2, &ZeroFeeModel)
+                .unwrap()
+        );
+    }
+}

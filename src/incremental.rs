@@ -1711,33 +1711,36 @@ struct LineOverlayMemo {
 /// allocates on unreserved caches), while all subsequent removals/fills on that line are `O(1)`.
 ///
 /// Order-mark tracking maintains `(posless_top_pair, posless_top_count, posless_total_orders)`
-/// lazily across [`Self::rebuild`] (`O(1)` per order, `0 B` `mark_pair_arena` allocated). On
-/// position-less lines (`pos_count == 0 && q_lots == 0`), adding a distinct `(mark, index)` pair
-/// on a uniform/clean line via [`Self::apply_order`] or [`Self::on_fill`] promotes in `O(1)` to a
+/// lazily across [`Self::rebuild`] (`O(1)` per order, `0 B` `mark_pair_arena` allocated). On any
+/// uniform/clean line (both position-less and positioned, `top_count == total`), adding a distinct
+/// `(mark, index)` pair via [`Self::apply_order`] or [`Self::on_fill`] promotes in `O(1)` to a
 /// 2-node intrusive `64 B` balanced AVL tree over `mark_pair_arena` (consuming **2 `MarkPairNode`s**
 /// for that line, and collapsing back in `O(1)`), with **worst-case `O(log D)`** insert,
-/// arbitrary delete, and top-mark removal regardless of trending/anchor patterns. Positioned lines
-/// (`pos_count > 0 || q_lots != 0`) defer promotion and materialization in `O(1)` (`top_count = 0`,
-/// `0` `MarkPairNode`s allocated) until transitioning to position-less. On a mixed-mark line from
-/// [`Self::rebuild`] (or a deferred positioned line transitioning to position-less), removing/replacing
-/// the unique top-mark order (or transitioning) triggers at most once per line per rebuild a one-off
-/// `O(R_line + D log D)` `materialize_line_mark_heap` AVL scan (`0` heap allocations when
-/// [`Self::reserve_resting_capacity`], [`Self::try_reserve_resting_capacity`],
-/// [`Self::reserve_resting_capacity_with_mark_pairs`], or
+/// arbitrary delete, and top-mark removal regardless of trending/anchor patterns or position
+/// closes. On a mixed-mark line from [`Self::rebuild`] (`0 < top_count < total`), removing the
+/// unique top-mark order on a positioned (`pos_count > 0 || q_lots != 0`) line defers
+/// materialization in `O(1)` (`top_count = 0`, `0` `MarkPairNode`s allocated) until transitioning
+/// to position-less; removing/replacing the unique top-mark order on a position-less mixed-mark
+/// line (or transitioning a deferred positioned line to position-less) triggers at most once per
+/// line per rebuild a one-off bottom-up balanced AVL build in `materialize_line_mark_heap`
+/// (`O(R_line + D)` when monotonic, `O(R_line + D log D)` via `sort_unstable_by` otherwise, with
+/// `0` rotations and `0` heap allocations when [`Self::reserve_resting_capacity`],
+/// [`Self::try_reserve_resting_capacity`], [`Self::reserve_resting_capacity_with_mark_pairs`], or
 /// [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches
 /// or if live pairs across all lines exceed `reserved_mark_pair_capacity`), with subsequent top
-/// removals running in worst-case `O(log D)`. On a cold unreserved `1M`-record line, initial
-/// `mark_pair_arena` / `mark_pair_buckets` growth makes the first materialization ~2.5× the warm
-/// figure (~`126 ms` vs `~45–50 ms` warm median); preallocate via
-/// [`Self::reserve_resting_capacity`] or [`Self::reserve_resting_capacity_with_mark_pairs`]
-/// whenever first-top-cancel tail latency matters.
+/// removals running in worst-case `O(log D)`. On a `1M`-record distinct-mark line, first-top-cancel
+/// materialization measures `~36.1 ms` reserved monotonic (`~75.6 ms` scrambled) vs `~71.0 ms`
+/// cold unreserved (`100k`: `~1.52 ms` reserved monotonic, `~3.81 ms` scrambled, `~4.47 ms`
+/// unreserved); preallocate via [`Self::reserve_resting_capacity`] or
+/// [`Self::reserve_resting_capacity_with_mark_pairs`] whenever first-top-cancel tail latency
+/// matters.
 ///
 /// Note on multi-line mark-pair sizing: `max_distinct_mark_pairs` bounds total live distinct
 /// `(mark, index)` pairs **summed across all instrument lines**, including the 2 `MarkPairNode`s
-/// per line allocated by 2-node promotion whenever a uniform position-less line receives a second
-/// distinct pair; size `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example,
-/// `1_024` covers up to `512` uniform position-less lines each carrying one off-mark quote; `600`
-/// such lines require `>= 1_200`).
+/// per line allocated by 2-node promotion whenever a uniform line receives a second distinct pair;
+/// size `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers
+/// up to `512` uniform lines each carrying one off-mark quote; `600` such lines require
+/// `>= 1_200`).
 #[derive(Debug, Clone)]
 pub struct IncrementalAccountCache {
     account: AccountId,
@@ -1757,6 +1760,7 @@ pub struct IncrementalAccountCache {
     mark_pair_free_head: u32,
     mark_pair_buckets: Vec<u32>,
     mark_pair_distinct_len: usize,
+    mark_pair_materialize_buf: Vec<u32>,
     reserved_resting_capacity: usize,
     reserved_mark_pair_capacity: usize,
     total_res: i128,
@@ -1844,6 +1848,7 @@ impl IncrementalAccountCache {
             mark_pair_free_head: EMPTY_NODE,
             mark_pair_buckets: Vec::new(),
             mark_pair_distinct_len: 0,
+            mark_pair_materialize_buf: Vec::new(),
             reserved_resting_capacity: 0,
             reserved_mark_pair_capacity: 0,
             total_res: 0,
@@ -1875,22 +1880,22 @@ impl IncrementalAccountCache {
     /// **Multi-line mark-pair sizing:** `max_distinct_mark_pairs` bounds total live distinct
     /// `(mark, index)` pairs **summed across all instrument lines**, including the **2
     /// `MarkPairNode`s per line** allocated during [`Self::apply_order`] / [`Self::on_fill`]
-    /// 2-node AVL promotion whenever a second distinct pair appears on a uniform position-less
-    /// line (positioned / `q_lots != 0` lines defer in `O(1)`). Size
-    /// `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers up
-    /// to `512` uniform position-less lines each carrying one off-mark quote; `600` such lines
-    /// require `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion
-    /// and `materialize_line_mark_heap` will allocate if total live pairs across all lines exceed
-    /// `reserved_mark_pair_capacity` (on a cold unreserved `1M`-record line, initial arena/bucket
-    /// growth makes the first materialization ~2.5× the warm figure: ~`126 ms` vs `~45–50 ms`
-    /// warm median).
+    /// 2-node AVL promotion whenever a second distinct pair appears on a uniform line (both
+    /// position-less and positioned). Size `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes`
+    /// (for example, `1_024` covers up to `512` uniform lines each carrying one off-mark quote; `600`
+    /// such lines require `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node
+    /// promotion and `materialize_line_mark_heap` will allocate if total live pairs across all
+    /// lines exceed `reserved_mark_pair_capacity` (on a `1M`-record distinct-mark line, first
+    /// materialization measures `~36.1 ms` reserved monotonic / `~75.6 ms` scrambled vs `~71.0 ms`
+    /// cold unreserved).
     ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
-    /// at `1_000_000` orders), plus one `64 B` `MarkPairNode` and `4 B` in `mark_pair_buckets` per
-    /// `max_distinct_mark_pairs`. Callers with uniform or bounded-mark books can pass a small
-    /// `max_distinct_mark_pairs` (for example `1_024`, covering up to `512` uniform lines each with
-    /// one off-mark quote and yielding `275.5 MiB` total at `1_000_000` orders, well under `300 MiB`).
+    /// at `1_000_000` orders), plus one `64 B` `MarkPairNode`, `4 B` in `mark_pair_buckets`, and
+    /// `4 B` in `mark_pair_materialize_buf` per `max_distinct_mark_pairs`. Callers with uniform or
+    /// bounded-mark books can pass a small `max_distinct_mark_pairs` (for example `1_024`, covering
+    /// up to `512` uniform lines each with one off-mark quote and yielding `275.5 MiB` total at
+    /// `1_000_000` orders, well under `300 MiB`).
     ///
     /// Clamps retained reservations to the peak of prior reservations so subsequent
     /// [`Self::rebuild`] calls never shrink below the reserved capacity.
@@ -1974,6 +1979,15 @@ impl IncrementalAccountCache {
                 .try_reserve(mp_additional)
                 .map_err(|_| RiskError::InvalidInput("mark-pair arena reservation failed"))?;
         }
+        if target_mp_arena > 0 && self.mark_pair_materialize_buf.capacity() < target_mp_arena {
+            let buf_additional =
+                target_mp_arena.saturating_sub(self.mark_pair_materialize_buf.len());
+            self.mark_pair_materialize_buf
+                .try_reserve(buf_additional)
+                .map_err(|_| {
+                    RiskError::InvalidInput("mark-pair materialize buffer reservation failed")
+                })?;
+        }
 
         self.reserved_resting_capacity = target_arena;
         self.reserved_mark_pair_capacity = target_mp_arena;
@@ -2019,22 +2033,22 @@ impl IncrementalAccountCache {
     /// **Multi-line mark-pair sizing:** `max_distinct_mark_pairs` bounds total live distinct
     /// `(mark, index)` pairs **summed across all instrument lines**, including the **2
     /// `MarkPairNode`s per line** allocated during [`Self::apply_order`] / [`Self::on_fill`]
-    /// 2-node AVL promotion whenever a second distinct pair appears on a uniform position-less
-    /// line (positioned / `q_lots != 0` lines defer in `O(1)`). Callers should size
+    /// 2-node AVL promotion whenever a second distinct pair appears on a uniform line (both
+    /// position-less and positioned). Callers should size
     /// `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes` (for example, `1_024` covers
-    /// up to `512` uniform position-less lines each carrying one off-mark quote; `600` such lines
-    /// require `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion
-    /// and `materialize_line_mark_heap` will allocate if live pairs across all lines exceed
-    /// `reserved_mark_pair_capacity` (on a cold unreserved `1M`-record line, initial arena/bucket
-    /// growth makes the first materialization ~2.5× the warm figure: ~`126 ms` vs `~45–50 ms`
-    /// warm median).
+    /// up to `512` uniform lines each carrying one off-mark quote; `600` such lines require
+    /// `>= 1_200` pairs). Both [`Self::apply_order`] / [`Self::on_fill`] 2-node promotion and
+    /// `materialize_line_mark_heap` will allocate if live pairs across all lines exceed
+    /// `reserved_mark_pair_capacity` (on a `1M`-record distinct-mark line, first materialization
+    /// measures `~36.1 ms` reserved monotonic / `~75.6 ms` scrambled vs `~71.0 ms` cold
+    /// unreserved).
     ///
     /// **Memory footprint:** preallocates one `240 B` `RestingNode`, one `32 B` `ShapeNode`, and
     /// `4 B` each in `resting_buckets` and `shape_buckets` per `max_resting_orders` (`~288.8 B/order`
-    /// at `1_000_000` orders), plus one `64 B` `MarkPairNode` and `4 B` in `mark_pair_buckets` per
-    /// `max_distinct_mark_pairs`. Callers with uniform or bounded-mark books can pass a small
-    /// `max_distinct_mark_pairs` (for example `1_024`, yielding `275.5 MiB` total at `1_000_000`
-    /// orders, well under `300 MiB`).
+    /// at `1_000_000` orders), plus one `64 B` `MarkPairNode`, `4 B` in `mark_pair_buckets`, and
+    /// `4 B` in `mark_pair_materialize_buf` per `max_distinct_mark_pairs`. Callers with uniform or
+    /// bounded-mark books can pass a small `max_distinct_mark_pairs` (for example `1_024`, yielding
+    /// `275.5 MiB` total at `1_000_000` orders, well under `300 MiB`).
     ///
     /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] and ignores errors so
     /// out-of-range inputs (such as `(0, usize::MAX / 2)` or `(usize::MAX / 2, 0)`) or
@@ -2063,7 +2077,7 @@ impl IncrementalAccountCache {
     /// 2-node promotion, and dirty-line shape-chain indexing).
     ///
     /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] with
-    /// `(max_resting_orders, max_resting_orders)` (`~361.2 B/order`, `344.43 MiB` at `1_000_000`
+    /// `(max_resting_orders, max_resting_orders)` (`~365.2 B/order`, `348.25 MiB` at `1_000_000`
     /// orders) and ignores errors so out-of-range or unallocatable inputs return cleanly without
     /// panicking or aborting while leaving prior state intact. Call
     /// [`Self::reserve_resting_capacity_with_mark_pairs`] directly when a smaller distinct
@@ -2071,14 +2085,15 @@ impl IncrementalAccountCache {
     /// [`Self::try_reserve_resting_capacity`] when explicit failure notification is needed.
     ///
     /// Unreserved [`Self::rebuild`] calls instead leave `shape_arena` / `shape_buckets` and
-    /// `mark_pair_arena` / `mark_pair_buckets` unallocated (`236.88 MiB` at `1_000_000` orders):
-    /// shape chains are built lazily on the first dirty-line shape-fallback lookup per line per
-    /// rebuild (a one-off `O(R_line)` scan), and balanced AVL trees are materialized lazily at
-    /// most once per line per rebuild when removing the unique top-mark order on a rebuilt
-    /// mixed-mark position-less line (or deferred on positioned lines until transitioning to
-    /// position-less), allocating on unreserved caches (making the first cold unreserved `1M`
-    /// materialization ~2.5× the warm figure: ~`126 ms` vs `~45–50 ms` warm median; preallocate
-    /// when first-top-cancel tail latency matters).
+    /// `mark_pair_arena` / `mark_pair_buckets` / `mark_pair_materialize_buf` unallocated
+    /// (`236.88 MiB` at `1_000_000` orders): shape chains are built lazily on the first dirty-line
+    /// shape-fallback lookup per line per rebuild (a one-off `O(R_line)` scan), and balanced AVL
+    /// trees are materialized lazily bottom-up at most once per line per rebuild when removing the
+    /// unique top-mark order on a rebuilt mixed-mark position-less line (or deferred on positioned
+    /// lines until transitioning to position-less), allocating on unreserved caches (`1M`
+    /// distinct-mark first materialization measures `~71.0 ms` cold unreserved vs `~36.1 ms`
+    /// reserved monotonic / `~75.6 ms` reserved scrambled; `100k`: `~4.47 ms` unreserved vs
+    /// `~1.52 ms` reserved monotonic; preallocate when first-top-cancel tail latency matters).
     pub fn reserve_resting_capacity(&mut self, max_resting_orders: usize) {
         let _ = self
             .try_reserve_resting_capacity_with_mark_pairs(max_resting_orders, max_resting_orders);
@@ -2908,8 +2923,124 @@ impl IncrementalAccountCache {
         }
     }
 
+    #[inline]
+    const fn complete_avl_height(n: usize) -> i8 {
+        (usize::BITS - n.leading_zeros()) as i8
+    }
+
+    fn link_sorted_mark_pair_avl(
+        arena: &mut [MarkPairNode],
+        sorted: &[u32],
+        lo: usize,
+        hi: usize,
+        parent: u32,
+    ) -> u32 {
+        let n = hi - lo;
+        debug_assert!(n > 0);
+        if n == 1 {
+            let node_idx = sorted[lo];
+            let slot = &mut arena[node_idx as usize];
+            slot.avl_left = EMPTY_NODE;
+            slot.avl_right = EMPTY_NODE;
+            slot.avl_parent = parent;
+            slot.set_bf(0);
+            return node_idx;
+        }
+        if n == 2 {
+            let left_idx = sorted[lo];
+            let root_idx = sorted[lo + 1];
+            {
+                let left_slot = &mut arena[left_idx as usize];
+                left_slot.avl_left = EMPTY_NODE;
+                left_slot.avl_right = EMPTY_NODE;
+                left_slot.avl_parent = root_idx;
+                left_slot.set_bf(0);
+            }
+            {
+                let root_slot = &mut arena[root_idx as usize];
+                root_slot.avl_left = left_idx;
+                root_slot.avl_right = EMPTY_NODE;
+                root_slot.avl_parent = parent;
+                root_slot.set_bf(-1);
+            }
+            return root_idx;
+        }
+        if n == 3 {
+            let left_idx = sorted[lo];
+            let root_idx = sorted[lo + 1];
+            let right_idx = sorted[lo + 2];
+            {
+                let left_slot = &mut arena[left_idx as usize];
+                left_slot.avl_left = EMPTY_NODE;
+                left_slot.avl_right = EMPTY_NODE;
+                left_slot.avl_parent = root_idx;
+                left_slot.set_bf(0);
+            }
+            {
+                let right_slot = &mut arena[right_idx as usize];
+                right_slot.avl_left = EMPTY_NODE;
+                right_slot.avl_right = EMPTY_NODE;
+                right_slot.avl_parent = root_idx;
+                right_slot.set_bf(0);
+            }
+            {
+                let root_slot = &mut arena[root_idx as usize];
+                root_slot.avl_left = left_idx;
+                root_slot.avl_right = right_idx;
+                root_slot.avl_parent = parent;
+                root_slot.set_bf(0);
+            }
+            return root_idx;
+        }
+        let mid = lo + (n >> 1);
+        let nl = mid - lo;
+        let nr = hi - (mid + 1);
+        let node_idx = sorted[mid];
+        let bf = Self::complete_avl_height(nr) - Self::complete_avl_height(nl);
+        let left = Self::link_sorted_mark_pair_avl(arena, sorted, lo, mid, node_idx);
+        let right = Self::link_sorted_mark_pair_avl(arena, sorted, mid + 1, hi, node_idx);
+        let slot = &mut arena[node_idx as usize];
+        slot.avl_left = left;
+        slot.avl_right = right;
+        slot.avl_parent = parent;
+        slot.set_bf(bf);
+        node_idx
+    }
+
+    #[inline]
+    fn record_materialize_mark_pair(
+        &mut self,
+        line_u32: u32,
+        pair: (u128, u128),
+        count: u64,
+        prev_pair: &mut Option<(u128, u128)>,
+        is_asc: &mut bool,
+        is_desc: &mut bool,
+    ) {
+        let h = Self::mark_pair_hash(line_u32, pair.0, pair.1);
+        if let Some(existing) = self.find_mark_pair_node(line_u32, pair.0, pair.1, h) {
+            self.mark_pair_arena[existing as usize].count = self.mark_pair_arena[existing as usize]
+                .count
+                .saturating_add(count);
+        } else if let Some(new_node) =
+            self.insert_mark_pair_node_with_hash(line_u32, pair.0, pair.1, count, h)
+        {
+            if let Some(prev) = *prev_pair {
+                if pair < prev {
+                    *is_asc = false;
+                }
+                if pair > prev {
+                    *is_desc = false;
+                }
+            }
+            *prev_pair = Some(pair);
+            self.mark_pair_materialize_buf.push(new_node);
+        }
+    }
+
     fn materialize_line_mark_heap(&mut self, line_idx: usize) {
         self.free_line_mark_heap(line_idx);
+        self.mark_pair_materialize_buf.clear();
         self.lines.posless_top_pair[line_idx] = (0, 0);
         self.lines.posless_top_count[line_idx] = 0;
         self.lines.posless_total_orders[line_idx] = 0;
@@ -2929,24 +3060,26 @@ impl IncrementalAccountCache {
 
         let mut single_pair: Option<(u128, u128)> = None;
         let mut single_count: u64 = 0;
-        let mut tree_root = EMPTY_NODE;
         let mut has_multiple_pairs = false;
+        let mut prev_pushed_pair: Option<(u128, u128)> = None;
+        let mut is_asc = true;
+        let mut is_desc = true;
         let mut total_orders: u64 = 0;
 
         let mut cur = self.lines.resting_heads[line_idx];
         while cur != EMPTY_NODE {
-            let node = self.resting_arena[cur as usize];
+            let r_node = &self.resting_arena[cur as usize];
+            let next_cur = r_node.line_next;
+            let ord_pair = (r_node.ord.mark_price_ticks, r_node.ord.index_price_ticks);
             let pairs: [((u128, u128), u64); 2] = if let Some(synced) = dirty_known {
-                let (stale_count, fresh_count) = if node.sync_epoch != line_sync_epoch {
-                    (u64::from(node.total_mult()), 0_u64)
+                let (stale_count, fresh_count) = if r_node.sync_epoch != line_sync_epoch {
+                    (u64::from(r_node.total_mult()), 0_u64)
                 } else {
-                    (u64::from(node.stale_mult), u64::from(node.cur_mult))
+                    (u64::from(r_node.stale_mult), u64::from(r_node.cur_mult))
                 };
-                let ord_pair = (node.ord.mark_price_ticks, node.ord.index_price_ticks);
                 [(synced, stale_count), (ord_pair, fresh_count)]
             } else {
-                let count = u64::from(node.total_mult());
-                let ord_pair = (node.ord.mark_price_ticks, node.ord.index_price_ticks);
+                let count = u64::from(r_node.total_mult());
                 [(ord_pair, count), ((0, 0), 0)]
             };
 
@@ -2968,25 +3101,66 @@ impl IncrementalAccountCache {
                         }
                         Some(sp) => {
                             has_multiple_pairs = true;
-                            let _ =
-                                self.avl_insert_or_inc(line_u32, &mut tree_root, sp, single_count);
+                            self.record_materialize_mark_pair(
+                                line_u32,
+                                sp,
+                                single_count,
+                                &mut prev_pushed_pair,
+                                &mut is_asc,
+                                &mut is_desc,
+                            );
                         }
                     }
                 }
-                let _ = self.avl_insert_or_inc(line_u32, &mut tree_root, pair, count);
+                self.record_materialize_mark_pair(
+                    line_u32,
+                    pair,
+                    count,
+                    &mut prev_pushed_pair,
+                    &mut is_asc,
+                    &mut is_desc,
+                );
             }
-            cur = node.line_next;
+            cur = next_cur;
         }
 
         self.lines.posless_total_orders[line_idx] = total_orders;
         if has_multiple_pairs {
-            if tree_root != EMPTY_NODE {
+            let d = self.mark_pair_materialize_buf.len();
+            if d >= 2 {
+                if is_asc {
+                    // Already sorted in ascending `(mark, index)` order.
+                } else if is_desc {
+                    self.mark_pair_materialize_buf.reverse();
+                } else {
+                    let arena = &self.mark_pair_arena;
+                    self.mark_pair_materialize_buf.sort_unstable_by(|&a, &b| {
+                        let na = &arena[a as usize];
+                        let nb = &arena[b as usize];
+                        (na.mark, na.index).cmp(&(nb.mark, nb.index))
+                    });
+                }
+                let tree_root = Self::link_sorted_mark_pair_avl(
+                    &mut self.mark_pair_arena,
+                    &self.mark_pair_materialize_buf,
+                    0,
+                    d,
+                    EMPTY_NODE,
+                );
                 self.lines.posless_heap_root[line_idx] = tree_root;
-                let top_idx = self.avl_max(tree_root);
+                let top_idx = self.mark_pair_materialize_buf[d - 1];
                 let top_node = self.mark_pair_arena[top_idx as usize];
                 self.lines.posless_top_pair[line_idx] = (top_node.mark, top_node.index);
                 self.lines.posless_top_count[line_idx] = top_node.count;
+            } else if d == 1 {
+                let only_idx = self.mark_pair_materialize_buf[0];
+                let only_node = self.mark_pair_arena[only_idx as usize];
+                self.unlink_mark_pair_node(only_idx);
+                self.lines.posless_heap_root[line_idx] = EMPTY_NODE;
+                self.lines.posless_top_pair[line_idx] = (only_node.mark, only_node.index);
+                self.lines.posless_top_count[line_idx] = only_node.count;
             }
+            self.mark_pair_materialize_buf.clear();
         } else if let Some(sp) = single_pair {
             self.lines.posless_heap_root[line_idx] = EMPTY_NODE;
             self.lines.posless_top_pair[line_idx] = sp;
@@ -3035,7 +3209,6 @@ impl IncrementalAccountCache {
         line_idx: usize,
         pair: (u128, u128),
         count: u64,
-        is_positionless: bool,
     ) -> (u128, u128) {
         if count == 0 {
             return self.lines.posless_top_pair[line_idx];
@@ -3058,11 +3231,6 @@ impl IncrementalAccountCache {
             }
             if pair == top_pair {
                 self.lines.posless_top_count[line_idx] = top_count.saturating_add(count);
-                self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
-                return top_pair;
-            }
-            if !is_positionless {
-                self.lines.posless_top_count[line_idx] = 0;
                 self.lines.posless_total_orders[line_idx] = total.saturating_add(count);
                 return top_pair;
             }
@@ -3785,6 +3953,7 @@ impl IncrementalAccountCache {
             self.mark_pair_free_head = EMPTY_NODE;
             self.mark_pair_distinct_len = 0;
         }
+        self.mark_pair_materialize_buf.clear();
         self.lines.clear();
 
         let target_arena = resting.len().max(self.reserved_resting_capacity);
@@ -4222,15 +4391,15 @@ impl IncrementalAccountCache {
     /// lots remain). On a dirty synced position-less line (`pos_count == 0`,
     /// `resting_marks_dirty == true`), off-mark orders are rejected with [`RiskError::InvalidInput`].
     ///
-    /// On a clean position-less line (`pos_count == 0 && q_lots == 0`), adding a distinct
-    /// `(mark, index)` pair promotes that line's mark tracker in `O(1)` to a 2-node intrusive
-    /// `64 B` balanced AVL tree over `mark_pair_arena`, allocating **2 `MarkPairNode`s** counted
-    /// toward `reserved_mark_pair_capacity` summed across all lines (`0` heap allocations when
-    /// `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes`, e.g. `1_024` for up to `512`
+    /// On a uniform/clean line (`top_count == total`, both position-less and positioned), adding a
+    /// distinct `(mark, index)` pair promotes that line's mark tracker in `O(1)` to a 2-node
+    /// intrusive `64 B` balanced AVL tree over `mark_pair_arena`, allocating **2 `MarkPairNode`s**
+    /// counted toward `reserved_mark_pair_capacity` summed across all lines (`0` heap allocations
+    /// when `max_distinct_mark_pairs >= 2 * lines_with_off_mark_quotes`, e.g. `1_024` for up to `512`
     /// lines or `>= 1_200` for `600` lines; allocates if live pairs across all lines exceed
-    /// `reserved_mark_pair_capacity`), with subsequent inserts running in worst-case `O(log D)`.
-    /// Positioned lines (`pos_count > 0 || q_lots != 0`) defer mark-tree promotion in `O(1)`
-    /// (`top_count = 0`, `0` `MarkPairNode`s allocated) until transitioning to position-less.
+    /// `reserved_mark_pair_capacity`), with subsequent inserts running in worst-case `O(log D)` and
+    /// position closes staying `O(1)`. On a mixed-mark rebuilt line (`0 < top_count < total`),
+    /// lazy top-mark tracking remains `O(1)` until the unique top is removed.
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
@@ -4284,13 +4453,8 @@ impl IncrementalAccountCache {
         line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
         self.commit_line_delta(ord.instrument_id, existing.as_ref(), line)?;
         if let Some(line_idx) = self.lines.get_idx(ord.instrument_id) {
-            let is_posless = self.lines.get_by_idx(line_idx).is_positionless();
-            let _ = self.posless_add_order(
-                line_idx,
-                (ord.mark_price_ticks, ord.index_price_ticks),
-                1,
-                is_posless,
-            );
+            let _ =
+                self.posless_add_order(line_idx, (ord.mark_price_ticks, ord.index_price_ticks), 1);
             self.insert_resting_node_with_hash(line_idx, *ord, rh);
         }
         self.built = true;
@@ -4308,17 +4472,20 @@ impl IncrementalAccountCache {
     ///   allocations when [`Self::reserve_resting_capacity`] is sized; allocates on unreserved
     ///   caches), while all subsequent removals/fills on that line run in `O(1)`.
     /// - On a clean/uniform line, removing an order runs in `O(1)` (or worst-case `O(log D)` when an
-    ///   intrusive `64 B` balanced AVL tree is active on a position-less line, collapsing back to
-    ///   `O(1)` when down to 1 pair). Positioned (`pos_count > 0 || q_lots != 0`) lines defer
+    ///   intrusive `64 B` balanced AVL tree is active, collapsing back to `O(1)` when down to 1
+    ///   pair). On a mixed-mark line built by [`Self::rebuild`] (`0 < top_count < total`), removing
+    ///   the unique top-mark order on a positioned (`pos_count > 0 || q_lots != 0`) line defers
     ///   materialization in `O(1)` (`top_count = 0`) until [`Self::remove_position`] / transition to
-    ///   position-less. On a mixed-mark line built by [`Self::rebuild`], removing the unique
-    ///   top-mark order on a position-less line runs a one-off `O(R_line + D log D)`
-    ///   `materialize_line_mark_heap` AVL scan at most once per line per rebuild (`0` heap
-    ///   allocations when [`Self::reserve_resting_capacity`] /
+    ///   position-less; removing it on a position-less line runs a one-off bottom-up balanced AVL
+    ///   build in `materialize_line_mark_heap` (`O(R_line + D)` when monotonic, `O(R_line + D log D)`
+    ///   via `sort_unstable_by` otherwise) at most once per line per rebuild (`0` heap allocations
+    ///   when [`Self::reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized; allocates on unreserved caches,
-    ///   where cold initial arena/bucket growth on `1M` records costs ~`126 ms` vs `~45–50 ms` warm
-    ///   median — preallocate whenever first-top-cancel tail latency matters), with subsequent
-    ///   arbitrary and top-mark removals in worst-case `O(log D)`.
+    ///   where `1M` distinct-mark first materialization measures `~71.0 ms` cold unreserved vs
+    ///   `~36.1 ms` reserved monotonic / `~75.6 ms` reserved scrambled; `100k`: `~4.47 ms`
+    ///   unreserved vs `~1.52 ms` reserved monotonic — preallocate whenever first-top-cancel tail
+    ///   latency matters), with subsequent arbitrary and top-mark removals in worst-case
+    ///   `O(log D)`.
     ///
     /// Preserves [`Self::evaluate_candidate_versioned`]'s tracked state version; call
     /// [`Self::ack_state_version`] if the host bumped its snapshot version.
@@ -4412,21 +4579,24 @@ impl IncrementalAccountCache {
     ///   lazily builds that line's shape chains in a one-off `O(R_line)` scan (`0` heap allocations
     ///   when [`Self::reserve_resting_capacity`] is sized; allocates on unreserved caches), while all
     ///   subsequent fills/removals on that line run in `O(1)`.
-    /// - Adding/promoting a distinct mark on a uniform/clean position-less line runs in `O(1)` via
-    ///   2-node AVL promotion (allocating **2 `MarkPairNode`s** counted toward
-    ///   `reserved_mark_pair_capacity` summed across all lines, allocating if live pairs across all
-    ///   lines exceed `reserved_mark_pair_capacity`; positioned / `q_lots != 0` lines defer in
-    ///   `O(1)`). On a mixed-mark line built by [`Self::rebuild`] (or a deferred `pos_count == 0`
-    ///   line whose fill closes `q_lots` back to `0`), filling/replacing the unique top-mark order
-    ///   with a lower mark or `None` on a position-less line runs a one-off `O(R_line + D log D)`
-    ///   `materialize_line_mark_heap` AVL scan at most once per line per rebuild (`0` heap
-    ///   allocations when [`Self::reserve_resting_capacity`] / [`Self::try_reserve_resting_capacity`] /
+    /// - Adding/promoting a distinct mark on a uniform/clean line (both position-less and
+    ///   positioned, `top_count == total`) runs in `O(1)` via 2-node AVL promotion (allocating
+    ///   **2 `MarkPairNode`s** counted toward `reserved_mark_pair_capacity` summed across all
+    ///   lines, allocating if live pairs across all lines exceed `reserved_mark_pair_capacity`). On
+    ///   a mixed-mark line built by [`Self::rebuild`] (`0 < top_count < total`, or a deferred
+    ///   `pos_count == 0` line whose fill closes `q_lots` back to `0`), filling/replacing the
+    ///   unique top-mark order with a lower mark or `None` on a position-less line runs a one-off
+    ///   bottom-up balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)` when
+    ///   monotonic, `O(R_line + D log D)` via `sort_unstable_by` otherwise) at most once per line
+    ///   per rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
+    ///   [`Self::try_reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] /
     ///   [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized for all live pairs summed
-    ///   across lines; allocates on unreserved caches — cold `1M` growth ~`126 ms` vs `~45–50 ms`
-    ///   warm median — or if live pairs exceed `reserved_mark_pair_capacity`; deferred in `O(1)` on
-    ///   positioned lines until transitioning to position-less), with subsequent top operations in
-    ///   worst-case `O(log D)`.
+    ///   across lines; allocates on unreserved caches — `1M` first materialization measures
+    ///   `~71.0 ms` unreserved vs `~36.1 ms` reserved monotonic / `~75.6 ms` reserved scrambled;
+    ///   `100k`: `~4.47 ms` unreserved vs `~1.52 ms` reserved monotonic — or if live pairs exceed
+    ///   `reserved_mark_pair_capacity`; deferred in `O(1)` on positioned lines until transitioning
+    ///   to position-less), with subsequent top operations in worst-case `O(log D)`.
     ///
     /// Updates tracked position and resting hashes incrementally (when `pos_count == 1`) and
     /// preserves [`Self::evaluate_candidate_versioned`]'s tracked state version.
@@ -4569,8 +4739,7 @@ impl IncrementalAccountCache {
                     self.lines.posless_top_count[cur_line_idx] = 1;
                     self.lines.posless_total_orders[cur_line_idx] = 1;
                 } else {
-                    let is_posless = l.is_positionless();
-                    let defer_materialize = !is_posless;
+                    let defer_materialize = !l.is_positionless();
                     let new_ord_pair = new_ord.map(|n| (n.mark_price_ticks, n.index_price_ticks));
                     if new_ord_pair != Some(old_eff_pair) {
                         if self.lines.posless_heap_root[cur_line_idx] == EMPTY_NODE
@@ -4583,14 +4752,14 @@ impl IncrementalAccountCache {
                                 defer_materialize,
                             );
                             if let Some(np) = new_ord_pair {
-                                let _ = self.posless_add_order(cur_line_idx, np, 1, is_posless);
+                                let _ = self.posless_add_order(cur_line_idx, np, 1);
                             }
                         } else if self.lines.posless_heap_root[cur_line_idx] == EMPTY_NODE
                             && new_ord_pair
                                 .is_some_and(|np| np >= self.lines.posless_top_pair[cur_line_idx])
                         {
                             if let Some(np) = new_ord_pair {
-                                let _ = self.posless_add_order(cur_line_idx, np, 1, is_posless);
+                                let _ = self.posless_add_order(cur_line_idx, np, 1);
                             }
                             let _ = self.posless_remove_order(
                                 cur_line_idx,
@@ -4604,7 +4773,7 @@ impl IncrementalAccountCache {
                                 defer_materialize,
                             );
                             if let Some(np) = new_ord_pair {
-                                let _ = self.posless_add_order(cur_line_idx, np, 1, is_posless);
+                                let _ = self.posless_add_order(cur_line_idx, np, 1);
                             }
                         }
                     }
@@ -4822,12 +4991,13 @@ impl IncrementalAccountCache {
     /// - If `pos_count == 1` and no resting orders remain, removes the instrument line.
     /// - If `pos_count == 1` and resting orders remain, transitions the line to position-less
     ///   (`pos_count = 0, q_lots = 0`), resolves position-less mark tracking from the live
-    ///   resting orders (running the one-off `O(R_line + D log D)` `materialize_line_mark_heap`
-    ///   balanced AVL scan if top-mark tracking was deferred on a mixed-mark positioned line; `0`
+    ///   resting orders (running the one-off bottom-up `materialize_line_mark_heap` balanced AVL
+    ///   build — `O(R_line + D)` when monotonic, `O(R_line + D log D)` via `sort_unstable_by`
+    ///   otherwise — only if top-mark tracking was deferred on a mixed-mark positioned line; `0`
     ///   heap allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized, whereas on a cold unreserved
-    ///   `1M`-record line initial arena/bucket growth costs ~`126 ms` vs `~45–50 ms` warm median), and
-    ///   (when
+    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized, whereas unreserved `1M`
+    ///   first materialization measures `~71.0 ms` vs `~36.1 ms` reserved monotonic / `~75.6 ms`
+    ///   reserved scrambled), and (when
     ///   `!orders_stale && !resting_marks_dirty`) updates the line mark to the lexicographic
     ///   maximum across those live resting orders, or marks `orders_stale = true` if a dirty line
     ///   holds mixed or off-mark resting orders.
@@ -6906,6 +7076,7 @@ mod tests {
         assert_eq!(cache.mark_pair_distinct_len, 0);
         assert_eq!(cache.mark_pair_arena.capacity(), 0);
         assert_eq!(cache.mark_pair_buckets.capacity(), 0);
+        assert_eq!(cache.mark_pair_materialize_buf.capacity(), 0);
 
         // Dirty-line shape fallback lazily builds ONLY line 0's shape chain (1 shape).
         cache
@@ -6967,7 +7138,9 @@ mod tests {
             + reserved_bounded_1m.shape_arena.capacity() * core::mem::size_of::<ShapeNode>()
             + reserved_bounded_1m.shape_buckets.capacity() * core::mem::size_of::<u32>()
             + reserved_bounded_1m.mark_pair_arena.capacity() * core::mem::size_of::<MarkPairNode>()
-            + reserved_bounded_1m.mark_pair_buckets.capacity() * core::mem::size_of::<u32>();
+            + reserved_bounded_1m.mark_pair_buckets.capacity() * core::mem::size_of::<u32>()
+            + reserved_bounded_1m.mark_pair_materialize_buf.capacity()
+                * core::mem::size_of::<u32>();
         assert!(
             bounded_bytes < 300 * 1024 * 1024,
             "expected reserve_resting_capacity_with_mark_pairs(1_000_000, 1_024) footprint < 300 MiB, got {bounded_bytes} B"
@@ -6998,12 +7171,15 @@ mod tests {
             reserved_1m.mark_pair_arena.capacity() * core::mem::size_of::<MarkPairNode>();
         let reserved_mp_buckets_b =
             reserved_1m.mark_pair_buckets.capacity() * core::mem::size_of::<u32>();
+        let reserved_mp_buf_b =
+            reserved_1m.mark_pair_materialize_buf.capacity() * core::mem::size_of::<u32>();
         let reserved_bytes = reserved_r_arena_b
             + reserved_r_buckets_b
             + reserved_s_arena_b
             + reserved_s_buckets_b
             + reserved_mp_arena_b
-            + reserved_mp_buckets_b;
+            + reserved_mp_buckets_b
+            + reserved_mp_buf_b;
         assert!(
             reserved_bytes < 350 * 1024 * 1024,
             "expected reserve_resting_capacity(1_000_000) footprint < 350 MiB, got {reserved_bytes} B"
@@ -7078,6 +7254,7 @@ mod tests {
             assert_eq!(c_dist.shape_arena.capacity(), 0);
             assert_eq!(c_dist.mark_pair_arena.capacity(), 0);
             assert_eq!(c_dist.mark_pair_buckets.capacity(), 0);
+            assert_eq!(c_dist.mark_pair_materialize_buf.capacity(), 0);
             let dist_s_arena_b = c_dist.shape_arena.capacity() * core::mem::size_of::<ShapeNode>();
             let dist_s_buckets_b = c_dist.shape_buckets.capacity() * core::mem::size_of::<u32>();
             let dist_r_arena_b =
@@ -7087,12 +7264,15 @@ mod tests {
                 c_dist.mark_pair_arena.capacity() * core::mem::size_of::<MarkPairNode>();
             let dist_mp_buckets_b =
                 c_dist.mark_pair_buckets.capacity() * core::mem::size_of::<u32>();
+            let dist_mp_buf_b =
+                c_dist.mark_pair_materialize_buf.capacity() * core::mem::size_of::<u32>();
             let dist_total_b = dist_r_arena_b
                 + dist_r_buckets_b
                 + dist_s_arena_b
                 + dist_s_buckets_b
                 + dist_mp_arena_b
-                + dist_mp_buckets_b;
+                + dist_mp_buckets_b
+                + dist_mp_buf_b;
 
             // #149/#148: unreserved 1M position-less distinct-mark rebuild keeps mark_pair_arena &
             // shape_arena completely unallocated (0 B) -> < 250 MiB (236.88 MiB).
@@ -7109,13 +7289,15 @@ mod tests {
             assert_eq!(c_posless_dist.mark_pair_distinct_len, 0);
             assert_eq!(c_posless_dist.mark_pair_arena.capacity(), 0);
             assert_eq!(c_posless_dist.mark_pair_buckets.capacity(), 0);
+            assert_eq!(c_posless_dist.mark_pair_materialize_buf.capacity(), 0);
             let posless_total_b = c_posless_dist.resting_arena.capacity()
                 * core::mem::size_of::<RestingNode>()
                 + c_posless_dist.resting_buckets.capacity() * core::mem::size_of::<u32>()
                 + c_posless_dist.shape_arena.capacity() * core::mem::size_of::<ShapeNode>()
                 + c_posless_dist.shape_buckets.capacity() * core::mem::size_of::<u32>()
                 + c_posless_dist.mark_pair_arena.capacity() * core::mem::size_of::<MarkPairNode>()
-                + c_posless_dist.mark_pair_buckets.capacity() * core::mem::size_of::<u32>();
+                + c_posless_dist.mark_pair_buckets.capacity() * core::mem::size_of::<u32>()
+                + c_posless_dist.mark_pair_materialize_buf.capacity() * core::mem::size_of::<u32>();
 
             assert!(
                 col_total_b < 250 * 1024 * 1024,
@@ -7536,7 +7718,7 @@ mod tests {
             for step in 1..=256_u128 {
                 let m = if ascending { 200 + step } else { 1_000 - step };
                 let pair = (m, m);
-                let _ = cache.posless_add_order(line_idx, pair, 1, true);
+                let _ = cache.posless_add_order(line_idx, pair, 1);
                 *oracle.entry(pair).or_insert(0) += 1;
                 if step <= 32 || step % 16 == 0 {
                     validate_line_avl_state(&cache, line_idx, &oracle);
@@ -7582,7 +7764,7 @@ mod tests {
                 let m = 1 + u128::from((rng >> 8) % 512);
                 let idx = 1 + u128::from((rng >> 20) % 4);
                 let pair = (m, idx);
-                let _ = cache.posless_add_order(line_idx, pair, 1, true);
+                let _ = cache.posless_add_order(line_idx, pair, 1);
                 let entry = oracle.entry(pair).or_insert(0);
                 if *entry == 0 {
                     live_keys.push(pair);
@@ -7695,11 +7877,9 @@ mod tests {
                 live[idx] = new_ord;
             }
             let l_idx = c.lines.get_idx(InstrumentId(0)).unwrap();
-            if positioned {
-                assert_eq!(c.lines.posless_heap_root[l_idx], EMPTY_NODE);
-                assert_eq!(c.lines.posless_top_count[l_idx], 0);
-                assert_eq!(c.mark_pair_distinct_len, 0);
-            } else if apply_anchor_after_rebuild {
+            if apply_anchor_after_rebuild {
+                // Uniform rebuild + off-mark anchor promotes in O(1) to the 2-node AVL tree on
+                // both position-less and positioned lines (#158).
                 assert_ne!(c.lines.posless_heap_root[l_idx], EMPTY_NODE);
                 let mut exp = std::collections::BTreeMap::new();
                 for o in &live {
@@ -7708,7 +7888,7 @@ mod tests {
                 }
                 validate_line_avl_state(&c, l_idx, &exp);
             } else {
-                // Lazy mode stayed O(1) across churn while anchor remained untouched.
+                // Lazy mode stayed O(1) across falling churn while anchor remained untouched.
                 assert_eq!(c.lines.posless_heap_root[l_idx], EMPTY_NODE);
                 assert_eq!(
                     c.lines.posless_top_pair[l_idx],
@@ -7717,16 +7897,22 @@ mod tests {
                 assert_eq!(c.lines.posless_top_count[l_idx], 1);
             }
 
-            // Cancel anchor and check exact parity with fresh rebuild (and AVL state on posless).
+            // Cancel anchor and check exact parity with fresh rebuild (AVL state when promoted or
+            // position-less; deferred O(1) top_count == 0 only when removing unique lazy top on
+            // a mixed-mark positioned line).
             c.remove_order(&anchor).unwrap();
             live.pop();
-            if !positioned {
+            if !positioned || apply_anchor_after_rebuild {
                 let mut exp = std::collections::BTreeMap::new();
                 for o in &live {
                     *exp.entry((o.mark_price_ticks, o.index_price_ticks))
                         .or_insert(0) += 1;
                 }
                 validate_line_avl_state(&c, l_idx, &exp);
+            } else {
+                assert_eq!(c.lines.posless_heap_root[l_idx], EMPTY_NODE);
+                assert_eq!(c.lines.posless_top_count[l_idx], 0);
+                assert_eq!(c.mark_pair_distinct_len, 0);
             }
             let mut fresh = IncrementalAccountCache::new(
                 AccountId(3),
@@ -7784,7 +7970,9 @@ mod tests {
             }
         }
 
-        // 5) Fill-opened q_lots != 0 (pos_count == 0) defers mixed-mark insertions and materializes on closing fill.
+        // 5) Fill-opened q_lots != 0 (pos_count == 0) promotes in O(1) on uniform book (#158),
+        //    while unique-top removal on a mixed-mark q_lots != 0 rebuild still defers until
+        //    closing fill.
         let mut q_cache = IncrementalAccountCache::new(
             AccountId(4),
             FillSubsetSemantics::WorstCaseFillSubset,
@@ -7808,15 +7996,29 @@ mod tests {
         q_cache.apply_order(&extra_hi).unwrap();
         q_cache.apply_order(&extra_lo).unwrap();
         let q_line = q_cache.lines.get_idx(InstrumentId(0)).unwrap();
-        assert_eq!(q_cache.lines.posless_heap_root[q_line], EMPTY_NODE);
-        assert_eq!(q_cache.lines.posless_top_count[q_line], 0);
-        assert_eq!(q_cache.mark_pair_distinct_len, 0);
+        assert_ne!(q_cache.lines.posless_heap_root[q_line], EMPTY_NODE);
+        assert_eq!(q_cache.lines.posless_top_pair[q_line], (105, 105));
+        assert_eq!(q_cache.mark_pair_distinct_len, 3);
 
-        // Closing fill returns q_lots: 1 -> 0 -> materializes AVL tree & updates line mark to 105.
+        // Closing fill returns q_lots: 1 -> 0 -> deletes 100 in O(log D) & updates line mark to 105.
         q_cache.on_fill(&sell_close, None, 1).unwrap();
         assert_ne!(q_cache.lines.posless_heap_root[q_line], EMPTY_NODE);
         assert_eq!(q_cache.lines.posless_top_pair[q_line], (105, 105));
         assert_eq!(q_cache.lines.get_by_idx(q_line).mark_price_ticks, 105);
+
+        // Mixed-mark rebuild with q_lots != 0 defers when removing unique top, then materializes on closing fill.
+        let top_mix = make_perp(83, 110);
+        q_cache.rebuild(&[], &[buy_open, sell_close, extra_hi, extra_lo, top_mix], 2);
+        q_cache.on_fill(&buy_open, None, 1).unwrap(); // q_lots: 0 -> +1
+        q_cache.remove_order(&top_mix).unwrap();
+        let q_line_mix = q_cache.lines.get_idx(InstrumentId(0)).unwrap();
+        assert_eq!(q_cache.lines.posless_heap_root[q_line_mix], EMPTY_NODE);
+        assert_eq!(q_cache.lines.posless_top_count[q_line_mix], 0);
+        assert_eq!(q_cache.mark_pair_distinct_len, 0);
+        q_cache.on_fill(&sell_close, None, 1).unwrap();
+        assert_ne!(q_cache.lines.posless_heap_root[q_line_mix], EMPTY_NODE);
+        assert_eq!(q_cache.lines.posless_top_pair[q_line_mix], (105, 105));
+        assert_eq!(q_cache.lines.get_by_idx(q_line_mix).mark_price_ticks, 105);
 
         let mut fresh_q = IncrementalAccountCache::new(
             AccountId(5),
@@ -7847,6 +8049,191 @@ mod tests {
             fresh_q
                 .evaluate_cached(100_000_000, &cand_q, &ZeroFeeModel)
                 .unwrap()
+        );
+    }
+
+    fn assert_freshly_materialized_bf_only_neg1_or_0(
+        cache: &IncrementalAccountCache,
+        node_idx: u32,
+    ) {
+        if node_idx == EMPTY_NODE {
+            return;
+        }
+        let node = cache.mark_pair_arena[node_idx as usize];
+        assert!(
+            node.bf() == -1 || node.bf() == 0,
+            "expected freshly materialized node bf in {{-1, 0}}, got {}",
+            node.bf()
+        );
+        assert_freshly_materialized_bf_only_neg1_or_0(cache, node.avl_left);
+        assert_freshly_materialized_bf_only_neg1_or_0(cache, node.avl_right);
+    }
+
+    #[test]
+    fn issue159_bottomup_avl_materialize_invariants() {
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let make_spot = |limit: u128, mark: u128, index: u128| RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::Spot,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: limit,
+            mark_price_ticks: mark,
+            index_price_ticks: index,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+
+        let mut sizes: Vec<usize> = (2..=65).collect();
+        sizes.push(1_000);
+        sizes.push(10_000);
+
+        for &d in &sizes {
+            for pattern in 0..3_u8 {
+                let mut orders: Vec<RestingOrderExposure> = Vec::with_capacity(d + d / 4);
+                let mut oracle = std::collections::BTreeMap::<(u128, u128), u64>::new();
+                for i in 0..d {
+                    let key_idx = match pattern {
+                        0 => i,
+                        1 => d - 1 - i,
+                        _ => ((i.wrapping_mul(2_654_435_761)) ^ (i >> 3)) % d,
+                    };
+                    let m = 100 + u128::try_from(key_idx).unwrap();
+                    let idx = 50 + u128::try_from(key_idx % 7).unwrap();
+                    let ord = make_spot(10 + u128::try_from(i % 19).unwrap(), m, idx);
+                    orders.push(ord);
+                    *oracle.entry((m, idx)).or_insert(0) += 1;
+                }
+                if pattern == 2 {
+                    // Add duplicates + ensure exact `d` distinct keys exist.
+                    for i in 0..d {
+                        let m = 100 + u128::try_from(i).unwrap();
+                        let idx = 50 + u128::try_from(i % 7).unwrap();
+                        if !oracle.contains_key(&(m, idx)) {
+                            let ord = make_spot(15, m, idx);
+                            orders.push(ord);
+                            *oracle.entry((m, idx)).or_insert(0) += 1;
+                        }
+                    }
+                    let dup_m = 100_u128;
+                    let dup_idx = 50_u128;
+                    orders.push(make_spot(25, dup_m, dup_idx));
+                    *oracle.entry((dup_m, dup_idx)).or_insert(0) += 1;
+                }
+
+                let mut cache = IncrementalAccountCache::new(
+                    AccountId(1),
+                    FillSubsetSemantics::WorstCaseFillSubset,
+                    FeeTreatment::Adr0014,
+                    tiers.clone(),
+                )
+                .unwrap();
+                cache.rebuild(&[], &orders, 1);
+                let line_idx = cache.lines.get_idx(InstrumentId(0)).unwrap();
+                cache.materialize_line_mark_heap(line_idx);
+                assert!(cache.mark_pair_materialize_buf.is_empty());
+
+                validate_line_avl_state(&cache, line_idx, &oracle);
+                assert_freshly_materialized_bf_only_neg1_or_0(
+                    &cache,
+                    cache.lines.posless_heap_root[line_idx],
+                );
+
+                // Post-materialization mutations: insert above, middle, below, and remove top + root.
+                if d <= 65 || d == 1_000 {
+                    let top_key = *oracle.keys().next_back().unwrap();
+                    let hi = make_spot(11, top_key.0 + 10, top_key.1 + 10);
+                    cache.apply_order(&hi).unwrap();
+                    *oracle
+                        .entry((hi.mark_price_ticks, hi.index_price_ticks))
+                        .or_insert(0) += 1;
+                    validate_line_avl_state(&cache, line_idx, &oracle);
+
+                    let mid_mark = 100 + u128::try_from(d / 2).unwrap();
+                    let mid = make_spot(12, mid_mark, 500);
+                    cache.apply_order(&mid).unwrap();
+                    *oracle
+                        .entry((mid.mark_price_ticks, mid.index_price_ticks))
+                        .or_insert(0) += 1;
+                    validate_line_avl_state(&cache, line_idx, &oracle);
+
+                    let lo = make_spot(13, 1, 1);
+                    cache.apply_order(&lo).unwrap();
+                    *oracle
+                        .entry((lo.mark_price_ticks, lo.index_price_ticks))
+                        .or_insert(0) += 1;
+                    validate_line_avl_state(&cache, line_idx, &oracle);
+
+                    cache.remove_order(&hi).unwrap();
+                    let c = oracle
+                        .get_mut(&(hi.mark_price_ticks, hi.index_price_ticks))
+                        .unwrap();
+                    *c -= 1;
+                    if *c == 0 {
+                        oracle.remove(&(hi.mark_price_ticks, hi.index_price_ticks));
+                    }
+                    validate_line_avl_state(&cache, line_idx, &oracle);
+                }
+            }
+        }
+
+        // Dirty Known line materialize: stale orders collapse to synced mark + fresh off-mark orders.
+        let pos = PositionEntry {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            position_lots: 2,
+            basis_quanta: 0,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+        };
+        let base: Vec<RestingOrderExposure> = (0..16_u128)
+            .map(|i| RestingOrderExposure {
+                kind: InstrumentKind::LinearFutureOrPerp,
+                limit_price_ticks: 50 + i,
+                ..make_spot(50 + i, 100, 100)
+            })
+            .collect();
+        let mut dirty_cache = IncrementalAccountCache::new(
+            AccountId(2),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers,
+        )
+        .unwrap();
+        dirty_cache.rebuild(&[pos], &base, 1);
+        dirty_cache
+            .on_mark_with_losses(InstrumentId(0), 200, 200, 0, 0)
+            .unwrap();
+        for i in 0..8_u128 {
+            dirty_cache
+                .apply_order(&RestingOrderExposure {
+                    kind: InstrumentKind::LinearFutureOrPerp,
+                    limit_price_ticks: 80 + i,
+                    ..make_spot(80 + i, 201 + i, 201 + i)
+                })
+                .unwrap();
+        }
+        let d_line = dirty_cache.lines.get_idx(InstrumentId(0)).unwrap();
+        dirty_cache.materialize_line_mark_heap(d_line);
+        let mut d_oracle = std::collections::BTreeMap::new();
+        d_oracle.insert((200, 200), 16);
+        for i in 0..8_u128 {
+            d_oracle.insert((201 + i, 201 + i), 1);
+        }
+        validate_line_avl_state(&dirty_cache, d_line, &d_oracle);
+        assert_freshly_materialized_bf_only_neg1_or_0(
+            &dirty_cache,
+            dirty_cache.lines.posless_heap_root[d_line],
         );
     }
 }
