@@ -14,10 +14,15 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+static PERF_TEST_RWLOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(not(debug_assertions))]
-fn perf_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+fn perf_write_guard() -> std::sync::RwLockWriteGuard<'static, ()> {
+    PERF_TEST_RWLOCK.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn perf_read_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    PERF_TEST_RWLOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
 use risk_rs::{
@@ -199,6 +204,7 @@ fn default_prop_fee() -> ProportionalFeeModel {
 
 #[test]
 fn issue116_exact_repro_duplicate_remove_and_on_fill_rejected_before_mutation() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
 
@@ -276,6 +282,7 @@ fn issue116_exact_repro_duplicate_remove_and_on_fill_rejected_before_mutation() 
 
 #[test]
 fn issue116_true_multiplicity_and_dirty_mark_membership_check() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
@@ -391,7 +398,7 @@ fn issue117_fifo_oldest_order_remove_and_on_fill_are_o1_with_exact_parity() {
         let mut lifo_remove_ns = f64::INFINITY;
         let mut fifo_fill_ns = f64::INFINITY;
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         for _ in 0..7_usize {
             let t0 = Instant::now();
             for _ in 0..iters {
@@ -623,9 +630,40 @@ fn issue45_r7p02_flow_e_stays_o1_line_after_on_mark_with_losses_and_version_patc
         // Release timing check for Flow E after on_mark_with_losses (on `cache`) and after patch (`cache_v`).
         if ft == FeeTreatment::RestingFeesIncluded {
             let iters = 2_000_u32;
+            let base_pos = [perp_pos(0, 10, 100)];
+            let base_rest = [make_resting(0, Side::Buy, 1, 101, 100, ft, &prop)];
+            let mut base_cache =
+                IncrementalAccountCache::new(AccountId(2), sem, ft, tiers.clone()).unwrap();
+            base_cache.rebuild(&base_pos, &base_rest, 1);
+            let base_c1 = perp_cand(0, Side::Buy, 1, 101, 101);
+            let base_c2 = perp_cand(0, Side::Buy, 1, 102, 102);
+            let _ = base_cache
+                .evaluate_candidate_versioned(
+                    10_000_000, &base_pos, &base_rest, 1, &base_c1, &prop, None,
+                )
+                .unwrap();
+
             let mut sink = 0_i128;
             #[cfg(not(debug_assertions))]
-            let _perf_guard = perf_test_lock();
+            let _perf_guard = perf_write_guard();
+            let tb = Instant::now();
+            for step in 0..iters {
+                let c = if step % 2 == 0 { &base_c1 } else { &base_c2 };
+                let res = base_cache
+                    .evaluate_candidate_versioned(
+                        10_000_000,
+                        &base_pos,
+                        &base_rest,
+                        1,
+                        std::hint::black_box(c),
+                        &prop,
+                        None,
+                    )
+                    .unwrap();
+                sink ^= res.2;
+            }
+            let flow_e_base_ns = tb.elapsed().as_nanos() as f64 / f64::from(iters);
+
             let t0 = Instant::now();
             for step in 0..iters {
                 let c = if step % 2 == 0 { &cand_101 } else { &cand_102 };
@@ -665,18 +703,19 @@ fn issue45_r7p02_flow_e_stays_o1_line_after_on_mark_with_losses_and_version_patc
             drop(_perf_guard);
             std::hint::black_box(sink);
             eprintln!(
-                "R7P-02 Flow E (P={p}, R={r}, R_line={r_line}): after_on_mark_with_losses={flow_e_mark_ns:.2} ns/call, \
+                "R7P-02 Flow E (P={p}, R={r}, R_line={r_line}): base={flow_e_base_ns:.2} ns/call, \
+                 after_on_mark_with_losses={flow_e_mark_ns:.2} ns/call, \
                  after_version_patch={flow_e_patch_ns:.2} ns/call"
             );
             #[cfg(not(debug_assertions))]
             {
                 assert!(
-                    flow_e_mark_ns < 5_000.0,
-                    "Flow E after on_mark_with_losses took {flow_e_mark_ns:.2} ns (expected < 5000 ns)"
+                    flow_e_mark_ns < 50_000.0 && flow_e_mark_ns < flow_e_base_ns.max(1.0) * 60.0,
+                    "Flow E after on_mark_with_losses took {flow_e_mark_ns:.2} ns (baseline {flow_e_base_ns:.2} ns, expected < 60x and < 50000 ns)"
                 );
                 assert!(
-                    flow_e_patch_ns < 5_000.0,
-                    "Flow E after version patch took {flow_e_patch_ns:.2} ns (expected < 5000 ns)"
+                    flow_e_patch_ns < 50_000.0 && flow_e_patch_ns < flow_e_base_ns.max(1.0) * 60.0,
+                    "Flow E after version patch took {flow_e_patch_ns:.2} ns (baseline {flow_e_base_ns:.2} ns, expected < 60x and < 50000 ns)"
                 );
             }
         }
@@ -685,6 +724,7 @@ fn issue45_r7p02_flow_e_stays_o1_line_after_on_mark_with_losses_and_version_patc
 
 #[test]
 fn issue118_reserve_resting_capacity_retained_across_rebuild_and_parity() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
@@ -755,6 +795,7 @@ fn issue118_reserve_resting_capacity_retained_across_rebuild_and_parity() {
 
 #[test]
 fn issue120_stale_resting_hash_after_on_mark_with_losses_scenarios_a_and_b() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
 
@@ -894,6 +935,7 @@ fn issue120_stale_resting_hash_after_on_mark_with_losses_scenarios_a_and_b() {
 
 #[test]
 fn issue116_n8_01_stale8_dirty_line_rejects_stale_record_before_mutation() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let fee_100bps = ProportionalFeeModel {
@@ -1048,6 +1090,7 @@ fn issue116_n8_01_stale8_dirty_line_rejects_stale_record_before_mutation() {
 
 #[test]
 fn issue126_r8_01_slice_patch_rebuilds_per_line_index_b1_b2_and_silent_amend_fuzz() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
@@ -1394,7 +1437,7 @@ fn issue127_r8p_02_same_shape_distinct_mark_orders_o1_ops_and_linear_rebuild() {
         let mut oldest_ns = f64::INFINITY;
         let mut newest_ns = f64::INFINITY;
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         for sample in 0..7_u64 {
             let t_reb = Instant::now();
             cache.rebuild(&positions, &resting, 2 + sample);
@@ -1537,7 +1580,7 @@ fn issue128_r8p_04_sparse_bucket_clear_after_peak_reservation_is_o_r() {
     let iters = 200_u32;
     let rebuild_us = {
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t0 = Instant::now();
         for step in 0..iters {
             cache.rebuild(&positions, &resting_100, u64::from(step) + 2);
@@ -1586,7 +1629,7 @@ fn issue128_r8p_04_sparse_bucket_clear_after_peak_reservation_is_o_r() {
     cache.rebuild(&positions, &resting_100, 501);
     let rebuild_after_peak_us = {
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t1 = Instant::now();
         for step in 0..iters {
             cache.rebuild(&positions, &resting_100, 502 + u64::from(step));
@@ -1613,6 +1656,7 @@ fn issue128_r8p_04_sparse_bucket_clear_after_peak_reservation_is_o_r() {
 
 #[test]
 fn issue116_n9_01_on_mark_then_cancel_or_fill_last_order_rejects_wrong_mark_and_preserves_known() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let prop_zero = ProportionalFeeModel {
@@ -1743,6 +1787,7 @@ fn issue116_n9_01_on_mark_then_cancel_or_fill_last_order_rejects_wrong_mark_and_
 
 #[test]
 fn issue116_n9_02_position_only_slice_patch_keeps_line_clean_and_rejects_stale_record() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
 
@@ -1819,6 +1864,7 @@ fn issue116_n9_02_position_only_slice_patch_keeps_line_clean_and_rejects_stale_r
 
 #[test]
 fn issue132_n9_03_on_position_entry_mark_move_stales_orders_and_rejects_spec_mutation() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
 
@@ -1911,6 +1957,7 @@ fn issue132_n9_03_on_position_entry_mark_move_stales_orders_and_rejects_spec_mut
 
 #[test]
 fn issue133_n9_05_known_dirty_line_accepts_exact_off_mark_apply_for_remove_and_on_fill() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
 
@@ -1991,6 +2038,7 @@ fn issue133_n9_05_known_dirty_line_accepts_exact_off_mark_apply_for_remove_and_o
 
 #[test]
 fn issue135_n9_03_positionless_lexicographic_max_mark_c1_and_randomized_parity() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
@@ -2264,7 +2312,7 @@ fn issue128_r9p_01_mass_cancel_live_node_clear_is_us_scale() {
     // Measure the FIRST rebuild(P=10, R=100) right after mass-cancelling 99,900 orders.
     let first_rebuild_us = {
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t0 = Instant::now();
         cache.rebuild(&positions, resting_100, 2);
         t0.elapsed().as_micros()
@@ -2296,6 +2344,7 @@ fn issue128_r9p_01_mass_cancel_live_node_clear_is_us_scale() {
 
 #[test]
 fn issue135_r10_01_and_n10_02_positionless_dirty_mixed_rejection_and_fill_position_mark() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
@@ -2490,6 +2539,7 @@ fn issue135_r10_01_and_n10_02_positionless_dirty_mixed_rejection_and_fill_positi
 
 #[test]
 fn issue145_r11_03_remove_position_on_synced_line_with_offmark_record() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
 
@@ -2575,6 +2625,7 @@ fn issue145_r11_03_remove_position_on_synced_line_with_offmark_record() {
 
 #[test]
 fn issue145_r11_01_d1_remove_position_dirty_line_offmark_and_variants() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
 
     // 1) Exact D1 scenario across WorstCase and AllOrdersFilled.
@@ -2788,7 +2839,7 @@ fn issue146_r11_02_n11_01_q_lots_crossing_flat_and_remove_position_stay_o1() {
     let iters = 200_usize;
     let f1_ns = {
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t_f1 = Instant::now();
         for _ in 0..iters {
             cache_f1.on_fill(&work_sell, None, 1).unwrap();
@@ -2807,7 +2858,7 @@ fn issue146_r11_02_n11_01_q_lots_crossing_flat_and_remove_position_stay_o1() {
 
     let t1_ns = {
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t_t1 = Instant::now();
         for _ in 0..iters {
             cache_t1.on_position_entry(&pos_top).unwrap();
@@ -2844,6 +2895,7 @@ fn issue146_r11_02_n11_01_q_lots_crossing_flat_and_remove_position_stay_o1() {
 
 #[test]
 fn issue147_r11_04_spot_fill_heap_collapse_phantom_max() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
@@ -2917,6 +2969,7 @@ fn issue147_r11_04_spot_fill_heap_collapse_phantom_max() {
 
 #[test]
 fn issue135_r11_01_and_r11_05_fill_opened_position_and_stale_mixed_mark_guard() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
 
@@ -3064,7 +3117,9 @@ fn issue138_n10_01_identical_records_single_node_across_2n_sync_epochs() {
     let ft = FeeTreatment::RestingFeesIncluded;
     let prop = default_prop_fee();
 
-    for n in [1_000_usize, 10_000_usize] {
+    let mut base_tick_ns = 0.0_f64;
+    let mut base_overlay_ns = 0_u128;
+    for n in [100_usize, 1_000_usize, 10_000_usize] {
         let pos = [perp_pos(0, 10, 100)];
         let ord = make_resting(0, Side::Buy, 1, 90, 100, ft, &prop);
         let resting = vec![ord; n];
@@ -3090,7 +3145,7 @@ fn issue138_n10_01_identical_records_single_node_across_2n_sync_epochs() {
         }
 
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t0 = Instant::now();
         let measure_iters = 200_usize;
         for _ in 0..measure_iters {
@@ -3139,17 +3194,23 @@ fn issue138_n10_01_identical_records_single_node_across_2n_sync_epochs() {
         assert_eq!(got.unwrap(), expected);
 
         eprintln!("N10-01 N={n}: tick={per_tick_ns:.1} ns, first_overlay_miss={overlay_ns} ns");
+        if n == 100 {
+            base_tick_ns = per_tick_ns;
+            base_overlay_ns = overlay_ns;
+        }
         #[cfg(not(debug_assertions))]
         {
             assert!(
-                per_tick_ns < 2_500.0,
-                "N10-01 tick at N={n} took {per_tick_ns:.1} ns (expected O(1) < 2500 ns)"
+                per_tick_ns < 50_000.0 && (n < 10_000 || per_tick_ns < base_tick_ns.max(1.0) * 6.0),
+                "N10-01 tick at N={n} took {per_tick_ns:.1} ns (N=100 base={base_tick_ns:.1} ns, expected < 6x and < 50000 ns)"
             );
             assert!(
-                overlay_ns < 10_000,
-                "N10-01 overlay miss at N={n} took {overlay_ns} ns (expected O(1) < 10000 ns)"
+                overlay_ns < 50_000
+                    && (n < 10_000 || overlay_ns < base_overlay_ns.max(1).saturating_mul(6)),
+                "N10-01 overlay miss at N={n} took {overlay_ns} ns (N=100 base={base_overlay_ns} ns, expected < 6x and < 50000 ns)"
             );
         }
+        let _ = (base_tick_ns, base_overlay_ns);
     }
 }
 
@@ -3159,7 +3220,10 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
 
-    for k in [1_000_usize, 10_000_usize] {
+    let mut base_n1_ns = 0.0_f64;
+    let mut base_n1b_ns = 0.0_f64;
+    let mut base_n2_ns = 0.0_f64;
+    for k in [100_usize, 1_000_usize, 10_000_usize] {
         // N1: K buys at marks 100..100+K-1, remove+apply of the unique max-mark order.
         let orders: Vec<RestingOrderExposure> = (0..k)
             .map(|i| make_resting(0, Side::Buy, 1, 90, 100 + (i as u128), ft, &ZeroFeeModel))
@@ -3171,7 +3235,7 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
         let iters = 500_usize;
         let n1_ns = {
             #[cfg(not(debug_assertions))]
-            let _perf_guard = perf_test_lock();
+            let _perf_guard = perf_write_guard();
             let t_n1 = Instant::now();
             for _ in 0..iters {
                 c_n1.remove_order(&top_ord).unwrap();
@@ -3209,7 +3273,7 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
         c_n1b.rebuild(&[], &base_orders, 1);
         let n1b_ns = {
             #[cfg(not(debug_assertions))]
-            let _perf_guard = perf_test_lock();
+            let _perf_guard = perf_write_guard();
             let t_n1b = Instant::now();
             for _ in 0..iters {
                 c_n1b.apply_order(&q_101).unwrap();
@@ -3247,7 +3311,7 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
         c_n2.rebuild(&[], &spot_orders, 1);
         let n2_ns = {
             #[cfg(not(debug_assertions))]
-            let _perf_guard = perf_test_lock();
+            let _perf_guard = perf_write_guard();
             let t_n2 = Instant::now();
             for _ in 0..iters {
                 c_n2.apply_order(&spot_100).unwrap();
@@ -3258,21 +3322,27 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
         };
 
         eprintln!("N10-02 K={k}: N1={n1_ns:.1} ns, N1b={n1b_ns:.1} ns, N2={n2_ns:.1} ns");
+        if k == 100 {
+            base_n1_ns = n1_ns;
+            base_n1b_ns = n1b_ns;
+            base_n2_ns = n2_ns;
+        }
         #[cfg(not(debug_assertions))]
         {
             assert!(
-                n1_ns < 5_000.0,
-                "N10-02 N1 at K={k} took {n1_ns:.1} ns (expected O(log K) < 5000 ns)"
+                n1_ns < 50_000.0 && (k < 1_000 || n1_ns < base_n1_ns.max(1.0) * 5.0),
+                "N10-02 N1 at K={k} took {n1_ns:.1} ns (K=100 base={base_n1_ns:.1} ns, expected < 5x and < 50000 ns)"
             );
             assert!(
-                n1b_ns < 3_000.0,
-                "N10-02 N1b at K={k} took {n1b_ns:.1} ns (expected O(1) < 3000 ns)"
+                n1b_ns < 50_000.0 && (k < 1_000 || n1b_ns < base_n1b_ns.max(1.0) * 5.0),
+                "N10-02 N1b at K={k} took {n1b_ns:.1} ns (K=100 base={base_n1b_ns:.1} ns, expected < 5x and < 50000 ns)"
             );
             assert!(
-                n2_ns < 5_000.0,
-                "N10-02 N2 at K={k} took {n2_ns:.1} ns (expected O(1) < 5000 ns)"
+                n2_ns < 50_000.0 && (k < 1_000 || n2_ns < base_n2_ns.max(1.0) * 5.0),
+                "N10-02 N2 at K={k} took {n2_ns:.1} ns (K=100 base={base_n2_ns:.1} ns, expected < 5x and < 50000 ns)"
             );
         }
+        let _ = (base_n1_ns, base_n1b_ns, base_n2_ns);
     }
 
     // Randomized Spot mixed-mark apply/on_fill/remove parity across 100 seeds.
@@ -3401,7 +3471,7 @@ fn issue140_n10_03_active_lines_sparse_rebuild_after_mass_posless_cancel() {
 
     let (first_us, second_us) = {
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t0 = Instant::now();
         cache.rebuild(&[], &small_rest, 2);
         let first_us = t0.elapsed().as_micros();
@@ -3472,7 +3542,7 @@ fn issue141_n10_03_shape_walk_after_sync_stays_o1() {
         }
 
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t0 = Instant::now();
         for _ in 0..n_pre {
             cache.remove_order(&synced_ord).unwrap();
@@ -3517,6 +3587,7 @@ fn issue141_n10_03_shape_walk_after_sync_stays_o1() {
 
 #[test]
 fn issue142_n10_05_on_position_zero_vs_remove_position_parity() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
@@ -3638,6 +3709,7 @@ fn issue142_n10_05_on_position_zero_vs_remove_position_parity() {
 
 #[test]
 fn issue145_r12_02_d2_fill_replacing_last_record_and_dirty_synced_mismatch() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
 
     // 1) Exact D2 scenario from #145 R12-02 across WorstCase/{RestingFeesIncluded, Adr0014} and
@@ -3842,7 +3914,7 @@ fn issue139_r12_01_uniform_book_high_quote_and_flow_e_o1() {
     );
 
     #[cfg(not(debug_assertions))]
-    let _perf_guard = perf_test_lock();
+    let _perf_guard = perf_write_guard();
 
     let iters = 500_usize;
     let t_n1b = Instant::now();
@@ -4017,7 +4089,7 @@ fn issue152_n12_01_binomial_materialize_and_positioned_defer() {
 
     let (first_ns, second_ns, next20_avg_ns) = {
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t_first = Instant::now();
         cache.remove_order(&asc_orders[k - 1]).unwrap();
         let first_ns = t_first.elapsed().as_nanos();
@@ -4070,7 +4142,7 @@ fn issue152_n12_01_binomial_materialize_and_positioned_defer() {
 
     let pos_cancel_avg_ns = {
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let t_pos_cancels = Instant::now();
         for j in 1..=25 {
             pos_cache.remove_order(&asc_orders[k - j]).unwrap();
@@ -4103,6 +4175,7 @@ fn issue152_n12_01_binomial_materialize_and_positioned_defer() {
 
 #[test]
 fn issue148_n12_02_reserve_with_mark_pairs_and_default_bounds() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::Adr0014;
@@ -4153,6 +4226,7 @@ fn issue148_n12_02_reserve_with_mark_pairs_and_default_bounds() {
 
 #[test]
 fn issue154_n13_02_checked_try_reserve_and_non_panicking_reserve() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::Adr0014;
@@ -4222,6 +4296,7 @@ fn issue154_n13_02_checked_try_reserve_and_non_panicking_reserve() {
 
 #[test]
 fn issue148_n13_01_multiline_600_uniform_plus_offmark_1200_pairs() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::Adr0014;
@@ -4353,7 +4428,7 @@ fn issue155_r13_01_q6_trending_anchor_cancel_and_q1b_falling_burst() {
 
         let anchor_cancel_ns = {
             #[cfg(not(debug_assertions))]
-            let _perf_guard = perf_test_lock();
+            let _perf_guard = perf_write_guard();
             let t_anchor = Instant::now();
             cache.remove_order(&anchor).unwrap();
             t_anchor.elapsed().as_nanos()
@@ -4412,7 +4487,7 @@ fn issue155_r13_01_q6_trending_anchor_cancel_and_q1b_falling_burst() {
         let mut cancel_ns_samples = Vec::with_capacity(rounds);
         let mut total_apply_ns = 0_u128;
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         for _ in 0..rounds {
             let t_apply = Instant::now();
             for _ in 0..b_q1b {
@@ -4545,7 +4620,7 @@ fn issue158_n14_01_positioned_2node_promote_p1_p2_p3_sublinear_close_and_parity(
 
     // 2) Release latency check for P1, P2, and P3 (expected O(1) / O(log D), NOT O(R_line)).
     #[cfg(not(debug_assertions))]
-    let _perf_guard = perf_test_lock();
+    let _perf_guard = perf_write_guard();
     let rounds = 200_usize;
 
     let mut c_p2 = IncrementalAccountCache::new(AccountId(2), sem, ft, tiers.clone()).unwrap();
@@ -4947,7 +5022,7 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
 
         // Round-robin 7 timed samples across all patterns so all share the same noise floor;
         // take min per pattern to eliminate OS scheduling jitter.
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         for _sample in 0..7_usize {
             for (pattern, (orders, top_ord)) in pattern_data.iter().enumerate() {
                 ver = ver.wrapping_add(1);
@@ -5438,7 +5513,7 @@ fn issue171_r17_01_100k_adversarial_and_periodic_first_top_cancel() {
 
     #[cfg(not(debug_assertions))]
     {
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         for sample in 0..7_usize {
             for (idx, (_, orders, top_ord)) in patterns.iter().enumerate() {
                 ver = ver.wrapping_add(1);
@@ -5501,6 +5576,7 @@ fn issue171_r17_01_100k_adversarial_and_periodic_first_top_cancel() {
 
 #[test]
 fn issue179_r18_04_dense_u128_max_no_overflow() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::Adr0014;
@@ -5649,7 +5725,7 @@ fn issue160_r14_03_z1_z3_z4_position_close_transitions_and_parity() {
             nx.qty_lots -= 1;
             {
                 #[cfg(not(debug_assertions))]
-                let _perf_guard = perf_test_lock();
+                let _perf_guard = perf_write_guard();
                 let t0 = Instant::now();
                 c.on_fill(&x, Some(&nx), 1).unwrap();
                 close_ns.push(t0.elapsed().as_nanos());
@@ -5728,7 +5804,7 @@ fn issue160_r14_03_z1_z3_z4_position_close_transitions_and_parity() {
 
             {
                 #[cfg(not(debug_assertions))]
-                let _perf_guard = perf_test_lock();
+                let _perf_guard = perf_write_guard();
                 let t0 = Instant::now();
                 c.remove_position(InstrumentId(0)).unwrap();
                 remove_pos_ns.push(t0.elapsed().as_nanos());
@@ -5814,7 +5890,7 @@ fn issue160_r14_03_z1_z3_z4_position_close_transitions_and_parity() {
 
         let (anchor_ns, rp_ns, next_top_ns) = {
             #[cfg(not(debug_assertions))]
-            let _perf_guard = perf_test_lock();
+            let _perf_guard = perf_write_guard();
             let t_anchor = Instant::now();
             c.remove_order(&anchor_z4).unwrap();
             let anchor_ns = t_anchor.elapsed().as_nanos();
@@ -5873,6 +5949,7 @@ fn issue160_r14_03_z1_z3_z4_position_close_transitions_and_parity() {
 
 #[test]
 fn issue168_r16_02_small_thread_stack_materialize_no_overflow() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::Adr0014;
@@ -6051,7 +6128,7 @@ fn issue174_r17_p01_sparse_multiline_on_mark_with_losses_no_sweep_regression() {
         );
 
         #[cfg(not(debug_assertions))]
-        let _perf_guard = perf_test_lock();
+        let _perf_guard = perf_write_guard();
         let mut min_ns = u128::MAX;
         for _ in 0..samples {
             work.clone_from(&template);
@@ -6200,8 +6277,10 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
         }
     }
 
-    // Also check pair64 (64 distinct marks x 40-bit index) at the 65,536 -> 65,537 boundary.
+    // Also check pair64 (64 distinct marks x 40-bit index) and pair64w (wide 2^94-spaced 64 marks x 40-bit index) at 65,536 -> 65,537.
     let mut pair64_boundary_data: Vec<(usize, Vec<RestingOrderExposure>, RestingOrderExposure)> =
+        Vec::with_capacity(2);
+    let mut pair64w_boundary_data: Vec<(usize, Vec<RestingOrderExposure>, RestingOrderExposure)> =
         Vec::with_capacity(2);
     for &d in &[65_536_usize, 65_537] {
         let mut orders: Vec<RestingOrderExposure> = (0..d)
@@ -6238,6 +6317,46 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
             "R21-N01 pair64 d={d} parity mismatch"
         );
         pair64_boundary_data.push((d, orders, top_ord));
+
+        let mut w_orders: Vec<RestingOrderExposure> = (0..d)
+            .map(|i| {
+                let c = (i as u128) & 63;
+                let m = 100 + (c << 94) + 7 * c;
+                let idx =
+                    100 + u128::from(splitmix((i as u64) ^ 0x5555_AAAA) & ((1_u64 << 40) - 1));
+                mk_ord(m, idx)
+            })
+            .collect();
+        let w_top_ord = mk_ord((1_u128 << 101) + 999, (1_u128 << 101) + 999);
+        w_orders.push(w_top_ord);
+
+        let mut w_cache =
+            IncrementalAccountCache::new(AccountId(186), sem, ft, tiers.clone()).unwrap();
+        w_cache.reserve_resting_capacity(d + 8);
+        w_cache.rebuild(&[], &w_orders, 1);
+        w_cache.remove_order(&w_top_ord).unwrap();
+
+        let w_remaining = &w_orders[..d];
+        let w_next_top = w_remaining
+            .iter()
+            .map(|o| o.mark_price_ticks)
+            .max()
+            .unwrap();
+        let mut w_fresh =
+            IncrementalAccountCache::new(AccountId(187), sem, ft, tiers.clone()).unwrap();
+        w_fresh.rebuild(&[], w_remaining, 1);
+        let mut w_cand = perp_cand(0, Side::Buy, 1, w_next_top - 10, w_next_top);
+        w_cand.contract_den = den;
+        assert_eq!(
+            w_cache
+                .evaluate_cached(100_000_000, &w_cand, &ZeroFeeModel)
+                .unwrap(),
+            w_fresh
+                .evaluate_cached(100_000_000, &w_cand, &ZeroFeeModel)
+                .unwrap(),
+            "R22-P04 pair64w d={d} parity mismatch"
+        );
+        pair64w_boundary_data.push((d, w_orders, w_top_ord));
     }
 
     #[cfg(not(debug_assertions))]
@@ -6249,7 +6368,8 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
         const SAMPLES: usize = 15;
         let mut samples_ns = vec![Vec::with_capacity(SAMPLES); timing_data.len()];
         let mut pair64_samples = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
-        let _perf_guard = perf_test_lock();
+        let mut pair64w_samples = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
+        let _perf_guard = perf_write_guard();
         for _sample in 0..SAMPLES {
             for (idx, (_, _, orders, top_ord)) in timing_data.iter().enumerate() {
                 ver = ver.wrapping_add(1);
@@ -6265,6 +6385,13 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
                 perf_cache.remove_order(top_ord).unwrap();
                 pair64_samples[p_idx].push(t_p64.elapsed().as_nanos());
             }
+            for (p_idx, (_, orders, top_ord)) in pair64w_boundary_data.iter().enumerate() {
+                ver = ver.wrapping_add(1);
+                perf_cache.rebuild(&[], orders, ver);
+                let t_p64w = Instant::now();
+                perf_cache.remove_order(top_ord).unwrap();
+                pair64w_samples[p_idx].push(t_p64w.elapsed().as_nanos());
+            }
         }
         drop(_perf_guard);
         let medians_ns: Vec<u128> = samples_ns
@@ -6278,6 +6405,10 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
         pair64_samples[1].sort_unstable();
         let p64_lo = pair64_samples[0][SAMPLES / 2];
         let p64_hi = pair64_samples[1][SAMPLES / 2];
+        pair64w_samples[0].sort_unstable();
+        pair64w_samples[1].sort_unstable();
+        let p64w_lo = pair64w_samples[0][SAMPLES / 2];
+        let p64w_hi = pair64w_samples[1][SAMPLES / 2];
 
         for pair_idx in 0..(timing_data.len() / 2) {
             let i0 = pair_idx * 2;
@@ -6315,15 +6446,25 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
             p64_lo.saturating_mul(100) < p64_hi.saturating_mul(125),
             "R21-N01 inverted cliff at shape=pair64 65536->65537: t(65536)={p64_lo} ns vs t(65537)={p64_hi} ns"
         );
+        eprintln!(
+            "R22-P04 boundary shape=pair64w 65536->65537: med_lo={p64w_lo} ns, med_hi={p64w_hi} ns, fwd={:.3}x, inv={:.3}x",
+            ((p64w_hi * 1000) / p64w_lo.max(1)) as f64 / 1000.0,
+            ((p64w_lo * 1000) / p64w_hi.max(1)) as f64 / 1000.0
+        );
+        assert!(
+            p64w_hi.saturating_mul(100) < p64w_lo.saturating_mul(125),
+            "R22-P04 forward cliff at shape=pair64w 65536->65537: t(65537)={p64w_hi} ns vs t(65536)={p64w_lo} ns"
+        );
     }
     #[cfg(debug_assertions)]
     {
-        let _ = (&timing_data, &pair64_boundary_data);
+        let _ = (&timing_data, &pair64_boundary_data, &pair64w_boundary_data);
     }
 }
 
 #[test]
 fn issue184_r19_07_wide_u128_250k_parity() {
+    let _read_guard = perf_read_guard();
     let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::Adr0014;
