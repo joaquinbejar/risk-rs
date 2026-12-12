@@ -1761,6 +1761,20 @@ impl StreamAvlBuilder {
         (root, self.last_idx)
     }
 
+    #[inline(always)]
+    fn save_suffix_state(
+        &mut self,
+        stack: &[StreamAvlFrame; 36],
+        sp: usize,
+        cur_child: u32,
+        last_idx: u32,
+    ) {
+        self.stack = *stack;
+        self.sp = sp;
+        self.cur_child = cur_child;
+        self.last_idx = last_idx;
+    }
+
     #[inline(never)]
     fn finish_slice_raw(&mut self, arena: &mut [MarkPairNode], slice: &[u32]) -> (u32, u32) {
         let mut local_stack = self.stack;
@@ -4413,13 +4427,20 @@ impl IncrementalAccountCache {
             or_keys |= k;
         }
         // Use 5-pass LSB radix on dense uniform wide leaves (`> 4,096` with >= 136 distinct
-        // top bytes across 256 probes), while clustered/outlier shapes (`clu65`, `clu65p`,
+        // top bytes across 256 seeded probes), while clustered/outlier shapes (`clu65`, `clu65p`,
         // `outl20`, `pair64w`) go straight to `sort_unstable_by_key` without histogram overhead.
         let use_radix_wide = dst_leaf.len() > 4_096 && {
-            let step = dst_leaf.len() >> 8;
+            let n = dst_leaf.len() as u128;
+            let seed = (dst_leaf.len() as u64)
+                ^ (min_mark as u64).rotate_left(7)
+                ^ (mark_span as u64).rotate_left(29)
+                ^ ((mark_span >> 64) as u64).rotate_left(47)
+                ^ 0x9e37_79b9_7f4a_7c15;
             let mut seen = [0_u64; 4];
-            for p in 0..256_usize {
-                let top = (dst_leaf[p * step].0 >> 56) as usize;
+            for p in 0..256_u64 {
+                let pos =
+                    (((Self::sample_sort_mix64(seed.wrapping_add(p)) as u128) * n) >> 64) as usize;
+                let top = (dst_leaf[pos].0 >> 56) as usize;
                 seen[top >> 6] |= 1_u64 << (top & 63);
             }
             let distinct_top = seen[0].count_ones()
@@ -5214,6 +5235,10 @@ impl IncrementalAccountCache {
         mark_only: bool,
         #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
+        assert!(
+            mark_span <= u64::MAX as u128,
+            "sort_medium_3way_single_mark requires mark_span <= u64::MAX"
+        );
         let leaf = &mut scratch.leaf_u64[..SAMPLE_SORT_LEAF_U64_CAP];
         let leaf_tmp = &mut scratch.leaf_u64_tmp[..SAMPLE_SORT_LEAF_U64_CAP];
         let radix_hist = &mut scratch.radix_hist[..SAMPLE_SORT_RADIX_HIST_LEN];
@@ -5466,7 +5491,10 @@ impl IncrementalAccountCache {
     ) {
         let &(min_mark, max_mark, min_idx, max_idx, all_index_eq_mark) = bounds;
         let mark_span = max_mark - min_mark;
-        debug_assert!(mark_span <= u64::MAX as u128);
+        assert!(
+            mark_span <= u64::MAX as u128,
+            "sort_medium_3way_leaf requires mark_span <= u64::MAX"
+        );
         let idx_span = max_idx - min_idx;
         if mark_span == 0 && idx_span <= u64::MAX as u128 {
             Self::sort_medium_3way_single_idx(
@@ -7134,10 +7162,7 @@ impl IncrementalAccountCache {
             is_sparse,
         )?;
         if matches!(outcome, KWayMergeOutcome::SuffixAbort { .. }) {
-            kway_avl.stack = *local_stack;
-            kway_avl.sp = sp;
-            kway_avl.cur_child = cur_child;
-            kway_avl.last_idx = last_idx;
+            kway_avl.save_suffix_state(local_stack, sp, cur_child, last_idx);
         }
         Some(outcome)
     }
@@ -7231,10 +7256,7 @@ impl IncrementalAccountCache {
                         is_sparse,
                     ) {
                         if matches!(outcome, KWayMergeOutcome::SuffixAbort { .. }) {
-                            kway_avl.stack = local_stack;
-                            kway_avl.sp = sp;
-                            kway_avl.cur_child = cur_child;
-                            kway_avl.last_idx = last_idx;
+                            kway_avl.save_suffix_state(&local_stack, sp, cur_child, last_idx);
                         }
                         return outcome;
                     }
@@ -15897,12 +15919,13 @@ mod tests {
             drop(_unit_perf_guard);
             ratios.sort_unstable();
             let med_ratio = ratios[5];
-            // Calibrated < 2.250x after 1 untimed warmup + 11 alternating paired rounds
-            // (MSD skew fallback failure is > 5x).
-            // Measured release distributions: arm64 ~1.28x..1.45x; x86_64 reaches ~2.00x edge.
+            // Calibrated < 3.000x after 1 untimed warmup + 11 alternating paired rounds
+            // (~35% headroom above 2.226x measured on x86_64 flumix 7eda151 full parallel run 2;
+            // MSD skew fallback failure is > 5x).
+            // Measured release distributions: arm64 ~1.28x..1.45x; x86_64 flumix up to 2.226x.
             assert!(
-                med_ratio < 2_250,
-                "R19-P03 MSD skew fallback failed: paired_med_ratio={:.3}x >= 2.250x",
+                med_ratio < 3_000,
+                "R19-P03 MSD skew fallback failed: paired_med_ratio={:.3}x >= 3.000x",
                 med_ratio as f64 / 1_000.0
             );
         }
@@ -17099,7 +17122,6 @@ mod tests {
         v
     }
 
-    #[cfg(not(debug_assertions))]
     fn kway_test_lateabort(pct: usize, t: usize, n: usize) -> Vec<(u128, u128)> {
         let raw_prefix = (n * pct) / 100;
         let rem = n - raw_prefix;
@@ -17724,7 +17746,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(debug_assertions))]
     #[allow(clippy::type_complexity)]
     fn kway_test_prep(
         pairs: &[(u128, u128)],
@@ -17772,6 +17793,147 @@ mod tests {
             }
         }
         (arena, buf, splits, mm, xm, mi, xi, all_eq)
+    }
+
+    #[test]
+    fn issue250_suffix_abort_state_save_exactness() {
+        let _read_guard = unit_perf_read_guard();
+        let mut scratch = MaterializeSortScratch::default();
+        scratch.ensure_full_reserved();
+
+        let sizes: &[usize] = if cfg!(debug_assertions) {
+            &[1_500, 8_192, 20_000]
+        } else {
+            &[1_500, 8_192, 50_000, 200_000]
+        };
+
+        fn verify_stream_avl(
+            arena: &[MarkPairNode],
+            node_idx: u32,
+            expected_parent: u32,
+            min_key: Option<(u128, u128)>,
+            max_key: Option<(u128, u128)>,
+            walked: &mut Vec<(u128, u128)>,
+            last_visited: &mut u32,
+        ) -> isize {
+            let node = &arena[node_idx as usize];
+            assert_eq!(node.avl_parent, expected_parent, "avl_parent mismatch");
+            let key = (node.mark, node.index);
+            if let Some(lo) = min_key {
+                assert!(key > lo, "BST violation left: {key:?} <= {lo:?}");
+            }
+            if let Some(hi) = max_key {
+                assert!(key < hi, "BST violation right: {key:?} >= {hi:?}");
+            }
+            let lh = if node.avl_left != EMPTY_NODE {
+                verify_stream_avl(
+                    arena,
+                    node.avl_left,
+                    node_idx,
+                    min_key,
+                    Some(key),
+                    walked,
+                    last_visited,
+                )
+            } else {
+                0
+            };
+            walked.push(key);
+            *last_visited = node_idx;
+            let rh = if node.avl_right != EMPTY_NODE {
+                verify_stream_avl(
+                    arena,
+                    node.avl_right,
+                    node_idx,
+                    Some(key),
+                    max_key,
+                    walked,
+                    last_visited,
+                )
+            } else {
+                0
+            };
+            let expected_bf = rh - lh;
+            assert!(
+                (-1..=1).contains(&expected_bf),
+                "AVL balance violation at {node_idx}: lh={lh}, rh={rh}"
+            );
+            assert_eq!(
+                i8::try_from(expected_bf).unwrap(),
+                node.bf(),
+                "AVL bf mismatch at {node_idx}"
+            );
+            1 + lh.max(rh)
+        }
+
+        for &d in sizes {
+            let mut cases: Vec<(&str, Vec<(u128, u128)>)> =
+                vec![("lateabort_50_32", kway_test_lateabort(50, 32, d))];
+            // `lateteeth`: 50% clean prefix followed by 32 interleaved runs sharing marks across
+            // teeth (tie-broken by index) so window aborts trigger after prefix emission.
+            let prefix_len = d / 2;
+            let t = 32_usize;
+            let per = (d - prefix_len) / t;
+            let mut lateteeth = Vec::with_capacity(prefix_len + per * t);
+            for i in 0..prefix_len {
+                lateteeth.push((100 + (i as u128), i as u128));
+            }
+            for r in 0..t {
+                for lvl in 0..per {
+                    let m = 100 + ((prefix_len + lvl * (t / 4)) as u128);
+                    let idx = (lvl * t + r) as u128;
+                    lateteeth.push((m, idx));
+                }
+            }
+            cases.push(("lateteeth_tie_50_32", lateteeth));
+
+            for (label, pairs) in cases {
+                let (mut arena, mut buf, splits, _mm, xm, mi, xi, all_eq) = kway_test_prep(&pairs);
+                let n = buf.len();
+                let is_sparse = false;
+                let outcome = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                    &mut arena,
+                    &mut buf,
+                    &splits,
+                    &mut scratch.kway_heap,
+                    &mut scratch.kway_avl,
+                    true,
+                    is_sparse,
+                );
+                let KWayMergeOutcome::SuffixAbort { rem, sub_min_mark } = outcome else {
+                    panic!("{label} d={d}: expected SuffixAbort, got different outcome");
+                };
+                assert!(rem > 0 && rem < n, "{label} d={d}: unexpected rem={rem}");
+                let (sub_min_i, sub_max_i) = if all_eq { (sub_min_mark, xm) } else { (mi, xi) };
+                IncrementalAccountCache::sample_sort_mark_pairs(
+                    &mut arena,
+                    &mut buf[..rem],
+                    &mut scratch,
+                    sub_min_mark,
+                    xm,
+                    sub_min_i,
+                    sub_max_i,
+                    all_eq,
+                );
+                let (root, top) = scratch.kway_avl.finish_slice_raw(&mut arena, &buf[..rem]);
+                assert_ne!(root, EMPTY_NODE, "{label} d={d}: empty AVL root");
+                let mut walked = Vec::with_capacity(n);
+                let mut last_visited = EMPTY_NODE;
+                verify_stream_avl(
+                    &arena,
+                    root,
+                    EMPTY_NODE,
+                    None,
+                    None,
+                    &mut walked,
+                    &mut last_visited,
+                );
+                assert_eq!(last_visited, top, "{label} d={d}: top node mismatch");
+                let mut expected = pairs.clone();
+                expected.sort_unstable();
+                assert_eq!(walked, expected, "{label} d={d}: AVL order mismatch");
+            }
+        }
     }
 
     #[cfg(not(debug_assertions))]
@@ -19210,6 +19372,73 @@ mod tests {
                 "R27-03 mark64_var_idx n={n} must hit medium_3way_leaf"
             );
             assert_eq!(stats.guard_triggers, 0);
+
+            // Deterministic varying-index tie-break fixtures for `sort_medium_3way_single_mark`
+            // (both 40-bit and >64-bit `idx_span`, descending and shuffled indices), with `mark_span`
+            // in `2^63..=u64::MAX`, equal-mark group sizes `2`, `3..=512`, `>512`, and ties
+            // straddling the `m0` / `m1` chunk boundary.
+            let m1 = SAMPLE_SORT_LEAF_U64_CAP / 2;
+            let m0 = n - m1;
+            let mark_big = 100_u128;
+            let mark_high = 100_u128 + ((1_u128 << 63) | 0x1234_5678_9abc_def0);
+            let mark_med = 100_u128 + 0x1000;
+            let mark_pair2 = 100_u128 + 0x2000;
+            for &(wide_idx, shuffled) in
+                &[(false, false), (false, true), (true, false), (true, true)]
+            {
+                let tie_pairs: Vec<(u128, u128)> = (0..n)
+                    .map(|i| {
+                        let m = if i < 2 {
+                            mark_high
+                        } else if i < 602 {
+                            mark_big
+                        } else if i < 642 {
+                            mark_med
+                        } else if i >= m0 && i < m0 + 600 {
+                            mark_big
+                        } else if i >= m0 + 600 && i < m0 + 624 {
+                            mark_med
+                        } else if i >= m0 + 624 && i < m0 + 626 {
+                            mark_pair2
+                        } else {
+                            let h = IncrementalAccountCache::sample_sort_mix64(
+                                ((i % 250) as u64) ^ 0x6400_3333,
+                            );
+                            100 + ((u128::from(h & ((1_u64 << 61) - 1)) + 0x1000) << 2)
+                        };
+                        let raw = if shuffled {
+                            u128::from(
+                                IncrementalAccountCache::sample_sort_mix64(
+                                    (i as u64) ^ 0x6400_5555,
+                                ) & ((1_u64 << 40) - 1),
+                            )
+                        } else {
+                            u128::from(((n * 2) - i * 2 + usize::from(i >= m0)) as u64)
+                        };
+                        let x = if wide_idx {
+                            let lo = if shuffled {
+                                u128::from(
+                                    IncrementalAccountCache::sample_sort_mix64(
+                                        (i as u64) ^ 0x6400_7777,
+                                    ) & 0xffff,
+                                )
+                            } else {
+                                u128::from((n - i) as u64)
+                            };
+                            1_000 + (raw << 70) + lo
+                        } else {
+                            1_000 + raw
+                        };
+                        (m, x)
+                    })
+                    .collect();
+                let stats = run_sample_sort(&tie_pairs);
+                assert!(
+                    stats.medium_3way_leaf_hits > 0,
+                    "R27-03 tiebreak (wide_idx={wide_idx}, shuffled={shuffled}) n={n} must hit medium_3way_leaf"
+                );
+                assert_eq!(stats.guard_triggers, 0);
+            }
         }
         for &(shape, n, expected_buckets) in &[
             ("u40", 12_289_usize, 4_usize),
