@@ -8,7 +8,7 @@ use risk_rs::analytics::{
     AnalyticsError, CovarianceMatrix, FullRevalPricer, cholesky_lower, compute_drawdown_metrics,
     cornish_fisher_var, evt_var_es, filtered_historical_var_es, fit_gpd_pot, historical_var_es,
     ledoit_wolf_constant_correlation, ledoit_wolf_scaled_identity, monte_carlo_var_es,
-    norm_inv_cdf, parametric_var_es, project_psd_jacobi,
+    norm_inv_cdf, parametric_var_es, project_psd_jacobi, risk_parity_weights,
 };
 
 fn lcg_f64(state: &mut u64) -> f64 {
@@ -614,4 +614,250 @@ fn issue190_drawdown_ordinary_finite_cases_preserved() {
     assert_eq!(flat_max.ulcer_index, 0.0);
     assert_eq!(flat_max.calmar_ratio, None);
     assert_eq!(flat_max.sterling_ratio, None);
+}
+
+/// Issue #196: `risk_parity_weights` must be invariant across extreme uniform covariance scales
+/// `[1e-300, 1e+300]` without overflowing the coordinate discriminant or underflowing weights.
+#[test]
+fn issue196_risk_parity_scale_invariance_extreme_uniform_scales() {
+    // Exact issue #196 reproduction: 1e200 * [[1.0, 0.5], [0.5, 1.0]] vs unit scale.
+    let base_2x2 = CovarianceMatrix::from_flat(2, vec![1.0, 0.5, 0.5, 1.0]).unwrap();
+    let w_base_2 = risk_parity_weights(&base_2x2, 200, 1e-10).unwrap();
+    assert!((w_base_2[0] - 0.5).abs() <= 1e-9);
+    assert!((w_base_2[1] - 0.5).abs() <= 1e-9);
+
+    let scales = [
+        1.0e-300_f64,
+        1.0e-200,
+        1.0e-100,
+        1.0e-12,
+        1.0,
+        1.0e12,
+        1.0e100,
+        1.0e200,
+        1.0e300,
+    ];
+    for &scale in &scales {
+        let scaled_data: Vec<f64> = base_2x2.data.iter().map(|&x| x * scale).collect();
+        let scaled = CovarianceMatrix::from_flat(2, scaled_data).unwrap();
+        let w = risk_parity_weights(&scaled, 200, 1e-10)
+            .unwrap_or_else(|e| panic!("scale {scale:e} failed: {e:?}"));
+        assert_eq!(w.len(), 2);
+        assert!(w.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+        assert!((w.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+        assert!(
+            (w[0] - 0.5).abs() <= 1e-9 && (w[1] - 0.5).abs() <= 1e-9,
+            "scale {scale:e}: expected near [0.5, 0.5], got {w:?}"
+        );
+        assert!(
+            (w[0] - w_base_2[0]).abs() <= 1e-12 && (w[1] - w_base_2[1]).abs() <= 1e-12,
+            "scale {scale:e}: expected scale invariance vs {w_base_2:?}, got {w:?}"
+        );
+    }
+
+    // Asymmetric-variance 3x3 correlated matrix scaled across [1e-300, 1e+300].
+    let sigmas = [1.0_f64, 2.0, 3.0];
+    let corr = [
+        [1.0, 0.5, -0.2], //
+        [0.5, 1.0, 0.3],  //
+        [-0.2, 0.3, 1.0],
+    ];
+    let mut base_3x3_data = vec![0.0_f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            base_3x3_data[i * 3 + j] = sigmas[i] * sigmas[j] * corr[i][j];
+        }
+    }
+    let base_3x3 = CovarianceMatrix::from_flat(3, base_3x3_data).unwrap();
+    let w_ref = risk_parity_weights(&base_3x3, 400, 1e-12).unwrap();
+    assert!((w_ref.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+
+    // Check true ERC on the reference matrix.
+    let sw_ref = base_3x3.mat_vec_mul(&w_ref).unwrap();
+    let port_var_ref = base_3x3.portfolio_variance(&w_ref).unwrap();
+    for i in 0..3 {
+        let rc_frac = (w_ref[i] * sw_ref[i]) / port_var_ref;
+        assert!(
+            (rc_frac - 1.0 / 3.0).abs() <= 1e-11,
+            "asset {i} risk contribution fraction {rc_frac} != 1/3"
+        );
+    }
+
+    for &scale in &scales {
+        let scaled_data: Vec<f64> = base_3x3.data.iter().map(|&x| x * scale).collect();
+        let scaled = CovarianceMatrix::from_flat(3, scaled_data).unwrap();
+        let w = risk_parity_weights(&scaled, 400, 1e-12)
+            .unwrap_or_else(|e| panic!("3x3 scale {scale:e} failed: {e:?}"));
+        assert!(w.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+        assert!((w.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+        for (i, (&wi, &wi_ref)) in w.iter().zip(w_ref.iter()).enumerate() {
+            assert!(
+                (wi - wi_ref).abs() <= 1e-12,
+                "3x3 scale {scale:e} asset {i}: got {wi}, expected {wi_ref}"
+            );
+        }
+    }
+}
+
+/// Issue #196: `risk_parity_weights` handles disparate diagonal scales spanning many orders of
+/// magnitude without overflow/underflow and preserves equal risk contributions.
+#[test]
+fn issue196_risk_parity_disparate_diagonal_scales() {
+    // 1. Moderately disparate variances [1e-8, 1.0, 1e4] (12 orders of magnitude).
+    let sigmas = [1.0e-4_f64, 1.0, 1.0e2];
+    let corr = [
+        [1.0, 0.4, -0.25], //
+        [0.4, 1.0, 0.5],   //
+        [-0.25, 0.5, 1.0],
+    ];
+    let mut data = vec![0.0_f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            data[i * 3 + j] = sigmas[i] * sigmas[j] * corr[i][j];
+        }
+    }
+    let cov = CovarianceMatrix::from_flat(3, data).unwrap();
+    let w = risk_parity_weights(&cov, 500, 1e-12).unwrap();
+    assert!(w.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+    assert!((w.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+
+    let sw = cov.mat_vec_mul(&w).unwrap();
+    let port_var = cov.portfolio_variance(&w).unwrap();
+    for i in 0..3 {
+        let rc_frac = (w[i] * sw[i]) / port_var;
+        assert!(
+            (rc_frac - 1.0 / 3.0).abs() <= 1e-10,
+            "disparate asset {i} risk contribution {rc_frac} != 1/3"
+        );
+    }
+
+    // Uniform scaling of the disparate matrix preserves weights.
+    for scale in [1.0e-200_f64, 1.0e-100, 1.0e100, 1.0e200] {
+        let scaled =
+            CovarianceMatrix::from_flat(3, cov.data.iter().map(|&x| x * scale).collect()).unwrap();
+        let w_scaled = risk_parity_weights(&scaled, 500, 1e-12).unwrap();
+        for i in 0..3 {
+            assert!(
+                (w_scaled[i] - w[i]).abs() <= 1e-12,
+                "disparate scale {scale:e} asset {i}: {} != {}",
+                w_scaled[i],
+                w[i]
+            );
+        }
+    }
+
+    // 2. Extreme disparate variances [1e-200, 1.0, 1e200] (400 orders of magnitude).
+    let extreme_sigmas = [1.0e-100_f64, 1.0, 1.0e100];
+    let extreme_corr = [
+        [1.0, 0.3, -0.2], //
+        [0.3, 1.0, 0.4],  //
+        [-0.2, 0.4, 1.0],
+    ];
+    let mut ext_data = vec![0.0_f64; 9];
+    let mut corr_data = vec![0.0_f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            corr_data[i * 3 + j] = extreme_corr[i][j];
+            ext_data[i * 3 + j] = extreme_sigmas[i] * extreme_sigmas[j] * extreme_corr[i][j];
+        }
+    }
+    let ext_cov = CovarianceMatrix::from_flat(3, ext_data).unwrap();
+    let corr_cov = CovarianceMatrix::from_flat(3, corr_data).unwrap();
+    let w_ext = risk_parity_weights(&ext_cov, 500, 1e-12).unwrap();
+    let w_corr = risk_parity_weights(&corr_cov, 500, 1e-12).unwrap();
+
+    assert!(w_ext.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+    assert!((w_ext.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+    // Relative to asset 0, w_ext[i] / w_ext[0] must equal (w_corr[i] / s_i) / (w_corr[0] / s_0).
+    for i in 0..3 {
+        let expected_ratio = (w_corr[i] / w_corr[0]) * (extreme_sigmas[0] / extreme_sigmas[i]);
+        let actual_ratio = w_ext[i] / w_ext[0];
+        let rel_err = (actual_ratio - expected_ratio).abs() / expected_ratio;
+        assert!(
+            rel_err <= 1e-12,
+            "extreme disparate ratio {i}: got {actual_ratio:e}, expected {expected_ratio:e}"
+        );
+    }
+
+    // Re-scaling the 400-order-of-magnitude matrix by 1e-50 and 1e50 leaves weights unchanged.
+    for scale in [1.0e-50_f64, 1.0e50] {
+        let rescaled =
+            CovarianceMatrix::from_flat(3, ext_cov.data.iter().map(|&x| x * scale).collect())
+                .unwrap();
+        let w_rescaled = risk_parity_weights(&rescaled, 500, 1e-12).unwrap();
+        for i in 0..3 {
+            let tol_i = 1e-12 * w_ext[i].max(1e-300);
+            assert!(
+                (w_rescaled[i] - w_ext[i]).abs() <= tol_i,
+                "extreme disparate scale {scale:e} asset {i}: {} != {}",
+                w_rescaled[i],
+                w_ext[i]
+            );
+        }
+    }
+}
+
+/// Issue #196: `risk_parity_weights` retains typed errors for zero/negative variances,
+/// invalid solver parameters, genuine nonconvergence, and grossly non-PSD inputs.
+#[test]
+fn issue196_risk_parity_preserves_error_handling() {
+    // Zero diagonal variance -> NotPositiveDefinite.
+    let zero_diag = CovarianceMatrix::from_flat(2, vec![0.0, 0.0, 0.0, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&zero_diag, 200, 1e-10),
+        Err(AnalyticsError::NotPositiveDefinite(_))
+    ));
+
+    // Negative diagonal variance (constructed directly) -> NotPositiveDefinite.
+    let neg_diag = CovarianceMatrix {
+        dim: 2,
+        data: vec![-1.0, 0.0, 0.0, 1.0],
+    };
+    assert!(matches!(
+        risk_parity_weights(&neg_diag, 200, 1e-10),
+        Err(AnalyticsError::NotPositiveDefinite(_))
+    ));
+
+    // Invalid parameters -> InvalidInput.
+    let valid = CovarianceMatrix::from_flat(2, vec![1.0, 0.5, 0.5, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&valid, 0, 1e-10),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    for bad_tol in [0.0, -1e-6, f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            risk_parity_weights(&valid, 200, bad_tol),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+    }
+
+    // Genuine nonconvergence -> ConvergenceFailed.
+    assert!(matches!(
+        risk_parity_weights(&valid, 1, 1e-12),
+        Err(AnalyticsError::ConvergenceFailed(_))
+    ));
+    let neg_corr = CovarianceMatrix::from_flat(2, vec![1.0, -1.0, -1.0, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&neg_corr, 200, 1e-10),
+        Err(AnalyticsError::ConvergenceFailed(_))
+    ));
+
+    // Grossly non-PSD inputs causing correlation or discriminant overflow -> NotPositiveDefinite.
+    let overflow_corr = CovarianceMatrix {
+        dim: 2,
+        data: vec![1.0e-300, -1.0e100, -1.0e100, 1.0e-300],
+    };
+    assert!(matches!(
+        risk_parity_weights(&overflow_corr, 200, 1e-10),
+        Err(AnalyticsError::NotPositiveDefinite(_))
+    ));
+
+    let overflow_disc = CovarianceMatrix {
+        dim: 2,
+        data: vec![1.0, -1.0e100, -1.0e100, 1.0],
+    };
+    assert!(matches!(
+        risk_parity_weights(&overflow_disc, 200, 1e-10),
+        Err(AnalyticsError::NotPositiveDefinite(_))
+    ));
 }

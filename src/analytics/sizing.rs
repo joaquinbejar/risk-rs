@@ -127,42 +127,92 @@ pub fn risk_parity_weights(
             "invalid risk parity parameters",
         ));
     }
-    for i in 0..n {
-        if cov.get(i, i) <= 0.0 {
+    let mut s = vec![0.0_f64; n];
+    let mut s_min = f64::INFINITY;
+    for (i, si_slot) in s.iter_mut().enumerate() {
+        let var_i = cov.get(i, i);
+        if var_i <= 0.0 {
             return Err(AnalyticsError::NotPositiveDefinite(
                 "risk parity requires strictly positive asset variances",
             ));
         }
+        let s_i = libm::sqrt(var_i);
+        if !s_i.is_finite() || s_i <= 0.0 {
+            return Err(AnalyticsError::NotPositiveDefinite(
+                "risk parity requires strictly positive finite asset standard deviations",
+            ));
+        }
+        if s_i < s_min {
+            s_min = s_i;
+        }
+        *si_slot = s_i;
     }
 
-    // Solve y_i * (Sigma y)_i = 1 / N in R_+^N via coordinate quadratic step, then normalize!
+    // Precondition Sigma = D * R * D into correlation coordinates z = D * y so
+    // z_i * (R * z)_i = y_i * (Sigma * y)_i = 1 / N with O(1) entries.
+    let mut corr = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            let r_ij = if i == j {
+                1.0
+            } else {
+                (cov.get(i, j) / s[i]) / s[j]
+            };
+            if !r_ij.is_finite() {
+                return Err(AnalyticsError::NotPositiveDefinite(
+                    "non-finite correlation entry in risk parity solver",
+                ));
+            }
+            corr[i * n + j] = r_ij;
+        }
+    }
+
+    // Solve z_i * (R z)_i = 1 / N in R_+^N via coordinate quadratic step in correlation space.
     let target = 1.0 / (n as f64);
-    let mut y = vec![1.0 / libm::sqrt(n as f64); n];
+    let mut z = vec![1.0 / libm::sqrt(n as f64); n];
     let mut converged = false;
 
     for _ in 0..max_iters {
         for i in 0..n {
-            let a_ii = cov.get(i, i);
             let mut off = 0.0_f64;
-            for (j, &yj) in y.iter().enumerate() {
+            for (j, &zj) in z.iter().enumerate() {
                 if j != i {
-                    off += cov.get(i, j) * yj;
+                    off += corr[i * n + j] * zj;
                 }
             }
-            // Solve a_ii * y_i^2 + off * y_i - target = 0 (positive root)
-            let disc = off * off + 4.0 * a_ii * target;
-            if disc <= 0.0 {
+            // Solve z_i^2 + off * z_i - target = 0 (positive root).
+            let disc = off * off + 4.0 * target;
+            if !disc.is_finite() || disc <= 0.0 {
                 return Err(AnalyticsError::NotPositiveDefinite(
-                    "negative discriminant in risk parity update",
+                    "invalid discriminant in risk parity update",
                 ));
             }
-            y[i] = (-off + libm::sqrt(disc)) / (2.0 * a_ii);
+            let sqrt_disc = libm::sqrt(disc);
+            let z_new = if off >= 0.0 {
+                (2.0 * target) / (off + sqrt_disc)
+            } else {
+                (-off + sqrt_disc) / 2.0
+            };
+            if !z_new.is_finite() || z_new <= 0.0 {
+                return Err(AnalyticsError::NonFiniteResult(
+                    "non-finite iterate in risk parity solver",
+                ));
+            }
+            z[i] = z_new;
         }
 
-        let sy = cov.mat_vec_mul(&y)?;
         let mut max_err = 0.0_f64;
-        for i in 0..n {
-            let rc_i = y[i] * sy[i];
+        for (i, &zi) in z.iter().enumerate() {
+            let mut rz_i = 0.0_f64;
+            for (j, &zj) in z.iter().enumerate() {
+                rz_i += corr[i * n + j] * zj;
+            }
+            let rc_i = zi * rz_i;
+            if !rc_i.is_finite() {
+                return Err(AnalyticsError::NonFiniteResult(
+                    "non-finite risk contribution in risk parity solver",
+                ));
+            }
             let err = (rc_i - target).abs();
             if err > max_err {
                 max_err = err;
@@ -179,19 +229,30 @@ pub fn risk_parity_weights(
         ));
     }
 
-    let sum_y: f64 = y.iter().sum();
-    if sum_y <= 0.0 || !sum_y.is_finite() {
+    let mut w = vec![0.0_f64; n];
+    let mut sum_w = 0.0_f64;
+    for ((wi_slot, &zi), &si) in w.iter_mut().zip(z.iter()).zip(s.iter()) {
+        let wi = zi * (s_min / si);
+        if !wi.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "non-finite risk parity weight",
+            ));
+        }
+        *wi_slot = wi;
+        sum_w += wi;
+    }
+    if sum_w <= 0.0 || !sum_w.is_finite() {
         return Err(AnalyticsError::NonFiniteResult(
             "degenerate risk parity weight sum",
         ));
     }
-    for val in &mut y {
-        *val /= sum_y;
+    for val in &mut w {
+        *val /= sum_w;
         if !val.is_finite() {
             return Err(AnalyticsError::NonFiniteResult(
                 "non-finite risk parity weight",
             ));
         }
     }
-    Ok(y)
+    Ok(w)
 }
