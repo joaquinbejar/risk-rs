@@ -157,7 +157,7 @@ risk-rs = "0.4"
 
 ## Status
 
-`risk-rs` is currently at **`v0.4.1`** (Rust Edition **2024**, MSRV **`1.88`**). The crate enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `[lints.clippy] float_arithmetic = "deny"` outside `src/analytics/` (where `f64::mul_add` is banned and all transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), clippy, and rustdoc gates verified.
+`risk-rs` is currently at **`v0.4.2`** (Rust Edition **2024**, MSRV **`1.88`**). The crate enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `[lints.clippy] float_arithmetic = "deny"` outside `src/analytics/` (where `f64::mul_add` is banned and all transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), clippy, and rustdoc gates verified.
 
 ## Quick Start
 
