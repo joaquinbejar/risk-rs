@@ -1,11 +1,12 @@
 MSRV ?= 1.90.0
 
-.PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene bench throughput bench-check pre-push
+.PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput bench-check pre-push
 
 fmt:
 	cargo fmt --all -- --check
 
 clippy:
+	cargo clippy -p risk-rs --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --workspace -- -D warnings
 	cargo clippy --all-targets --all-features --workspace -- -D warnings
 
@@ -34,6 +35,8 @@ feature-matrix:
 	cargo check -p risk-rs --all-features --locked
 
 test:
+	cargo test -p risk-core --no-default-features --locked
+	cargo test -p risk-rs --no-default-features --locked
 	cargo test --workspace --locked
 	cargo test --all-features --workspace --locked
 
@@ -49,6 +52,17 @@ alloc-test:
 hygiene:
 	./scripts/check_public_hygiene.sh
 
+package-check:
+	@set -eu; for p in risk-core risk-portfolio risk-analytics risk-rs; do \
+		echo "Checking cargo package --list for $$p..."; \
+		list=$$(cargo package --list --allow-dirty -p "$$p"); \
+		printf '%s\n' "$$list" | grep -qx "LICENSE" || { echo "ERROR: LICENSE missing from $$p tarball" >&2; exit 1; }; \
+		if printf '%s\n' "$$list" | grep -qE '(\.do''cs/|\.do''c/|\.issu''es/)'; then \
+			echo "ERROR: private directory entry leaked into $$p tarball" >&2; \
+			exit 1; \
+		fi; \
+	done
+
 bench:
 	cargo bench -p risk-rs --all-features --bench core_bench
 
@@ -58,4 +72,4 @@ throughput:
 bench-check:
 	cargo bench -p risk-rs --all-features --no-run --locked
 
-pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene bench-check
+pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene package-check bench-check

@@ -165,15 +165,23 @@ Add `risk-rs` to your `Cargo.toml` (minimal integer core or with optional module
 ```toml
 [dependencies]
 # Minimal zero-float integer core (risk-core + thiserror only)
-risk-rs = "0.4"
+risk-rs = "0.5"
 
 # Or enable Greeks, stress testing, margin-rs oracle, analytics, and serde
-# risk-rs = { version = "0.4", features = ["serde", "margin", "analytics"] }
+# risk-rs = { version = "0.5", features = ["serde", "margin", "analytics"] }
 ```
+
+### Crates.io Publish Order
+
+When releasing workspace crates to crates.io, publish in topological dependency order:
+
+1. `risk-core`
+2. `risk-portfolio` and `risk-analytics` (independent of each other; `risk-portfolio` depends on `risk-core`)
+3. `risk-rs` (facade re-exporting all workspace crates)
 
 ## Status
 
-`risk-rs` is currently at **`v0.4.2`** (Rust Edition **2024**, MSRV **`1.90`**). All library crates enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`; `risk-core`, `risk-portfolio`, and `risk-rs` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, and rustdoc gates verified.
+`risk-rs` is currently at **`v0.5.0`** (Rust Edition **2024**, MSRV **`1.90`**). All library crates enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`; `risk-core`, `risk-portfolio`, and `risk-rs` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, package-tarball, and rustdoc gates verified.
 
 ## Quick Start
 

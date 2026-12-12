@@ -24,6 +24,16 @@ cargo test --release --all-features --workspace --no-fail-fast --locked
 cargo test -p risk-examples --all-features
 ```
 
+## Crates.io Publish Order
+
+When publishing the workspace crates to crates.io, publish in strict topological dependency order (wait for index visibility between tiers):
+
+1. `risk-core`
+2. `risk-portfolio` and `risk-analytics`
+3. `risk-rs`
+
+Verify crate tarballs beforehand with `make package-check` (ensures `LICENSE` is bundled and no private directories are included).
+
 ## Licensing & DCO
 
 By submitting a pull request, you agree that your contributions will be licensed under the project's [MIT License](LICENSE) and conform to the Developer Certificate of Origin (DCO — sign commits with `git commit -s` when appropriate).

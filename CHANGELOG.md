@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
 ### Changed
-- Refactored the single-crate layout into a clean multi-crate Cargo workspace (`resolver = "3"`, `edition = "2024"`, MSRV `1.90`):
+- Refactored the single-crate layout into a clean multi-crate Cargo workspace (`resolver = "3"`, `edition = "2024"`, MSRV `1.90`, topological crates.io publish order: `risk-core` -> `risk-portfolio` & `risk-analytics` -> `risk-rs`):
   - `risk-core`: deterministic integer pre-trade gates, rate limiters, kill-switch monitor, `IncrementalAccountCache`, `DenseScenarioCache`, and transactional `AdmissionGate`.
   - `risk-portfolio`: unit-typed `Decimal` `PortfolioGreeks`, OI/DTL/venue concentration checks, `StressEngine`, and optional `MarginRsOracle` (`feature = "margin"`).
   - `risk-analytics`: standalone `libm`-pinned quantitative and tail-risk estimators (covariance shrinkage, Cholesky, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity).
