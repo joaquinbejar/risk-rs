@@ -4180,9 +4180,19 @@ fn bench_incremental_resting_index(
             ));
         }
 
-        // Issue #166 (N15-P01 M2): positioned line with K=10k uniform + 10k distinct quotes
-        // followed by `on_mark_with_losses`, comparing single-line bulk reset (Tier 1) vs
-        // multi-line preorder unlink (Tier 3).
+        // Issue #166 (N15-P01 M2 / R16-P02): positioned line with K=10k uniform + 10k / 100k
+        // distinct quotes followed by `on_mark_with_losses`, comparing single-line bulk reset
+        // (Tier 1) vs cold-arena multi-line zero-hash fast mark free.
+        let mut evict_buf = vec![0_u64; 8 * 1024 * 1024]; // 64 MiB L1/L2/SLC eviction buffer
+        let evict_caches = |buf: &mut Vec<u64>| {
+            let mut acc = 0_u64;
+            for i in (0..buf.len()).step_by(8) {
+                buf[i] = buf[i].wrapping_add(1);
+                acc ^= buf[i];
+            }
+            black_box(acc);
+        };
+
         let k_m2 = 10_000_usize;
         let m2_uniform: Vec<RestingOrderExposure> = (0..k_m2)
             .map(|i| {
@@ -4270,7 +4280,7 @@ fn bench_incremental_resting_index(
         )
         .unwrap();
         template_multi.reserve_resting_capacity(2 * k_m2 + 32);
-        let mut init_multi = m2_uniform;
+        let mut init_multi = m2_uniform.clone();
         init_multi.push(m2_line1_base);
         template_multi.rebuild(&pos_multi, &init_multi, 1);
         for ord in &m2_quotes {
@@ -4279,19 +4289,80 @@ fn bench_incremental_resting_index(
         for ord in &m2_line1_quotes {
             template_multi.apply_order(ord).unwrap();
         }
-        let work_multi = template_multi.clone();
-        let mut state_multi = (template_multi, work_multi);
+        let pool_multi_10k: Vec<IncrementalAccountCache> =
+            (0..8).map(|_| template_multi.clone()).collect();
+        let mut state_multi_10k = (template_multi, pool_multi_10k, 0_usize, 0_usize);
         rows.push(measure_custom_with_setup(
             "incremental_cache_on_mark_with_losses_positioned_10kd_quotes_multiline",
             64,
-            &mut state_multi,
-            |(template, work)| {
-                work.clone_from(template);
+            &mut state_multi_10k,
+            |(template, pool, cur_idx, next_idx)| {
+                let idx = *next_idx;
+                *cur_idx = idx;
+                *next_idx = (idx + 1) % pool.len();
+                pool[idx].clone_from(template);
+                evict_caches(&mut evict_buf);
             },
-            |(_template, work)| {
-                work.on_mark_with_losses(black_box(InstrumentId(0)), 100, 100, 0, 0)
+            |(_template, pool, cur_idx, _next_idx)| {
+                pool[*cur_idx]
+                    .on_mark_with_losses(black_box(InstrumentId(0)), 100, 100, 0, 0)
                     .unwrap();
-                black_box(work);
+                black_box(&pool[*cur_idx]);
+            },
+        ));
+
+        // R16-P02 (c): D = 100_000 distinct quotes on positioned line 0 + 3-node mark-pair tree
+        // on positioned line 1, cold arena.
+        let d_m2_100k = 100_000_usize;
+        let m2_quotes_100k: Vec<RestingOrderExposure> = (0..d_m2_100k)
+            .map(|i| {
+                resting_order_with_fee(
+                    0,
+                    Side::Buy,
+                    1,
+                    90,
+                    101 + (i as u128),
+                    FeeTreatment::RestingFeesIncluded,
+                    prop_fee,
+                )
+            })
+            .collect();
+        let mut template_multi_100k = IncrementalAccountCache::new(
+            AccountId(3),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        template_multi_100k.reserve_resting_capacity(k_m2 + d_m2_100k + 32);
+        let mut init_multi_100k = m2_uniform;
+        init_multi_100k.push(m2_line1_base);
+        template_multi_100k.rebuild(&pos_multi, &init_multi_100k, 1);
+        for ord in &m2_quotes_100k {
+            template_multi_100k.apply_order(ord).unwrap();
+        }
+        for ord in &m2_line1_quotes[..2] {
+            template_multi_100k.apply_order(ord).unwrap();
+        }
+        let pool_multi_100k: Vec<IncrementalAccountCache> =
+            (0..4).map(|_| template_multi_100k.clone()).collect();
+        let mut state_multi_100k = (template_multi_100k, pool_multi_100k, 0_usize, 0_usize);
+        rows.push(measure_custom_with_setup(
+            "incremental_cache_on_mark_with_losses_positioned_100kd_quotes_multiline",
+            64,
+            &mut state_multi_100k,
+            |(template, pool, cur_idx, next_idx)| {
+                let idx = *next_idx;
+                *cur_idx = idx;
+                *next_idx = (idx + 1) % pool.len();
+                pool[idx].clone_from(template);
+                evict_caches(&mut evict_buf);
+            },
+            |(_template, pool, cur_idx, _next_idx)| {
+                pool[*cur_idx]
+                    .on_mark_with_losses(black_box(InstrumentId(0)), 100, 100, 0, 0)
+                    .unwrap();
+                black_box(&pool[*cur_idx]);
             },
         ));
     }

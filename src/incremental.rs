@@ -1339,8 +1339,9 @@ impl InstSlotMap {
 }
 
 const EMPTY_NODE: u32 = u32::MAX;
+const BUCKET_HEAD_TAG: u32 = 1_u32 << 31;
 const INITIAL_RESTING_BUCKETS: usize = 128;
-const MAX_RESERVABLE_NODES: usize = (u32::MAX as usize) - 1;
+const MAX_RESERVABLE_NODES: usize = 1_usize << 29;
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1856,10 +1857,15 @@ struct LineOverlayMemo {
 /// (`100k`: `~1.51 ms` reserved monotonic, `~2.36 ms` scrambled, `~4.44 ms` unreserved); preallocate
 /// via [`Self::reserve_resting_capacity`] or [`Self::reserve_resting_capacity_with_mark_pairs`]
 /// whenever first-top-cancel tail latency matters. Calling [`Self::on_mark_with_losses`] on a line
-/// frees its mark-pair AVL tree in
-/// `free_line_mark_heap` (whole-arena bulk `memset` or dense sequential arena reset when that
-/// line owns all active mark-pair nodes, or single-pass `O(D_line)` preorder unlink in multi-line
-/// books — amortized `O(1)` per distinct pair placed since the previous sync).
+/// frees its mark-pair AVL tree in `free_line_mark_heap` with `0` heap allocations and zero
+/// `mark_pair_hash` recomputation via `BUCKET_HEAD_TAG` in `MarkPairNode::bucket_prev` (Tier 1
+/// whole-arena bulk `memset` or Tier 2 dense sequential zero-hash arena reset when that line owns
+/// all active mark-pair nodes; Tier 2.5a dense sequential arena scan `O(D_arena)` when
+/// `arena.len() <= 4 * D_line`, Tier 2.5b sequential bucket sweep `O(buckets)` when `arena` is
+/// sparse and `16 * D_line >= buckets`, or Tier 3 single-pass `O(D_line)` zero-hash preorder
+/// unlink in sparse multi-line books — amortized `O(1)` per distinct pair placed since the
+/// previous sync, measuring `~40.8 µs p50` / `~45.2 µs` Criterion at `10k` and `~397.1 µs p50` /
+/// `~463.1 µs` Criterion at `100k` cold multi-line).
 ///
 /// Note on multi-line mark-pair sizing: `max_distinct_mark_pairs` bounds total live distinct
 /// `(mark, index)` pairs **summed across all instrument lines**, including the 2 `MarkPairNode`s
@@ -2031,7 +2037,7 @@ impl IncrementalAccountCache {
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] if either requested capacity exceeds
-    /// `(u32::MAX as usize) - 1` (`MAX_RESERVABLE_NODES`), if checked bucket sizing overflows
+    /// `1 << 29` (`MAX_RESERVABLE_NODES`, `536_870_912`), if checked bucket sizing overflows
     /// `usize`, or if `Vec::try_reserve` / `Vec::try_reserve_exact` fails, leaving prior
     /// reservations and live cache state intact.
     ///
@@ -2272,7 +2278,7 @@ impl IncrementalAccountCache {
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] if `max_resting_orders` exceeds
-    /// `(u32::MAX as usize) - 1`, overflows bucket sizing, or fails allocation, leaving prior
+    /// `1 << 29` (`MAX_RESERVABLE_NODES`, `536_870_912`), overflows bucket sizing, or fails allocation, leaving prior
     /// reservations and live cache state intact (see
     /// [`Self::try_reserve_resting_capacity_with_mark_pairs`] for allocation ordering and OS
     /// overcommit caveats).
@@ -2602,7 +2608,7 @@ impl IncrementalAccountCache {
             Some(idx)
         } else {
             let idx = u32::try_from(self.mark_pair_arena.len()).ok()?;
-            if idx == EMPTY_NODE {
+            if (idx as usize) >= MAX_RESERVABLE_NODES {
                 return None;
             }
             self.mark_pair_arena.push(node);
@@ -2697,6 +2703,7 @@ impl IncrementalAccountCache {
     #[cold]
     fn rehash_mark_pair_buckets_into(&mut self, mut new_buckets: Vec<u32>) {
         debug_assert!(new_buckets.len().is_power_of_two());
+        debug_assert!(new_buckets.len() <= (1_usize << 30));
         if new_buckets.len() <= self.mark_pair_buckets.len() {
             return;
         }
@@ -2709,7 +2716,7 @@ impl IncrementalAccountCache {
                 let h = Self::mark_pair_hash(node.line_idx(), node.mark, node.index);
                 let b = (h as usize) & mask;
                 let old_head = new_buckets[b];
-                self.mark_pair_arena[cur as usize].bucket_prev = EMPTY_NODE;
+                self.mark_pair_arena[cur as usize].bucket_prev = BUCKET_HEAD_TAG | (b as u32);
                 self.mark_pair_arena[cur as usize].bucket_next = old_head;
                 if old_head != EMPTY_NODE {
                     self.mark_pair_arena[old_head as usize].bucket_prev = cur;
@@ -2723,7 +2730,10 @@ impl IncrementalAccountCache {
 
     #[cold]
     fn rehash_mark_pair_buckets(&mut self, new_cap: usize) {
-        let new_cap = new_cap.max(INITIAL_RESTING_BUCKETS).next_power_of_two();
+        let new_cap = new_cap
+            .max(INITIAL_RESTING_BUCKETS)
+            .next_power_of_two()
+            .min(1_usize << 30);
         if new_cap <= self.mark_pair_buckets.len() {
             return;
         }
@@ -2766,8 +2776,13 @@ impl IncrementalAccountCache {
                 .resize(INITIAL_RESTING_BUCKETS, EMPTY_NODE);
         } else if self.mark_pair_distinct_len.saturating_mul(4)
             >= self.mark_pair_buckets.len().saturating_mul(3)
+            && self.mark_pair_buckets.len() < (1_usize << 30)
         {
-            let next_cap = self.mark_pair_buckets.len().saturating_mul(2);
+            let next_cap = self
+                .mark_pair_buckets
+                .len()
+                .saturating_mul(2)
+                .min(1_usize << 30);
             self.rehash_mark_pair_buckets(next_cap);
         }
         let mask = self.mark_pair_buckets.len() - 1;
@@ -2781,7 +2796,7 @@ impl IncrementalAccountCache {
             avl_left: EMPTY_NODE,
             avl_right: EMPTY_NODE,
             avl_parent: EMPTY_NODE,
-            bucket_prev: EMPTY_NODE,
+            bucket_prev: BUCKET_HEAD_TAG | (bucket_idx as u32),
             bucket_next: old_head,
         };
         let node_idx = self.alloc_mark_pair_node(node)?;
@@ -2799,10 +2814,10 @@ impl IncrementalAccountCache {
     fn unlink_mark_pair_node_loaded(&mut self, node_idx: u32, node: MarkPairNode) {
         let b_prev = node.bucket_prev;
         let b_next = node.bucket_next;
-        if b_prev == EMPTY_NODE {
-            let h = Self::mark_pair_hash(node.line_idx(), node.mark, node.index);
-            let mask = self.mark_pair_buckets.len() - 1;
-            self.mark_pair_buckets[(h as usize) & mask] = b_next;
+        if (b_prev & BUCKET_HEAD_TAG) != 0 {
+            debug_assert_ne!(b_prev, EMPTY_NODE);
+            let bucket_idx = (b_prev & !BUCKET_HEAD_TAG) as usize;
+            self.mark_pair_buckets[bucket_idx] = b_next;
         } else {
             self.mark_pair_arena[b_prev as usize].bucket_next = b_next;
         }
@@ -3168,22 +3183,89 @@ impl IncrementalAccountCache {
         }
 
         // Tier 2: dense sequential arena clear when this line owns all live mark-pair nodes
-        // in a large pre-reserved bucket table and the arena has <= 2x live nodes.
+        // in a large pre-reserved bucket table and the arena has <= 2x live nodes (zero-hash
+        // via `BUCKET_HEAD_TAG`).
         if line_nodes == self.mark_pair_distinct_len
             && self.mark_pair_arena.len() <= line_nodes.saturating_mul(2)
         {
             if !self.mark_pair_buckets.is_empty() {
-                let mask = self.mark_pair_buckets.len() - 1;
                 for node in &self.mark_pair_arena {
-                    if node.count != 0 && node.bucket_prev == EMPTY_NODE {
-                        let h = Self::mark_pair_hash(node.line_idx(), node.mark, node.index);
-                        self.mark_pair_buckets[(h as usize) & mask] = EMPTY_NODE;
+                    if node.count != 0 && (node.bucket_prev & BUCKET_HEAD_TAG) != 0 {
+                        debug_assert_ne!(node.bucket_prev, EMPTY_NODE);
+                        self.mark_pair_buckets[(node.bucket_prev & !BUCKET_HEAD_TAG) as usize] =
+                            EMPTY_NODE;
                     }
                 }
             }
             self.mark_pair_arena.clear();
             self.mark_pair_free_head = EMPTY_NODE;
             self.mark_pair_distinct_len = 0;
+            self.lines.posless_heap_nodes[line_idx] = 0;
+            return;
+        }
+
+        // Tier 2.5a: multi-line dense sequential arena scan when `arena.len() <= 4 * line_nodes`,
+        // unlinking matching live nodes in linear arena order (zero hashing via `BUCKET_HEAD_TAG`).
+        if line_nodes < self.mark_pair_distinct_len
+            && self.mark_pair_arena.len() <= line_nodes.saturating_mul(4)
+        {
+            let line_u32 = line_idx as u32;
+            let mut freed = 0_usize;
+            for idx in 0..self.mark_pair_arena.len() {
+                let node = self.mark_pair_arena[idx];
+                if node.count != 0 && node.line_idx() == line_u32 {
+                    self.unlink_mark_pair_node_loaded(idx as u32, node);
+                    freed += 1;
+                    if freed == line_nodes {
+                        break;
+                    }
+                }
+            }
+            debug_assert_eq!(self.lines.posless_heap_nodes[line_idx], 0);
+            return;
+        }
+
+        // Tier 2.5b: multi-line sequential bucket sweep when the arena is sparse
+        // (`arena.len() > 4 * line_nodes`) and the bucket table is sufficiently populated
+        // (`line_nodes * 16 >= buckets.len()`), splicing out only this line's nodes with zero
+        // hashing and zero AVL traversal.
+        if line_nodes < self.mark_pair_distinct_len
+            && line_nodes.saturating_mul(16) >= self.mark_pair_buckets.len()
+        {
+            let line_u32 = line_idx as u32;
+            let mut freed = 0_usize;
+            for bucket_idx in 0..self.mark_pair_buckets.len() {
+                let mut cur = self.mark_pair_buckets[bucket_idx];
+                let mut prev = EMPTY_NODE;
+                while cur != EMPTY_NODE {
+                    let node = self.mark_pair_arena[cur as usize];
+                    let next = node.bucket_next;
+                    if node.line_idx() == line_u32 {
+                        if prev == EMPTY_NODE {
+                            self.mark_pair_buckets[bucket_idx] = next;
+                            if next != EMPTY_NODE {
+                                self.mark_pair_arena[next as usize].bucket_prev =
+                                    BUCKET_HEAD_TAG | (bucket_idx as u32);
+                            }
+                        } else {
+                            self.mark_pair_arena[prev as usize].bucket_next = next;
+                            if next != EMPTY_NODE {
+                                self.mark_pair_arena[next as usize].bucket_prev = prev;
+                            }
+                        }
+                        self.free_mark_pair_node(cur);
+                        freed += 1;
+                    } else {
+                        prev = cur;
+                    }
+                    cur = next;
+                }
+                if freed == line_nodes {
+                    break;
+                }
+            }
+            debug_assert_eq!(freed, line_nodes);
+            self.mark_pair_distinct_len = self.mark_pair_distinct_len.saturating_sub(freed);
             self.lines.posless_heap_nodes[line_idx] = 0;
             return;
         }
@@ -5159,7 +5241,6 @@ impl IncrementalAccountCache {
             if clear_mp_fill {
                 self.mark_pair_buckets.fill(EMPTY_NODE);
             } else if !self.mark_pair_buckets.is_empty() {
-                let mp_mask = self.mark_pair_buckets.len() - 1;
                 for &line_idx_u32 in &self.lines.active_lines {
                     let mut cur = self.lines.posless_heap_root[line_idx_u32 as usize];
                     while cur != EMPTY_NODE {
@@ -5176,8 +5257,11 @@ impl IncrementalAccountCache {
                             continue;
                         }
                         let node = self.mark_pair_arena[cur as usize];
-                        let hash = Self::mark_pair_hash(node.line_idx(), node.mark, node.index);
-                        self.mark_pair_buckets[(hash as usize) & mp_mask] = EMPTY_NODE;
+                        if (node.bucket_prev & BUCKET_HEAD_TAG) != 0 {
+                            debug_assert_ne!(node.bucket_prev, EMPTY_NODE);
+                            self.mark_pair_buckets
+                                [(node.bucket_prev & !BUCKET_HEAD_TAG) as usize] = EMPTY_NODE;
+                        }
                         cur = node.avl_parent;
                     }
                 }
@@ -6370,10 +6454,14 @@ impl IncrementalAccountCache {
     /// - If the line has accumulated a mark-pair AVL tree (`D_line` distinct `(mark, index)` pairs
     ///   placed since the previous sync, including positioned lines carrying multiple distinct
     ///   quote marks), `on_mark_with_losses` frees that line's tree in `free_line_mark_heap` with
-    ///   `0` heap allocations: a bulk `memset` reset (`O(buckets)`) or dense sequential arena reset
-    ///   (`O(D_line)`) when the line owns all active mark-pair nodes, or a single-pass `O(D_line)`
-    ///   intrusive preorder unlink in multi-line books — amortized `O(1)` per distinct pair placed
-    ///   since the previous sync.
+    ///   `0` heap allocations and zero `mark_pair_hash` recomputation via `BUCKET_HEAD_TAG`: a bulk
+    ///   `memset` reset (`O(buckets)`) or dense sequential zero-hash arena reset (`O(D_line)`) when
+    ///   the line owns all active mark-pair nodes, a linear sequential arena scan (`O(D_arena)`) or
+    ///   sequential bucket sweep (`O(buckets)`) in multi-line books (`~40.8 µs p50` / `~45.2 µs`
+    ///   Criterion at `D = 10k` and `~397.1 µs p50` / `~463.1 µs` Criterion at `D = 100k` on cold
+    ///   multi-line arenas), or a single-pass `O(D_line)` zero-hash intrusive preorder unlink on
+    ///   sparse multi-line arenas — amortized `O(1)` per distinct pair placed since the previous
+    ///   sync.
     ///
     /// Updates `tracked_positions_hash` incrementally when `pos_count == 1` and preserves
     /// [`Self::evaluate_candidate_versioned`]'s tracked state version.
@@ -10062,15 +10150,56 @@ mod tests {
             check_sync(&cache);
         }
 
-        // Tier 3: Multi-line partial free (freeing Line A leaves Line B's AVL tree,
-        // `posless_heap_nodes[B]`, and `mark_pair_buckets` lookup 100% intact across cancels/inserts)
-        // plus sparse arena fallback and `LineTable::remove` when deleting a line.
+        // Tier 2.5a (Multi-line dense sequential arena scan): `line_nodes < mark_pair_distinct_len`
+        // and `mark_pair_arena.len() <= 4 * line_nodes`. Freeing Line A leaves Line B's AVL tree,
+        // `posless_heap_nodes[B]`, and `mark_pair_buckets` lookup & `BUCKET_HEAD_TAG` invariants
+        // 100% intact across cancels/inserts, plus Tier 2.5b (bucket sweep), Tier 3 (sparse
+        // multi-line preorder unlink & single-line sparse fallback), and `LineTable::remove`.
+        let validate_mark_pair_buckets = |cache: &IncrementalAccountCache| {
+            let mut visited = 0_usize;
+            for (b_idx, &head) in cache.mark_pair_buckets.iter().enumerate() {
+                let mut cur = head;
+                let mut prev = EMPTY_NODE;
+                while cur != EMPTY_NODE {
+                    let node = cache.mark_pair_arena[cur as usize];
+                    assert_ne!(node.count, 0, "freed node reachable in bucket {b_idx}");
+                    if prev == EMPTY_NODE {
+                        assert_eq!(
+                            node.bucket_prev,
+                            BUCKET_HEAD_TAG | (b_idx as u32),
+                            "bucket head must carry BUCKET_HEAD_TAG | bucket_idx"
+                        );
+                    } else {
+                        assert_eq!(node.bucket_prev, prev);
+                        assert_eq!(node.bucket_prev & BUCKET_HEAD_TAG, 0);
+                    }
+                    assert_eq!(
+                        cache.find_mark_pair_node(
+                            node.line_idx(),
+                            node.mark,
+                            node.index,
+                            IncrementalAccountCache::mark_pair_hash(
+                                node.line_idx(),
+                                node.mark,
+                                node.index,
+                            ),
+                        ),
+                        Some(cur)
+                    );
+                    visited += 1;
+                    prev = cur;
+                    cur = node.bucket_next;
+                }
+            }
+            assert_eq!(visited, cache.mark_pair_distinct_len);
+        };
+
         {
             let mut cache = IncrementalAccountCache::new(
                 AccountId(3),
                 FillSubsetSemantics::WorstCaseFillSubset,
                 FeeTreatment::Adr0014,
-                tiers,
+                tiers.clone(),
             )
             .unwrap();
             cache.rebuild(
@@ -10093,9 +10222,11 @@ mod tests {
             assert_eq!(cache.lines.posless_heap_nodes[l0], 40);
             assert_eq!(cache.lines.posless_heap_nodes[l1], 35);
             assert_eq!(cache.mark_pair_distinct_len, 75);
+            assert!(cache.mark_pair_arena.len() <= 40 * 4);
             check_sync(&cache);
+            validate_mark_pair_buckets(&cache);
 
-            // Free Line 0 via on_mark_with_losses (Tier 3 preorder unlink).
+            // Free Line 0 via on_mark_with_losses (Tier 2.5a dense sequential arena scan).
             cache
                 .on_mark_with_losses(InstrumentId(0), 100, 100, 0, 0)
                 .unwrap();
@@ -10103,17 +10234,20 @@ mod tests {
             assert_eq!(cache.lines.posless_heap_nodes[l0], 0);
             assert_eq!(cache.mark_pair_distinct_len, 35);
             check_sync(&cache);
+            validate_mark_pair_buckets(&cache);
             validate_line_avl_state(&cache, l1, &expected_b);
 
             // Verify Line 1's mark_pair_buckets & AVL remain 100% intact across cancels and inserts.
             for m in [205_u128, 220, 234, 200] {
                 cache.remove_order(&mk_ord(1, m)).unwrap();
                 expected_b.remove(&(m, m));
+                validate_mark_pair_buckets(&cache);
                 validate_line_avl_state(&cache, l1, &expected_b);
             }
             for m in [250_u128, 199, 221] {
                 cache.apply_order(&mk_ord(1, m)).unwrap();
                 *expected_b.entry((m, m)).or_insert(0) += 1;
+                validate_mark_pair_buckets(&cache);
                 validate_line_avl_state(&cache, l1, &expected_b);
             }
 
@@ -10133,6 +10267,7 @@ mod tests {
             cache.remove_position(InstrumentId(0)).unwrap();
             assert!(cache.lines.get_idx(InstrumentId(0)).is_none());
             assert_eq!(cache.lines.posless_heap_nodes[l0], 0);
+            validate_mark_pair_buckets(&cache);
             validate_line_avl_state(&cache, l1, &expected_b);
             check_sync(&cache);
 
@@ -10157,7 +10292,318 @@ mod tests {
             assert_eq!(cache.lines.posless_heap_root[l1], EMPTY_NODE);
             assert_eq!(cache.lines.posless_heap_nodes[l1], 0);
             assert_eq!(cache.mark_pair_distinct_len, 0);
+            validate_mark_pair_buckets(&cache);
             check_sync(&cache);
         }
+
+        // Tier 2.5b (Multi-line sequential bucket sweep on sparse arena):
+        // `line_nodes < mark_pair_distinct_len`, `arena.len() > 4 * line_nodes`, and
+        // `line_nodes * 16 >= mark_pair_buckets.len()`.
+        {
+            let mut cache = IncrementalAccountCache::new(
+                AccountId(4),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::Adr0014,
+                tiers.clone(),
+            )
+            .unwrap();
+            cache.rebuild(
+                &[mk_pos(0), mk_pos(1)],
+                &[mk_ord(0, 100), mk_ord(1, 500)],
+                1,
+            );
+            let mut expected_b = std::collections::BTreeMap::<(u128, u128), u64>::new();
+            expected_b.insert((500, 500), 1);
+            for m in 501..520_u128 {
+                cache.apply_order(&mk_ord(1, m)).unwrap();
+                *expected_b.entry((m, m)).or_insert(0) += 1;
+            }
+            // Grow arena to > 200 slots (`buckets.len() == 512`), then remove 165 distinct marks on
+            // Line 0 so `l0_nodes == 35` (`35 * 4 = 140 < arena.len()`, `35 * 16 = 560 >= 512`).
+            for m in 101..300_u128 {
+                cache.apply_order(&mk_ord(0, m)).unwrap();
+            }
+            for m in 135..300_u128 {
+                cache.remove_order(&mk_ord(0, m)).unwrap();
+            }
+            let l0 = cache.lines.get_idx(InstrumentId(0)).unwrap();
+            let l1 = cache.lines.get_idx(InstrumentId(1)).unwrap();
+            let n0 = cache.lines.posless_heap_nodes[l0] as usize;
+            assert_eq!(n0, 35);
+            assert_eq!(cache.lines.posless_heap_nodes[l1], 20);
+            assert_eq!(cache.mark_pair_distinct_len, 55);
+            assert!(cache.mark_pair_arena.len() > n0 * 4);
+            assert!(n0 * 16 >= cache.mark_pair_buckets.len());
+            validate_mark_pair_buckets(&cache);
+
+            cache
+                .on_mark_with_losses(InstrumentId(0), 100, 100, 0, 0)
+                .unwrap();
+            assert_eq!(cache.lines.posless_heap_root[l0], EMPTY_NODE);
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 0);
+            assert_eq!(cache.mark_pair_distinct_len, 20);
+            check_sync(&cache);
+            validate_mark_pair_buckets(&cache);
+            validate_line_avl_state(&cache, l1, &expected_b);
+
+            // Verify Line 1 stays 100% intact across removes and inserts after bucket sweep.
+            cache.remove_order(&mk_ord(1, 505)).unwrap();
+            expected_b.remove(&(505, 505));
+            cache.apply_order(&mk_ord(1, 600)).unwrap();
+            *expected_b.entry((600, 600)).or_insert(0) += 1;
+            validate_mark_pair_buckets(&cache);
+            validate_line_avl_state(&cache, l1, &expected_b);
+        }
+
+        // Tier 3 (Multi-line sparse preorder unlink):
+        // `line_nodes < mark_pair_distinct_len`, `arena.len() > 4 * line_nodes`, and
+        // `line_nodes * 16 < mark_pair_buckets.len()`.
+        {
+            let mut cache = IncrementalAccountCache::new(
+                AccountId(5),
+                FillSubsetSemantics::WorstCaseFillSubset,
+                FeeTreatment::Adr0014,
+                tiers,
+            )
+            .unwrap();
+            cache.reserve_resting_capacity_with_mark_pairs(4_096, 4_096);
+            cache.rebuild(
+                &[mk_pos(0), mk_pos(1)],
+                &[mk_ord(0, 100), mk_ord(1, 200)],
+                1,
+            );
+            let mut expected_b = std::collections::BTreeMap::<(u128, u128), u64>::new();
+            expected_b.insert((200, 200), 1);
+            for m in 201..250_u128 {
+                cache.apply_order(&mk_ord(1, m)).unwrap();
+                *expected_b.entry((m, m)).or_insert(0) += 1;
+            }
+            for m in 101..110_u128 {
+                cache.apply_order(&mk_ord(0, m)).unwrap();
+            }
+            let l0 = cache.lines.get_idx(InstrumentId(0)).unwrap();
+            let l1 = cache.lines.get_idx(InstrumentId(1)).unwrap();
+            let n0 = cache.lines.posless_heap_nodes[l0] as usize;
+            assert_eq!(n0, 10);
+            assert_eq!(cache.lines.posless_heap_nodes[l1], 50);
+            assert_eq!(cache.mark_pair_distinct_len, 60);
+            assert!(cache.mark_pair_arena.len() > n0 * 4);
+            assert!(n0 * 16 < cache.mark_pair_buckets.len());
+            validate_mark_pair_buckets(&cache);
+
+            cache
+                .on_mark_with_losses(InstrumentId(0), 100, 100, 0, 0)
+                .unwrap();
+            assert_eq!(cache.lines.posless_heap_root[l0], EMPTY_NODE);
+            assert_eq!(cache.lines.posless_heap_nodes[l0], 0);
+            assert_eq!(cache.mark_pair_distinct_len, 50);
+            check_sync(&cache);
+            validate_mark_pair_buckets(&cache);
+            validate_line_avl_state(&cache, l1, &expected_b);
+        }
+    }
+
+    #[test]
+    fn issue166_bucket_head_tag_unlink_and_rehash_invariants() {
+        const {
+            assert!(BUCKET_HEAD_TAG == (1_u32 << 31));
+            assert!(MAX_RESERVABLE_NODES <= (1_usize << 29));
+            assert!(BUCKET_HEAD_TAG != EMPTY_NODE);
+            assert!((BUCKET_HEAD_TAG | ((1_u32 << 30) - 1)) != EMPTY_NODE);
+        }
+
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let mut cache = IncrementalAccountCache::new(
+            AccountId(10),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            tiers,
+        )
+        .unwrap();
+        let mk_pos = |inst: u64| PositionEntry {
+            instrument_id: InstrumentId(inst),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            position_lots: 5,
+            basis_quanta: 500,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+        };
+        let mk_ord = |inst: u64, mark: u128| RestingOrderExposure {
+            instrument_id: InstrumentId(inst),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1,
+            limit_price_ticks: 90,
+            mark_price_ticks: mark,
+            index_price_ticks: mark,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+
+        cache.rebuild(
+            &[mk_pos(0), mk_pos(1)],
+            &[mk_ord(0, 100), mk_ord(1, 200)],
+            1,
+        );
+        // Insert 95 distinct pairs across 128 initial buckets (load < 0.75, no rehash yet),
+        // guaranteeing multi-node collision chains via pigeonhole / birthday paradox.
+        let mut expected_0 = std::collections::BTreeMap::<(u128, u128), u64>::new();
+        expected_0.insert((100, 100), 1);
+        for m in 101..155_u128 {
+            cache.apply_order(&mk_ord(0, m)).unwrap();
+            *expected_0.entry((m, m)).or_insert(0) += 1;
+        }
+        let mut expected_1 = std::collections::BTreeMap::<(u128, u128), u64>::new();
+        expected_1.insert((200, 200), 1);
+        for m in 201..240_u128 {
+            cache.apply_order(&mk_ord(1, m)).unwrap();
+            *expected_1.entry((m, m)).or_insert(0) += 1;
+        }
+        assert_eq!(cache.mark_pair_buckets.len(), INITIAL_RESTING_BUCKETS);
+
+        let verify_buckets = |c: &IncrementalAccountCache| {
+            let mut count = 0_usize;
+            for (b_idx, &head) in c.mark_pair_buckets.iter().enumerate() {
+                let mut cur = head;
+                let mut prev = EMPTY_NODE;
+                while cur != EMPTY_NODE {
+                    let n = c.mark_pair_arena[cur as usize];
+                    assert_ne!(n.count, 0);
+                    if prev == EMPTY_NODE {
+                        assert_eq!(n.bucket_prev, BUCKET_HEAD_TAG | (b_idx as u32));
+                    } else {
+                        assert_eq!(n.bucket_prev, prev);
+                        assert_eq!(n.bucket_prev & BUCKET_HEAD_TAG, 0);
+                    }
+                    let h = IncrementalAccountCache::mark_pair_hash(n.line_idx(), n.mark, n.index);
+                    assert_eq!((h as usize) & (c.mark_pair_buckets.len() - 1), b_idx);
+                    assert_eq!(
+                        c.find_mark_pair_node(n.line_idx(), n.mark, n.index, h),
+                        Some(cur)
+                    );
+                    count += 1;
+                    prev = cur;
+                    cur = n.bucket_next;
+                }
+            }
+            assert_eq!(count, c.mark_pair_distinct_len);
+        };
+        verify_buckets(&cache);
+
+        // Find a bucket chain with >= 3 nodes and remove middle, tail, and head orders in sequence.
+        let mut long_chain_keys = None;
+        for &head in &cache.mark_pair_buckets {
+            let mut chain = Vec::new();
+            let mut cur = head;
+            while cur != EMPTY_NODE {
+                let n = cache.mark_pair_arena[cur as usize];
+                chain.push((cur, n.line_idx(), n.mark));
+                cur = n.bucket_next;
+            }
+            if chain.len() >= 3 {
+                long_chain_keys = Some(chain);
+                break;
+            }
+        }
+        let chain = long_chain_keys.expect("95 nodes in 128 buckets must produce a >=3-node chain");
+        let mid = chain[1];
+        let tail = *chain.last().unwrap();
+        let head = chain[0];
+
+        let remove_and_check = |c: &mut IncrementalAccountCache,
+                                e0: &mut std::collections::BTreeMap<(u128, u128), u64>,
+                                e1: &mut std::collections::BTreeMap<(u128, u128), u64>,
+                                inst_idx: u32,
+                                mark: u128,
+                                freed_slot: u32| {
+            let inst =
+                c.lines.active_lines.iter().copied().find(|&id| {
+                    c.lines.get_idx(InstrumentId(id as u64)) == Some(inst_idx as usize)
+                });
+            let _ = inst;
+            let inst_id = if inst_idx == 0 { 0 } else { 1 };
+            c.remove_order(&mk_ord(inst_id, mark)).unwrap();
+            if inst_id == 0 {
+                e0.remove(&(mark, mark));
+            } else {
+                e1.remove(&(mark, mark));
+            }
+            assert_eq!(c.mark_pair_arena[freed_slot as usize].count, 0);
+            assert_eq!(
+                c.mark_pair_arena[freed_slot as usize].bucket_prev,
+                EMPTY_NODE
+            );
+            verify_buckets(c);
+        };
+
+        // 1) Unlink middle node.
+        remove_and_check(
+            &mut cache,
+            &mut expected_0,
+            &mut expected_1,
+            mid.1,
+            mid.2,
+            mid.0,
+        );
+        // 2) Unlink tail node.
+        remove_and_check(
+            &mut cache,
+            &mut expected_0,
+            &mut expected_1,
+            tail.1,
+            tail.2,
+            tail.0,
+        );
+        // 3) Unlink head node (new head inherits BUCKET_HEAD_TAG | bucket_idx).
+        remove_and_check(
+            &mut cache,
+            &mut expected_0,
+            &mut expected_1,
+            head.1,
+            head.2,
+            head.0,
+        );
+
+        // Also find and unlink a sole node in a 1-node bucket.
+        let sole = cache
+            .mark_pair_buckets
+            .iter()
+            .copied()
+            .find(|&h| {
+                h != EMPTY_NODE && cache.mark_pair_arena[h as usize].bucket_next == EMPTY_NODE
+            })
+            .expect("expected a single-node bucket");
+        let sole_node = cache.mark_pair_arena[sole as usize];
+        remove_and_check(
+            &mut cache,
+            &mut expected_0,
+            &mut expected_1,
+            sole_node.line_idx(),
+            sole_node.mark,
+            sole,
+        );
+
+        // Trigger rehash from 128 -> 256 -> 512 buckets and verify all BUCKET_HEAD_TAG invariants.
+        for m in 1000..1220_u128 {
+            cache.apply_order(&mk_ord(0, m)).unwrap();
+            *expected_0.entry((m, m)).or_insert(0) += 1;
+        }
+        assert!(cache.mark_pair_buckets.len() >= 512);
+        verify_buckets(&cache);
+
+        let l0 = cache.lines.get_idx(InstrumentId(0)).unwrap();
+        let l1 = cache.lines.get_idx(InstrumentId(1)).unwrap();
+        validate_line_avl_state(&cache, l0, &expected_0);
+        validate_line_avl_state(&cache, l1, &expected_1);
     }
 }
