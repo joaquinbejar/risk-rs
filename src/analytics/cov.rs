@@ -38,24 +38,40 @@ pub(crate) fn check_symmetry(dim: usize, data: &[f64]) -> Result<(), AnalyticsEr
             "covariance matrix dimensions do not match backing storage",
         ));
     }
+    if dim == 1 {
+        return Ok(());
+    }
+    let mut s = Vec::with_capacity(dim);
     for i in 0..dim {
-        let s_i = libm::sqrt(data[i * dim + i].abs());
-        for j in (i + 1)..dim {
-            let a = data[i * dim + j];
-            let b = data[j * dim + i];
-            let s_j = libm::sqrt(data[j * dim + j].abs());
-            let diag_scale = s_i * s_j;
-            let tol = if diag_scale.is_finite() {
-                1.0e-10 * a.abs().max(b.abs()).max(diag_scale)
-            } else {
-                (1.0e-10 * a.abs())
-                    .max(1.0e-10 * b.abs())
-                    .max((1.0e-10 * s_i) * s_j)
-            };
-            if (a - b).abs() > tol {
-                return Err(AnalyticsError::InvalidInput(
-                    "covariance matrix must be symmetric",
-                ));
+        s.push(libm::sqrt(data[i * dim + i].abs()));
+    }
+    const BLOCK: usize = 64;
+    for bi in (0..dim).step_by(BLOCK) {
+        let i_end = (bi + BLOCK).min(dim);
+        for bj in (bi..dim).step_by(BLOCK) {
+            let j_end = (bj + BLOCK).min(dim);
+            for i in bi..i_end {
+                let s_i = s[i];
+                let j_start = if bi == bj { i + 1 } else { bj };
+                let row_i = &data[i * dim..(i + 1) * dim];
+                for j in j_start..j_end {
+                    let a = row_i[j];
+                    let b = data[j * dim + i];
+                    let s_j = s[j];
+                    let diag_scale = s_i * s_j;
+                    let tol = if diag_scale.is_finite() {
+                        1.0e-10 * a.abs().max(b.abs()).max(diag_scale)
+                    } else {
+                        (1.0e-10 * a.abs())
+                            .max(1.0e-10 * b.abs())
+                            .max((1.0e-10 * s_i) * s_j)
+                    };
+                    if (a - b).abs() > tol {
+                        return Err(AnalyticsError::InvalidInput(
+                            "covariance matrix must be symmetric",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -135,19 +151,30 @@ impl CovarianceMatrix {
     /// Returns [`AnalyticsError::InvalidInput`] if `weights.len() != self.dim` or storage is invalid.
     pub fn portfolio_variance(&self, weights: &[f64]) -> Result<f64, AnalyticsError> {
         self.validate_matrix()?;
+        self.portfolio_variance_unchecked(weights)
+    }
+
+    /// Computes quadratic form `w^T * Sigma * w` assuming `self.validate_matrix()` already passed.
+    pub(crate) fn portfolio_variance_unchecked(
+        &self,
+        weights: &[f64],
+    ) -> Result<f64, AnalyticsError> {
         if weights.len() != self.dim {
             return Err(AnalyticsError::InvalidInput(
                 "weight vector length must match covariance dimension",
             ));
         }
-        let mut total = 0.0_f64;
-        for (i, &wi) in weights.iter().enumerate() {
+        for &wi in weights {
             if !wi.is_finite() {
                 return Err(AnalyticsError::InvalidInput("non-finite weight"));
             }
+        }
+        let mut total = 0.0_f64;
+        for (i, &wi) in weights.iter().enumerate() {
+            let row = &self.data[i * self.dim..(i + 1) * self.dim];
             let mut row_dot = 0.0_f64;
-            for (j, &wj) in weights.iter().enumerate() {
-                row_dot += self.data[i * self.dim + j] * wj;
+            for (&a_ij, &wj) in row.iter().zip(weights.iter()) {
+                row_dot += a_ij * wj;
             }
             total += wi * row_dot;
         }
@@ -165,19 +192,27 @@ impl CovarianceMatrix {
     /// Returns [`AnalyticsError::InvalidInput`] on length mismatch, invalid matrix, or non-finite values.
     pub fn mat_vec_mul(&self, v: &[f64]) -> Result<Vec<f64>, AnalyticsError> {
         self.validate_matrix()?;
+        self.mat_vec_mul_unchecked(v)
+    }
+
+    /// Computes `Sigma * v` assuming `self.validate_matrix()` already passed.
+    pub(crate) fn mat_vec_mul_unchecked(&self, v: &[f64]) -> Result<Vec<f64>, AnalyticsError> {
         if v.len() != self.dim {
             return Err(AnalyticsError::InvalidInput(
                 "vector length must match covariance dimension",
             ));
         }
+        for &vj in v {
+            if !vj.is_finite() {
+                return Err(AnalyticsError::InvalidInput("non-finite vector entry"));
+            }
+        }
         let mut out = vec![0.0_f64; self.dim];
         for (i, dst) in out.iter_mut().enumerate() {
+            let row = &self.data[i * self.dim..(i + 1) * self.dim];
             let mut acc = 0.0_f64;
-            for (j, &vj) in v.iter().enumerate() {
-                if !vj.is_finite() {
-                    return Err(AnalyticsError::InvalidInput("non-finite vector entry"));
-                }
-                acc += self.data[i * self.dim + j] * vj;
+            for (&a_ij, &vj) in row.iter().zip(v.iter()) {
+                acc += a_ij * vj;
             }
             if !acc.is_finite() {
                 return Err(AnalyticsError::NonFiniteResult(
@@ -482,7 +517,7 @@ pub fn ledoit_wolf_constant_correlation(
         }
     }
     let raw = CovarianceMatrix::from_flat(n_assets, shrunk)?;
-    if target_pd && cholesky_lower(&raw).is_ok() {
+    if target_pd && cholesky_lower_unchecked(&raw).is_ok() {
         Ok((raw, delta, true))
     } else {
         let proj = project_psd_jacobi(&raw, 1.0e-10)?;
@@ -661,6 +696,11 @@ pub fn project_psd_jacobi(
 /// Returns [`AnalyticsError::NotPositiveDefinite`] if any pivot is `<= 0.0`.
 pub fn cholesky_lower(mat: &CovarianceMatrix) -> Result<Vec<f64>, AnalyticsError> {
     mat.validate_matrix()?;
+    cholesky_lower_unchecked(mat)
+}
+
+/// Computes exact Cholesky factorization `Sigma = L * L^T` assuming `mat.validate_matrix()` already passed.
+pub(crate) fn cholesky_lower_unchecked(mat: &CovarianceMatrix) -> Result<Vec<f64>, AnalyticsError> {
     let n = mat.dim;
     let mut lower = vec![0.0_f64; n * n];
     for i in 0..n {

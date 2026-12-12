@@ -110,31 +110,35 @@ pub fn volatility_target_scale(
 }
 
 /// Solves for Equal Risk Contribution (Risk Parity) simplex weights `sum(w_i) = 1.0`,
-/// `w_i > 0`, where marginal risk contributions `RC_i = w_i * (Sigma * w)_i / sigma_p`
-/// match within `tol` using a deterministic damped Spinu (2013) log-barrier Newton solver
-/// in correlation space.
+/// `w_i > 0`, where relative marginal risk contributions
+/// `RC_i / (w^T Sigma w) = w_i * (Sigma * w)_i / (w^T Sigma w)` match `1 / N` within `tol`
+/// in preconditioned correlation coordinates `R = D^-1 * Sigma * D^-1`.
 ///
-/// The solver minimizes `f(z) = 0.5 * z^T * R * z - (1 / N) * sum_i ln(z_i)` over
-/// `z > 0` in preconditioned correlation coordinates `R = D^-1 * Sigma * D^-1`, using
-/// scale-free relative Newton steps `u_i = dz_i / z_i` with Armijo backtracking line
-/// search, achieving superlinear/quadratic convergence (typically 10–30 iterations even
-/// on ill-conditioned positive definite books).
+/// The solver first runs cheap `O(n^2)` cyclical coordinate descent (CCD) sweeps while the
+/// scale-invariant relative risk-contribution error makes rapid progress, so well-conditioned
+/// large portfolios solve without per-iteration `O(n^3)` Cholesky factorizations. If CCD does
+/// not converge or stalls, it switches to damped Spinu (2013) log-barrier Newton minimizing
+/// the strictly convex objective `f(z) = 0.5 * z^T * R * z - (1 / N) * sum_i ln(z_i)` with
+/// its exact SPD Hessian `H_u = D_z * R * D_z + (1 / N) * I` in log-step coordinates
+/// `u = dz / z` (adding minimal adaptive diagonal ridge only if Cholesky fails numerically),
+/// Armijo backtracking strictly on `f(z)`, and early stagnation exit.
 ///
-/// The covariance matrix `cov` must be symmetric positive semidefinite with strictly
-/// positive diagonal variances. Positive definite inputs guarantee unique convergence;
-/// indefinite matrices (including impossible pairwise correlations `|r_ij| > 1` or
-/// negative-eigenvalue correlation structures) return
-/// [`AnalyticsError::NotPositiveDefinite`], while degenerate positive semidefinite
-/// inputs such as `[[1, -1], [-1, 1]]` that admit no strictly positive equal-risk
+/// The covariance matrix `cov` must be symmetric (within [`CovarianceMatrix`] `1e-10` relative
+/// tolerance) positive semidefinite with strictly positive diagonal variances. Well-conditioned
+/// positive definite inputs converge reliably; positive definite inputs near the singular
+/// boundary (`lambda_min` below ~`1e-8`) may hit `f64` cancellation limits and fail fast with
+/// [`AnalyticsError::ConvergenceFailed`] rather than exhausting `max_iters`. Indefinite matrices
+/// (including impossible pairwise correlations `|r_ij| > 1` or negative-eigenvalue correlation
+/// structures) return [`AnalyticsError::NotPositiveDefinite`], while degenerate positive
+/// semidefinite inputs such as `[[1, -1], [-1, 1]]` that admit no strictly positive equal-risk
 /// solution fail early with [`AnalyticsError::ConvergenceFailed`].
 ///
 /// # Errors
 /// Returns [`AnalyticsError::InvalidInput`] on invalid parameters or storage,
 /// [`AnalyticsError::NotPositiveDefinite`] on non-positive variances or indefinite
-/// covariance structure, [`AnalyticsError::ConvergenceFailed`] if the solver fails to
-/// converge within `max_iters` or detects a degenerate PSD covariance with no strictly
-/// positive equal-risk solution, or [`AnalyticsError::NonFiniteResult`] on numerical
-/// overflow.
+/// covariance structure, [`AnalyticsError::ConvergenceFailed`] if the solver stalls, fails
+/// line search, exceeds `max_iters`, or detects a degenerate PSD covariance with no strictly
+/// positive equal-risk solution, or [`AnalyticsError::NonFiniteResult`] on numerical overflow.
 pub fn risk_parity_weights(
     cov: &CovarianceMatrix,
     max_iters: usize,
@@ -150,7 +154,7 @@ pub fn risk_parity_weights(
     let mut s = vec![0.0_f64; n];
     let mut s_min = f64::INFINITY;
     for (i, si_slot) in s.iter_mut().enumerate() {
-        let var_i = cov.get(i, i);
+        let var_i = cov.data[i * n + i];
         if var_i <= 0.0 {
             return Err(AnalyticsError::NotPositiveDefinite(
                 "risk parity requires strictly positive asset variances",
@@ -170,6 +174,8 @@ pub fn risk_parity_weights(
 
     // Precondition Sigma = D * R * D into correlation coordinates z = D * y so
     // z_i * (R * z)_i = y_i * (Sigma * y)_i = 1 / N with O(1) entries.
+    // Symmetry is validated by `cov.validate_matrix()` (1e-10 relative tolerance);
+    // symmetrize off-diagonals cleanly for transpose invariance.
     const CORR_BOUND_TOL: f64 = 1.0e-12;
     const PSD_JITTER: f64 = 1.0e-12;
     let mut corr = vec![0.0_f64; n * n];
@@ -183,12 +189,7 @@ pub fn risk_parity_weights(
                     "correlation entry exceeds [-1, 1] bounds",
                 ));
             }
-            if (r_ij - r_ji).abs() > CORR_BOUND_TOL {
-                return Err(AnalyticsError::InvalidInput(
-                    "covariance matrix must be symmetric",
-                ));
-            }
-            let mut r = 0.5 * (r_ij + r_ji);
+            let mut r = 0.5 * r_ij + 0.5 * r_ji;
             if !r.is_finite() || r.abs() > 1.0 + CORR_BOUND_TOL {
                 return Err(AnalyticsError::NotPositiveDefinite(
                     "correlation entry exceeds [-1, 1] bounds",
@@ -205,17 +206,17 @@ pub fn risk_parity_weights(
     // For n == 2, |r_01| <= 1 already guarantees PSD. For n >= 3, check PSD on
     // R + 1e-12 * I via lower-triangular Cholesky so valid singular PSD and
     // high-correlation PD matrices pass while indefinite matrices fail.
-    let mut l = vec![0.0_f64; n * n];
-    if n >= 3 {
+    let mut l = if n >= 3 {
+        let mut l_buf = vec![0.0_f64; n * n];
         for i in 0..n {
             let mut row_norm_sq = 0.0_f64;
             for j in 0..i {
                 let mut sum = 0.0_f64;
                 for k in 0..j {
-                    sum += l[i * n + k] * l[j * n + k];
+                    sum += l_buf[i * n + k] * l_buf[j * n + k];
                 }
-                let l_ij = (corr[i * n + j] - sum) / l[j * n + j];
-                l[i * n + j] = l_ij;
+                let l_ij = (corr[i * n + j] - sum) / l_buf[j * n + j];
+                l_buf[i * n + j] = l_ij;
                 row_norm_sq += l_ij * l_ij;
             }
             let diag = (1.0 + PSD_JITTER) - row_norm_sq;
@@ -224,176 +225,290 @@ pub fn risk_parity_weights(
                     "covariance matrix is not positive semidefinite",
                 ));
             }
-            l[i * n + i] = libm::sqrt(diag);
+            l_buf[i * n + i] = libm::sqrt(diag);
         }
-    }
+        l_buf
+    } else {
+        Vec::new()
+    };
 
-    // Solve z_i * (R z)_i = 1 / N in R_+^N via damped Spinu (2013) log-barrier Newton.
+    // Phase 1: cheap O(n^2)-per-sweep cyclical coordinate descent (CCD) in correlation space.
     let target = 1.0 / (n as f64);
-    let mut z = vec![1.0 / libm::sqrt(n as f64); n];
+    let z_init = 1.0 / libm::sqrt(n as f64);
+    let mut z = vec![z_init; n];
     let mut rz = vec![0.0_f64; n];
-    let mut rc = vec![0.0_f64; n];
-    let mut rhs = vec![0.0_f64; n];
-    let mut m = vec![0.0_f64; n * n];
-    let mut u = vec![0.0_f64; n];
-    let mut z_cand = vec![0.0_f64; n];
-    let mut rz_cand = vec![0.0_f64; n];
-    let mut rc_cand = vec![0.0_f64; n];
+    mat_vec_corr(n, &corr, &z, &mut rz);
 
-    let (mut f_curr, mut max_err) = eval_barrier_state(n, &corr, &z, target, &mut rz, &mut rc)?;
-    let mut converged = max_err <= tol;
+    let ccd_cap = if max_iters <= 4 {
+        max_iters
+    } else {
+        (max_iters / 2).min(60)
+    };
+    let mut iters_used = 0_usize;
+    let mut prev_err = f64::INFINITY;
+    let mut slow_sweeps = 0_usize;
+    let mut converged = false;
 
-    for _ in 0..max_iters {
-        if converged {
+    for sweep in 0..ccd_cap {
+        iters_used += 1;
+        let mut ccd_valid = true;
+        for i in 0..n {
+            let zi_old = z[i];
+            let off = rz[i] - zi_old;
+            let disc = off * off + 4.0 * target;
+            if !disc.is_finite() || disc <= 0.0 {
+                ccd_valid = false;
+                break;
+            }
+            let sqrt_disc = libm::sqrt(disc);
+            let z_new = if off >= 0.0 {
+                (2.0 * target) / (off + sqrt_disc)
+            } else {
+                (-off + sqrt_disc) / 2.0
+            };
+            if !z_new.is_finite() || z_new <= 0.0 || z_new > 1.0e12 {
+                ccd_valid = false;
+                break;
+            }
+            let delta = z_new - zi_old;
+            z[i] = z_new;
+            let row = &corr[i * n..(i + 1) * n];
+            for (rz_j, &r_ij) in rz.iter_mut().zip(row.iter()) {
+                *rz_j += r_ij * delta;
+            }
+        }
+        if !ccd_valid {
             break;
         }
 
-        // Guard against unbounded norm growth along a non-negative null vector on
-        // degenerate PSD matrices where f(z) -> -infinity.
+        let mut total_rc = 0.0_f64;
         let mut z_norm_sq = 0.0_f64;
-        for &zi in &z {
+        for (&zi, &rzi) in z.iter().zip(rz.iter()) {
+            total_rc += zi * rzi;
             z_norm_sq += zi * zi;
         }
-        if !z_norm_sq.is_finite() || z_norm_sq > 1.0e24 {
-            return Err(AnalyticsError::ConvergenceFailed(
-                "risk parity degenerate PSD covariance admits no strictly positive equal-risk solution",
-            ));
-        }
-
-        // Scale-free relative system M u = target - rc, where
-        // M = D_z R D_z + diag(rc) is the Jacobian of z * (R z) - target w.r.t. u = dz / z.
-        for i in 0..n {
-            rhs[i] = target - rc[i];
-            for j in 0..i {
-                let val = z[i] * corr[i * n + j] * z[j];
-                m[i * n + j] = val;
-                m[j * n + i] = val;
-            }
-            m[i * n + i] = rc[i] + z[i] * z[i];
-        }
-
-        let mut used_barrier_hessian = false;
-        let mut solved = cholesky_solve_spd(n, &m, &rhs, &mut l, &mut u);
-        let mut grad_dot_u = if solved { -dot_slice(&rhs, &u) } else { 0.0 };
-
-        // If M is non-PD (e.g., negative rc_i or singular R z == 0) or fails to give a
-        // strict descent direction for f(z), fall back to the strictly PD log-barrier
-        // Hessian H_B = D_z R D_z + target * I (with PSD_JITTER * D_z^2 if needed).
-        if !solved || !grad_dot_u.is_finite() || grad_dot_u >= 0.0 {
-            used_barrier_hessian = true;
-            for i in 0..n {
-                m[i * n + i] = target + z[i] * z[i];
-            }
-            solved = cholesky_solve_spd(n, &m, &rhs, &mut l, &mut u);
-            if !solved {
-                for i in 0..n {
-                    m[i * n + i] = target + (1.0 + PSD_JITTER) * z[i] * z[i];
-                }
-                solved = cholesky_solve_spd(n, &m, &rhs, &mut l, &mut u);
-            }
-            if !solved {
-                return Err(AnalyticsError::ConvergenceFailed(
-                    "risk parity Newton system is not positive definite",
-                ));
-            }
-            grad_dot_u = -dot_slice(&rhs, &u);
-            if !grad_dot_u.is_finite() || grad_dot_u >= 0.0 {
-                return Err(AnalyticsError::ConvergenceFailed(
-                    "risk parity Newton direction is not a descent direction",
-                ));
-            }
-        }
-
-        // Detect degenerate PSD matrices with a non-negative null direction dz >= 0
-        // (R * dz ~ 0) along which f(z + alpha * dz) -> -infinity as alpha -> +infinity.
-        if is_degenerate_null_direction(n, &corr, &z, &rz, &u, z_norm_sq, &mut z_cand, &mut rz_cand)
+        if !total_rc.is_finite() || !z_norm_sq.is_finite() || total_rc <= 0.0 || z_norm_sq > 1.0e16
         {
-            return Err(AnalyticsError::ConvergenceFailed(
-                "risk parity degenerate PSD covariance admits no strictly positive equal-risk solution",
-            ));
+            break;
         }
 
-        let mut accepted = backtrack_line_search(
-            n,
-            &corr,
-            target,
-            tol,
-            &z,
-            &u,
-            f_curr,
-            max_err,
-            grad_dot_u,
-            &mut z_cand,
-            &mut rz_cand,
-            &mut rc_cand,
-        );
-
-        // If the Jacobian step stalled due to ill-conditioning, retry once with H_B.
-        if accepted.is_none() && !used_barrier_hessian {
-            for i in 0..n {
-                m[i * n + i] = target + z[i] * z[i];
+        let mut max_rel_err = 0.0_f64;
+        for (&zi, &rzi) in z.iter().zip(rz.iter()) {
+            let err = ((zi * rzi) / total_rc - target).abs();
+            if err > max_rel_err {
+                max_rel_err = err;
             }
-            let hb_solved = cholesky_solve_spd(n, &m, &rhs, &mut l, &mut u) || {
-                for i in 0..n {
-                    m[i * n + i] = target + (1.0 + PSD_JITTER) * z[i] * z[i];
-                }
-                cholesky_solve_spd(n, &m, &rhs, &mut l, &mut u)
-            };
-            if hb_solved {
-                grad_dot_u = -dot_slice(&rhs, &u);
-                if grad_dot_u.is_finite() && grad_dot_u < 0.0 {
-                    if is_degenerate_null_direction(
-                        n,
-                        &corr,
-                        &z,
-                        &rz,
-                        &u,
-                        z_norm_sq,
-                        &mut z_cand,
-                        &mut rz_cand,
-                    ) {
-                        return Err(AnalyticsError::ConvergenceFailed(
-                            "risk parity degenerate PSD covariance admits no strictly positive equal-risk solution",
-                        ));
+        }
+        if !max_rel_err.is_finite() {
+            break;
+        }
+
+        if max_rel_err <= tol {
+            // Recompute exact R*z once to rule out incremental update drift.
+            mat_vec_corr(n, &corr, &z, &mut rz);
+            let mut exact_total = 0.0_f64;
+            for (&zi, &rzi) in z.iter().zip(rz.iter()) {
+                exact_total += zi * rzi;
+            }
+            if exact_total.is_finite() && exact_total > 0.0 {
+                let mut exact_err = 0.0_f64;
+                for (&zi, &rzi) in z.iter().zip(rz.iter()) {
+                    let err = ((zi * rzi) / exact_total - target).abs();
+                    if err > exact_err {
+                        exact_err = err;
                     }
-                    accepted = backtrack_line_search(
-                        n,
-                        &corr,
-                        target,
-                        tol,
-                        &z,
-                        &u,
-                        f_curr,
-                        max_err,
-                        grad_dot_u,
-                        &mut z_cand,
-                        &mut rz_cand,
-                        &mut rc_cand,
-                    );
                 }
+                if exact_err <= tol {
+                    converged = true;
+                    break;
+                }
+                max_rel_err = exact_err;
+            } else {
+                break;
             }
         }
 
-        let Some((f_next, max_err_next)) = accepted else {
-            return Err(AnalyticsError::ConvergenceFailed(
-                "risk parity Newton line search failed to make progress",
-            ));
+        if sweep >= 1 {
+            if max_rel_err > 1.05 * prev_err {
+                break;
+            }
+            if max_rel_err > 0.80 * prev_err {
+                slow_sweeps += 1;
+                if slow_sweeps >= 2 {
+                    break;
+                }
+            } else {
+                slow_sweeps = 0;
+            }
+        }
+        prev_err = max_rel_err;
+    }
+
+    // Phase 2: damped Spinu (2013) log-barrier Newton on f(z) with exact SPD Hessian H_u.
+    if !converged && iters_used < max_iters {
+        let mut rc = vec![0.0_f64; n];
+        let mut z_0 = vec![z_init; n];
+        let mut rz_0 = vec![0.0_f64; n];
+        let mut rc_0 = vec![0.0_f64; n];
+        let (f_0, err_0) = eval_barrier_state(n, &corr, &z_0, target, &mut rz_0, &mut rc_0)?;
+
+        let mut f_curr = match eval_barrier_state(n, &corr, &z, target, &mut rz, &mut rc) {
+            Ok((f_ccd, err_ccd)) if f_ccd < f_0 => {
+                if err_ccd <= tol {
+                    converged = true;
+                }
+                f_ccd
+            }
+            _ => {
+                core::mem::swap(&mut z, &mut z_0);
+                core::mem::swap(&mut rz, &mut rz_0);
+                core::mem::swap(&mut rc, &mut rc_0);
+                if err_0 <= tol {
+                    converged = true;
+                }
+                f_0
+            }
         };
 
-        z.copy_from_slice(&z_cand);
-        rz.copy_from_slice(&rz_cand);
-        rc.copy_from_slice(&rc_cand);
-        f_curr = f_next;
-        max_err = max_err_next;
+        if !converged {
+            if l.len() != n * n {
+                l.resize(n * n, 0.0);
+            }
+            let mut rhs = vec![0.0_f64; n];
+            let mut h = vec![0.0_f64; n * n];
+            let mut u = vec![0.0_f64; n];
+            let mut z_cand = vec![0.0_f64; n];
+            let mut rz_cand = vec![0.0_f64; n];
+            let mut rc_cand = vec![0.0_f64; n];
+            let mut stall_count = 0_usize;
 
-        if max_err <= tol {
-            converged = true;
-            break;
+            for _ in iters_used..max_iters {
+                // Guard against unbounded norm growth along a non-negative null vector on
+                // degenerate PSD matrices where f(z) -> -infinity.
+                let mut z_norm_sq = 0.0_f64;
+                for &zi in &z {
+                    z_norm_sq += zi * zi;
+                }
+                if !z_norm_sq.is_finite() || z_norm_sq > 1.0e24 {
+                    return Err(AnalyticsError::ConvergenceFailed(
+                        "risk parity degenerate PSD covariance admits no strictly positive equal-risk solution",
+                    ));
+                }
+
+                // Exact SPD Hessian of f(z) in log-step coordinates u = dz / z:
+                // H_u = D_z R D_z + target * I, gradient g_u = rc - target = -rhs.
+                for i in 0..n {
+                    rhs[i] = target - rc[i];
+                    let zi = z[i];
+                    let row_corr = &corr[i * n..(i + 1) * n];
+                    for j in 0..i {
+                        let val = zi * row_corr[j] * z[j];
+                        h[i * n + j] = val;
+                        h[j * n + i] = val;
+                    }
+                    h[i * n + i] = target + zi * zi;
+                }
+
+                let mut solved = cholesky_solve_spd(n, &h, &rhs, &mut l, &mut u);
+                if !solved {
+                    for ridge in [1.0e-12_f64, 1.0e-10, 1.0e-8, 1.0e-6, 1.0e-4] {
+                        for i in 0..n {
+                            h[i * n + i] = target + (1.0 + ridge) * z[i] * z[i];
+                        }
+                        if cholesky_solve_spd(n, &h, &rhs, &mut l, &mut u) {
+                            solved = true;
+                            break;
+                        }
+                    }
+                }
+                if !solved {
+                    return Err(AnalyticsError::ConvergenceFailed(
+                        "risk parity Newton system is not positive definite",
+                    ));
+                }
+
+                let grad_dot_u = -dot_slice(&rhs, &u);
+                if !grad_dot_u.is_finite() {
+                    return Err(AnalyticsError::ConvergenceFailed(
+                        "risk parity Newton direction is not a descent direction",
+                    ));
+                }
+                if grad_dot_u >= 0.0 {
+                    return Err(AnalyticsError::ConvergenceFailed(
+                        "risk parity solver stalled",
+                    ));
+                }
+
+                // Detect degenerate PSD matrices with a non-negative null direction dz >= 0
+                // (R * dz ~ 0) along which f(z + alpha * dz) -> -infinity as alpha -> +infinity.
+                if is_degenerate_null_direction(
+                    n,
+                    &corr,
+                    &z,
+                    &rz,
+                    &u,
+                    z_norm_sq,
+                    &mut z_cand,
+                    &mut rz_cand,
+                ) {
+                    return Err(AnalyticsError::ConvergenceFailed(
+                        "risk parity degenerate PSD covariance admits no strictly positive equal-risk solution",
+                    ));
+                }
+
+                let mut u_abs_max = 0.0_f64;
+                for &ui in &u {
+                    let abs_ui = ui.abs();
+                    if abs_ui > u_abs_max {
+                        u_abs_max = abs_ui;
+                    }
+                }
+
+                let Some((f_next, rel_rc_err_next, alpha_used)) = backtrack_line_search(
+                    n,
+                    &corr,
+                    target,
+                    &z,
+                    &u,
+                    u_abs_max,
+                    f_curr,
+                    grad_dot_u,
+                    &mut z_cand,
+                    &mut rz_cand,
+                    &mut rc_cand,
+                ) else {
+                    return Err(AnalyticsError::ConvergenceFailed(
+                        "risk parity Newton line search failed to make progress",
+                    ));
+                };
+
+                z.copy_from_slice(&z_cand);
+                rz.copy_from_slice(&rz_cand);
+                rc.copy_from_slice(&rc_cand);
+
+                if rel_rc_err_next <= tol {
+                    converged = true;
+                    break;
+                }
+
+                let f_scale = f_curr.abs().max(1.0);
+                if (f_curr - f_next) < 1.0e-15 * f_scale || (alpha_used * u_abs_max) < 1.0e-14 {
+                    stall_count += 1;
+                    if stall_count >= 3 {
+                        return Err(AnalyticsError::ConvergenceFailed(
+                            "risk parity solver stalled",
+                        ));
+                    }
+                } else {
+                    stall_count = 0;
+                }
+                f_curr = f_next;
+            }
         }
     }
     if !converged {
         return Err(AnalyticsError::ConvergenceFailed(
-            "risk parity Newton solver exceeded max_iters",
+            "risk parity solver exceeded max_iters",
         ));
     }
 
@@ -426,6 +541,18 @@ pub fn risk_parity_weights(
 }
 
 #[inline]
+fn mat_vec_corr(n: usize, corr: &[f64], z: &[f64], rz: &mut [f64]) {
+    for (i, dst) in rz.iter_mut().enumerate() {
+        let row = &corr[i * n..(i + 1) * n];
+        let mut acc = 0.0_f64;
+        for (&r_ij, &zj) in row.iter().zip(z.iter()) {
+            acc += r_ij * zj;
+        }
+        *dst = acc;
+    }
+}
+
+#[inline]
 fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
     let mut acc = 0.0_f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
@@ -444,7 +571,6 @@ fn eval_barrier_state(
 ) -> Result<(f64, f64), AnalyticsError> {
     let mut quad = 0.0_f64;
     let mut log_sum = 0.0_f64;
-    let mut max_err = 0.0_f64;
     for i in 0..n {
         let mut rz_i = 0.0_f64;
         let row = &corr[i * n..(i + 1) * n];
@@ -463,10 +589,6 @@ fn eval_barrier_state(
         rc[i] = rc_i;
         quad += rc_i;
         log_sum += ln_z;
-        let err = (rc_i - target).abs();
-        if err > max_err {
-            max_err = err;
-        }
     }
     let f_val = 0.5 * quad - target * log_sum;
     if !f_val.is_finite() {
@@ -474,7 +596,19 @@ fn eval_barrier_state(
             "non-finite barrier objective in risk parity solver",
         ));
     }
-    Ok((f_val, max_err))
+    let rel_rc_err = if quad > 0.0 {
+        let mut max_err = 0.0_f64;
+        for &rc_i in rc.iter() {
+            let err = (rc_i / quad - target).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        max_err
+    } else {
+        f64::INFINITY
+    };
+    Ok((f_val, rel_rc_err))
 }
 
 fn cholesky_solve_spd(n: usize, mat: &[f64], rhs: &[f64], l: &mut [f64], sol: &mut [f64]) -> bool {
@@ -588,23 +722,17 @@ fn backtrack_line_search(
     n: usize,
     corr: &[f64],
     target: f64,
-    tol: f64,
     z: &[f64],
     u: &[f64],
+    u_abs_max: f64,
     f_curr: f64,
-    max_err: f64,
     grad_dot_u: f64,
     z_cand: &mut [f64],
     rz_cand: &mut [f64],
     rc_cand: &mut [f64],
-) -> Option<(f64, f64)> {
+) -> Option<(f64, f64, f64)> {
     let mut alpha = 1.0_f64;
-    let mut u_abs_max = 0.0_f64;
     for &ui in u {
-        let abs_ui = ui.abs();
-        if abs_ui > u_abs_max {
-            u_abs_max = abs_ui;
-        }
         if ui < 0.0 {
             let lim = -1.0 / ui;
             if 0.99 * lim < alpha {
@@ -624,15 +752,11 @@ fn backtrack_line_search(
             z_cand[i] = zi_next;
         }
         if valid_pos
-            && let Ok((f_cand, max_err_cand)) =
+            && let Ok((f_cand, rel_rc_err)) =
                 eval_barrier_state(n, corr, z_cand, target, rz_cand, rc_cand)
+            && f_cand <= f_curr + 1.0e-4 * alpha * grad_dot_u
         {
-            let near_f_tol = f_curr + 1.0e-12 * (f_curr.abs() + 1.0);
-            if f_cand <= f_curr + 1.0e-4 * alpha * grad_dot_u
-                || ((max_err_cand <= tol || max_err_cand < 0.5 * max_err) && f_cand <= near_f_tol)
-            {
-                return Some((f_cand, max_err_cand));
-            }
+            return Some((f_cand, rel_rc_err, alpha));
         }
         if alpha * u_abs_max < 1.0e-16 {
             break;

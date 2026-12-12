@@ -3,7 +3,7 @@
 //! and seeded antithetic Monte Carlo with full-revaluation callbacks (ADR 0005 §4.2).
 
 use crate::analytics::AnalyticsError;
-use crate::analytics::cov::{CovarianceMatrix, cholesky_lower};
+use crate::analytics::cov::{CovarianceMatrix, cholesky_lower_unchecked};
 use crate::analytics::rng::Xoshiro256PlusPlus;
 
 const TWO_PI: f64 = 2.0 * core::f64::consts::PI;
@@ -166,14 +166,14 @@ pub fn parametric_var_es(
         portfolio_mean += weights[i] * mean_returns[i];
     }
 
-    let port_var = cov.portfolio_variance(weights)?;
+    let port_var = cov.portfolio_variance_unchecked(weights)?;
     if port_var <= 0.0 {
         return Err(AnalyticsError::NotPositiveDefinite(
             "portfolio variance must be strictly positive for Euler VaR attribution",
         ));
     }
     let portfolio_vol = libm::sqrt(port_var);
-    let sigma_w = cov.mat_vec_mul(weights)?;
+    let sigma_w = cov.mat_vec_mul_unchecked(weights)?;
     let z = norm_inv_cdf(alpha)?;
 
     let var = -portfolio_mean + z * portfolio_vol;
@@ -193,7 +193,7 @@ pub fn parametric_var_es(
         let sub_v = if n == 1 {
             0.0
         } else {
-            (port_var - 2.0 * w_i * sigma_w[i] + w_i * w_i * cov.get(i, i)).max(0.0)
+            (port_var - 2.0 * w_i * sigma_w[i] + w_i * w_i * cov.data[i * n + i]).max(0.0)
         };
         if !sub_v.is_finite() {
             return Err(AnalyticsError::NonFiniteResult(
@@ -525,7 +525,7 @@ pub fn monte_carlo_var_es(
             ));
         }
     }
-    let lower = cholesky_lower(cov)?;
+    let lower = cholesky_lower_unchecked(cov)?;
     let pairs = num_paths / 2;
     let total_paths = pairs * 2;
 
