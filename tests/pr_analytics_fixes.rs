@@ -7,8 +7,8 @@
 use risk_rs::analytics::{
     AnalyticsError, CovarianceMatrix, FullRevalPricer, cholesky_lower, compute_drawdown_metrics,
     cornish_fisher_var, evt_var_es, filtered_historical_var_es, fit_gpd_pot, historical_var_es,
-    ledoit_wolf_constant_correlation, ledoit_wolf_scaled_identity, monte_carlo_var_es,
-    norm_inv_cdf, parametric_var_es, project_psd_jacobi, risk_parity_weights,
+    kelly_weights, ledoit_wolf_constant_correlation, ledoit_wolf_scaled_identity,
+    monte_carlo_var_es, norm_inv_cdf, parametric_var_es, project_psd_jacobi, risk_parity_weights,
 };
 
 fn lcg_f64(state: &mut u64) -> f64 {
@@ -1143,5 +1143,156 @@ fn issue201_risk_parity_cholesky_vs_pairwise_timing() {
         println!(
             "[issue201 timing n={n:2} iters={iters}] pairwise={pair_ns:.1} ns, pairwise+cholesky={pair_plus_chol_ns:.1} ns, cholesky_overhead={chol_overhead_ns:.1} ns, full_risk_parity={full_ns:.1} ns"
         );
+    }
+}
+
+/// Issue #209 (R23-10): `CovarianceMatrix::from_flat` symmetry check must be scale-invariant
+/// so sub-unit matrices (`1e-11`, `1e-100`) cannot bypass validation via a `1.0 + ...` floor.
+#[test]
+fn issue209_covariance_from_flat_rejects_small_scale_asymmetry() {
+    assert!(matches!(
+        CovarianceMatrix::from_flat(2, vec![1.0e-11, 0.9e-11, -0.9e-11, 1.0e-11]),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        CovarianceMatrix::from_flat(2, vec![1.0e-100, 0.9e-100, -0.9e-100, 1.0e-100]),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        CovarianceMatrix::from_flat(2, vec![1.0e-200, 0.9e-200, -0.9e-200, 1.0e-200]),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+
+    // Exact symmetric small-scale matrices remain accepted.
+    assert!(CovarianceMatrix::from_flat(2, vec![1.0e-11, 0.9e-11, 0.9e-11, 1.0e-11]).is_ok());
+    assert!(CovarianceMatrix::from_flat(2, vec![1.0e-100, 0.9e-100, 0.9e-100, 1.0e-100]).is_ok());
+}
+
+/// Issue #209 (R23-10): Asymmetric `CovarianceMatrix` struct literals (valid PSD lower triangle,
+/// non-PSD upper triangle) and their transposes are both rejected with `InvalidInput` across
+/// all analytics consumers.
+#[test]
+fn issue209_asymmetric_struct_literal_and_transpose_rejected_by_all_consumers() {
+    // Lower triangle is strictly diagonally dominant (valid PD); upper triangle is non-PSD.
+    let asym_data = [
+        1.0, 0.95, 0.95, //
+        0.2, 1.0, -0.95, //
+        0.1, 0.3, 1.0,
+    ];
+    let mut asym_t_data = [0.0_f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            asym_t_data[j * 3 + i] = asym_data[i * 3 + j];
+        }
+    }
+
+    for scale in [1.0_f64, 1.0e-100_f64] {
+        for raw in [asym_data, asym_t_data] {
+            let cov = CovarianceMatrix {
+                dim: 3,
+                data: raw.iter().map(|&v| v * scale).collect(),
+            };
+            assert!(matches!(
+                risk_parity_weights(&cov, 200, 1e-10),
+                Err(AnalyticsError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                kelly_weights(&[0.05, 0.05, 0.05], &cov, 0.5),
+                Err(AnalyticsError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                cholesky_lower(&cov),
+                Err(AnalyticsError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                project_psd_jacobi(&cov, 1e-6),
+                Err(AnalyticsError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                cov.portfolio_variance(&[0.4, 0.3, 0.3]),
+                Err(AnalyticsError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                cov.mat_vec_mul(&[0.4, 0.3, 0.3]),
+                Err(AnalyticsError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                parametric_var_es(&[0.01, 0.01, 0.01], &cov, &[0.4, 0.3, 0.3], 0.99),
+                Err(AnalyticsError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                monte_carlo_var_es(
+                    &[0.01, 0.01, 0.01],
+                    &cov,
+                    &[0.4, 0.3, 0.3],
+                    100,
+                    0.99,
+                    7,
+                    None
+                ),
+                Err(AnalyticsError::InvalidInput(_))
+            ));
+        }
+    }
+}
+
+/// Issue #209 (R23-10): `risk_parity_weights` rejects relative correlation asymmetry `1e-11`
+/// (`> 1e-12`) with `InvalidInput`, while tiny rounding-noise asymmetry (`<= 1e-13`) succeeds
+/// and returns bit-identical weights for `A` and `A^T`.
+#[test]
+fn issue209_risk_parity_correlation_symmetry_threshold_and_transpose_invariance() {
+    let sigmas = [1.0_f64, 2.0, 4.0];
+    let base_corr = [
+        [1.0, 0.4, -0.2], //
+        [0.4, 1.0, 0.3],  //
+        [-0.2, 0.3, 1.0],
+    ];
+
+    let build_pair = |eps_corr: f64, scale: f64| -> (CovarianceMatrix, CovarianceMatrix) {
+        let mut a = vec![0.0_f64; 9];
+        let mut a_t = vec![0.0_f64; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                a[i * 3 + j] = sigmas[i] * sigmas[j] * base_corr[i][j] * scale;
+            }
+        }
+        a[1] = sigmas[0] * sigmas[1] * (base_corr[0][1] + eps_corr) * scale;
+        for i in 0..3 {
+            for j in 0..3 {
+                a_t[j * 3 + i] = a[i * 3 + j];
+            }
+        }
+        (
+            CovarianceMatrix::from_flat(3, a).unwrap(),
+            CovarianceMatrix::from_flat(3, a_t).unwrap(),
+        )
+    };
+
+    for scale in [1.0_f64, 1.0e-100_f64] {
+        // 1e-11 correlation asymmetry passes validate_matrix (<= 1e-10) but is rejected (> 1e-12)
+        // by risk_parity_weights as InvalidInput for both A and A^T.
+        let (a_bad, at_bad) = build_pair(1.0e-11, scale);
+        assert!(matches!(
+            risk_parity_weights(&a_bad, 400, 1e-12),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            risk_parity_weights(&at_bad, 400, 1e-12),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+
+        // Tiny rounding-noise asymmetry (1e-13 <= 1e-12) succeeds with identical weights for A and A^T.
+        let (a_ok, at_ok) = build_pair(1.0e-13, scale);
+        let w_a = risk_parity_weights(&a_ok, 400, 1e-12).unwrap();
+        let w_at = risk_parity_weights(&at_ok, 400, 1e-12).unwrap();
+        assert_eq!(w_a.len(), 3);
+        assert!((w_a.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+        for i in 0..3 {
+            assert_eq!(
+                w_a[i].to_bits(),
+                w_at[i].to_bits(),
+                "scale {scale:e} asset {i}: A and A^T weights must be bit-identical"
+            );
+        }
     }
 }

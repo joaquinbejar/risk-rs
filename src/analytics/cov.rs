@@ -30,58 +30,85 @@ impl TryFrom<CovarianceMatrixRaw> for CovarianceMatrix {
     }
 }
 
+/// Verifies that a square `dim x dim` row-major matrix is symmetric within a
+/// scale-invariant relative tolerance (`1e-10`).
+pub(crate) fn check_symmetry(dim: usize, data: &[f64]) -> Result<(), AnalyticsError> {
+    if dim == 0 || dim.checked_mul(dim) != Some(data.len()) {
+        return Err(AnalyticsError::InvalidInput(
+            "covariance matrix dimensions do not match backing storage",
+        ));
+    }
+    for i in 0..dim {
+        let s_i = libm::sqrt(data[i * dim + i].abs());
+        for j in (i + 1)..dim {
+            let a = data[i * dim + j];
+            let b = data[j * dim + i];
+            let s_j = libm::sqrt(data[j * dim + j].abs());
+            let diag_scale = s_i * s_j;
+            let tol = if diag_scale.is_finite() {
+                1.0e-10 * a.abs().max(b.abs()).max(diag_scale)
+            } else {
+                (1.0e-10 * a.abs())
+                    .max(1.0e-10 * b.abs())
+                    .max((1.0e-10 * s_i) * s_j)
+            };
+            if (a - b).abs() > tol {
+                return Err(AnalyticsError::InvalidInput(
+                    "covariance matrix must be symmetric",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_square_finite_symmetric(
+    dim: usize,
+    data: &[f64],
+    dim_err_msg: &'static str,
+) -> Result<(), AnalyticsError> {
+    if dim == 0 || dim.checked_mul(dim) != Some(data.len()) {
+        return Err(AnalyticsError::InvalidInput(dim_err_msg));
+    }
+    for &x in data {
+        if !x.is_finite() {
+            return Err(AnalyticsError::InvalidInput(
+                "covariance matrix contains non-finite values",
+            ));
+        }
+    }
+    check_symmetry(dim, data)
+}
+
 impl CovarianceMatrix {
     /// Constructs a [`CovarianceMatrix`] verifying dimensions, finiteness, and symmetry.
     ///
     /// # Errors
-    /// Returns [`AnalyticsError::InvalidInput`] on dimension mismatch or non-finite/asymmetric inputs.
+    /// Returns [`AnalyticsError::InvalidInput`] on dimension mismatch or non-finite/asymmetric inputs,
+    /// or [`AnalyticsError::NotPositiveDefinite`] on negative diagonal variance.
     pub fn from_flat(dim: usize, data: Vec<f64>) -> Result<Self, AnalyticsError> {
-        if dim == 0 || dim.checked_mul(dim) != Some(data.len()) {
-            return Err(AnalyticsError::InvalidInput(
-                "covariance matrix must be non-empty square N x N",
-            ));
-        }
-        for &x in &data {
-            if !x.is_finite() {
-                return Err(AnalyticsError::InvalidInput(
-                    "covariance matrix contains non-finite values",
-                ));
-            }
-        }
+        validate_square_finite_symmetric(
+            dim,
+            &data,
+            "covariance matrix must be non-empty square N x N",
+        )?;
         for i in 0..dim {
             if data[i * dim + i] < 0.0 {
                 return Err(AnalyticsError::NotPositiveDefinite(
                     "negative diagonal variance",
                 ));
             }
-            for j in (i + 1)..dim {
-                let diff = (data[i * dim + j] - data[j * dim + i]).abs();
-                let scale = 1.0 + data[i * dim + j].abs() + data[j * dim + i].abs();
-                if diff > 1.0e-10 * scale {
-                    return Err(AnalyticsError::InvalidInput(
-                        "covariance matrix must be symmetric",
-                    ));
-                }
-            }
         }
         Ok(Self { dim, data })
     }
 
-    /// Validates internal `dim * dim == data.len()`, non-zero dimension, and finiteness.
+    /// Validates internal `dim * dim == data.len()`, non-zero dimension, finiteness, and symmetry.
     pub(crate) fn validate_matrix(&self) -> Result<(), AnalyticsError> {
-        if self.dim == 0 || self.dim.checked_mul(self.dim) != Some(self.data.len()) {
-            return Err(AnalyticsError::InvalidInput(
-                "covariance matrix dimensions do not match backing storage",
-            ));
-        }
-        for &x in &self.data {
-            if !x.is_finite() {
-                return Err(AnalyticsError::InvalidInput(
-                    "covariance matrix contains non-finite values",
-                ));
-            }
-        }
-        Ok(())
+        validate_square_finite_symmetric(
+            self.dim,
+            &self.data,
+            "covariance matrix dimensions do not match backing storage",
+        )
     }
 
     /// Reads matrix entry `(i, j)`, returning `f64::NAN` if dimensions are inconsistent or out of bounds.
