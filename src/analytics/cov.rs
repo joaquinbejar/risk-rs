@@ -32,6 +32,64 @@ impl TryFrom<CovarianceMatrixRaw> for CovarianceMatrix {
 
 #[cold]
 #[inline(never)]
+fn validate_off_diag_block(
+    data: &[f64],
+    dim: usize,
+    i: usize,
+    j_start: usize,
+    j_end: usize,
+) -> Result<(), AnalyticsError> {
+    let d_ii = data[i * dim + i];
+    let row_i = &data[i * dim..(i + 1) * dim];
+    for j in j_start..j_end {
+        let a = row_i[j];
+        let b = data[j * dim + i];
+        if !(a == b && a.is_finite()) {
+            check_asym_pair_finite_and_tol(a, b, d_ii, data[j * dim + j])?;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn portfolio_variance_block_fallback(
+    data: &[f64],
+    weights: &[f64],
+    dim: usize,
+    i: usize,
+    wi: f64,
+    j_start: usize,
+    j_end: usize,
+    total: &mut f64,
+) {
+    let row_i = &data[i * dim..(i + 1) * dim];
+    for j in j_start..j_end {
+        let wj = weights[j];
+        if wj == 0.0 {
+            continue;
+        }
+        let a = row_i[j];
+        let b = data[j * dim + i];
+        let term_a = wi * a;
+        let p_a = if term_a.is_finite() {
+            term_a * wj
+        } else {
+            a * (wi * wj)
+        };
+        let term_b = wi * b;
+        let p_b = if term_b.is_finite() {
+            term_b * wj
+        } else {
+            b * (wi * wj)
+        };
+        *total += p_a + p_b;
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn check_asym_pair_finite_and_tol(
     a: f64,
     b: f64,
@@ -53,7 +111,13 @@ fn check_asym_pair_finite_and_tol(
             .max(1.0e-10 * b.abs())
             .max((1.0e-10 * s_i) * s_j)
     };
-    if (a - b).abs() > tol {
+    let diff = a - b;
+    let exceeds = if diff.is_finite() {
+        diff.abs() > tol
+    } else {
+        (0.5 * a - 0.5 * b).abs() > 0.5 * tol
+    };
+    if exceeds {
         return Err(AnalyticsError::InvalidInput(
             "covariance matrix must be symmetric",
         ));
@@ -194,7 +258,9 @@ impl CovarianceMatrix {
                     "covariance matrix contains non-finite values",
                 ));
             }
-            total += wi * wi * d_ii;
+            if wi != 0.0 {
+                total += wi * (d_ii * wi);
+            }
         }
         const BLOCK: usize = 64;
         for bi in (0..dim).step_by(BLOCK) {
@@ -206,6 +272,10 @@ impl CovarianceMatrix {
                     let d_ii = data[i * dim + i];
                     let row_i = &data[i * dim..(i + 1) * dim];
                     let j_start = if bi == bj { i + 1 } else { bj };
+                    if wi == 0.0 {
+                        validate_off_diag_block(data, dim, i, j_start, j_end)?;
+                        continue;
+                    }
                     let mut sym_dot = 0.0_f64;
                     let mut asym_dot = 0.0_f64;
                     for j in j_start..j_end {
@@ -215,10 +285,20 @@ impl CovarianceMatrix {
                             sym_dot += a * weights[j];
                         } else {
                             check_asym_pair_finite_and_tol(a, b, d_ii, data[j * dim + j])?;
-                            asym_dot += (a + b) * weights[j];
+                            let wj = weights[j];
+                            asym_dot += a * wj + b * wj;
                         }
                     }
-                    total += wi * (2.0 * sym_dot + asym_dot);
+                    let half = wi * sym_dot;
+                    let asym_term = wi * asym_dot;
+                    let block_contrib = half + half + asym_term;
+                    if block_contrib.is_finite() {
+                        total += block_contrib;
+                    } else {
+                        portfolio_variance_block_fallback(
+                            data, weights, dim, i, wi, j_start, j_end, &mut total,
+                        );
+                    }
                 }
             }
         }
