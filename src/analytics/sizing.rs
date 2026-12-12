@@ -152,7 +152,42 @@ pub fn risk_parity_weights(
             "invalid risk parity parameters",
         ));
     }
-    let mut s = vec![0.0_f64; n];
+    if n == 1 {
+        let var_0 = cov.data[0];
+        if var_0 <= 0.0 {
+            return Err(AnalyticsError::NotPositiveDefinite(
+                "risk parity requires strictly positive asset variances",
+            ));
+        }
+        let s_0 = libm::sqrt(var_0);
+        if !s_0.is_finite() || s_0 <= 0.0 {
+            return Err(AnalyticsError::NotPositiveDefinite(
+                "risk parity requires strictly positive finite asset standard deviations",
+            ));
+        }
+        return Ok(vec![1.0]);
+    }
+    const SMALL_N_STACK_CAP: usize = 12;
+    const SMALL_N_SCRATCH_LEN: usize =
+        2 * SMALL_N_STACK_CAP * SMALL_N_STACK_CAP + 3 * SMALL_N_STACK_CAP;
+    let scratch_len = 2 * n * n + 3 * n;
+    let mut stack_scratch = [0.0_f64; SMALL_N_SCRATCH_LEN];
+    let mut heap_scratch = if n <= SMALL_N_STACK_CAP {
+        Vec::new()
+    } else {
+        vec![0.0_f64; scratch_len]
+    };
+    let scratch = if n <= SMALL_N_STACK_CAP {
+        &mut stack_scratch[..scratch_len]
+    } else {
+        &mut heap_scratch[..]
+    };
+
+    let (s, rest) = scratch.split_at_mut(n);
+    let (z, rest) = rest.split_at_mut(n);
+    let (rz, rest) = rest.split_at_mut(n);
+    let (corr, l_slice) = rest.split_at_mut(n * n);
+
     let mut s_min = f64::INFINITY;
     for (i, si_slot) in s.iter_mut().enumerate() {
         let var_i = cov.data[i * n + i];
@@ -179,7 +214,6 @@ pub fn risk_parity_weights(
     // symmetrize off-diagonals cleanly for transpose invariance.
     const CORR_BOUND_TOL: f64 = 1.0e-12;
     const PSD_JITTER: f64 = 1.0e-12;
-    let mut corr = vec![0.0_f64; n * n];
     for i in 0..n {
         corr[i * n + i] = 1.0;
         for j in (i + 1)..n {
@@ -226,50 +260,39 @@ pub fn risk_parity_weights(
 
     // For n >= 3, check PSD on R + 1e-12 * I via lower-triangular Cholesky so valid singular PSD and
     // high-correlation PD matrices pass while indefinite matrices fail.
-    let mut l = if n >= 3 {
-        let mut l_buf = vec![0.0_f64; n * n];
-        for i in 0..n {
-            let (prev_rows, tail_rows) = l_buf.split_at_mut(i * n);
-            let row_i = &mut tail_rows[..n];
-            let corr_row = &corr[i * n..(i + 1) * n];
-            let mut row_norm_sq = 0.0_f64;
-            for j in 0..i {
-                let sum = dot_slice(&row_i[..j], &prev_rows[j * n..j * n + j]);
-                let l_ij = (corr_row[j] - sum) / prev_rows[j * n + j];
-                row_i[j] = l_ij;
-                row_norm_sq += l_ij * l_ij;
-            }
-            let diag = (1.0 + PSD_JITTER) - row_norm_sq;
-            if !diag.is_finite() || diag <= 0.0 {
-                return Err(AnalyticsError::NotPositiveDefinite(
-                    "covariance matrix is not positive semidefinite",
-                ));
-            }
-            row_i[i] = libm::sqrt(diag);
+    for i in 0..n {
+        let (prev_rows, tail_rows) = l_slice.split_at_mut(i * n);
+        let row_i = &mut tail_rows[..n];
+        let corr_row = &corr[i * n..(i + 1) * n];
+        let mut row_norm_sq = 0.0_f64;
+        for j in 0..i {
+            let sum = dot_slice(&row_i[..j], &prev_rows[j * n..j * n + j]);
+            let l_ij = (corr_row[j] - sum) / prev_rows[j * n + j];
+            row_i[j] = l_ij;
+            row_norm_sq += l_ij * l_ij;
         }
-        l_buf
-    } else {
-        Vec::new()
-    };
+        let diag = (1.0 + PSD_JITTER) - row_norm_sq;
+        if !diag.is_finite() || diag <= 0.0 {
+            return Err(AnalyticsError::NotPositiveDefinite(
+                "covariance matrix is not positive semidefinite",
+            ));
+        }
+        row_i[i] = libm::sqrt(diag);
+    }
 
     // Phase 1: cheap O(n^2)-per-sweep cyclical coordinate descent (CCD) in correlation space.
     let target = 1.0 / (n as f64);
     let z_init = 1.0 / libm::sqrt(n as f64);
-    let mut z = vec![z_init; n];
-    let mut rz = vec![0.0_f64; n];
-    mat_vec_corr(n, &corr, &z, &mut rz);
+    z.fill(z_init);
+    mat_vec_corr(n, corr, z, rz);
 
-    let ccd_cap = if max_iters <= 4 {
+    let ccd_cap = if max_iters <= 3 {
         max_iters
     } else {
-        let cap = 120_usize.max(n.min(500));
-        (max_iters.saturating_mul(3) / 4)
-            .min(cap)
-            .max(max_iters / 2)
+        (max_iters / 2).min(60)
     };
     let mut iters_used = 0_usize;
-    let mut prev_err = f64::INFINITY;
-    let mut slow_sweeps = 0_usize;
+    let mut err_hist = [f64::INFINITY; 6];
     let mut converged = false;
 
     for sweep in 0..ccd_cap {
@@ -304,7 +327,7 @@ pub fn risk_parity_weights(
             break;
         }
         if (sweep + 1) % 32 == 0 {
-            mat_vec_corr(n, &corr, &z, &mut rz);
+            mat_vec_corr(n, corr, z, rz);
         }
 
         let mut total_rc = 0.0_f64;
@@ -331,7 +354,7 @@ pub fn risk_parity_weights(
 
         if max_rel_err <= tol {
             // Recompute exact R*z once to rule out incremental update drift.
-            mat_vec_corr(n, &corr, &z, &mut rz);
+            mat_vec_corr(n, corr, z, rz);
             let mut exact_total = 0.0_f64;
             for (&zi, &rzi) in z.iter().zip(rz.iter()) {
                 exact_total += zi * rzi;
@@ -354,32 +377,34 @@ pub fn risk_parity_weights(
             }
         }
 
-        if sweep >= 1 {
-            if max_rel_err > 1.05 * prev_err {
+        // Wait until 8 sweeps have completed (`sweep >= 7`) and judge progress on the best
+        // error over a 3-sweep window (`0.80^3 = 0.512`) so early non-monotone sweeps on
+        // multi-factor books do not trigger premature Newton handoff, while slowly-contracting
+        // negatively correlated books hand off quickly to Newton.
+        err_hist[sweep % 6] = max_rel_err;
+        if sweep >= 7 {
+            let recent_best = err_hist[sweep % 6]
+                .min(err_hist[(sweep - 1) % 6])
+                .min(err_hist[(sweep - 2) % 6]);
+            let prior_best = err_hist[(sweep - 3) % 6]
+                .min(err_hist[(sweep - 4) % 6])
+                .min(err_hist[(sweep - 5) % 6]);
+            if recent_best > 0.512 * prior_best {
                 break;
             }
-            if max_rel_err > 0.96 * prev_err {
-                slow_sweeps += 1;
-                if slow_sweeps >= 3 {
-                    break;
-                }
-            } else {
-                slow_sweeps = 0;
-            }
         }
-        prev_err = max_rel_err;
     }
 
     // Phase 2: damped Spinu (2013) log-barrier Newton on f(z) with exact SPD Hessian H_u.
     if !converged && iters_used < max_iters {
         let mut rc = vec![0.0_f64; n];
-        let mut z_0 = vec![z_init; n];
+        let z_0 = vec![z_init; n];
         let mut rz_0 = vec![0.0_f64; n];
         let mut rc_0 = vec![0.0_f64; n];
-        let (f_0, err_0) = eval_barrier_state(n, &corr, &z_0, target, &mut rz_0, &mut rc_0)?;
+        let (f_0, err_0) = eval_barrier_state(n, corr, &z_0, target, &mut rz_0, &mut rc_0)?;
 
         let (mut f_curr, mut rel_rc_err_curr) =
-            match eval_barrier_state(n, &corr, &z, target, &mut rz, &mut rc) {
+            match eval_barrier_state(n, corr, z, target, rz, &mut rc) {
                 Ok((f_ccd, err_ccd)) if f_ccd < f_0 => {
                     if err_ccd <= tol {
                         converged = true;
@@ -387,8 +412,8 @@ pub fn risk_parity_weights(
                     (f_ccd, err_ccd)
                 }
                 _ => {
-                    core::mem::swap(&mut z, &mut z_0);
-                    core::mem::swap(&mut rz, &mut rz_0);
+                    z.copy_from_slice(&z_0);
+                    rz.copy_from_slice(&rz_0);
                     core::mem::swap(&mut rc, &mut rc_0);
                     if err_0 <= tol {
                         converged = true;
@@ -398,9 +423,6 @@ pub fn risk_parity_weights(
             };
 
         if !converged {
-            if l.len() != n * n {
-                l.resize(n * n, 0.0);
-            }
             let mut rhs = vec![0.0_f64; n];
             let mut h = vec![0.0_f64; n * n];
             let mut u = vec![0.0_f64; n];
@@ -413,7 +435,7 @@ pub fn risk_parity_weights(
                 // Guard against unbounded norm growth along a non-negative null vector on
                 // degenerate PSD matrices where f(z) -> -infinity.
                 let mut z_norm_sq = 0.0_f64;
-                for &zi in &z {
+                for &zi in z.iter() {
                     z_norm_sq += zi * zi;
                 }
                 if !z_norm_sq.is_finite() || z_norm_sq > 1.0e24 {
@@ -437,7 +459,7 @@ pub fn risk_parity_weights(
                 }
 
                 let mut used_barrier_hessian = false;
-                let mut solved = cholesky_solve_spd(n, &h, &rhs, &mut l, &mut u);
+                let mut solved = cholesky_solve_spd(n, &h, &rhs, l_slice, &mut u);
                 let mut grad_dot_u = if solved { -dot_slice(&rhs, &u) } else { 0.0 };
 
                 // If M is non-PD (e.g., negative rc_i or singular R z == 0) or fails to give a
@@ -445,7 +467,7 @@ pub fn risk_parity_weights(
                 // Hessian H_B = D_z R D_z + target * I with adaptive ridge sweep if needed.
                 if !solved || !grad_dot_u.is_finite() || grad_dot_u >= 0.0 {
                     used_barrier_hessian = true;
-                    solved = solve_barrier_hessian(n, &z, target, &rhs, &mut h, &mut l, &mut u);
+                    solved = solve_barrier_hessian(n, z, target, &rhs, &mut h, l_slice, &mut u);
                     if !solved {
                         return Err(AnalyticsError::ConvergenceFailed(
                             "risk parity Newton system is not positive definite",
@@ -468,9 +490,9 @@ pub fn risk_parity_weights(
                 // (R * dz ~ 0) along which f(z + alpha * dz) -> -infinity as alpha -> +infinity.
                 if is_degenerate_null_direction(
                     n,
-                    &corr,
-                    &z,
-                    &rz,
+                    corr,
+                    z,
+                    rz,
                     &u,
                     z_norm_sq,
                     &mut z_cand,
@@ -484,10 +506,10 @@ pub fn risk_parity_weights(
                 let mut u_abs_max = abs_max(&u);
                 let mut accepted = backtrack_line_search(
                     n,
-                    &corr,
+                    corr,
                     target,
                     tol,
-                    &z,
+                    z,
                     &u,
                     u_abs_max,
                     f_curr,
@@ -501,15 +523,15 @@ pub fn risk_parity_weights(
                 // If the Jacobian step stalled due to ill-conditioning, retry once with H_B.
                 if accepted.is_none()
                     && !used_barrier_hessian
-                    && solve_barrier_hessian(n, &z, target, &rhs, &mut h, &mut l, &mut u)
+                    && solve_barrier_hessian(n, z, target, &rhs, &mut h, l_slice, &mut u)
                 {
                     grad_dot_u = -dot_slice(&rhs, &u);
                     if grad_dot_u.is_finite() && grad_dot_u < 0.0 {
                         if is_degenerate_null_direction(
                             n,
-                            &corr,
-                            &z,
-                            &rz,
+                            corr,
+                            z,
+                            rz,
                             &u,
                             z_norm_sq,
                             &mut z_cand,
@@ -522,10 +544,10 @@ pub fn risk_parity_weights(
                         u_abs_max = abs_max(&u);
                         accepted = backtrack_line_search(
                             n,
-                            &corr,
+                            corr,
                             target,
                             tol,
-                            &z,
+                            z,
                             &u,
                             u_abs_max,
                             f_curr,
@@ -607,22 +629,29 @@ pub fn risk_parity_weights(
 #[inline]
 fn mat_vec_corr(n: usize, corr: &[f64], z: &[f64], rz: &mut [f64]) {
     for (i, dst) in rz.iter_mut().enumerate() {
-        let row = &corr[i * n..(i + 1) * n];
-        let mut acc = 0.0_f64;
-        for (&r_ij, &zj) in row.iter().zip(z.iter()) {
-            acc += r_ij * zj;
-        }
-        *dst = acc;
+        *dst = dot_slice(&corr[i * n..(i + 1) * n], z);
     }
 }
 
 #[inline]
 fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
-    let mut acc = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc += x * y;
+    let mut acc0 = 0.0_f64;
+    let mut acc1 = 0.0_f64;
+    let mut acc2 = 0.0_f64;
+    let mut acc3 = 0.0_f64;
+    let mut ca = a.chunks_exact(4);
+    let mut cb = b.chunks_exact(4);
+    for (xa, xb) in ca.by_ref().zip(cb.by_ref()) {
+        acc0 += xa[0] * xb[0];
+        acc1 += xa[1] * xb[1];
+        acc2 += xa[2] * xb[2];
+        acc3 += xa[3] * xb[3];
     }
-    acc
+    let mut tail = 0.0_f64;
+    for (&x, &y) in ca.remainder().iter().zip(cb.remainder().iter()) {
+        tail += x * y;
+    }
+    (acc0 + acc1) + (acc2 + acc3) + tail
 }
 
 fn eval_barrier_state(
@@ -636,11 +665,7 @@ fn eval_barrier_state(
     let mut quad = 0.0_f64;
     let mut log_sum = 0.0_f64;
     for i in 0..n {
-        let mut rz_i = 0.0_f64;
-        let row = &corr[i * n..(i + 1) * n];
-        for (&r_ij, &zj) in row.iter().zip(z.iter()) {
-            rz_i += r_ij * zj;
-        }
+        let rz_i = dot_slice(&corr[i * n..(i + 1) * n], z);
         let zi = z[i];
         let rc_i = zi * rz_i;
         let ln_z = libm::log(zi);
@@ -764,11 +789,7 @@ fn is_degenerate_null_direction(
     let mut q_dz = 0.0_f64;
     let mut rz_dot_dz = 0.0_f64;
     for i in 0..n {
-        let row = &corr[i * n..(i + 1) * n];
-        let mut r_dz_i = 0.0_f64;
-        for (&r_ij, &dzj) in row.iter().zip(dz_buf.iter()) {
-            r_dz_i += r_ij * dzj;
-        }
+        let r_dz_i = dot_slice(&corr[i * n..(i + 1) * n], dz_buf);
         r_dz_buf[i] = r_dz_i;
         q_dz += dz_buf[i] * r_dz_i;
         rz_dot_dz += rz[i] * dz_buf[i];
