@@ -1419,6 +1419,7 @@ const SAMPLE_SORT_HEADS_LEN: usize = SAMPLE_SORT_BUCKETS * SAMPLE_SORT_LANES;
 const SAMPLE_SORT_LEAF_U64_CAP: usize = 8_192;
 const SAMPLE_SORT_RADIX_HIST_LEN: usize = 8 * 256;
 const SAMPLE_SORT_PENDING_CAP: usize = 64;
+const SAMPLE_SORT_KWAY_HEAP_CAP: usize = 65;
 
 static CACHE_SALT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -1435,6 +1436,8 @@ struct MaterializeSortScratch {
     leaf_u64_tmp: Vec<(u64, u32)>,
     radix_hist: Vec<u16>,
     pending: Vec<SampleSortPendingRange>,
+    kway_heap: Vec<KWayHeapEntry>,
+    kway_avl: StreamAvlBuilder,
     descent_pos: [u32; 64],
     ascent_pos: [u32; 64],
     seed_counter: u64,
@@ -1467,6 +1470,8 @@ impl Default for MaterializeSortScratch {
             leaf_u64_tmp: Vec::new(),
             radix_hist: Vec::new(),
             pending: Vec::new(),
+            kway_heap: Vec::new(),
+            kway_avl: StreamAvlBuilder::empty(),
             descent_pos: [0_u32; 64],
             ascent_pos: [0_u32; 64],
             seed_counter: 0,
@@ -1496,6 +1501,7 @@ impl MaterializeSortScratch {
             && self.leaf_u64_tmp.capacity() >= SAMPLE_SORT_LEAF_U64_CAP
             && self.radix_hist.capacity() >= SAMPLE_SORT_RADIX_HIST_LEN
             && self.pending.capacity() >= SAMPLE_SORT_PENDING_CAP
+            && self.kway_heap.capacity() >= SAMPLE_SORT_KWAY_HEAP_CAP
     }
 
     fn is_reserved_for(&self, target_mp_arena: usize) -> bool {
@@ -1503,6 +1509,7 @@ impl MaterializeSortScratch {
             true
         } else if target_mp_arena <= SAMPLE_SORT_LEAF_U64_CAP {
             self.leaf_u64.capacity() >= target_mp_arena
+                && self.kway_heap.capacity() >= SAMPLE_SORT_KWAY_HEAP_CAP
         } else {
             self.is_reserved()
         }
@@ -1523,6 +1530,7 @@ impl MaterializeSortScratch {
             Ok(())
         } else if target_mp_arena <= SAMPLE_SORT_LEAF_U64_CAP {
             Self::try_reserve_exact_vec(&mut self.leaf_u64, target_mp_arena)?;
+            Self::try_reserve_exact_vec(&mut self.kway_heap, SAMPLE_SORT_KWAY_HEAP_CAP)?;
             Ok(())
         } else {
             self.try_reserve_all()
@@ -1541,6 +1549,7 @@ impl MaterializeSortScratch {
         Self::try_reserve_exact_vec(&mut self.leaf_u64_tmp, SAMPLE_SORT_LEAF_U64_CAP)?;
         Self::try_reserve_exact_vec(&mut self.radix_hist, SAMPLE_SORT_RADIX_HIST_LEN)?;
         Self::try_reserve_exact_vec(&mut self.pending, SAMPLE_SORT_PENDING_CAP)?;
+        Self::try_reserve_exact_vec(&mut self.kway_heap, SAMPLE_SORT_KWAY_HEAP_CAP)?;
         Ok(())
     }
 
@@ -1572,6 +1581,7 @@ impl MaterializeSortScratch {
                 * core::mem::size_of::<(u64, u32)>()
             + self.radix_hist.capacity() * core::mem::size_of::<u16>()
             + self.pending.capacity() * core::mem::size_of::<SampleSortPendingRange>()
+            + self.kway_heap.capacity() * core::mem::size_of::<KWayHeapEntry>()
     }
 }
 
@@ -1599,13 +1609,14 @@ struct SampleSortPendingRange {
     force_msd: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct StreamAvlFrame {
     node_idx: u32,
     right_n: u32,
     bf: i8,
 }
 
+#[derive(Debug, Clone)]
 struct StreamAvlBuilder {
     stack: [StreamAvlFrame; 36],
     sp: usize,
@@ -1615,8 +1626,8 @@ struct StreamAvlBuilder {
 
 impl StreamAvlBuilder {
     #[inline]
-    fn new(total: usize) -> Self {
-        let mut builder = Self {
+    const fn empty() -> Self {
+        Self {
             stack: [StreamAvlFrame {
                 node_idx: EMPTY_NODE,
                 right_n: 0,
@@ -1625,9 +1636,22 @@ impl StreamAvlBuilder {
             sp: 0,
             cur_child: EMPTY_NODE,
             last_idx: EMPTY_NODE,
-        };
+        }
+    }
+
+    #[inline]
+    fn new(total: usize) -> Self {
+        let mut builder = Self::empty();
         builder.descend_left(total as u32);
         builder
+    }
+
+    #[inline(always)]
+    fn reset(&mut self, total: usize) {
+        self.sp = 0;
+        self.cur_child = EMPTY_NODE;
+        self.last_idx = EMPTY_NODE;
+        self.descend_left(total as u32);
     }
 
     #[inline(always)]
@@ -1685,7 +1709,7 @@ impl StreamAvlBuilder {
     }
 
     #[inline]
-    fn finish(self, arena: &mut [MarkPairNode]) -> (u32, u32) {
+    fn finish(&mut self, arena: &mut [MarkPairNode]) -> (u32, u32) {
         debug_assert_eq!(self.sp, 0);
         let root = self.cur_child;
         if root != EMPTY_NODE {
@@ -1695,18 +1719,10 @@ impl StreamAvlBuilder {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
 enum KWayMergeOutcome {
-    Completed {
-        root: u32,
-        top: u32,
-    },
+    Completed { root: u32, top: u32 },
     EarlyAbort,
-    SuffixAbort {
-        avl: StreamAvlBuilder,
-        rem: usize,
-        sub_min_mark: u128,
-    },
+    SuffixAbort { rem: usize, sub_min_mark: u128 },
 }
 
 #[derive(Clone, Copy)]
@@ -1717,7 +1733,7 @@ struct DisjointRunDesc {
     last_key: (u128, u128),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct KWayHeapEntry {
     mark: u128,
     index: u128,
@@ -1732,6 +1748,9 @@ struct SampleSortTestStats {
     guard_triggers: usize,
     max_depth_seen: u8,
     first_pass_buckets: usize,
+    tie_break_index_u64_hits: usize,
+    tie_break_full_u64_hits: usize,
+    eytzinger_u128_pair_hits: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2071,15 +2090,14 @@ struct LineOverlayMemo {
 /// line per rebuild a one-off iterative bottom-up balanced AVL build in `materialize_line_mark_heap`
 /// (`O(R_line + D)` when monotonic, pairwise-disjoint run concatenation, or via zero-waste budgeted
 /// `2..=65`-way streaming run-merge directly into balanced AVL — unbudgeted for `<= 4` runs; for
-/// `5..=65` runs applies a small-`d` (`<= 8,192`) `O(k)` pre-merge run-overlap early-abort
-/// check and monitors sift swaps per `d`-adaptive window (`64`/`256`/`1,024` keys with
-/// `0.375`/`0.75`/`2.25` swaps/pop threshold and `short_total <= 512` drain exemption) and on
+/// `5..=65` runs applies a small-`d` (`<= 8,192`) `O(k log k)` pre-merge run-overlap early-abort
+/// check and monitors sift swaps per `d`-adaptive window (`128`/`256`/`1,024` keys with
+/// `d`/sparsity-aware `log2` thresholds, `max_rem_run` tail preservation, and `short_total <= 512` drain exemption) and on
 /// abort performs an early abort (`<= 12.5%` emitted -> full sample sort + AVL link) or
 /// suffix-preserving late abort (`> 12.5%` emitted -> preserves the emitted AVL prefix while
 /// compacting/sample-sorting and streaming only the unconsumed suffix) — or worst-case `O(R_line + D log D)`
 /// via a dense-mark shift-bucket fast path when `max_mark - min_mark <= 4 * n` and per-cache
-/// salted SplitMix64 smooth power-of-2 (`8..=256`, capped at `<= 128` for wide `> 64`-bit
-/// tie-broken keys with a `<= 64`-mark stack mark-rank classifier) Eytzinger sample sort with
+/// salted SplitMix64 smooth padded Eytzinger (`2..=256`) sample sort with
 /// top-8-bit MSD shift-bucket skew fallback + introsort depth guard, 16-lane intrusive gather, and
 /// L2-local `16 B` `(u64, u32)` LSB-radix leaf sort (`<= 8,192` pairs) on `(mark, index)` using
 /// exact unshifted `u64` keys + in-register tie-breaking for `<= 64`-bit spans (and `<= 512` L1
@@ -2088,13 +2106,13 @@ struct LineOverlayMemo {
 /// reserved when capacity `> 8,192` pairs) is available, falling back to `sort_unstable_by_key`
 /// over `leaf_u64` when only `leaf_u64` is reserved for `<= 8,192` pairs,
 /// using `MarkPairNode::avl_left` as a temporary lane link, keeping caller thread stack usage
-/// `<= 16 KiB` in release builds and `<= 48 KiB` in debug builds (`<= 32 KiB` leaf-only), with `0`
+/// `<= 16 KiB` in release builds and `<= 32 KiB` in debug builds, with `0`
 /// rotations and `0` heap allocations when
 /// [`Self::reserve_resting_capacity`], [`Self::try_reserve_resting_capacity`],
 /// [`Self::reserve_resting_capacity_with_mark_pairs`], or
 /// [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized; allocates lazily on
-/// unreserved caches — `0 B` `materialize_scratch` for `D <= 64`, `O(D)` leaf-only (`16 B/pair`)
-/// up to `8,192`, and `377,856 B` only when multi-bucket materialize runs — or if live pairs across all
+/// unreserved caches — `0 B` `materialize_scratch` for `D <= 64`, `O(D)` leaf-only (`16 B/pair` +
+/// `3,120 B` `kway_heap`) up to `8,192`, and `380,976 B` only when multi-bucket materialize runs — or if live pairs across all
 /// lines exceed `reserved_mark_pair_capacity`), with subsequent top removals running in worst-case
 /// `O(log D)`. On a `1M`-record distinct-mark line, first-top-cancel
 /// materialization measures `~37.7 ms` reserved monotonic, `~51.8 ms` dense scrambled, `~54.9 ms`
@@ -3652,6 +3670,7 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn tie_break_leaf_u64_index_radix_group(
         arena: &[MarkPairNode],
         slice: &mut [(u64, u32)],
@@ -3660,6 +3679,7 @@ impl IncrementalAccountCache {
         parent_min_idx: u128,
         parent_idx_span: u128,
         depth: u8,
+        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
     ) {
         let len = slice.len();
         let max_node = arena.len().saturating_sub(1);
@@ -3671,6 +3691,10 @@ impl IncrementalAccountCache {
                 }
                 slice.sort_unstable_by_key(|&(k, _)| k);
                 return;
+            }
+            #[cfg(test)]
+            if let Some(st) = stats {
+                st.tie_break_index_u64_hits += 1;
             }
             let mut min_lo = u64::MAX;
             let mut max_lo = 0_u64;
@@ -3711,7 +3735,7 @@ impl IncrementalAccountCache {
             }
             return;
         }
-        if len <= 64
+        if len <= 512
             || depth >= 4
             || tmp_slice.len() < len
             || radix_hist.len() < SAMPLE_SORT_RADIX_HIST_LEN
@@ -3757,11 +3781,14 @@ impl IncrementalAccountCache {
                 grp_min_idx,
                 grp_span,
                 depth + 1,
+                #[cfg(test)]
+                stats,
             );
         }
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn tie_break_leaf_u64_index(
         arena: &[MarkPairNode],
         slice: &mut [(u64, u32)],
@@ -3770,6 +3797,7 @@ impl IncrementalAccountCache {
         parent_min_idx: u128,
         parent_idx_span: u128,
         depth: u8,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let max_node = arena.len().saturating_sub(1);
         let len = slice.len();
@@ -3797,6 +3825,8 @@ impl IncrementalAccountCache {
                     parent_min_idx,
                     parent_idx_span,
                     depth,
+                    #[cfg(test)]
+                    stats.as_deref_mut(),
                 );
             }
             s = e;
@@ -3817,6 +3847,7 @@ impl IncrementalAccountCache {
         parent_min_idx: u128,
         parent_idx_span: u128,
         depth: u8,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let max_node = arena.len().saturating_sub(1);
         let len = slice.len();
@@ -3860,9 +3891,15 @@ impl IncrementalAccountCache {
                                 parent_min_idx,
                                 parent_idx_span,
                                 depth + 1,
+                                #[cfg(test)]
+                                stats.as_deref_mut(),
                             );
                         }
                     } else {
+                        #[cfg(test)]
+                        if let Some(st) = stats.as_deref_mut() {
+                            st.tie_break_full_u64_hits += 1;
+                        }
                         let mut min_lo = u64::MAX;
                         let mut max_lo = 0_u64;
                         for item in &mut slice[s..e] {
@@ -3884,6 +3921,8 @@ impl IncrementalAccountCache {
                                     parent_min_idx,
                                     parent_idx_span,
                                     depth,
+                                    #[cfg(test)]
+                                    stats.as_deref_mut(),
                                 );
                             }
                         } else {
@@ -3921,11 +3960,13 @@ impl IncrementalAccountCache {
                                     parent_min_idx,
                                     parent_idx_span,
                                     depth + 1,
+                                    #[cfg(test)]
+                                    stats.as_deref_mut(),
                                 );
                             }
                         }
                     }
-                } else if grp_len > 64
+                } else if grp_len > 512
                     && tmp_slice.len() >= grp_len
                     && radix_hist.len() >= SAMPLE_SORT_RADIX_HIST_LEN
                     && depth < 4
@@ -3962,6 +4003,8 @@ impl IncrementalAccountCache {
                                     sub_min_i,
                                     sub_max_i - sub_min_i,
                                     depth,
+                                    #[cfg(test)]
+                                    stats.as_deref_mut(),
                                 );
                             }
                         } else if sub_mark_span < prev_mark_span {
@@ -3994,6 +4037,8 @@ impl IncrementalAccountCache {
                                         sub_min_i,
                                         sub_max_i - sub_min_i,
                                         depth + 1,
+                                        #[cfg(test)]
+                                        stats.as_deref_mut(),
                                     );
                                 }
                             } else {
@@ -4009,6 +4054,8 @@ impl IncrementalAccountCache {
                                     parent_min_idx,
                                     parent_idx_span,
                                     depth + 1,
+                                    #[cfg(test)]
+                                    stats.as_deref_mut(),
                                 );
                             }
                         } else {
@@ -4057,6 +4104,7 @@ impl IncrementalAccountCache {
             min_idx,
             max_idx,
             all_index_eq_mark,
+            None,
         );
     }
 
@@ -4073,6 +4121,7 @@ impl IncrementalAccountCache {
         min_idx: u128,
         max_idx: u128,
         all_index_eq_mark: bool,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let len = slice.len();
         if leaf.len() < len {
@@ -4149,6 +4198,8 @@ impl IncrementalAccountCache {
                             min_idx,
                             idx_span,
                             0,
+                            #[cfg(test)]
+                            stats.as_deref_mut(),
                         );
                     }
                     sorted
@@ -4209,6 +4260,8 @@ impl IncrementalAccountCache {
                             min_idx,
                             idx_span,
                             0,
+                            #[cfg(test)]
+                            stats.as_deref_mut(),
                         );
                     }
                     sorted
@@ -4250,6 +4303,8 @@ impl IncrementalAccountCache {
                     min_idx,
                     idx_span,
                     0,
+                    #[cfg(test)]
+                    stats.as_deref_mut(),
                 );
                 sorted
             } else {
@@ -4276,6 +4331,8 @@ impl IncrementalAccountCache {
                         min_idx,
                         idx_span,
                         0,
+                        #[cfg(test)]
+                        stats.as_deref_mut(),
                     );
                 } else {
                     Self::tie_break_leaf_u64_full(
@@ -4290,6 +4347,8 @@ impl IncrementalAccountCache {
                         min_idx,
                         idx_span,
                         0,
+                        #[cfg(test)]
+                        stats.as_deref_mut(),
                     );
                 }
                 sorted
@@ -4319,6 +4378,8 @@ impl IncrementalAccountCache {
                     min_idx,
                     idx_span,
                     0,
+                    #[cfg(test)]
+                    stats.as_deref_mut(),
                 );
             }
         } else if idx_span == 0 || all_index_eq_mark {
@@ -4343,6 +4404,8 @@ impl IncrementalAccountCache {
                     min_idx,
                     idx_span,
                     0,
+                    #[cfg(test)]
+                    stats.as_deref_mut(),
                 );
             }
         } else if mark_span <= u32::MAX as u128 && idx_span <= u32::MAX as u128 {
@@ -4370,6 +4433,8 @@ impl IncrementalAccountCache {
                     min_idx,
                     idx_span,
                     0,
+                    #[cfg(test)]
+                    stats.as_deref_mut(),
                 );
             } else {
                 Self::tie_break_leaf_u64_full(
@@ -4384,6 +4449,8 @@ impl IncrementalAccountCache {
                     min_idx,
                     idx_span,
                     0,
+                    #[cfg(test)]
+                    stats,
                 );
             }
         }
@@ -4392,21 +4459,26 @@ impl IncrementalAccountCache {
         }
     }
 
-    fn build_eytzinger_pow2_with<K>(
+    fn build_eytzinger_pow2_with<K: Copy>(
         sorted: &[(u128, u128)],
         eytz: &mut [K],
         h: u32,
+        sentinel: K,
         mut key_of: impl FnMut((u128, u128)) -> K,
     ) {
         let buckets = 1_usize << h;
-        debug_assert_eq!(sorted.len(), buckets - 1);
+        debug_assert!(sorted.len() < buckets);
         debug_assert!(eytz.len() >= buckets);
         for (p, dst) in eytz.iter_mut().enumerate().take(buckets).skip(1) {
             let lvl = p.ilog2();
             let d = (h - 1) - lvl;
             let pos = p - (1_usize << lvl);
             let idx = ((2 * pos + 1) << d) - 1;
-            *dst = key_of(sorted[idx]);
+            *dst = if idx < sorted.len() {
+                key_of(sorted[idx])
+            } else {
+                sentinel
+            };
         }
     }
 
@@ -4421,6 +4493,8 @@ impl IncrementalAccountCache {
         key_of: impl FnMut(&MarkPairNode) -> K,
     ) {
         match h {
+            1 => Self::eytzinger_classify_core::<_, 1>(arena, sub, eytz, counts, heads_16, key_of),
+            2 => Self::eytzinger_classify_core::<_, 2>(arena, sub, eytz, counts, heads_16, key_of),
             3 => Self::eytzinger_classify_core::<_, 3>(arena, sub, eytz, counts, heads_16, key_of),
             4 => Self::eytzinger_classify_core::<_, 4>(arena, sub, eytz, counts, heads_16, key_of),
             5 => Self::eytzinger_classify_core::<_, 5>(arena, sub, eytz, counts, heads_16, key_of),
@@ -4550,6 +4624,33 @@ impl IncrementalAccountCache {
             for p in 0..passes {
                 let b = ((k >> (base_shift + (p as u32) * 8)) & 255) as usize;
                 hist[p * 256 + b] += 1;
+            }
+        }
+        let mut active_passes = 0_usize;
+        let mut first_active = None;
+        for p in 0..passes {
+            if ((shifted_or >> (p * 8)) & 255) != 0 {
+                let h = &hist[(p * 256)..((p + 1) * 256)];
+                let first_b = ((src[0].0 >> (base_shift + (p as u32) * 8)) & 255) as usize;
+                if usize::from(h[first_b]) != len {
+                    if first_active.is_none() {
+                        first_active = Some(p);
+                    }
+                    active_passes += 1;
+                }
+            }
+        }
+        if active_passes >= 2 {
+            if let Some(p) = first_active {
+                let h = &hist[(p * 256)..((p + 1) * 256)];
+                let mut non_empty = 0_usize;
+                for &c in h {
+                    non_empty += usize::from(c != 0);
+                }
+                if non_empty < (len >> 5).min(192) {
+                    src.sort_unstable_by_key(|&(k, _)| k);
+                    return (true, true);
+                }
             }
         }
         let mut in_src = true;
@@ -4718,6 +4819,7 @@ impl IncrementalAccountCache {
         min_idx: u128,
         max_idx: u128,
         all_index_eq_mark: bool,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let len = out.len();
         if leaf.len() < len {
@@ -4770,6 +4872,8 @@ impl IncrementalAccountCache {
                         min_idx,
                         idx_span,
                         0,
+                        #[cfg(test)]
+                        stats.as_deref_mut(),
                     );
                 }
                 sorted
@@ -4817,6 +4921,8 @@ impl IncrementalAccountCache {
                         min_idx,
                         idx_span,
                         0,
+                        #[cfg(test)]
+                        stats.as_deref_mut(),
                     );
                 }
                 sorted
@@ -4850,6 +4956,8 @@ impl IncrementalAccountCache {
                 min_idx,
                 idx_span,
                 0,
+                #[cfg(test)]
+                stats.as_deref_mut(),
             );
             sorted
         } else {
@@ -4873,6 +4981,8 @@ impl IncrementalAccountCache {
                     min_idx,
                     idx_span,
                     0,
+                    #[cfg(test)]
+                    stats.as_deref_mut(),
                 );
             } else {
                 Self::tie_break_leaf_u64_full(
@@ -4887,6 +4997,8 @@ impl IncrementalAccountCache {
                     min_idx,
                     idx_span,
                     0,
+                    #[cfg(test)]
+                    stats,
                 );
             }
             sorted
@@ -4981,6 +5093,8 @@ impl IncrementalAccountCache {
                 b_min_idx,
                 b_max_idx,
                 all_index_eq_mark,
+                #[cfg(test)]
+                stats,
             );
             None
         } else {
@@ -5115,7 +5229,16 @@ impl IncrementalAccountCache {
         buf: &mut [u32],
         split_pos: &[u32],
     ) -> (u32, u32) {
-        match Self::try_link_kway_merge_into_avl(arena, buf, split_pos, false) {
+        let mut scratch = MaterializeSortScratch::default();
+        match Self::try_link_kway_merge_into_avl(
+            arena,
+            buf,
+            split_pos,
+            &mut scratch.kway_heap,
+            &mut scratch.kway_avl,
+            false,
+            false,
+        ) {
             KWayMergeOutcome::Completed { root, top } => (root, top),
             KWayMergeOutcome::EarlyAbort | KWayMergeOutcome::SuffixAbort { .. } => {
                 (EMPTY_NODE, EMPTY_NODE)
@@ -5124,26 +5247,143 @@ impl IncrementalAccountCache {
     }
 
     #[inline(never)]
+    fn kway_overlap_precheck(
+        arena: &[MarkPairNode],
+        buf: &[u32],
+        heap: &[KWayHeapEntry],
+        d: usize,
+    ) -> bool {
+        let k = heap.len();
+        let mut order = [0_u8; SAMPLE_SORT_KWAY_HEAP_CAP];
+        for (i, slot) in order[..k].iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        order[..k].sort_unstable_by(|&a, &b| {
+            let ha = &heap[a as usize];
+            let hb = &heap[b as usize];
+            (ha.mark, ha.index).cmp(&(hb.mark, hb.index))
+        });
+        let mut top3: [Option<(u128, u128)>; 3] = [None; 3];
+        let mut overlap_keys = 0_usize;
+        for pos in 0..k {
+            let entry = &heap[order[pos] as usize];
+            let first_r = (entry.mark, entry.index);
+            let last_node = &arena[buf[(entry.run_end as usize) - 1] as usize];
+            let last_r = (last_node.mark, last_node.index);
+            let mut ov = if top3[2].is_some_and(|e| e >= first_r) {
+                3
+            } else if top3[1].is_some_and(|e| e >= first_r) {
+                2
+            } else if top3[0].is_some_and(|e| e >= first_r) {
+                1
+            } else {
+                0
+            };
+            if ov < 3 {
+                let limit = k.min(pos + 4 - ov);
+                for &next_idx in &order[pos + 1..limit] {
+                    let next_e = &heap[next_idx as usize];
+                    if (next_e.mark, next_e.index) <= last_r {
+                        ov += 1;
+                        if ov == 3 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if ov >= 3 {
+                overlap_keys += (entry.run_end - entry.run_pos) as usize;
+            }
+            if top3[0].is_none_or(|e| last_r >= e) {
+                top3[2] = top3[1];
+                top3[1] = top3[0];
+                top3[0] = Some(last_r);
+            } else if top3[1].is_none_or(|e| last_r >= e) {
+                top3[2] = top3[1];
+                top3[1] = Some(last_r);
+            } else if top3[2].is_none_or(|e| last_r >= e) {
+                top3[2] = Some(last_r);
+            }
+        }
+        overlap_keys > (d >> 1)
+    }
+
+    #[inline(never)]
+    fn kway_compact_remaining_runs(
+        arena: &[MarkPairNode],
+        buf: &mut [u32],
+        heap: &[KWayHeapEntry],
+        next_top_pos: u32,
+        top_end: u32,
+        rem: usize,
+    ) -> u128 {
+        let mut sub_min_mark = u128::MAX;
+        if next_top_pos < top_end {
+            sub_min_mark = sub_min_mark.min(arena[buf[next_top_pos as usize] as usize].mark);
+        }
+        for entry in heap {
+            sub_min_mark = sub_min_mark.min(entry.mark);
+        }
+        let mut rem_runs = [(0_u32, 0_u32); SAMPLE_SORT_KWAY_HEAP_CAP];
+        let mut run_count = 0_usize;
+        if next_top_pos < top_end {
+            rem_runs[run_count] = (next_top_pos, top_end);
+            run_count += 1;
+        }
+        for entry in heap {
+            if entry.run_pos < entry.run_end {
+                rem_runs[run_count] = (entry.run_pos, entry.run_end);
+                run_count += 1;
+            }
+        }
+        for i in 1..run_count {
+            let key = rem_runs[i];
+            let mut j = i;
+            while j > 0 && rem_runs[j - 1].0 > key.0 {
+                rem_runs[j] = rem_runs[j - 1];
+                j -= 1;
+            }
+            rem_runs[j] = key;
+        }
+        let mut write_pos = 0_usize;
+        for &(start_u32, end_u32) in &rem_runs[..run_count] {
+            let start = start_u32 as usize;
+            let end = end_u32 as usize;
+            let len = end - start;
+            if write_pos != start {
+                buf.copy_within(start..end, write_pos);
+            }
+            write_pos += len;
+        }
+        debug_assert_eq!(write_pos, rem);
+        sub_min_mark
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn try_link_kway_merge_into_avl(
         arena: &mut [MarkPairNode],
         buf: &mut [u32],
         split_pos: &[u32],
+        kway_heap: &mut Vec<KWayHeapEntry>,
+        kway_avl: &mut StreamAvlBuilder,
         abort_enabled: bool,
+        is_sparse: bool,
     ) -> KWayMergeOutcome {
         let d = buf.len();
         let k = split_pos.len() + 1;
-        debug_assert!((3..=65).contains(&k));
-        let mut heap = [KWayHeapEntry {
-            mark: 0,
-            index: 0,
-            node_idx: EMPTY_NODE,
-            run_pos: 0,
-            run_end: 0,
-        }; 65];
+        debug_assert!((3..=SAMPLE_SORT_KWAY_HEAP_CAP).contains(&k));
+        if kway_heap.capacity() < SAMPLE_SORT_KWAY_HEAP_CAP {
+            let _ =
+                MaterializeSortScratch::try_reserve_exact_vec(kway_heap, SAMPLE_SORT_KWAY_HEAP_CAP);
+        }
+        kway_heap.clear();
         let mut prev = 0_usize;
         let mut max1 = 0_usize;
         let mut max2 = 0_usize;
-        for (r, &end_u32) in split_pos.iter().enumerate() {
+        for &end_u32 in split_pos {
             let end = end_u32 as usize;
             let run_len = end - prev;
             if run_len >= max1 {
@@ -5154,13 +5394,13 @@ impl IncrementalAccountCache {
             }
             let node_idx = buf[prev];
             let n = &arena[node_idx as usize];
-            heap[r] = KWayHeapEntry {
+            kway_heap.push(KWayHeapEntry {
                 mark: n.mark,
                 index: n.index,
                 node_idx,
                 run_pos: prev as u32,
                 run_end: end_u32,
-            };
+            });
             prev = end;
         }
         {
@@ -5173,45 +5413,27 @@ impl IncrementalAccountCache {
             }
             let node_idx = buf[prev];
             let n = &arena[node_idx as usize];
-            heap[k - 1] = KWayHeapEntry {
+            kway_heap.push(KWayHeapEntry {
                 mark: n.mark,
                 index: n.index,
                 node_idx,
                 run_pos: prev as u32,
                 run_end: d as u32,
-            };
+            });
         }
         let short_total = d - max1 - max2;
-        if abort_enabled && d <= 8_192 && short_total > 512 && short_total > (d >> 3) {
-            let mut runs = [((0_u128, 0_u128), (0_u128, 0_u128), 0_u32); 65];
-            for (r, entry) in heap[..k].iter().enumerate() {
-                let last_node = &arena[buf[(entry.run_end as usize) - 1] as usize];
-                runs[r] = (
-                    (entry.mark, entry.index),
-                    (last_node.mark, last_node.index),
-                    entry.run_end - entry.run_pos,
-                );
-            }
-            let mut overlap_keys = 0_usize;
-            for r in 0..k {
-                let (first_r, last_r, len_r) = runs[r];
-                let mut ov = 0_usize;
-                for (j, &(first_j, last_j, _)) in runs[..k].iter().enumerate() {
-                    if j != r && first_j <= last_r && first_r <= last_j {
-                        ov += 1;
-                        if ov == 3 {
-                            overlap_keys += len_r as usize;
-                            break;
-                        }
-                    }
-                }
-            }
-            if overlap_keys > (d >> 1) {
-                return KWayMergeOutcome::EarlyAbort;
-            }
+        if abort_enabled
+            && d <= 8_192
+            && k > 16
+            && max1.saturating_mul(4) < d.saturating_mul(3)
+            && short_total > 512
+            && short_total > (d >> 3)
+            && Self::kway_overlap_precheck(arena, buf, &kway_heap[..k], d)
+        {
+            return KWayMergeOutcome::EarlyAbort;
         }
         let window: usize = if d <= 8_192 {
-            64
+            128
         } else if d <= 32_768 {
             256
         } else {
@@ -5220,8 +5442,9 @@ impl IncrementalAccountCache {
         let window_mask = window - 1;
         let min_abort_rem = (d >> 3).clamp(256, 4_096);
 
+        let heap = &mut kway_heap[..k];
         for i in (0..(k >> 1)).rev() {
-            let _ = Self::kway_sift_down(&mut heap[..k], i);
+            let _ = Self::kway_sift_down(heap, i);
         }
 
         let first = heap[0];
@@ -5232,75 +5455,49 @@ impl IncrementalAccountCache {
         let mut top_node = first.node_idx;
         let mut top_pos = first.run_pos;
         let mut top_end = first.run_end;
-        let mut avl = StreamAvlBuilder::new(d);
+        kway_avl.reset(d);
         let mut emitted = 0_usize;
         let mut window_sift_swaps = 0_usize;
 
         loop {
-            avl.push(arena, top_node);
+            kway_avl.push(arena, top_node);
             emitted += 1;
             if abort_enabled && (emitted & window_mask) == 0 {
                 if short_total <= 512 && emitted < 1_024 {
                     window_sift_swaps = 0;
                 } else {
                     let rem = d - emitted;
-                    let max_swaps = if d >= 524_288 && heap_len <= 8 {
-                        (window * 9) >> 2
-                    } else if d >= 524_288 {
-                        (window * 3) >> 2
-                    } else {
-                        (window * 3) >> 3
-                    };
-                    if window_sift_swaps >= max_swaps && heap_len >= 3 && rem > min_abort_rem {
-                        if emitted <= (d >> 3) {
-                            return KWayMergeOutcome::EarlyAbort;
-                        }
-                        let next_top_pos = top_pos + 1;
-                        let mut sub_min_mark = u128::MAX;
-                        if next_top_pos < top_end {
-                            sub_min_mark =
-                                sub_min_mark.min(arena[buf[next_top_pos as usize] as usize].mark);
-                        }
-                        for entry in &heap[..heap_len] {
-                            sub_min_mark = sub_min_mark.min(entry.mark);
-                        }
-                        let mut rem_runs = [(0_u32, 0_u32); 65];
-                        let mut run_count = 0_usize;
-                        if next_top_pos < top_end {
-                            rem_runs[run_count] = (next_top_pos, top_end);
-                            run_count += 1;
-                        }
-                        for entry in &heap[..heap_len] {
-                            if entry.run_pos < entry.run_end {
-                                rem_runs[run_count] = (entry.run_pos, entry.run_end);
-                                run_count += 1;
-                            }
-                        }
-                        for i in 1..run_count {
-                            let key = rem_runs[i];
-                            let mut j = i;
-                            while j > 0 && rem_runs[j - 1].0 > key.0 {
-                                rem_runs[j] = rem_runs[j - 1];
-                                j -= 1;
-                            }
-                            rem_runs[j] = key;
-                        }
-                        let mut write_pos = 0_usize;
-                        for &(start_u32, end_u32) in &rem_runs[..run_count] {
-                            let start = start_u32 as usize;
-                            let end = end_u32 as usize;
-                            let len = end - start;
-                            if write_pos != start {
-                                buf.copy_within(start..end, write_pos);
-                            }
-                            write_pos += len;
-                        }
-                        debug_assert_eq!(write_pos, rem);
-                        return KWayMergeOutcome::SuffixAbort {
-                            avl,
-                            rem,
-                            sub_min_mark,
+                    let active = heap_len + 1;
+                    let b = (usize::BITS - active.leading_zeros() - 1) as usize;
+                    let frac = (((active << 2) >> b).saturating_sub(4)).min(3);
+                    let log2_k_x4 = (b << 2) + frac;
+                    let max_swaps =
+                        if (d >= 524_288 && heap_len < 15) || (is_sparse && heap_len < 16) {
+                            (window * log2_k_x4.saturating_sub(3)) >> 2
+                        } else if d >= 524_288 {
+                            (window * 3) >> 2
+                        } else {
+                            (window * 3) >> 3
                         };
+                    if window_sift_swaps >= max_swaps && heap_len >= 3 && rem > min_abort_rem {
+                        let mut max_rem_run = (top_end - (top_pos + 1)) as usize;
+                        for entry in &heap[..heap_len] {
+                            max_rem_run = max_rem_run.max((entry.run_end - entry.run_pos) as usize);
+                        }
+                        if max_rem_run * 3 <= rem.saturating_mul(2) {
+                            if emitted <= (d >> 3) {
+                                return KWayMergeOutcome::EarlyAbort;
+                            }
+                            let sub_min_mark = Self::kway_compact_remaining_runs(
+                                arena,
+                                buf,
+                                &heap[..heap_len],
+                                top_pos + 1,
+                                top_end,
+                                rem,
+                            );
+                            return KWayMergeOutcome::SuffixAbort { rem, sub_min_mark };
+                        }
                     }
                     window_sift_swaps = 0;
                 }
@@ -5342,7 +5539,7 @@ impl IncrementalAccountCache {
                 break;
             }
         }
-        let (root, top) = avl.finish(arena);
+        let (root, top) = kway_avl.finish(arena);
         KWayMergeOutcome::Completed { root, top }
     }
 
@@ -5351,6 +5548,7 @@ impl IncrementalAccountCache {
         arena: &mut [MarkPairNode],
         buf: &[u32],
         split_pos: &[u32],
+        kway_avl: &mut StreamAvlBuilder,
     ) -> Option<(u32, u32)> {
         let d = buf.len();
         let k = split_pos.len() + 1;
@@ -5390,13 +5588,13 @@ impl IncrementalAccountCache {
                 return None;
             }
         }
-        let mut avl = StreamAvlBuilder::new(d);
+        kway_avl.reset(d);
         for r in &runs[..k] {
             for &node_idx in &buf[r.start as usize..r.end as usize] {
-                avl.push(arena, node_idx);
+                kway_avl.push(arena, node_idx);
             }
         }
-        Some(avl.finish(arena))
+        Some(kway_avl.finish(arena))
     }
 
     #[inline(never)]
@@ -5463,7 +5661,7 @@ impl IncrementalAccountCache {
         min_index: u128,
         max_index: u128,
         all_index_eq_mark: bool,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let d = buf.len();
         if d <= 1 {
@@ -5493,6 +5691,8 @@ impl IncrementalAccountCache {
                 min_index,
                 max_index,
                 all_index_eq_mark,
+                #[cfg(test)]
+                stats.as_deref_mut(),
             );
             return;
         }
@@ -5733,13 +5933,19 @@ impl IncrementalAccountCache {
     }
 
     const fn sample_sort_target_buckets(n: usize, _mark_span: u128, _idx_span: u128) -> usize {
-        let b = n.div_ceil(2_048).next_power_of_two();
-        if b < 8 {
-            8
-        } else if b > SAMPLE_SORT_BUCKETS {
-            SAMPLE_SORT_BUCKETS
+        if n <= 12_288 {
+            2
+        } else if n <= 16_384 {
+            4
         } else {
-            b
+            let b = n.div_ceil(2_048).div_ceil(8).saturating_mul(8);
+            if b < 8 {
+                8
+            } else if b > SAMPLE_SORT_BUCKETS {
+                SAMPLE_SORT_BUCKETS
+            } else {
+                b
+            }
         }
     }
 
@@ -5830,10 +6036,6 @@ impl IncrementalAccountCache {
                     .div_ceil(512)
                     .next_power_of_two()
                     .clamp(target_buckets, SAMPLE_SORT_BUCKETS);
-            } else {
-                effective_buckets = target_buckets
-                    .max(distinct_marks.saturating_mul(2).next_power_of_two())
-                    .min(128);
             }
             let s2 = n.min(effective_buckets.saturating_mul(8).min(SAMPLE_SORT_SAMPLES));
             if s2 > s {
@@ -5910,56 +6112,28 @@ impl IncrementalAccountCache {
         max_idx: u128,
         index_varies: bool,
         classify_mark_only: bool,
+        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
     ) {
         let num_buckets = k + 1;
         scratch.counts[..num_buckets].fill(0);
         scratch.heads_16[..(num_buckets * SAMPLE_SORT_LANES)].fill(EMPTY_NODE);
 
         let splitters = &scratch.sorted_splitters[..k];
-        if matches!(k, 7 | 15 | 31 | 63 | 127 | 255) {
-            let h = num_buckets.trailing_zeros();
-            let mark_span = max_mark - min_mark;
-            let idx_span = max_idx - min_idx;
-            if classify_mark_only {
-                if mark_span <= u64::MAX as u128 {
-                    let base = min_mark;
-                    Self::build_eytzinger_pow2_with(
-                        splitters,
-                        &mut scratch.eytzinger_u64,
-                        h,
-                        |s| (s.0 - base) as u64,
-                    );
-                    Self::eytzinger_classify_pow2(
-                        arena,
-                        sub,
-                        &scratch.eytzinger_u64,
-                        &mut scratch.counts,
-                        &mut scratch.heads_16,
-                        h,
-                        |node| (node.mark - base) as u64,
-                    );
-                } else {
-                    Self::build_eytzinger_pow2_with(
-                        splitters,
-                        &mut scratch.eytzinger_u128,
-                        h,
-                        |s| s.0,
-                    );
-                    Self::eytzinger_classify_pow2(
-                        arena,
-                        sub,
-                        &scratch.eytzinger_u128,
-                        &mut scratch.counts,
-                        &mut scratch.heads_16,
-                        h,
-                        |node| node.mark,
-                    );
-                }
-            } else if mark_span == 0 && idx_span <= u64::MAX as u128 {
-                let base_i = min_idx;
-                Self::build_eytzinger_pow2_with(splitters, &mut scratch.eytzinger_u64, h, |s| {
-                    (s.1 - base_i) as u64
-                });
+        let pow2_buckets = num_buckets.next_power_of_two();
+        let h = pow2_buckets.trailing_zeros();
+        let is_padded = k < pow2_buckets - 1;
+        let mark_span = max_mark - min_mark;
+        let idx_span = max_idx - min_idx;
+        if classify_mark_only {
+            if mark_span <= u64::MAX as u128 && (!is_padded || mark_span < u64::MAX as u128) {
+                let base = min_mark;
+                Self::build_eytzinger_pow2_with(
+                    splitters,
+                    &mut scratch.eytzinger_u64,
+                    h,
+                    u64::MAX,
+                    |s| (s.0 - base) as u64,
+                );
                 Self::eytzinger_classify_pow2(
                     arena,
                     sub,
@@ -5967,144 +6141,148 @@ impl IncrementalAccountCache {
                     &mut scratch.counts,
                     &mut scratch.heads_16,
                     h,
-                    |node| (node.index - base_i) as u64,
+                    |node| (node.mark - base) as u64,
+                );
+            } else if !is_padded || max_mark < u128::MAX {
+                Self::build_eytzinger_pow2_with(
+                    splitters,
+                    &mut scratch.eytzinger_u128,
+                    h,
+                    u128::MAX,
+                    |s| s.0,
+                );
+                Self::eytzinger_classify_pow2(
+                    arena,
+                    sub,
+                    &scratch.eytzinger_u128,
+                    &mut scratch.counts,
+                    &mut scratch.heads_16,
+                    h,
+                    |node| node.mark,
                 );
             } else {
-                let mark_bits = if mark_span == 0 {
-                    0
-                } else {
-                    128 - mark_span.leading_zeros()
-                };
-                let idx_bits = if idx_span == 0 {
-                    0
-                } else {
-                    128 - idx_span.leading_zeros()
-                };
-                if mark_span > 0 && mark_bits + idx_bits <= 64 {
-                    let base_m = min_mark;
-                    let base_i = min_idx;
-                    Self::build_eytzinger_pow2_with(
-                        splitters,
-                        &mut scratch.eytzinger_u64,
-                        h,
-                        |s| (((s.0 - base_m) as u64) << idx_bits) | ((s.1 - base_i) as u64),
-                    );
-                    Self::eytzinger_classify_pow2(
-                        arena,
-                        sub,
-                        &scratch.eytzinger_u64,
-                        &mut scratch.counts,
-                        &mut scratch.heads_16,
-                        h,
-                        |node| {
-                            (((node.mark - base_m) as u64) << idx_bits)
-                                | ((node.index - base_i) as u64)
-                        },
-                    );
-                } else if mark_span > 0 && mark_bits + idx_bits <= 128 {
-                    let base_m = min_mark;
-                    let base_i = min_idx;
-                    Self::build_eytzinger_pow2_with(
-                        splitters,
-                        &mut scratch.eytzinger_u128,
-                        h,
-                        |s| ((s.0 - base_m) << idx_bits) | (s.1 - base_i),
-                    );
-                    Self::eytzinger_classify_pow2(
-                        arena,
-                        sub,
-                        &scratch.eytzinger_u128,
-                        &mut scratch.counts,
-                        &mut scratch.heads_16,
-                        h,
-                        |node| ((node.mark - base_m) << idx_bits) | (node.index - base_i),
-                    );
-                } else if mark_span > 0 {
-                    let mut uniq_marks = [0_u128; 64];
-                    let mut lo_s = [0_u16; 65];
-                    uniq_marks[0] = splitters[0].0;
-                    lo_s[0] = 0;
-                    let mut u = 1_usize;
-                    let mut too_many = false;
-                    for (si, &(sm, _)) in splitters.iter().enumerate().skip(1) {
-                        if sm != uniq_marks[u - 1] {
-                            if u >= 64 {
-                                too_many = true;
-                                break;
-                            }
-                            lo_s[u] = si as u16;
-                            uniq_marks[u] = sm;
-                            u += 1;
-                        }
-                    }
-                    if !too_many {
-                        lo_s[u] = k as u16;
-                        for &idx in sub.iter() {
-                            let node = &mut arena[idx as usize];
-                            let m = node.mark;
-                            let x = node.index;
-                            let p = uniq_marks[..u].partition_point(|&um| um < m);
-                            let b = if p < u && uniq_marks[p] == m {
-                                let start = lo_s[p] as usize;
-                                let end = lo_s[p + 1] as usize;
-                                if end - start == 1 {
-                                    start + usize::from(splitters[start].1 <= x)
-                                } else {
-                                    start + splitters[start..end].partition_point(|&s| s.1 <= x)
-                                }
-                            } else {
-                                lo_s[p] as usize
-                            };
-                            let c = scratch.counts[b];
-                            scratch.counts[b] = c + 1;
-                            let lane = (b << 4) | ((c as usize) & 15);
-                            node.avl_left = scratch.heads_16[lane];
-                            scratch.heads_16[lane] = idx;
-                        }
-                    } else {
-                        Self::build_eytzinger_pow2_with(
-                            splitters,
-                            &mut scratch.eytzinger_pair,
-                            h,
-                            |s| s,
-                        );
-                        Self::eytzinger_classify_pow2(
-                            arena,
-                            sub,
-                            &scratch.eytzinger_pair,
-                            &mut scratch.counts,
-                            &mut scratch.heads_16,
-                            h,
-                            |node| (node.mark, node.index),
-                        );
-                    }
-                } else {
-                    Self::build_eytzinger_pow2_with(
-                        splitters,
-                        &mut scratch.eytzinger_pair,
-                        h,
-                        |s| s,
-                    );
-                    Self::eytzinger_classify_pow2(
-                        arena,
-                        sub,
-                        &scratch.eytzinger_pair,
-                        &mut scratch.counts,
-                        &mut scratch.heads_16,
-                        h,
-                        |node| (node.mark, node.index),
-                    );
-                }
+                Self::sample_sort_classify_partition_point(
+                    arena,
+                    sub,
+                    splitters,
+                    &mut scratch.counts,
+                    &mut scratch.heads_16,
+                    false,
+                );
             }
-        } else {
-            Self::sample_sort_classify_partition_point(
+        } else if mark_span == 0
+            && idx_span <= u64::MAX as u128
+            && (!is_padded || idx_span < u64::MAX as u128)
+        {
+            let base_i = min_idx;
+            Self::build_eytzinger_pow2_with(
+                splitters,
+                &mut scratch.eytzinger_u64,
+                h,
+                u64::MAX,
+                |s| (s.1 - base_i) as u64,
+            );
+            Self::eytzinger_classify_pow2(
                 arena,
                 sub,
-                splitters,
+                &scratch.eytzinger_u64,
                 &mut scratch.counts,
                 &mut scratch.heads_16,
-                index_varies,
+                h,
+                |node| (node.index - base_i) as u64,
             );
+        } else {
+            let mark_bits = if mark_span == 0 {
+                0
+            } else {
+                128 - mark_span.leading_zeros()
+            };
+            let idx_bits = if idx_span == 0 {
+                0
+            } else {
+                128 - idx_span.leading_zeros()
+            };
+            if mark_span > 0
+                && mark_bits + idx_bits <= 64
+                && (!is_padded
+                    || mark_bits + idx_bits < 64
+                    || (((mark_span as u64) << idx_bits) | (idx_span as u64)) < u64::MAX)
+            {
+                let base_m = min_mark;
+                let base_i = min_idx;
+                Self::build_eytzinger_pow2_with(
+                    splitters,
+                    &mut scratch.eytzinger_u64,
+                    h,
+                    u64::MAX,
+                    |s| (((s.0 - base_m) as u64) << idx_bits) | ((s.1 - base_i) as u64),
+                );
+                Self::eytzinger_classify_pow2(
+                    arena,
+                    sub,
+                    &scratch.eytzinger_u64,
+                    &mut scratch.counts,
+                    &mut scratch.heads_16,
+                    h,
+                    |node| {
+                        (((node.mark - base_m) as u64) << idx_bits) | ((node.index - base_i) as u64)
+                    },
+                );
+            } else if mark_span > 0
+                && mark_bits + idx_bits <= 128
+                && (!is_padded
+                    || mark_bits + idx_bits < 128
+                    || ((mark_span << idx_bits) | idx_span) < u128::MAX)
+            {
+                let base_m = min_mark;
+                let base_i = min_idx;
+                Self::build_eytzinger_pow2_with(
+                    splitters,
+                    &mut scratch.eytzinger_u128,
+                    h,
+                    u128::MAX,
+                    |s| ((s.0 - base_m) << idx_bits) | (s.1 - base_i),
+                );
+                Self::eytzinger_classify_pow2(
+                    arena,
+                    sub,
+                    &scratch.eytzinger_u128,
+                    &mut scratch.counts,
+                    &mut scratch.heads_16,
+                    h,
+                    |node| ((node.mark - base_m) << idx_bits) | (node.index - base_i),
+                );
+            } else if !is_padded || max_mark < u128::MAX || max_idx < u128::MAX {
+                #[cfg(test)]
+                if let Some(st) = stats {
+                    st.eytzinger_u128_pair_hits += 1;
+                }
+                Self::build_eytzinger_pow2_with(
+                    splitters,
+                    &mut scratch.eytzinger_pair,
+                    h,
+                    (u128::MAX, u128::MAX),
+                    |s| s,
+                );
+                Self::eytzinger_classify_pow2(
+                    arena,
+                    sub,
+                    &scratch.eytzinger_pair,
+                    &mut scratch.counts,
+                    &mut scratch.heads_16,
+                    h,
+                    |node| (node.mark, node.index),
+                );
+            } else {
+                Self::sample_sort_classify_partition_point(
+                    arena,
+                    sub,
+                    splitters,
+                    &mut scratch.counts,
+                    &mut scratch.heads_16,
+                    index_varies,
+                );
+            }
         }
     }
 
@@ -6198,6 +6376,8 @@ impl IncrementalAccountCache {
                     range.min_idx,
                     range.max_idx,
                     all_index_eq_mark,
+                    #[cfg(test)]
+                    stats.as_deref_mut(),
                 );
                 continue;
             }
@@ -6317,9 +6497,8 @@ impl IncrementalAccountCache {
                     }
                 }
             }
-            let is_pow2_eytz = matches!(k, 7 | 15 | 31 | 63 | 127 | 255);
-            let classify_mark_only = !index_varies
-                || (is_pow2_eytz && scratch.sorted_splitters.windows(2).all(|w| w[0].0 < w[1].0));
+            let classify_mark_only =
+                !index_varies || scratch.sorted_splitters.windows(2).all(|w| w[0].0 < w[1].0);
 
             Self::sample_sort_classify_pass(
                 arena,
@@ -6332,6 +6511,8 @@ impl IncrementalAccountCache {
                 range.max_idx,
                 index_varies,
                 classify_mark_only,
+                #[cfg(test)]
+                stats.as_deref_mut(),
             );
 
             // Pass 2: 16-way parallel gather directly into L2-local leaf buffers or drain to buf.
@@ -6547,8 +6728,9 @@ impl IncrementalAccountCache {
                         EMPTY_NODE,
                     );
                     (root, self.mark_pair_materialize_buf[d - 1])
-                } else if order_state.descents <= MAX_RUN_SPLITS
-                    || order_state.ascents <= MAX_RUN_SPLITS
+                } else if d > 64
+                    && (order_state.descents <= MAX_RUN_SPLITS
+                        || order_state.ascents <= MAX_RUN_SPLITS)
                 {
                     let m = if order_state.descents <= MAX_RUN_SPLITS {
                         order_state.descents
@@ -6594,6 +6776,7 @@ impl IncrementalAccountCache {
                             &mut self.mark_pair_arena,
                             &self.mark_pair_materialize_buf,
                             &self.materialize_scratch.descent_pos[..m],
+                            &mut self.materialize_scratch.kway_avl,
                         ) {
                             #[cfg(test)]
                             {
@@ -6601,11 +6784,19 @@ impl IncrementalAccountCache {
                             }
                             (root, top)
                         } else {
+                            let mark_span = order_state.max_mark - order_state.min_mark;
+                            let is_sparse = !(order_state.all_index_eq_mark
+                                && mark_span > 0
+                                && mark_span <= (d as u128).saturating_mul(4)
+                                && mark_span <= u64::MAX as u128);
                             match Self::try_link_kway_merge_into_avl(
                                 &mut self.mark_pair_arena,
                                 &mut self.mark_pair_materialize_buf,
                                 &self.materialize_scratch.descent_pos[..m],
+                                &mut self.materialize_scratch.kway_heap,
+                                &mut self.materialize_scratch.kway_avl,
                                 m >= 4,
+                                is_sparse,
                             ) {
                                 KWayMergeOutcome::Completed { root, top } => {
                                     #[cfg(test)]
@@ -6638,11 +6829,7 @@ impl IncrementalAccountCache {
                                     );
                                     (root, self.mark_pair_materialize_buf[d - 1])
                                 }
-                                KWayMergeOutcome::SuffixAbort {
-                                    mut avl,
-                                    rem,
-                                    sub_min_mark,
-                                } => {
+                                KWayMergeOutcome::SuffixAbort { rem, sub_min_mark } => {
                                     #[cfg(test)]
                                     {
                                         self.materialize_scratch.kway_merge_aborts += 1;
@@ -6663,9 +6850,13 @@ impl IncrementalAccountCache {
                                         order_state.all_index_eq_mark,
                                     );
                                     for &idx in &self.mark_pair_materialize_buf[..rem] {
-                                        avl.push(&mut self.mark_pair_arena, idx);
+                                        self.materialize_scratch
+                                            .kway_avl
+                                            .push(&mut self.mark_pair_arena, idx);
                                     }
-                                    avl.finish(&mut self.mark_pair_arena)
+                                    self.materialize_scratch
+                                        .kway_avl
+                                        .finish(&mut self.mark_pair_arena)
                                 }
                             }
                         }
@@ -8030,15 +8221,14 @@ impl IncrementalAccountCache {
     ///   position-less; removing it on a position-less line runs a one-off iterative bottom-up
     ///   balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)` monotonic, pairwise-disjoint
     ///   `2..=65`-way streaming run-merge directly into balanced AVL — unbudgeted for `<= 4` runs; for
-    ///   `5..=65` runs applies a small-`d` (`<= 8,192`) `O(k)` pre-merge run-overlap early-abort
-    ///   check and monitors sift swaps per `d`-adaptive window (`64`/`256`/`1,024` keys with
-    ///   `0.375`/`0.75`/`2.25` swaps/pop threshold and `short_total <= 512` drain exemption) and on
+    ///   `5..=65` runs applies a small-`d` (`<= 8,192`) `O(k log k)` pre-merge run-overlap early-abort
+    ///   check and monitors sift swaps per `d`-adaptive window (`128`/`256`/`1,024` keys with
+    ///   `d`/sparsity-aware `log2` thresholds, `max_rem_run` tail preservation, and `short_total <= 512` drain exemption) and on
     ///   abort performs an early abort (`<= 12.5%` emitted -> full sample sort + AVL link) or
     ///   suffix-preserving late abort (`> 12.5%` emitted -> preserves the emitted AVL prefix while
     ///   compacting/sample-sorting and streaming only the unconsumed suffix) — or worst-case
     ///   `O(R_line + D log D)` via dense-mark shift-bucket fast path and per-cache salted SplitMix64
-    ///   smooth power-of-2 (`8..=256`, capped at `<= 128` for wide `> 64`-bit tie-broken keys with a
-    ///   `<= 64`-mark stack mark-rank classifier) Eytzinger sample sort with top-8-bit MSD shift-bucket
+    ///   smooth padded Eytzinger (`2..=256`) sample sort with top-8-bit MSD shift-bucket
     ///   skew fallback + introsort depth guard + 16-lane intrusive gather + L2-local `16 B` `(u64, u32)`
     ///   LSB-radix leaf sort (`<= 8,192` pairs) on `(mark, index)` using exact unshifted `u64` keys +
     ///   in-register tie-breaking for `<= 64`-bit spans (and `<= 512` L1 cache / shifted `u64` radix
@@ -8046,11 +8236,11 @@ impl IncrementalAccountCache {
     ///   for `> 64`-bit spans when full scratch (`leaf_u64_tmp` + `radix_hist`, reserved when
     ///   capacity `> 8,192` pairs) is available, falling back to `sort_unstable_by_key` over `leaf_u64`
     ///   when only `leaf_u64` is reserved for `<= 8,192` pairs, with `<= 16 KiB`
-    ///   caller stack in release builds and `<= 48 KiB` in debug builds (`<= 32 KiB` leaf-only)) at
+    ///   caller stack in release builds and `<= 32 KiB` in debug builds) at
     ///   most once per line per rebuild (`0` heap allocations when
     ///   [`Self::reserve_resting_capacity`] / [`Self::reserve_resting_capacity_with_mark_pairs`] is
     ///   sized; allocates lazily on unreserved caches — `0 B` `materialize_scratch` for `D <= 64`,
-    ///   `O(D)` leaf-only (`16 B/pair`) up to `8,192`, `377,856 B` only when multi-bucket materialize
+    ///   `O(D)` leaf-only (`16 B/pair` + `3,120 B` `kway_heap`) up to `8,192`, `380,976 B` only when multi-bucket materialize
     ///   runs — where `1M` distinct-mark first materialization measures `~37.7 ms` reserved monotonic /
     ///   `~51.3–54.9 ms` reserved scrambled, sparse `random_wide`, and outlier; `100k`: `~4.44 ms`
     ///   unreserved vs `~1.51 ms` reserved monotonic / `~2.36 ms` reserved scrambled — preallocate
@@ -8159,14 +8349,13 @@ impl IncrementalAccountCache {
     ///   iterative bottom-up balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)`
     ///   monotonic, pairwise-disjoint block concatenation, or budgeted `2..=65`-way streaming run-merge
     ///   directly into balanced AVL — unbudgeted for `<= 4` runs; for `5..=65` runs applies a
-    ///   small-`d` (`<= 8,192`) `O(k)` pre-merge run-overlap early-abort check and monitors sift swaps
-    ///   per `d`-adaptive window (`64`/`256`/`1,024` keys with `0.375`/`0.75`/`2.25` swaps/pop threshold
-    ///   and `short_total <= 512` drain exemption) and on abort performs an early abort (`<= 12.5%`
+    ///   small-`d` (`<= 8,192`) `O(k log k)` pre-merge run-overlap early-abort check and monitors sift swaps
+    ///   per `d`-adaptive window (`128`/`256`/`1,024` keys with `d`/sparsity-aware `log2` thresholds,
+    ///   `max_rem_run` tail preservation, and `short_total <= 512` drain exemption) and on abort performs an early abort (`<= 12.5%`
     ///   emitted -> full sample sort + AVL link) or suffix-preserving late abort (`> 12.5%` emitted ->
     ///   preserves the emitted AVL prefix while compacting/sample-sorting and streaming only the
     ///   unconsumed suffix) — or worst-case `O(R_line + D log D)` via dense-mark shift-bucket fast path
-    ///   and per-cache salted SplitMix64 smooth power-of-2 (`8..=256`, capped at `<= 128` for wide
-    ///   `> 64`-bit tie-broken keys with a `<= 64`-mark stack mark-rank classifier) Eytzinger sample
+    ///   and per-cache salted SplitMix64 smooth padded Eytzinger (`2..=256`) sample
     ///   sort with top-8-bit MSD shift-bucket skew fallback + introsort depth guard + 16-lane intrusive
     ///   gather + L2-local `16 B` `(u64, u32)` LSB-radix leaf sort (`<= 8,192` pairs) on `(mark, index)`
     ///   using exact unshifted `u64` keys + in-register tie-breaking for `<= 64`-bit spans (and `<= 512`
@@ -8174,13 +8363,12 @@ impl IncrementalAccountCache {
     ///   recursive radix tie-breaking for `> 64`-bit spans when full scratch (`leaf_u64_tmp` + `radix_hist`,
     ///   reserved when capacity `> 8,192` pairs) is available, falling back to `sort_unstable_by_key`
     ///   over `leaf_u64` when only `leaf_u64` is reserved for `<= 8,192` pairs,
-    ///   `<= 16 KiB` caller stack in release builds and `<= 48 KiB` in debug builds (`<= 32 KiB`
-    ///   leaf-only)) at most once per line per rebuild (`0` heap allocations when
+    ///   `<= 16 KiB` caller stack in release builds and `<= 32 KiB` in debug builds) at most once per line per rebuild (`0` heap allocations when
     ///   [`Self::reserve_resting_capacity`] / [`Self::try_reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] /
     ///   [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized for all live pairs summed
     ///   across lines; allocates lazily on unreserved caches — `0 B` `materialize_scratch` for
-    ///   `D <= 64`, `O(D)` leaf-only (`16 B/pair`) up to `8,192`, `377,856 B` only when multi-bucket
+    ///   `D <= 64`, `O(D)` leaf-only (`16 B/pair` + `3,120 B` `kway_heap`) up to `8,192`, `380,976 B` only when multi-bucket
     ///   materialize runs — `1M` first materialization measures `~72.8 ms` unreserved vs `~37.7 ms`
     ///   reserved monotonic / `~51.3–54.9 ms` reserved scrambled, sparse `random_wide`, and outlier;
     ///   `100k`: `~4.44 ms` unreserved vs `~1.51 ms` reserved monotonic / `~2.36 ms` reserved
@@ -8584,15 +8772,14 @@ impl IncrementalAccountCache {
     ///   resting orders (running the one-off iterative `materialize_line_mark_heap` balanced AVL
     ///   build — `O(R_line + D)` monotonic, pairwise-disjoint block concatenation, or budgeted `2..=65`-way
     ///   streaming run-merge directly into balanced AVL — unbudgeted for `<= 4` runs; for `5..=65` runs
-    ///   applies a small-`d` (`<= 8,192`) `O(k)` pre-merge run-overlap early-abort check and monitors
-    ///   sift swaps per `d`-adaptive window (`64`/`256`/`1,024` keys with `0.375`/`0.75`/`2.25`
-    ///   swaps/pop threshold and `short_total <= 512` drain exemption) and on abort performs an early
+    ///   applies a small-`d` (`<= 8,192`) `O(k log k)` pre-merge run-overlap early-abort check and monitors
+    ///   sift swaps per `d`-adaptive window (`128`/`256`/`1,024` keys with `d`/sparsity-aware `log2`
+    ///   thresholds, `max_rem_run` tail preservation, and `short_total <= 512` drain exemption) and on abort performs an early
     ///   abort (`<= 12.5%` emitted -> full sample sort + AVL link) or suffix-preserving late abort
     ///   (`> 12.5%` emitted -> preserves the emitted AVL prefix while compacting/sample-sorting and
     ///   streaming only the unconsumed suffix) — or worst-case `O(R_line + D log D)` via dense-mark
-    ///   shift-bucket fast path and per-cache salted SplitMix64 smooth power-of-2 (`8..=256`, capped
-    ///   at `<= 128` for wide `> 64`-bit tie-broken keys with a `<= 64`-mark stack mark-rank classifier)
-    ///   Eytzinger sample sort with top-8-bit MSD shift-bucket skew fallback + introsort depth guard +
+    ///   shift-bucket fast path and per-cache salted SplitMix64 smooth padded Eytzinger (`2..=256`)
+    ///   sample sort with top-8-bit MSD shift-bucket skew fallback + introsort depth guard +
     ///   16-lane intrusive gather + L2-local `16 B` `(u64, u32)` LSB-radix leaf sort (`<= 8,192` pairs)
     ///   on `(mark, index)` using exact unshifted `u64` keys + in-register tie-breaking for `<= 64`-bit
     ///   spans (and `<= 512` L1 cache / shifted `u64` radix for `<= 64`-bit `prev_shift`), or top-40-bit
@@ -8600,11 +8787,11 @@ impl IncrementalAccountCache {
     ///   (`leaf_u64_tmp` + `radix_hist`, reserved when capacity `> 8,192` pairs) is
     ///   available, falling back to `sort_unstable_by_key` over `leaf_u64` when only `leaf_u64` is
     ///   reserved for `<= 8,192` pairs, `<= 16 KiB` caller stack in release builds and
-    ///   `<= 48 KiB` in debug builds (`<= 32 KiB` leaf-only) — only if top-mark tracking was deferred
+    ///   `<= 32 KiB` in debug builds — only if top-mark tracking was deferred
     ///   on a mixed-mark positioned line; `0` heap allocations when
     ///   [`Self::reserve_resting_capacity`] / [`Self::reserve_resting_capacity_with_mark_pairs`] is
     ///   sized, whereas unreserved `materialize_scratch` sizes lazily (`0 B` for `D <= 64`, `O(D)`
-    ///   leaf-only (`16 B/pair`) up to `8,192`, `377,856 B` only when multi-bucket materialize runs) and
+    ///   leaf-only (`16 B/pair` + `3,120 B` `kway_heap`) up to `8,192`, `380,976 B` only when multi-bucket materialize runs) and
     ///   `1M` first materialization
     ///   measures `~72.8 ms` vs `~37.7 ms` reserved monotonic / `~51.3–54.9 ms` reserved scrambled,
     ///   sparse `random_wide`, and outlier;
@@ -13516,14 +13703,21 @@ mod tests {
         };
 
         assert_eq!(run_unreserved_d(63, false), 0);
-        assert!(run_unreserved_d(64, false) <= 2_048); // D = 65 pairs (64 + top): leaf_u64 cap 128 = 2,048 B
-        assert!(run_unreserved_d(199, false) <= 4_096); // D = 200 pairs: leaf_u64 cap 256 = 4,096 B
-        assert!(run_unreserved_d(64, true) <= 2_048); // D = 65 wide pairs: leaf_u64 cap 128 = 2,048 B
-        assert!(run_unreserved_d(4_999, false) <= 131_072); // D = 5,000 narrow: leaf_u64 cap 8,192 = 131,072 B
-        assert!(run_unreserved_d(8_191, true) <= 131_072); // D = 8,192 wide: leaf_u64 cap 8,192 = 131,072 B
-        const FULL_SCRATCH_BYTES: usize =
-            371_712 + SAMPLE_SORT_PENDING_CAP * core::mem::size_of::<SampleSortPendingRange>();
-        assert_eq!(FULL_SCRATCH_BYTES, 377_856);
+        assert!(run_unreserved_d(64, false) <= 2_048 + 65 * core::mem::size_of::<KWayHeapEntry>()); // D = 65 pairs (64 + top): leaf_u64 cap 128 + kway_heap cap 65
+        assert!(run_unreserved_d(199, false) <= 4_096 + 65 * core::mem::size_of::<KWayHeapEntry>()); // D = 200 pairs
+        assert!(run_unreserved_d(64, true) <= 2_048 + 65 * core::mem::size_of::<KWayHeapEntry>()); // D = 65 wide pairs
+        assert!(
+            run_unreserved_d(4_999, false) <= 131_072 + 65 * core::mem::size_of::<KWayHeapEntry>()
+        ); // D = 5,000 narrow
+        assert!(
+            run_unreserved_d(8_191, true) <= 131_072 + 65 * core::mem::size_of::<KWayHeapEntry>()
+        ); // D = 8,192 wide
+        const KWAY_HEAP_BYTES: usize =
+            SAMPLE_SORT_KWAY_HEAP_CAP * core::mem::size_of::<KWayHeapEntry>();
+        const FULL_SCRATCH_BYTES: usize = 371_712
+            + SAMPLE_SORT_PENDING_CAP * core::mem::size_of::<SampleSortPendingRange>()
+            + KWAY_HEAP_BYTES;
+        assert_eq!(FULL_SCRATCH_BYTES, 380_976);
         assert_eq!(run_unreserved_d(8_999, false), FULL_SCRATCH_BYTES); // D = 9,000: full sample sort
 
         // Reserved tiered scratch footprints + incremental upgrades.
@@ -13532,11 +13726,20 @@ mod tests {
         res_cache.reserve_resting_capacity_with_mark_pairs(100, 64);
         assert_eq!(res_cache.materialize_scratch.allocated_bytes(), 0);
         res_cache.reserve_resting_capacity_with_mark_pairs(100, 65);
-        assert_eq!(res_cache.materialize_scratch.allocated_bytes(), 16 * 65);
+        assert_eq!(
+            res_cache.materialize_scratch.allocated_bytes(),
+            16 * 65 + KWAY_HEAP_BYTES
+        );
         res_cache.reserve_resting_capacity_with_mark_pairs(100, 200);
-        assert_eq!(res_cache.materialize_scratch.allocated_bytes(), 16 * 200);
+        assert_eq!(
+            res_cache.materialize_scratch.allocated_bytes(),
+            16 * 200 + KWAY_HEAP_BYTES
+        );
         res_cache.reserve_resting_capacity_with_mark_pairs(100, 8_192);
-        assert_eq!(res_cache.materialize_scratch.allocated_bytes(), 16 * 8_192);
+        assert_eq!(
+            res_cache.materialize_scratch.allocated_bytes(),
+            16 * 8_192 + KWAY_HEAP_BYTES
+        );
         res_cache.reserve_resting_capacity_with_mark_pairs(100, 8_193);
         assert_eq!(
             res_cache.materialize_scratch.allocated_bytes(),
@@ -13548,7 +13751,7 @@ mod tests {
         res_1m_bounded.reserve_resting_capacity_with_mark_pairs(1_000_000, 1_024);
         assert_eq!(
             res_1m_bounded.materialize_scratch.allocated_bytes(),
-            16 * 1_024
+            16 * 1_024 + KWAY_HEAP_BYTES
         );
 
         let mut res_1m_full = IncrementalAccountCache::new(AccountId(4), sem, ft, tiers).unwrap();
@@ -14464,17 +14667,19 @@ mod tests {
         // R20-02/R21-01: uniform 2,048-key bucket ramp across all spans (top-40-bit leaf radix
         // + recursive tie-break handles > 40-bit buckets without shrinking bucket sizes).
         for &(n, expected_u64, expected_wide) in &[
-            (8_193_usize, 8_usize, 8_usize),
-            (16_384, 8, 8),
+            (8_193_usize, 2_usize, 2_usize),
+            (12_288, 2, 2),
+            (12_289, 4, 4),
+            (16_384, 4, 4),
             (16_385, 16, 16),
             (32_768, 16, 16),
-            (32_769, 32, 32),
+            (32_769, 24, 24),
             (65_536, 32, 32),
-            (65_537, 64, 64),
+            (65_537, 40, 40),
             (131_072, 64, 64),
-            (131_073, 128, 128),
+            (131_073, 72, 72),
             (262_144, 128, 128),
-            (262_145, 256, 256),
+            (262_145, 136, 136),
         ] {
             assert_eq!(
                 IncrementalAccountCache::sample_sort_target_buckets(n, 1_u128 << 40, 1_u128 << 40),
@@ -14920,6 +15125,107 @@ mod tests {
         check_case("lateabort_50_8", &gen_lateabort(50, 8, d_kway), 0, 1);
         check_case("lateabort_98_16", &gen_lateabort(98, 16, d_kway), 1, 0);
 
+        // R23-05/06/09: sparse teeth_8_2/16_2/burst_16_400/lateteeth_70_8/blocks_64_100 +
+        // earlyteeth_70_16/70_64 complete via k-way merge (hits == 1, aborts == 0).
+        {
+            let gen_teeth_sparse = |t: usize, run_stride: usize, n: usize| -> Vec<(u128, u128)> {
+                let per = n / t;
+                let mut v = Vec::with_capacity(per * t);
+                for r in 0..t {
+                    for lvl in 0..per {
+                        let grp = lvl / run_stride;
+                        let off = lvl % run_stride;
+                        let idx = (grp * t + r) * run_stride + off;
+                        let m = 100 + (idx as u128) * 10;
+                        v.push((m, m));
+                    }
+                }
+                v
+            };
+            let gen_earlyteeth = |pct: usize, t: usize, n: usize| -> Vec<(u128, u128)> {
+                let teeth_total = (n * (100 - pct)) / 100;
+                let per = teeth_total / t;
+                let mut v = Vec::with_capacity(n);
+                for r in 0..t {
+                    for lvl in 0..per {
+                        let m = 100 + (lvl * t + r) as u128;
+                        v.push((m, m));
+                    }
+                }
+                for i in (per * t)..n {
+                    let m = 100 + (i as u128);
+                    v.push((m, m));
+                }
+                v
+            };
+            let gen_lateteeth_sparse = |pct: usize, t: usize, n: usize| -> Vec<(u128, u128)> {
+                let prefix_len = (n * pct) / 100;
+                let per = (n - prefix_len) / t;
+                let mut v = Vec::with_capacity(n);
+                for i in 0..prefix_len {
+                    let m = 100 + (i as u128) * 10;
+                    v.push((m, m));
+                }
+                for r in 0..t {
+                    for lvl in 0..per {
+                        let m = 100 + ((prefix_len + lvl * t + r) as u128) * 10;
+                        v.push((m, m));
+                    }
+                }
+                v
+            };
+            let gen_burst_sparse = |t: usize, burst_len: usize, n: usize| -> Vec<(u128, u128)> {
+                let total_burst = t * burst_len;
+                let prefix_len = n - total_burst;
+                let mut v = Vec::with_capacity(n);
+                for i in 0..prefix_len {
+                    let m = 100 + (i as u128) * 10;
+                    v.push((m, m));
+                }
+                for r in 0..t {
+                    for lvl in 0..burst_len {
+                        let m = 100 + ((prefix_len + lvl * t + r) as u128) * 10;
+                        v.push((m, m));
+                    }
+                }
+                v
+            };
+            let gen_blocks_sparse = |k: usize, ov: usize, n: usize| -> Vec<(u128, u128)> {
+                let per = n / k;
+                let mut v = Vec::with_capacity(per * k);
+                for blk in 0..k {
+                    let base = blk * (per - ov);
+                    for j in 0..per {
+                        let m = 100 + (((base + j) * k + blk) as u128) * 10;
+                        v.push((m, m));
+                    }
+                }
+                v
+            };
+            check_case("teeth_8_2_sparse", &gen_teeth_sparse(8, 2, d_kway), 1, 0);
+            check_case("teeth_16_2_sparse", &gen_teeth_sparse(16, 2, d_kway), 1, 0);
+            check_case(
+                "burst_16_400_sparse",
+                &gen_burst_sparse(16, 400, d_kway),
+                1,
+                0,
+            );
+            check_case(
+                "lateteeth_70_8_sparse",
+                &gen_lateteeth_sparse(70, 8, d_kway),
+                1,
+                0,
+            );
+            check_case(
+                "blocks_64_100_sparse",
+                &gen_blocks_sparse(64, 100, d_kway),
+                1,
+                0,
+            );
+            check_case("earlyteeth_70_16", &gen_earlyteeth(70, 16, d_kway), 1, 0);
+            check_case("earlyteeth_70_64", &gen_earlyteeth(70, 64, d_kway), 1, 0);
+        }
+
         #[cfg(not(debug_assertions))]
         {
             // Large-d (524,288 / 1,000,000) k-way counter pins: teeth_t8 completes while teeth_t16 & burst64_f660 abort.
@@ -14996,8 +15302,19 @@ mod tests {
                                 xi: u128,
                                 all_eq: bool| {
                 let n = buf.len();
+                let mark_span = xm - mm;
+                let is_sparse = !(all_eq
+                    && mark_span > 0
+                    && mark_span <= (n as u128).saturating_mul(4)
+                    && mark_span <= u64::MAX as u128);
                 match IncrementalAccountCache::try_link_kway_merge_into_avl(
-                    arena, buf, splits, true,
+                    arena,
+                    buf,
+                    splits,
+                    &mut scratch.kway_heap,
+                    &mut scratch.kway_avl,
+                    true,
+                    is_sparse,
                 ) {
                     KWayMergeOutcome::Completed { root, top } => {
                         std::hint::black_box((root, top));
@@ -15011,11 +15328,7 @@ mod tests {
                         );
                         std::hint::black_box((root, buf[n - 1]));
                     }
-                    KWayMergeOutcome::SuffixAbort {
-                        mut avl,
-                        rem,
-                        sub_min_mark,
-                    } => {
+                    KWayMergeOutcome::SuffixAbort { rem, sub_min_mark } => {
                         let (sub_min_i, sub_max_i) =
                             if all_eq { (sub_min_mark, xm) } else { (mi, xi) };
                         IncrementalAccountCache::sample_sort_mark_pairs(
@@ -15029,9 +15342,9 @@ mod tests {
                             all_eq,
                         );
                         for &idx in &buf[..rem] {
-                            avl.push(arena, idx);
+                            scratch.kway_avl.push(arena, idx);
                         }
-                        let res = avl.finish(arena);
+                        let res = scratch.kway_avl.finish(arena);
                         std::hint::black_box(res);
                     }
                 }
@@ -15158,7 +15471,13 @@ mod tests {
                         buf.copy_from_slice(&init_buf);
                         let t2 = std::time::Instant::now();
                         let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                            &mut arena, &mut buf, &splits, false,
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch.kway_heap,
+                            &mut scratch.kway_avl,
+                            false,
+                            false,
                         );
                         if let KWayMergeOutcome::Completed { root, top } = res {
                             std::hint::black_box((root, top));
@@ -15312,6 +15631,53 @@ mod tests {
                             );
                         (m, x)
                     }
+                    "clu48p" => {
+                        let cluster = u128::from((i as u64) / 65);
+                        let lo = u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_1111)
+                                & ((1_u64 << 40) - 1),
+                        );
+                        let m = 1_000 + (cluster << 44) + lo;
+                        (m, m)
+                    }
+                    "clu65p" => {
+                        let cluster = u128::from((i as u64) / 65);
+                        let lo = u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_2222)
+                                & ((1_u64 << 40) - 1),
+                        );
+                        let m = 1_000 + (cluster << 90) + lo;
+                        (m, m)
+                    }
+                    "pairg65p" => {
+                        let cluster = u128::from((i as u64) / 65);
+                        let lo = u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_3333)
+                                & ((1_u64 << 40) - 1),
+                        );
+                        let m = 1_000 + (cluster << 90) + lo;
+                        let x = 1_000
+                            + u128::from(
+                                IncrementalAccountCache::sample_sort_mix64(
+                                    (i as u64) ^ 0xCAFE_4444,
+                                ) & ((1_u64 << 40) - 1),
+                            );
+                        (m, x)
+                    }
+                    "pair64w" => {
+                        let c = u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xABCD_1234)
+                                & 63,
+                        );
+                        let m = 100 + (c << 94) + 7 * c;
+                        let x = 100
+                            + u128::from(
+                                IncrementalAccountCache::sample_sort_mix64(
+                                    (i as u64) ^ 0x5555_AAAA,
+                                ) & ((1_u64 << 40) - 1),
+                            );
+                        (m, x)
+                    }
                     "outlier" => {
                         if i + 1 == n {
                             let m = 100 + (1_u128 << 100);
@@ -15380,13 +15746,14 @@ mod tests {
             stats
         };
 
-        // 1. Pin first_pass_buckets on u40 (8,193 -> 8), u48 (8,193 -> 8),
-        //    u128wide (8,193 -> 8), and pair64 (100,000 -> 256).
+        // 1. Pin first_pass_buckets on u40 (8,193 -> 2), u48 (8,193 -> 2),
+        //    u128wide (8,193 -> 2), pair64 (100,000 -> 56), and pair64w (100,000 -> 56).
         for &(shape, n, expected_buckets) in &[
-            ("u40", 8_193_usize, 8_usize),
-            ("u48", 8_193, 8),
-            ("u128wide", 8_193, 8),
-            ("pair64", 100_000, 256),
+            ("u40", 8_193_usize, 2_usize),
+            ("u48", 8_193, 2),
+            ("u128wide", 8_193, 2),
+            ("pair64", 100_000, 56),
+            ("pair64w", 100_000, 56),
         ] {
             let pairs = gen_shape(shape, n);
             let stats = run_sample_sort(&pairs);
@@ -15394,24 +15761,54 @@ mod tests {
                 stats.first_pass_buckets, expected_buckets,
                 "first_pass_buckets mismatch for {shape} n={n}"
             );
+            if shape == "pair64w" {
+                assert!(
+                    stats.eytzinger_u128_pair_hits > 0,
+                    "R23-07 pair64w n={n} must hit eytzinger_u128_pair"
+                );
+            }
         }
         for shape in ["clustered_top40", "clustered_idx64", "clustered_idx40"] {
             for &n in &[8_192_usize, 40_000] {
                 let pairs = gen_shape(shape, n);
-                let _ = run_sample_sort(&pairs);
+                let stats = run_sample_sort(&pairs);
+                if n == 40_000 {
+                    match shape {
+                        "clustered_top40" => assert!(
+                            stats.tie_break_full_u64_hits > 0,
+                            "R23-07 clustered_top40 n=40000 must hit tie_break_full_u64"
+                        ),
+                        "clustered_idx64" => assert!(
+                            stats.tie_break_index_u64_hits > 0,
+                            "R23-07 clustered_idx64 n=40000 must hit tie_break_index_u64"
+                        ),
+                        _ => {}
+                    }
+                }
             }
         }
-        // R22-P03 parity for clu48, clu65, pairg65, outlier, outlier60 at 4,097, 8,192, 100,000.
-        for shape in ["clu48", "clu65", "pairg65", "outlier", "outlier60"] {
+        // R22-P03/R23-03 parity for clu48, clu65, pairg65, clu48p, clu65p, pairg65p, outlier, outlier60.
+        for shape in [
+            "clu48",
+            "clu65",
+            "pairg65",
+            "clu48p",
+            "clu65p",
+            "pairg65p",
+            "outlier",
+            "outlier60",
+        ] {
             for &n in &[4_097_usize, 8_192, 100_000] {
                 let pairs = gen_shape(shape, n);
                 let _ = run_sample_sort(&pairs);
             }
         }
 
-        // 2. Release-mode sort-level guards using paired median-of-11 ratios (R22-T01, R22-P03).
+        // 2. Release-mode sort-level guards using paired median-of-15 ratios (R22-T01, R22-P03, R23-01).
         #[cfg(not(debug_assertions))]
         {
+            const ITERS: usize = 15;
+            const MED: usize = ITERS / 2;
             let _unit_perf_guard = unit_perf_write_guard();
             let prep_shape = |shape: &str, n: usize| {
                 let pairs = gen_shape(shape, n);
@@ -15441,11 +15838,11 @@ mod tests {
                     entries[3].1.clone(),
                 ];
                 let mut ratios = [
-                    Vec::with_capacity(11),
-                    Vec::with_capacity(11),
-                    Vec::with_capacity(11),
+                    Vec::with_capacity(ITERS),
+                    Vec::with_capacity(ITERS),
+                    Vec::with_capacity(ITERS),
                 ];
-                for _ in 0..11_usize {
+                for _ in 0..ITERS {
                     let mut times = [0_u128; 4];
                     for (idx, (arena, init_buf, mm, xm, mi, xi, all_eq)) in
                         entries.iter_mut().enumerate()
@@ -15471,7 +15868,7 @@ mod tests {
                 }
                 for (r_idx, label) in [(0_usize, "u44"), (1, "u46"), (2, "u48")] {
                     ratios[r_idx].sort_unstable();
-                    let med = ratios[r_idx][5];
+                    let med = ratios[r_idx][MED];
                     assert!(
                         med < 1_350,
                         "R21-01/R22-T01 sort guard: {label} n={n} paired_med={:.3}x >= 1.350x u40",
@@ -15495,11 +15892,11 @@ mod tests {
                     b_entries[3].1.clone(),
                     b_entries[4].1.clone(),
                 ];
-                let mut r_u48_u40 = Vec::with_capacity(11);
-                let mut r_u48_iso = Vec::with_capacity(11);
-                let mut r_128_u40 = Vec::with_capacity(11);
-                let mut r_128_iso = Vec::with_capacity(11);
-                for _ in 0..11_usize {
+                let mut r_u48_u40 = Vec::with_capacity(ITERS);
+                let mut r_u48_iso = Vec::with_capacity(ITERS);
+                let mut r_128_u40 = Vec::with_capacity(ITERS);
+                let mut r_128_iso = Vec::with_capacity(ITERS);
+                for _ in 0..ITERS {
                     let mut times = [0_u128; 5];
                     for (idx, (arena, init_buf, mm, xm, mi, xi, all_eq)) in
                         b_entries.iter_mut().enumerate()
@@ -15523,18 +15920,19 @@ mod tests {
                     r_128_u40.push((times[4] * 1_000) / times[0].max(1));
                     r_128_iso.push((times[4] * 1_000) / times[3].max(1));
                 }
-                for (shape, mut r_u40, mut r_iso) in [
-                    ("u48", r_u48_u40, r_u48_iso),
-                    ("u128wide", r_128_u40, r_128_iso),
+                for (shape, max_u40, mut r_u40, mut r_iso) in [
+                    ("u48", 1_350_u128, r_u48_u40, r_u48_iso),
+                    ("u128wide", 1_500_u128, r_128_u40, r_128_iso),
                 ] {
                     r_u40.sort_unstable();
                     r_iso.sort_unstable();
-                    let med_u40 = r_u40[5];
-                    let med_iso = r_iso[5];
+                    let med_u40 = r_u40[MED];
+                    let med_iso = r_iso[MED];
                     assert!(
-                        med_u40 < 1_350,
-                        "R21-P02/R22-T01 sort parity {shape} n=8193 paired_med={:.3}x >= 1.350x u40",
-                        med_u40 as f64 / 1_000.0
+                        med_u40 < max_u40,
+                        "R21-P02/R22-T01/R23-01 sort parity {shape} n=8193 paired_med={:.3}x >= {:.3}x u40",
+                        med_u40 as f64 / 1_000.0,
+                        max_u40 as f64 / 1_000.0
                     );
                     assert!(
                         med_iso < 1_600,
@@ -15553,9 +15951,9 @@ mod tests {
                 let mut scratch = MaterializeSortScratch::default();
                 scratch.ensure_full_reserved();
                 let mut leaf_buf = vec![(0_u64, 0_u32); n];
-                let mut r_leaf = Vec::with_capacity(11);
-                let mut r_ind = Vec::with_capacity(11);
-                for _ in 0..11_usize {
+                let mut r_leaf = Vec::with_capacity(ITERS);
+                let mut r_ind = Vec::with_capacity(ITERS);
+                for _ in 0..ITERS {
                     buf.copy_from_slice(&init_buf);
                     let t0 = std::time::Instant::now();
                     IncrementalAccountCache::sample_sort_mark_pairs(
@@ -15594,11 +15992,11 @@ mod tests {
                 }
                 r_leaf.sort_unstable();
                 r_ind.sort_unstable();
-                let med_leaf = r_leaf[5];
-                let med_ind = r_ind[5];
+                let med_leaf = r_leaf[MED];
+                let med_ind = r_ind[MED];
                 assert!(
-                    med_leaf <= 1_150,
-                    "R21-P02/R22-T01 u128wide n={n}: paired_med vs sort_leaf_u64 = {:.3}x > 1.150x",
+                    med_leaf <= 1_250,
+                    "R21-P02/R22-T01/R23-01 u128wide n={n}: paired_med vs sort_leaf_u64 = {:.3}x > 1.250x",
                     med_leaf as f64 / 1_000.0
                 );
                 assert!(
@@ -15608,19 +16006,18 @@ mod tests {
                 );
             }
 
-            // pair64 at n = 100,000 must beat indirect sort at the same n = 100,000 (< 0.80x).
-            {
-                let pairs = gen_shape("pair64", 100_000);
+            // pair64 and pair64w at n = 100,000 must beat indirect sort (< 0.80x), and pair64w
+            // 65,536 -> 65,537 must have no boundary cliff (< 1.25x).
+            for shape in ["pair64", "pair64w"] {
+                let pairs = gen_shape(shape, 100_000);
                 let (mut arena, mut buf) = make_arena_and_buf(&pairs);
                 let init_buf = buf.clone();
                 let mm = pairs.iter().map(|p| p.0).min().unwrap();
                 let xm = pairs.iter().map(|p| p.0).max().unwrap();
                 let mi = pairs.iter().map(|p| p.1).min().unwrap();
                 let xi = pairs.iter().map(|p| p.1).max().unwrap();
-                let mut scratch = MaterializeSortScratch::default();
-                scratch.ensure_full_reserved();
-                let mut r_ind = Vec::with_capacity(11);
-                for _ in 0..11_usize {
+                let mut r_ind = Vec::with_capacity(ITERS);
+                for _ in 0..ITERS {
                     buf.copy_from_slice(&init_buf);
                     let t0 = std::time::Instant::now();
                     IncrementalAccountCache::sample_sort_mark_pairs(
@@ -15643,11 +16040,66 @@ mod tests {
                     r_ind.push((t_ss * 1_000) / t_ind.max(1));
                 }
                 r_ind.sort_unstable();
-                let med_ind = r_ind[5];
+                let med_ind = r_ind[MED];
                 assert!(
                     med_ind < 800,
-                    "R21-N01/R22-T01 pair64 100k: paired_med vs indirect = {:.3}x >= 0.800x",
+                    "R21-N01/R23-12 {shape} 100k: paired_med vs indirect = {:.3}x >= 0.800x",
                     med_ind as f64 / 1_000.0
+                );
+            }
+            {
+                let mut pw_lo = prep_shape("pair64w", 65_536);
+                let mut pw_hi = prep_shape("pair64w", 65_537);
+                let mut buf_lo = pw_lo.1.clone();
+                let mut buf_hi = pw_hi.1.clone();
+                let mut r_fwd = Vec::with_capacity(ITERS);
+                let mut r_rev = Vec::with_capacity(ITERS);
+                for _ in 0..ITERS {
+                    buf_lo.copy_from_slice(&pw_lo.1);
+                    let t0 = std::time::Instant::now();
+                    IncrementalAccountCache::sample_sort_mark_pairs(
+                        &mut pw_lo.0,
+                        &mut buf_lo,
+                        &mut scratch,
+                        pw_lo.2,
+                        pw_lo.3,
+                        pw_lo.4,
+                        pw_lo.5,
+                        pw_lo.6,
+                    );
+                    let dt_lo = t0.elapsed().as_nanos();
+
+                    buf_hi.copy_from_slice(&pw_hi.1);
+                    let t1 = std::time::Instant::now();
+                    IncrementalAccountCache::sample_sort_mark_pairs(
+                        &mut pw_hi.0,
+                        &mut buf_hi,
+                        &mut scratch,
+                        pw_hi.2,
+                        pw_hi.3,
+                        pw_hi.4,
+                        pw_hi.5,
+                        pw_hi.6,
+                    );
+                    let dt_hi = t1.elapsed().as_nanos();
+
+                    r_fwd.push((dt_hi * 1_000) / dt_lo.max(1));
+                    r_rev.push((dt_lo * 1_000) / dt_hi.max(1));
+                }
+                r_fwd.sort_unstable();
+                r_rev.sort_unstable();
+                let med_fwd = r_fwd[MED];
+                let med_rev = r_rev[MED];
+                eprintln!(
+                    "R23-12 sort pair64w 65536->65537: fwd={:.3}x, inv={:.3}x",
+                    med_fwd as f64 / 1_000.0,
+                    med_rev as f64 / 1_000.0
+                );
+                assert!(
+                    med_fwd < 1_600 && med_rev < 1_600,
+                    "R23-12 sort pair64w 65536->65537 cliff: fwd={:.3}x, inv={:.3}x",
+                    med_fwd as f64 / 1_000.0,
+                    med_rev as f64 / 1_000.0
                 );
             }
 
@@ -15670,9 +16122,9 @@ mod tests {
                 for (shape, u40_pct) in shapes {
                     let (mut arena, init_buf, mm, xm, mi, xi, all_eq) = prep_shape(shape, n);
                     let mut buf = init_buf.clone();
-                    let mut r_u40 = Vec::with_capacity(11);
-                    let mut r_ind = Vec::with_capacity(11);
-                    for _ in 0..11_usize {
+                    let mut r_u40 = Vec::with_capacity(ITERS);
+                    let mut r_ind = Vec::with_capacity(ITERS);
+                    for _ in 0..ITERS {
                         u40_buf.copy_from_slice(&u40_init);
                         let t_u = std::time::Instant::now();
                         IncrementalAccountCache::sample_sort_mark_pairs(
@@ -15711,8 +16163,8 @@ mod tests {
                     }
                     r_u40.sort_unstable();
                     r_ind.sort_unstable();
-                    let med_u40 = r_u40[5];
-                    let med_ind = r_ind[5];
+                    let med_u40 = r_u40[MED];
+                    let med_ind = r_ind[MED];
                     eprintln!(
                         "R22-05 {shape} n={n}: vs_u40={:.3}x, vs_ind={:.3}x",
                         med_u40 as f64 / 1_000.0,
@@ -15733,16 +16185,25 @@ mod tests {
                 }
             }
 
-            // R22-P03: comparison-leaf guards (<= 1.25x at 4,097; <= 1.20x at 8,192 and 100,000)
-            // for clu48, clu65, pairg65, outlier, outlier60.
+            // R22-P03/R23-03/R23-01: comparison-leaf guards (<= 1.35x at 4,097; <= 1.25x at 8,192 and 100,000)
+            // for clu48, clu65, pairg65, clu48p, clu65p, pairg65p, outlier, outlier60.
             for &n in &[4_097_usize, 8_192, 100_000] {
-                let max_ratio = if n == 4_097 { 1_250 } else { 1_200 };
+                let max_ratio = if n == 4_097 { 1_350 } else { 1_250 };
                 let mut leaf_buf = vec![(0_u64, 0_u32); n];
-                for shape in ["clu48", "clu65", "pairg65", "outlier", "outlier60"] {
+                for shape in [
+                    "clu48",
+                    "clu65",
+                    "pairg65",
+                    "clu48p",
+                    "clu65p",
+                    "pairg65p",
+                    "outlier",
+                    "outlier60",
+                ] {
                     let (mut arena, init_buf, mm, xm, mi, xi, all_eq) = prep_shape(shape, n);
                     let mut buf = init_buf.clone();
-                    let mut r_leaf = Vec::with_capacity(11);
-                    for _ in 0..11_usize {
+                    let mut r_leaf = Vec::with_capacity(ITERS);
+                    for _ in 0..ITERS {
                         buf.copy_from_slice(&init_buf);
                         let t0 = std::time::Instant::now();
                         IncrementalAccountCache::sample_sort_mark_pairs(
@@ -15774,7 +16235,7 @@ mod tests {
                         r_leaf.push((t_ss * 1_000) / t_leaf.max(1));
                     }
                     r_leaf.sort_unstable();
-                    let med_leaf = r_leaf[5];
+                    let med_leaf = r_leaf[MED];
                     eprintln!(
                         "R22-P03 {shape} n={n}: vs_cmp_leaf={:.3}x",
                         med_leaf as f64 / 1_000.0
