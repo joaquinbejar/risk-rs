@@ -3588,6 +3588,7 @@ fn issue140_n10_03_active_lines_sparse_rebuild_after_mass_posless_cancel() {
 
     let mut min_first_us = u128::MAX;
     let mut min_second_us = u128::MAX;
+    let mut first_samples = Vec::with_capacity(rounds);
     for r in 0..rounds {
         let base_epoch = 1 + (r as u64) * 3;
         cache.rebuild(&[], &peak_orders, base_epoch);
@@ -3611,9 +3612,12 @@ fn issue140_n10_03_active_lines_sparse_rebuild_after_mass_posless_cancel() {
         };
         min_first_us = min_first_us.min(first_us);
         min_second_us = min_second_us.min(second_us);
+        first_samples.push(first_us);
     }
+    first_samples.sort_unstable();
+    let med_first_us = first_samples[first_samples.len() / 2];
     eprintln!(
-        "N10-03 L_peak={l_peak}: min_first_rebuild={min_first_us} us, min_second_rebuild={min_second_us} us"
+        "N10-03 L_peak={l_peak}: min_first_rebuild={min_first_us} us, med_first_rebuild={med_first_us} us, min_second_rebuild={min_second_us} us"
     );
 
     #[cfg(not(debug_assertions))]
@@ -3621,6 +3625,10 @@ fn issue140_n10_03_active_lines_sparse_rebuild_after_mass_posless_cancel() {
         assert!(
             min_first_us < 100,
             "first rebuild after {l_peak} position-less line cancels took {min_first_us} us (expected < 100 us)"
+        );
+        assert!(
+            med_first_us < 150,
+            "median first rebuild after {l_peak} position-less line cancels took {med_first_us} us (expected < 150 us)"
         );
     }
 
