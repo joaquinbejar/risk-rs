@@ -1419,6 +1419,7 @@ const SAMPLE_SORT_HEADS_LEN: usize = SAMPLE_SORT_BUCKETS * SAMPLE_SORT_LANES;
 const SAMPLE_SORT_LEAF_U64_CAP: usize = 8_192;
 const SAMPLE_SORT_LEAF_U128_CAP: usize = 4_096;
 const SAMPLE_SORT_RADIX_HIST_LEN: usize = 8 * 256;
+const SAMPLE_SORT_PENDING_CAP: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 struct MaterializeSortScratch {
@@ -1433,6 +1434,7 @@ struct MaterializeSortScratch {
     leaf_u64_tmp: Vec<(u64, u32)>,
     radix_hist: Vec<u16>,
     leaf_u128: Vec<(u128, u128, u32)>,
+    pending: Vec<SampleSortPendingRange>,
 }
 
 impl MaterializeSortScratch {
@@ -1448,6 +1450,7 @@ impl MaterializeSortScratch {
             && self.leaf_u64_tmp.capacity() >= SAMPLE_SORT_LEAF_U64_CAP
             && self.radix_hist.capacity() >= SAMPLE_SORT_RADIX_HIST_LEN
             && self.leaf_u128.capacity() >= SAMPLE_SORT_LEAF_U128_CAP
+            && self.pending.capacity() >= SAMPLE_SORT_PENDING_CAP
     }
 
     fn is_reserved_for(&self, target_mp_arena: usize) -> bool {
@@ -1495,6 +1498,7 @@ impl MaterializeSortScratch {
         Self::try_reserve_exact_vec(&mut self.leaf_u64_tmp, SAMPLE_SORT_LEAF_U64_CAP)?;
         Self::try_reserve_exact_vec(&mut self.radix_hist, SAMPLE_SORT_RADIX_HIST_LEN)?;
         Self::try_reserve_exact_vec(&mut self.leaf_u128, SAMPLE_SORT_LEAF_U128_CAP)?;
+        Self::try_reserve_exact_vec(&mut self.pending, SAMPLE_SORT_PENDING_CAP)?;
         Ok(())
     }
 
@@ -1535,6 +1539,7 @@ impl MaterializeSortScratch {
                 * core::mem::size_of::<(u64, u32)>()
             + self.radix_hist.capacity() * core::mem::size_of::<u16>()
             + self.leaf_u128.capacity() * core::mem::size_of::<(u128, u128, u32)>()
+            + self.pending.capacity() * core::mem::size_of::<SampleSortPendingRange>()
     }
 }
 
@@ -1544,12 +1549,12 @@ struct MaterializeOrderState {
     max_mark: u128,
     min_index: u128,
     max_index: u128,
-    is_asc: bool,
-    is_desc: bool,
+    descents: usize,
+    ascents: usize,
     all_index_eq_mark: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct SampleSortPendingRange {
     lo: usize,
     hi: usize,
@@ -1895,17 +1900,19 @@ struct LineOverlayMemo {
 /// to position-less; removing/replacing the unique top-mark order on a position-less mixed-mark
 /// line (or transitioning a deferred positioned line to position-less) triggers at most once per
 /// line per rebuild a one-off iterative bottom-up balanced AVL build in `materialize_line_mark_heap`
-/// (`O(R_line + D)` when monotonic, or worst-case `O(R_line + D log D)` via a dense-mark
-/// shift-bucket fast path when `max_mark - min_mark <= 2 * n` and deterministic SplitMix64
-/// 256-bucket Eytzinger sample sort with introsort progress/depth guard, 16-lane intrusive gather,
-/// and L2-local LSB-radix/full-`u128` leaf sort on `(mark, index)` using
-/// `MarkPairNode::avl_left` as a temporary lane link, keeping caller thread stack usage `< 16 KiB`
-/// even in debug builds, with `0` rotations and `0` heap allocations when
+/// (`O(R_line + D)` when monotonic or near-monotonic, or worst-case `O(R_line + D log D)` via a
+/// dense-mark shift-bucket fast path when `max_mark - min_mark <= 4 * n` and deterministic
+/// SplitMix64 256-bucket Eytzinger sample sort with introsort progress/depth guard, 16-lane
+/// intrusive gather, and L2-local LSB-radix/full-`u128` leaf sort on `(mark, index)` using
+/// `MarkPairNode::avl_left` as a temporary lane link, keeping caller thread stack usage
+/// `<= 16 KiB` in release builds and `<= 16 KiB` in debug for `D <= 4,096` / `8,192` leaf sort
+/// (`<= 24 KiB` in debug for multi-bucket sample sort), with `0` rotations and `0` heap allocations
+/// when
 /// [`Self::reserve_resting_capacity`], [`Self::try_reserve_resting_capacity`],
 /// [`Self::reserve_resting_capacity_with_mark_pairs`], or
 /// [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized; allocates lazily on
 /// unreserved caches — `0 B` `materialize_scratch` for `D <= 64`, `O(D)` leaf-only up to `4,096` /
-/// `8,192`, and `568,320 B` only when multi-bucket materialize runs — or if live pairs across all
+/// `8,192`, and `574,464 B` only when multi-bucket materialize runs — or if live pairs across all
 /// lines exceed `reserved_mark_pair_capacity`), with subsequent top removals running in worst-case
 /// `O(log D)`. On a `1M`-record distinct-mark line, first-top-cancel
 /// materialization measures `~37.7 ms` reserved monotonic, `~51.8 ms` dense scrambled, `~54.9 ms`
@@ -1917,9 +1924,8 @@ struct LineOverlayMemo {
 /// `mark_pair_hash` recomputation via `BUCKET_HEAD_TAG` in `MarkPairNode::bucket_prev` (Tier 1
 /// whole-arena bulk `memset` or Tier 2 dense sequential zero-hash arena reset when that line owns
 /// all active mark-pair nodes; Tier 2.5a dense sequential arena scan `O(D_arena)` when
-/// `arena.len() <= 4 * D_line`, Tier 2.5b sequential bucket sweep `O(buckets)` when `arena` is
-/// sparse and `16 * D_line >= buckets`, or Tier 3 single-pass `O(D_line)` zero-hash preorder
-/// unlink in sparse multi-line books — amortized `O(1)` per distinct pair placed since the
+/// `arena.len() <= 4 * D_line`, or Tier 3 single-pass `O(D_line)` zero-hash preorder unlink in
+/// sparse multi-line books — amortized `O(1)` per distinct pair placed since the
 /// previous sync, measuring `~40.8 µs p50` / `~45.2 µs` Criterion at `10k` and `~397.1 µs p50` /
 /// `~463.1 µs` Criterion at `100k` cold multi-line).
 ///
@@ -2084,7 +2090,7 @@ impl IncrementalAccountCache {
     /// at `1_000_000` orders), plus one `64 B` `MarkPairNode`, `4 B` in `mark_pair_buckets`, and
     /// `4 B` in `mark_pair_materialize_buf` per `max_distinct_mark_pairs` (plus tiered
     /// `materialize_scratch`: `0 B` when `max_distinct_mark_pairs <= 64`, `64 * max_distinct_mark_pairs`
-    /// leaf-only bytes up to `4,096` pairs, and `568,320 B` full sample-sort scratch above `4,096`).
+    /// leaf-only bytes up to `4,096` pairs, and `574,464 B` full sample-sort scratch above `4,096`).
     /// Callers with uniform or bounded-mark books can pass a small `max_distinct_mark_pairs` (for
     /// example `1_024`, covering up to `512` uniform lines each with one off-mark quote and yielding
     /// `275.53 MiB` total at `1_000_000` orders, well under `285 MiB`).
@@ -2372,7 +2378,7 @@ impl IncrementalAccountCache {
     /// at `1_000_000` orders), plus one `64 B` `MarkPairNode`, `4 B` in `mark_pair_buckets`, and
     /// `4 B` in `mark_pair_materialize_buf` per `max_distinct_mark_pairs` (plus tiered
     /// `materialize_scratch`: `0 B` when `max_distinct_mark_pairs <= 64`, `64 * max_distinct_mark_pairs`
-    /// leaf-only bytes up to `4,096` pairs, and `568,320 B` full sample-sort scratch above `4,096`).
+    /// leaf-only bytes up to `4,096` pairs, and `574,464 B` full sample-sort scratch above `4,096`).
     /// Callers with uniform or bounded-mark books can pass a small `max_distinct_mark_pairs` (for
     /// example `1_024`, yielding `275.53 MiB` total at `1_000_000` orders, well under `285 MiB`).
     ///
@@ -2403,7 +2409,7 @@ impl IncrementalAccountCache {
     /// 2-node promotion, and dirty-line shape-chain indexing).
     ///
     /// Delegates to [`Self::try_reserve_resting_capacity_with_mark_pairs`] with
-    /// `(max_resting_orders, max_resting_orders)` (`~365.7 B/order`, `348.79 MiB` at `1_000_000`
+    /// `(max_resting_orders, max_resting_orders)` (`~365.7 B/order`, `348.80 MiB` at `1_000_000`
     /// orders) and ignores errors so out-of-range or unallocatable inputs return cleanly without
     /// panicking or aborting while leaving prior state intact. Call
     /// [`Self::reserve_resting_capacity_with_mark_pairs`] directly when a smaller distinct
@@ -2418,7 +2424,7 @@ impl IncrementalAccountCache {
     /// line per rebuild when removing the unique top-mark order on a rebuilt mixed-mark position-less
     /// line (or deferred on positioned lines until transitioning to position-less), sizing
     /// `materialize_scratch` lazily (`0 B` for `D <= 64`, `O(D)` leaf-only up to `4,096` / `8,192`,
-    /// `568,320 B` only when multi-bucket materialize runs; `1M` distinct-mark first materialization
+    /// `574,464 B` only when multi-bucket materialize runs; `1M` distinct-mark first materialization
     /// measures `~72.8 ms` cold unreserved vs `~37.7 ms` reserved monotonic / `~51.3–54.9 ms`
     /// reserved scrambled, sparse `random_wide`, and outlier; `100k`: `~4.44 ms` unreserved vs
     /// `~1.51 ms` reserved monotonic / `~2.36 ms` reserved scrambled; preallocate when
@@ -3286,51 +3292,6 @@ impl IncrementalAccountCache {
             return;
         }
 
-        // Tier 2.5b: multi-line sequential bucket sweep when the arena is sparse
-        // (`arena.len() > 4 * line_nodes`) and the bucket table is sufficiently populated
-        // (`line_nodes * 16 >= buckets.len()`), splicing out only this line's nodes with zero
-        // hashing and zero AVL traversal.
-        if line_nodes < self.mark_pair_distinct_len
-            && line_nodes.saturating_mul(16) >= self.mark_pair_buckets.len()
-        {
-            let line_u32 = line_idx as u32;
-            let mut freed = 0_usize;
-            for bucket_idx in 0..self.mark_pair_buckets.len() {
-                let mut cur = self.mark_pair_buckets[bucket_idx];
-                let mut prev = EMPTY_NODE;
-                while cur != EMPTY_NODE {
-                    let node = self.mark_pair_arena[cur as usize];
-                    let next = node.bucket_next;
-                    if node.line_idx() == line_u32 {
-                        if prev == EMPTY_NODE {
-                            self.mark_pair_buckets[bucket_idx] = next;
-                            if next != EMPTY_NODE {
-                                self.mark_pair_arena[next as usize].bucket_prev =
-                                    BUCKET_HEAD_TAG | (bucket_idx as u32);
-                            }
-                        } else {
-                            self.mark_pair_arena[prev as usize].bucket_next = next;
-                            if next != EMPTY_NODE {
-                                self.mark_pair_arena[next as usize].bucket_prev = prev;
-                            }
-                        }
-                        self.free_mark_pair_node(cur);
-                        freed += 1;
-                    } else {
-                        prev = cur;
-                    }
-                    cur = next;
-                }
-                if freed == line_nodes {
-                    break;
-                }
-            }
-            debug_assert_eq!(freed, line_nodes);
-            self.mark_pair_distinct_len = self.mark_pair_distinct_len.saturating_sub(freed);
-            self.lines.posless_heap_nodes[line_idx] = 0;
-            return;
-        }
-
         // Tier 3: general multi-line / sparse single-visit preorder unlink using `avl_parent`
         // as an intrusive stack pointer for deferred right subtrees.
         let mut stack_top = EMPTY_NODE;
@@ -3962,14 +3923,13 @@ impl IncrementalAccountCache {
         x ^ (x >> 31)
     }
 
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn dispatch_sample_sort_bucket(
         arena: &mut [MarkPairNode],
         buf: &mut [u32],
         scratch: &mut MaterializeSortScratch,
-        pending: &mut [SampleSortPendingRange; 64],
-        sp: &mut usize,
+        can_push_pending: bool,
         b: usize,
         b_lo: usize,
         b_hi: usize,
@@ -3981,7 +3941,7 @@ impl IncrementalAccountCache {
         next_depth: u8,
         max_depth: u8,
         all_index_eq_mark: bool,
-    ) {
+    ) -> Option<SampleSortPendingRange> {
         let len = b_hi - b_lo;
         let out = &mut buf[b_lo..b_hi];
         let lane_base = b << 4;
@@ -4006,7 +3966,7 @@ impl IncrementalAccountCache {
 
         if len == 1 {
             out[0] = lanes[0];
-            return;
+            return None;
         }
         if len == 2 {
             let i0 = lanes[0];
@@ -4020,16 +3980,16 @@ impl IncrementalAccountCache {
                 out[0] = i1;
                 out[1] = i0;
             }
-            return;
+            return None;
         }
         if len <= 32 {
             Self::drain_lanes_into_slice(arena, &lanes, len, out);
             Self::sort_small_mark_pairs_slice(arena, out);
-            return;
+            return None;
         }
         if lo_m == hi_m && b_min_idx == b_max_idx {
             Self::drain_lanes_into_slice(arena, &lanes, len, out);
-            return;
+            return None;
         }
         if Self::can_use_leaf_u64(len, lo_m, hi_m, b_min_idx, b_max_idx) {
             Self::gather_lanes_leaf_u64(
@@ -4046,14 +4006,17 @@ impl IncrementalAccountCache {
                 b_max_idx,
                 all_index_eq_mark,
             );
+            None
         } else if len <= SAMPLE_SORT_LEAF_U128_CAP {
             Self::gather_lanes_leaf_u128(arena, &lanes, len, out, &mut scratch.leaf_u128);
+            None
         } else {
             Self::drain_lanes_into_slice(arena, &lanes, len, out);
-            if len > (n >> 1) || next_depth >= max_depth || *sp >= pending.len() {
+            if len > (n >> 1) || next_depth >= max_depth || !can_push_pending {
                 Self::sort_small_mark_pairs_slice(arena, out);
+                None
             } else {
-                pending[*sp] = SampleSortPendingRange {
+                Some(SampleSortPendingRange {
                     lo: b_lo,
                     hi: b_hi,
                     min_mark: lo_m,
@@ -4061,8 +4024,7 @@ impl IncrementalAccountCache {
                     min_idx: b_min_idx,
                     max_idx: b_max_idx,
                     depth: next_depth,
-                };
-                *sp += 1;
+                })
             }
         }
     }
@@ -4135,16 +4097,8 @@ impl IncrementalAccountCache {
         scratch.eytzinger_pair.resize(SAMPLE_SORT_BUCKETS, (0, 0));
 
         let max_depth: u8 = ((usize::BITS - d.leading_zeros()).div_ceil(4) + 2) as u8;
-        let mut pending = [SampleSortPendingRange {
-            lo: 0,
-            hi: 0,
-            min_mark: 0,
-            max_mark: 0,
-            min_idx: 0,
-            max_idx: 0,
-            depth: 0,
-        }; 64];
-        pending[0] = SampleSortPendingRange {
+        scratch.pending.clear();
+        scratch.pending.push(SampleSortPendingRange {
             lo: 0,
             hi: d,
             min_mark,
@@ -4152,12 +4106,9 @@ impl IncrementalAccountCache {
             min_idx: min_index,
             max_idx: max_index,
             depth: 0,
-        };
-        let mut sp = 1_usize;
+        });
 
-        while sp > 0 {
-            sp -= 1;
-            let range = pending[sp];
+        while let Some(range) = scratch.pending.pop() {
             let sub_lo = range.lo;
             let sub_hi = range.hi;
             let n = sub_hi - sub_lo;
@@ -4207,7 +4158,7 @@ impl IncrementalAccountCache {
             let index_varies = !all_index_eq_mark && range.min_idx != range.max_idx;
             if !index_varies
                 && mark_span > 0
-                && mark_span <= (n as u128).saturating_mul(2)
+                && mark_span <= (n as u128).saturating_mul(4)
                 && mark_span <= u64::MAX as u128
             {
                 let span_u64 = mark_span as u64;
@@ -4245,12 +4196,11 @@ impl IncrementalAccountCache {
                     } else {
                         (range.min_idx, range.max_idx)
                     };
-                    Self::dispatch_sample_sort_bucket(
+                    if let Some(next_range) = Self::dispatch_sample_sort_bucket(
                         arena,
                         buf,
                         scratch,
-                        &mut pending,
-                        &mut sp,
+                        scratch.pending.len() < SAMPLE_SORT_PENDING_CAP,
                         b,
                         b_lo,
                         b_hi,
@@ -4262,7 +4212,9 @@ impl IncrementalAccountCache {
                         next_depth,
                         max_depth,
                         all_index_eq_mark,
-                    );
+                    ) {
+                        scratch.pending.push(next_range);
+                    }
                 }
                 debug_assert_eq!(write_pos, sub_hi);
                 continue;
@@ -4274,7 +4226,7 @@ impl IncrementalAccountCache {
             } else {
                 SAMPLE_SORT_BUCKETS
             };
-            let s = n.min(SAMPLE_SORT_SAMPLES);
+            let s = n.min(target_buckets.saturating_mul(8).min(SAMPLE_SORT_SAMPLES));
             scratch.samples.clear();
             let seed: u64 = (n as u64)
                 ^ (sub_lo as u64).rotate_left(17)
@@ -4321,10 +4273,13 @@ impl IncrementalAccountCache {
                 if rem > 1 {
                     let rem_lo = sub_lo + eq_end;
                     let next_depth = range.depth.saturating_add(1);
-                    if rem > n - (n >> 2) || next_depth >= max_depth || sp >= pending.len() {
+                    if rem > n - (n >> 2)
+                        || next_depth >= max_depth
+                        || scratch.pending.len() >= SAMPLE_SORT_PENDING_CAP
+                    {
                         Self::sort_small_mark_pairs_slice(arena, &mut buf[rem_lo..sub_hi]);
                     } else {
-                        pending[sp] = SampleSortPendingRange {
+                        scratch.pending.push(SampleSortPendingRange {
                             lo: rem_lo,
                             hi: sub_hi,
                             min_mark: range.min_mark,
@@ -4332,8 +4287,7 @@ impl IncrementalAccountCache {
                             min_idx: range.min_idx,
                             max_idx: range.max_idx,
                             depth: next_depth,
-                        };
-                        sp += 1;
+                        });
                     }
                 }
                 continue;
@@ -4482,12 +4436,11 @@ impl IncrementalAccountCache {
                 } else {
                     (range.min_idx, range.max_idx)
                 };
-                Self::dispatch_sample_sort_bucket(
+                if let Some(next_range) = Self::dispatch_sample_sort_bucket(
                     arena,
                     buf,
                     scratch,
-                    &mut pending,
-                    &mut sp,
+                    scratch.pending.len() < SAMPLE_SORT_PENDING_CAP,
                     b,
                     b_lo,
                     b_hi,
@@ -4499,7 +4452,9 @@ impl IncrementalAccountCache {
                     next_depth,
                     max_depth,
                     all_index_eq_mark,
-                );
+                ) {
+                    scratch.pending.push(next_range);
+                }
             }
             debug_assert_eq!(write_pos, sub_hi);
         }
@@ -4522,12 +4477,8 @@ impl IncrementalAccountCache {
             self.insert_mark_pair_node_with_hash(line_u32, pair.0, pair.1, count, h)
         {
             if let Some(prev) = order_state.prev_pair {
-                if pair < prev {
-                    order_state.is_asc = false;
-                }
-                if pair > prev {
-                    order_state.is_desc = false;
-                }
+                order_state.descents += usize::from(pair < prev);
+                order_state.ascents += usize::from(pair > prev);
                 order_state.min_mark = order_state.min_mark.min(pair.0);
                 order_state.max_mark = order_state.max_mark.max(pair.0);
                 order_state.min_index = order_state.min_index.min(pair.1);
@@ -4576,8 +4527,8 @@ impl IncrementalAccountCache {
             max_mark: 0,
             min_index: 0,
             max_index: 0,
-            is_asc: true,
-            is_desc: true,
+            descents: 0,
+            ascents: 0,
             all_index_eq_mark: true,
         };
         let mut total_orders: u64 = 0;
@@ -4635,10 +4586,22 @@ impl IncrementalAccountCache {
         if has_multiple_pairs {
             let d = self.mark_pair_materialize_buf.len();
             if d >= 2 {
-                if order_state.is_asc {
+                let near_sorted_limit = (d / 256).min(64);
+                if order_state.descents == 0 {
                     // Already sorted in ascending `(mark, index)` order.
-                } else if order_state.is_desc {
+                } else if order_state.ascents == 0 {
                     self.mark_pair_materialize_buf.reverse();
+                } else if order_state.descents <= near_sorted_limit {
+                    Self::sort_small_mark_pairs_slice(
+                        &self.mark_pair_arena,
+                        &mut self.mark_pair_materialize_buf,
+                    );
+                } else if order_state.ascents <= near_sorted_limit {
+                    self.mark_pair_materialize_buf.reverse();
+                    Self::sort_small_mark_pairs_slice(
+                        &self.mark_pair_arena,
+                        &mut self.mark_pair_materialize_buf,
+                    );
                 } else {
                     Self::sample_sort_mark_pairs(
                         &mut self.mark_pair_arena,
@@ -5997,16 +5960,17 @@ impl IncrementalAccountCache {
     ///   the unique top-mark order on a positioned (`pos_count > 0 || q_lots != 0`) line defers
     ///   materialization in `O(1)` (`top_count = 0`) until [`Self::remove_position`] / transition to
     ///   position-less; removing it on a position-less line runs a one-off iterative bottom-up
-    ///   balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)` monotonic fast path or
-    ///   worst-case `O(R_line + D log D)` via dense-mark shift-bucket fast path and deterministic
-    ///   SplitMix64 256-bucket Eytzinger sample sort with introsort progress/depth guard + 16-lane
-    ///   intrusive gather + L2-local LSB-radix/full-`u128` leaf sort on `(mark, index)` with
-    ///   `< 16 KiB` caller stack even in debug builds) at most once per line per rebuild (`0` heap
-    ///   allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized; allocates lazily on unreserved
-    ///   caches — `0 B` `materialize_scratch` for `D <= 64`, `O(D)` leaf-only up to `4,096` /
-    ///   `8,192`, `568,320 B` only when multi-bucket materialize runs — where `1M` distinct-mark
-    ///   first materialization measures `~72.8 ms` cold unreserved vs `~37.7 ms` reserved monotonic /
+    ///   balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)` monotonic or
+    ///   near-monotonic fast path, or worst-case `O(R_line + D log D)` via dense-mark shift-bucket
+    ///   fast path and deterministic SplitMix64 256-bucket Eytzinger sample sort with introsort
+    ///   progress/depth guard + 16-lane intrusive gather + L2-local LSB-radix/full-`u128` leaf sort
+    ///   on `(mark, index)` with `<= 16 KiB` caller stack in release builds and `<= 16 KiB` in
+    ///   debug for `D <= 4,096` / `8,192` leaf sort / `<= 24 KiB` in debug for multi-bucket sample
+    ///   sort) at most once per line per rebuild (`0` heap allocations when
+    ///   [`Self::reserve_resting_capacity`] / [`Self::reserve_resting_capacity_with_mark_pairs`] is
+    ///   sized; allocates lazily on unreserved caches — `0 B` `materialize_scratch` for `D <= 64`,
+    ///   `O(D)` leaf-only up to `4,096` / `8,192`, `574,464 B` only when multi-bucket materialize
+    ///   runs — where `1M` distinct-mark first materialization measures `~37.7 ms` reserved monotonic /
     ///   `~51.3–54.9 ms` reserved scrambled, sparse `random_wide`, and outlier; `100k`: `~4.44 ms`
     ///   unreserved vs `~1.51 ms` reserved monotonic / `~2.36 ms` reserved scrambled — preallocate
     ///   whenever first-top-cancel tail latency matters), with subsequent arbitrary and top-mark
@@ -6112,16 +6076,17 @@ impl IncrementalAccountCache {
     ///   `pos_count == 0` line whose fill closes `q_lots` back to `0`), filling/replacing the
     ///   unique top-mark order with a lower mark or `None` on a position-less line runs a one-off
     ///   iterative bottom-up balanced AVL build in `materialize_line_mark_heap` (`O(R_line + D)`
-    ///   monotonic fast path or worst-case `O(R_line + D log D)` via dense-mark shift-bucket fast
-    ///   path and deterministic SplitMix64 256-bucket Eytzinger sample sort with introsort
-    ///   progress/depth guard + 16-lane intrusive gather + L2-local LSB-radix/full-`u128` leaf sort
-    ///   on `(mark, index)`, `< 16 KiB` caller stack even in debug builds) at most once per line per
-    ///   rebuild (`0` heap allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::try_reserve_resting_capacity`] /
+    ///   monotonic or near-monotonic fast path, or worst-case `O(R_line + D log D)` via dense-mark
+    ///   shift-bucket fast path and deterministic SplitMix64 256-bucket Eytzinger sample sort with
+    ///   introsort progress/depth guard + 16-lane intrusive gather + L2-local LSB-radix/full-`u128`
+    ///   leaf sort on `(mark, index)`, `<= 16 KiB` caller stack in release builds and `<= 16 KiB` in
+    ///   debug for `D <= 4,096` / `8,192` leaf sort / `<= 24 KiB` in debug for multi-bucket sample
+    ///   sort) at most once per line per rebuild (`0` heap allocations when
+    ///   [`Self::reserve_resting_capacity`] / [`Self::try_reserve_resting_capacity`] /
     ///   [`Self::reserve_resting_capacity_with_mark_pairs`] /
     ///   [`Self::try_reserve_resting_capacity_with_mark_pairs`] is sized for all live pairs summed
     ///   across lines; allocates lazily on unreserved caches — `0 B` `materialize_scratch` for
-    ///   `D <= 64`, `O(D)` leaf-only up to `4,096` / `8,192`, `568,320 B` only when multi-bucket
+    ///   `D <= 64`, `O(D)` leaf-only up to `4,096` / `8,192`, `574,464 B` only when multi-bucket
     ///   materialize runs — `1M` first materialization measures `~72.8 ms` unreserved vs `~37.7 ms`
     ///   reserved monotonic / `~51.3–54.9 ms` reserved scrambled, sparse `random_wide`, and outlier;
     ///   `100k`: `~4.44 ms` unreserved vs `~1.51 ms` reserved monotonic / `~2.36 ms` reserved
@@ -6523,15 +6488,17 @@ impl IncrementalAccountCache {
     /// - If `pos_count == 1` and resting orders remain, transitions the line to position-less
     ///   (`pos_count = 0, q_lots = 0`), resolves position-less mark tracking from the live
     ///   resting orders (running the one-off iterative `materialize_line_mark_heap` balanced AVL
-    ///   build — `O(R_line + D)` monotonic fast path or worst-case `O(R_line + D log D)` via
-    ///   dense-mark shift-bucket fast path and deterministic SplitMix64 256-bucket Eytzinger sample
-    ///   sort with introsort progress/depth guard + 16-lane intrusive gather + L2-local
-    ///   LSB-radix/full-`u128` leaf sort on `(mark, index)`, `< 16 KiB` caller stack even in debug
-    ///   builds — only if top-mark tracking was deferred on a mixed-mark positioned line; `0` heap
-    ///   allocations when [`Self::reserve_resting_capacity`] /
-    ///   [`Self::reserve_resting_capacity_with_mark_pairs`] is sized, whereas unreserved
-    ///   `materialize_scratch` sizes lazily (`0 B` for `D <= 64`, `O(D)` leaf-only up to `4,096` /
-    ///   `8,192`, `568,320 B` only when multi-bucket materialize runs) and `1M` first materialization
+    ///   build — `O(R_line + D)` monotonic or near-monotonic fast path, or worst-case
+    ///   `O(R_line + D log D)` via dense-mark shift-bucket fast path and deterministic SplitMix64
+    ///   256-bucket Eytzinger sample sort with introsort progress/depth guard + 16-lane intrusive
+    ///   gather + L2-local LSB-radix/full-`u128` leaf sort on `(mark, index)`, `<= 16 KiB` caller
+    ///   stack in release builds and `<= 16 KiB` in debug for `D <= 4,096` / `8,192` leaf sort /
+    ///   `<= 24 KiB` in debug for multi-bucket sample sort — only if top-mark tracking was deferred
+    ///   on a mixed-mark positioned line; `0` heap allocations when
+    ///   [`Self::reserve_resting_capacity`] / [`Self::reserve_resting_capacity_with_mark_pairs`] is
+    ///   sized, whereas unreserved `materialize_scratch` sizes lazily (`0 B` for `D <= 64`, `O(D)`
+    ///   leaf-only up to `4,096` / `8,192`, `574,464 B` only when multi-bucket materialize runs) and
+    ///   `1M` first materialization
     ///   measures `~72.8 ms` vs `~37.7 ms` reserved monotonic / `~51.3–54.9 ms` reserved scrambled,
     ///   sparse `random_wide`, and outlier;
     ///   the `O(log D)` intrusive `64 B` AVL constant factor applies to positioned lines carrying
@@ -6663,12 +6630,11 @@ impl IncrementalAccountCache {
     ///   quote marks), `on_mark_with_losses` frees that line's tree in `free_line_mark_heap` with
     ///   `0` heap allocations and zero `mark_pair_hash` recomputation via `BUCKET_HEAD_TAG`: a bulk
     ///   `memset` reset (`O(buckets)`) or dense sequential zero-hash arena reset (`O(D_line)`) when
-    ///   the line owns all active mark-pair nodes, a linear sequential arena scan (`O(D_arena)`) or
-    ///   sequential bucket sweep (`O(buckets)`) in multi-line books (`~40.8 µs p50` / `~45.2 µs`
-    ///   Criterion at `D = 10k` and `~397.1 µs p50` / `~463.1 µs` Criterion at `D = 100k` on cold
-    ///   multi-line arenas), or a single-pass `O(D_line)` zero-hash intrusive preorder unlink on
-    ///   sparse multi-line arenas — amortized `O(1)` per distinct pair placed since the previous
-    ///   sync.
+    ///   the line owns all active mark-pair nodes, a linear sequential arena scan (`O(D_arena)`) in
+    ///   multi-line books (`~40.8 µs p50` / `~45.2 µs` Criterion at `D = 10k` and `~397.1 µs p50` /
+    ///   `~463.1 µs` Criterion at `D = 100k` on cold multi-line arenas), or a single-pass `O(D_line)`
+    ///   zero-hash intrusive preorder unlink on sparse multi-line arenas — amortized `O(1)` per
+    ///   distinct pair placed since the previous sync.
     ///
     /// Updates `tracked_positions_hash` incrementally when `pos_count == 1` and preserves
     /// [`Self::evaluate_candidate_versioned`]'s tracked state version.
@@ -10360,8 +10326,9 @@ mod tests {
         // Tier 2.5a (Multi-line dense sequential arena scan): `line_nodes < mark_pair_distinct_len`
         // and `mark_pair_arena.len() <= 4 * line_nodes`. Freeing Line A leaves Line B's AVL tree,
         // `posless_heap_nodes[B]`, and `mark_pair_buckets` lookup & `BUCKET_HEAD_TAG` invariants
-        // 100% intact across cancels/inserts, plus Tier 2.5b (bucket sweep), Tier 3 (sparse
-        // multi-line preorder unlink & single-line sparse fallback), and `LineTable::remove`.
+        // 100% intact across cancels/inserts, plus Tier 3 (sparse multi-line preorder unlink even
+        // when `line_nodes * 16 >= mark_pair_buckets.len()`, and single-line sparse fallback), and
+        // `LineTable::remove`.
         let validate_mark_pair_buckets = |cache: &IncrementalAccountCache| {
             let mut visited = 0_usize;
             for (b_idx, &head) in cache.mark_pair_buckets.iter().enumerate() {
@@ -10503,9 +10470,8 @@ mod tests {
             check_sync(&cache);
         }
 
-        // Tier 2.5b (Multi-line sequential bucket sweep on sparse arena):
-        // `line_nodes < mark_pair_distinct_len`, `arena.len() > 4 * line_nodes`, and
-        // `line_nodes * 16 >= mark_pair_buckets.len()`.
+        // Tier 3 (Multi-line sparse preorder unlink even when `line_nodes * 16 >= buckets.len()`):
+        // `line_nodes < mark_pair_distinct_len` and `arena.len() > 4 * line_nodes`.
         {
             let mut cache = IncrementalAccountCache::new(
                 AccountId(4),
@@ -10553,7 +10519,7 @@ mod tests {
             validate_mark_pair_buckets(&cache);
             validate_line_avl_state(&cache, l1, &expected_b);
 
-            // Verify Line 1 stays 100% intact across removes and inserts after bucket sweep.
+            // Verify Line 1 stays 100% intact across removes and inserts after Tier 3 preorder unlink.
             cache.remove_order(&mk_ord(1, 505)).unwrap();
             expected_b.remove(&(505, 505));
             cache.apply_order(&mk_ord(1, 600)).unwrap();
@@ -11040,7 +11006,9 @@ mod tests {
         assert!(run_unreserved_d(199, false) <= 4_096); // D = 200 pairs: leaf_u64 cap 256 = 4,096 B
         assert!(run_unreserved_d(64, true) <= 6_144); // D = 65 wide pairs: leaf_u128 cap 128 = 6,144 B
         assert!(run_unreserved_d(4_999, false) <= 131_072); // D = 5,000 narrow: leaf_u64 cap 8,192 = 131,072 B
-        assert_eq!(run_unreserved_d(8_999, false), 568_320); // D = 9,000: full sample sort = 568,320 B
+        const FULL_SCRATCH_BYTES: usize =
+            568_320 + SAMPLE_SORT_PENDING_CAP * core::mem::size_of::<SampleSortPendingRange>();
+        assert_eq!(run_unreserved_d(8_999, false), FULL_SCRATCH_BYTES); // D = 9,000: full sample sort
 
         // Reserved tiered scratch footprints + incremental upgrades.
         let mut res_cache =
@@ -11052,7 +11020,10 @@ mod tests {
         res_cache.reserve_resting_capacity_with_mark_pairs(100, 200);
         assert_eq!(res_cache.materialize_scratch.allocated_bytes(), 64 * 200);
         res_cache.reserve_resting_capacity_with_mark_pairs(100, 5_000);
-        assert_eq!(res_cache.materialize_scratch.allocated_bytes(), 568_320);
+        assert_eq!(
+            res_cache.materialize_scratch.allocated_bytes(),
+            FULL_SCRATCH_BYTES
+        );
 
         let mut res_1m_bounded =
             IncrementalAccountCache::new(AccountId(3), sem, ft, tiers.clone()).unwrap();
@@ -11064,7 +11035,10 @@ mod tests {
 
         let mut res_1m_full = IncrementalAccountCache::new(AccountId(4), sem, ft, tiers).unwrap();
         res_1m_full.reserve_resting_capacity(1_000_000);
-        assert_eq!(res_1m_full.materialize_scratch.allocated_bytes(), 568_320);
+        assert_eq!(
+            res_1m_full.materialize_scratch.allocated_bytes(),
+            FULL_SCRATCH_BYTES
+        );
     }
 
     #[test]
@@ -11184,5 +11158,139 @@ mod tests {
             &cache,
             cache.lines.posless_heap_root[line_idx],
         );
+    }
+
+    #[test]
+    fn issue175_r17_p02_presorted_rw55_sawtooth_ladder2048_and_dense_4x_span_parity() {
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        let sem = FillSubsetSemantics::WorstCaseFillSubset;
+        let ft = FeeTreatment::Adr0014;
+        let mk_ord = |mark: u128, idx: u128, qty: u64| RestingOrderExposure {
+            instrument_id: InstrumentId(0),
+            kind: InstrumentKind::Spot,
+            side: Side::Buy,
+            qty_lots: qty,
+            limit_price_ticks: 90,
+            mark_price_ticks: mark,
+            index_price_ticks: idx,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            tick_size: 1,
+            frag_loss_quanta: 0,
+            raw_loss_quanta: 0,
+            res_excluded: false,
+            res_quanta: 0,
+        };
+        let splitmix = |mut x: u64| -> u64 {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+
+        // 1. rw55 random walk (+1 w.p. 0.55, -1 w.p. 0.45) most-recent-first (`ascents` <= limit).
+        let rw55_orders: Vec<RestingOrderExposure> = {
+            let mut m = 1_000_000_u128;
+            (0..20_000_usize)
+                .map(|i| {
+                    if splitmix(i as u64 ^ 0xA5A5_5A5A) % 100 < 55 {
+                        m += 1;
+                    } else {
+                        m -= 1;
+                    }
+                    mk_ord(m, m, 1 + (i as u64))
+                })
+                .collect()
+        };
+
+        // 2. Near-sorted ascending (`descents <= near_sorted_limit`) & near-sorted descending (`ascents <= near_sorted_limit`).
+        let near_asc_orders: Vec<RestingOrderExposure> = (0..12_000_usize)
+            .rev()
+            .map(|i| {
+                let m = if i % 4_000 == 0 {
+                    100
+                } else {
+                    200 + (i as u128)
+                };
+                mk_ord(m, m, 1 + (i as u64))
+            })
+            .collect();
+        let near_desc_orders: Vec<RestingOrderExposure> = (0..12_000_usize)
+            .map(|i| {
+                let m = if i % 4_000 == 0 {
+                    100
+                } else {
+                    200 + (i as u128)
+                };
+                mk_ord(m, m, 1 + (i as u64))
+            })
+            .collect();
+
+        // 3. Sawtooth (batches ascending).
+        let sawtooth_orders: Vec<RestingOrderExposure> = (0..20_000_usize)
+            .map(|i| {
+                let batch = 10_usize;
+                let b_idx = i / batch;
+                let in_b = i % batch;
+                let m = 100 + ((b_idx * 3 + in_b * 2_048) as u128);
+                mk_ord(m, m, 1 + (i as u64))
+            })
+            .collect();
+
+        // 4. Ladder2048 (2048 rounds x W levels).
+        let ladder_orders: Vec<RestingOrderExposure> = (0..20_000_usize)
+            .map(|i| {
+                let rounds = 2_048_usize;
+                let w = 20_000 / rounds + 1;
+                let round = i / w;
+                let level = i % w;
+                let m = 100 + ((level * rounds + round) as u128);
+                mk_ord(m, m, 1 + (i as u64))
+            })
+            .collect();
+
+        // 5. Dense span == 4 * D (both `all_index_eq_mark` and constant `index`).
+        let dense_4x_eq: Vec<RestingOrderExposure> = (0..12_000_usize)
+            .map(|i| {
+                let m = 100 + (((i * 7_919) % 12_000) as u128) * 4;
+                mk_ord(m, m, 1)
+            })
+            .collect();
+        let dense_4x_const_idx: Vec<RestingOrderExposure> = (0..12_000_usize)
+            .map(|i| {
+                let m = 100 + (((i * 7_919) % 12_000) as u128) * 4;
+                mk_ord(m, 42, 1 + (i as u64))
+            })
+            .collect();
+
+        for (label, orders) in [
+            ("rw55", &rw55_orders),
+            ("near_asc", &near_asc_orders),
+            ("near_desc", &near_desc_orders),
+            ("sawtooth", &sawtooth_orders),
+            ("ladder2048", &ladder_orders),
+            ("dense_4x_eq", &dense_4x_eq),
+            ("dense_4x_const_idx", &dense_4x_const_idx),
+        ] {
+            let mut oracle = std::collections::BTreeMap::<(u128, u128), u64>::new();
+            for o in orders {
+                *oracle
+                    .entry((o.mark_price_ticks, o.index_price_ticks))
+                    .or_insert(0) += 1;
+            }
+            let mut cache =
+                IncrementalAccountCache::new(AccountId(11), sem, ft, tiers.clone()).unwrap();
+            cache.rebuild(&[], orders, 1);
+            let line_idx = cache.lines.get_idx(InstrumentId(0)).unwrap();
+            cache.materialize_line_mark_heap(line_idx);
+            validate_line_avl_state(&cache, line_idx, &oracle);
+            assert_freshly_materialized_bf_only_neg1_or_0(
+                &cache,
+                cache.lines.posless_heap_root[line_idx],
+            );
+            let top = *oracle.keys().next_back().unwrap();
+            assert_eq!(cache.lines.posless_top_pair[line_idx], top, "{label}");
+        }
     }
 }
