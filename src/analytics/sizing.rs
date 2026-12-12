@@ -137,7 +137,7 @@ pub fn volatility_target_scale(
 /// Returns [`AnalyticsError::InvalidInput`] on invalid parameters or storage,
 /// [`AnalyticsError::NotPositiveDefinite`] on non-positive variances or indefinite
 /// covariance structure, [`AnalyticsError::ConvergenceFailed`] if the solver stalls, fails
-/// line search, exceeds `max_iters`, or detects a degenerate PSD covariance with no strictly
+/// line search, exceeds `max_iters`, or detects a numerically singular covariance with no strictly
 /// positive equal-risk solution, or [`AnalyticsError::NonFiniteResult`] on numerical overflow.
 pub fn risk_parity_weights(
     cov: &CovarianceMatrix,
@@ -203,8 +203,27 @@ pub fn risk_parity_weights(
         }
     }
 
-    // For n == 2, |r_01| <= 1 already guarantees PSD. For n >= 3, check PSD on
-    // R + 1e-12 * I via lower-triangular Cholesky so valid singular PSD and
+    if n == 2 {
+        let r = corr[1];
+        if 1.0 + r <= 0.0 {
+            return Err(AnalyticsError::ConvergenceFailed(
+                "risk parity numerically singular covariance admits no strictly positive equal-risk solution",
+            ));
+        }
+        // Closed form for any 2x2 PD covariance: w_i proportional to 1 / sigma_i.
+        // Scale by s_min to avoid underflow/overflow across extreme variance scales.
+        let w0 = s_min / s[0];
+        let w1 = s_min / s[1];
+        let sum_w = w0 + w1;
+        if !sum_w.is_finite() || sum_w <= 0.0 {
+            return Err(AnalyticsError::NonFiniteResult(
+                "degenerate risk parity weight sum",
+            ));
+        }
+        return Ok(vec![w0 / sum_w, w1 / sum_w]);
+    }
+
+    // For n >= 3, check PSD on R + 1e-12 * I via lower-triangular Cholesky so valid singular PSD and
     // high-correlation PD matrices pass while indefinite matrices fail.
     let mut l = if n >= 3 {
         let mut l_buf = vec![0.0_f64; n * n];
@@ -398,7 +417,7 @@ pub fn risk_parity_weights(
                 }
                 if !z_norm_sq.is_finite() || z_norm_sq > 1.0e24 {
                     return Err(AnalyticsError::ConvergenceFailed(
-                        "risk parity degenerate PSD covariance admits no strictly positive equal-risk solution",
+                        "risk parity numerically singular covariance admits no strictly positive equal-risk solution",
                     ));
                 }
 
@@ -459,7 +478,7 @@ pub fn risk_parity_weights(
                     &mut rz_cand,
                 ) {
                     return Err(AnalyticsError::ConvergenceFailed(
-                        "risk parity degenerate PSD covariance admits no strictly positive equal-risk solution",
+                        "risk parity numerically singular covariance admits no strictly positive equal-risk solution",
                     ));
                 }
 
