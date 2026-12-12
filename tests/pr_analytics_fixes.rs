@@ -1296,3 +1296,179 @@ fn issue209_risk_parity_correlation_symmetry_threshold_and_transpose_invariance(
         }
     }
 }
+
+/// Issue #212 (R23-N06): Damped Spinu (2013) log-barrier Newton solver converges within
+/// `max_iters = 64` at `tol = 1e-9` on ill-conditioned positive definite equicorrelation
+/// and heterogeneous-variance books.
+#[test]
+fn issue212_risk_parity_spinu_newton_ill_conditioned_pd() {
+    let assert_erc = |cov: &CovarianceMatrix, label: &str| {
+        let w = risk_parity_weights(cov, 64, 1.0e-9)
+            .unwrap_or_else(|e| panic!("{label}: expected convergence within 64 iters, got {e:?}"));
+        let n = cov.dim;
+        let target = 1.0 / (n as f64);
+        assert_eq!(w.len(), n);
+        assert!(
+            w.iter().all(|&wi| wi.is_finite() && wi > 0.0),
+            "{label}: weights must be strictly positive finite: {w:?}"
+        );
+        assert!(
+            (w.iter().sum::<f64>() - 1.0).abs() <= 1.0e-12,
+            "{label}: weights must sum to 1"
+        );
+        let sw = cov.mat_vec_mul(&w).unwrap();
+        let port_var = cov.portfolio_variance(&w).unwrap();
+        assert!(
+            port_var.is_finite() && port_var > 0.0,
+            "{label}: port_var={port_var}"
+        );
+        for i in 0..n {
+            let rc_frac = (w[i] * sw[i]) / port_var;
+            assert!(
+                (rc_frac - target).abs() <= 1.0e-8,
+                "{label}: asset {i} risk contribution {rc_frac} != {target}"
+            );
+        }
+        w
+    };
+
+    // 1. 2-asset near-singular PD matrices: rho in {-0.999, -0.9999, -0.99999}.
+    for rho in [-0.999_f64, -0.9999, -0.99999] {
+        let cov = CovarianceMatrix::from_flat(2, vec![1.0, rho, rho, 1.0]).unwrap();
+        let w = assert_erc(&cov, &format!("2x2 rho={rho}"));
+        assert!((w[0] - 0.5).abs() <= 1.0e-9 && (w[1] - 0.5).abs() <= 1.0e-9);
+
+        // Heterogeneous variances spanning 6 orders of magnitude.
+        let sigmas = [1.0e-3_f64, 1.0e3];
+        let het = CovarianceMatrix::from_flat(
+            2,
+            vec![
+                sigmas[0] * sigmas[0],
+                sigmas[0] * sigmas[1] * rho,
+                sigmas[0] * sigmas[1] * rho,
+                sigmas[1] * sigmas[1],
+            ],
+        )
+        .unwrap();
+        assert_erc(&het, &format!("2x2 het rho={rho}"));
+    }
+
+    // 2. 3-asset equicorrelation near -1/2 boundary: rho = -0.5 + 1e-5 and -0.5 + 1e-6.
+    for eps in [1.0e-5_f64, 1.0e-6] {
+        let rho = -0.5 + eps;
+        let mut unit_data = vec![0.0_f64; 9];
+        let mut het_data = vec![0.0_f64; 9];
+        let sigmas = [1.0e-2_f64, 1.0, 1.0e2];
+        for i in 0..3 {
+            for j in 0..3 {
+                let r = if i == j { 1.0 } else { rho };
+                unit_data[i * 3 + j] = r;
+                het_data[i * 3 + j] = sigmas[i] * sigmas[j] * r;
+            }
+        }
+        let unit_cov = CovarianceMatrix::from_flat(3, unit_data).unwrap();
+        let w_u = assert_erc(&unit_cov, &format!("3x3 equicorr eps={eps:e}"));
+        for &wi in &w_u {
+            assert!((wi - 1.0 / 3.0).abs() <= 1.0e-9);
+        }
+
+        let het_cov = CovarianceMatrix::from_flat(3, het_data).unwrap();
+        assert_erc(&het_cov, &format!("3x3 het equicorr eps={eps:e}"));
+    }
+
+    // 3. 10-asset equicorrelation near -1/9 boundary: rho = -1/9 + 1e-5.
+    {
+        let n = 10_usize;
+        let rho = -1.0 / 9.0 + 1.0e-5;
+        let mut unit_data = vec![0.0_f64; n * n];
+        let mut het_data = vec![0.0_f64; n * n];
+        let sigmas: Vec<f64> = (0..n).map(|i| 10.0_f64.powi((i as i32) - 4)).collect();
+        for i in 0..n {
+            for j in 0..n {
+                let r = if i == j { 1.0 } else { rho };
+                unit_data[i * n + j] = r;
+                het_data[i * n + j] = sigmas[i] * sigmas[j] * r;
+            }
+        }
+        let unit_cov = CovarianceMatrix::from_flat(n, unit_data).unwrap();
+        let w_u = assert_erc(&unit_cov, "10x10 equicorr");
+        for &wi in &w_u {
+            assert!((wi - 0.1).abs() <= 1.0e-9);
+        }
+
+        let het_cov = CovarianceMatrix::from_flat(n, het_data).unwrap();
+        assert_erc(&het_cov, "10x10 het equicorr");
+    }
+
+    // 4. Valid PD 3x3 matrix where initial iterate z_0 = 1/sqrt(3) has negative (R z_0)_0.
+    {
+        let neg_rc_init = CovarianceMatrix::from_flat(
+            3,
+            vec![
+                1.0, -0.7, -0.7, //
+                -0.7, 1.0, 0.1, //
+                -0.7, 0.1, 1.0,
+            ],
+        )
+        .unwrap();
+        assert_erc(&neg_rc_init, "3x3 neg initial rc_0");
+    }
+}
+
+/// Issue #212 (R23-N06): Degenerate PSD inputs admitting no strictly positive equal-risk
+/// solution exit early with `ConvergenceFailed` even when `max_iters = 1_000_000`.
+#[test]
+fn issue212_risk_parity_degenerate_psd_early_exit() {
+    let huge_iters = 1_000_000_usize;
+    let t_start = std::time::Instant::now();
+
+    // 2x2 fully anti-correlated rank-1 PSD: [[1, -1], [-1, 1]].
+    let deg_2x2 = CovarianceMatrix::from_flat(2, vec![1.0, -1.0, -1.0, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&deg_2x2, huge_iters, 1.0e-10),
+        Err(AnalyticsError::ConvergenceFailed(_))
+    ));
+
+    // Scaled / heterogeneous-variance 2x2 anti-correlated PSD.
+    let deg_2x2_het = CovarianceMatrix::from_flat(2, vec![1.0, -100.0, -100.0, 10_000.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&deg_2x2_het, huge_iters, 1.0e-10),
+        Err(AnalyticsError::ConvergenceFailed(_))
+    ));
+
+    // 3x3 block degenerate PSD: [[1, -1, 0], [-1, 1, 0], [0, 0, 1]].
+    let deg_3x3_block = CovarianceMatrix::from_flat(
+        3,
+        vec![
+            1.0, -1.0, 0.0, //
+            -1.0, 1.0, 0.0, //
+            0.0, 0.0, 1.0,
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        risk_parity_weights(&deg_3x3_block, huge_iters, 1.0e-10),
+        Err(AnalyticsError::ConvergenceFailed(_))
+    ));
+
+    // 3x3 rank-1 PSD with non-uniform positive null vector [1, 2, 1]: [1, -1, 1]^T * [1, -1, 1].
+    let deg_3x3_nonuniform = CovarianceMatrix::from_flat(
+        3,
+        vec![
+            1.0, -1.0, 1.0, //
+            -1.0, 1.0, -1.0, //
+            1.0, -1.0, 1.0,
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        risk_parity_weights(&deg_3x3_nonuniform, huge_iters, 1.0e-10),
+        Err(AnalyticsError::ConvergenceFailed(_))
+    ));
+
+    let elapsed = t_start.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "degenerate PSD early exit took too long: {elapsed:?}"
+    );
+}
