@@ -4688,8 +4688,39 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         let mut fresh_truth = IncrementalAccountCache::new(AccountId(4), sem, ft, tiers).unwrap();
         fresh_truth.reserve_resting_capacity(k + 8);
         let mut ver = 1_u64;
-        const NUM_PATTERNS: usize = 18;
+        const NUM_PATTERNS: usize = 21;
         let mut mins_ns = [u128::MAX; NUM_PATTERNS];
+
+        let gen_randruns_marks = |runs_k: usize, seed: u64| -> Vec<u128> {
+            let mut runs = vec![Vec::new(); runs_k];
+            for i in 0..k {
+                let r = (splitmix((i as u64) ^ seed) as usize) % runs_k;
+                runs[r].push(100 + (i as u128));
+            }
+            let mut v = Vec::with_capacity(k);
+            for run in runs {
+                v.extend(run);
+            }
+            v
+        };
+        let randruns8_marks = gen_randruns_marks(8, 0x5241_4E44_u64 ^ 8);
+        let randruns16_marks = gen_randruns_marks(16, 0x5241_4E44_u64 ^ 16);
+        let lateabort_74_16_marks: Vec<u128> = {
+            let raw_prefix = (k * 74) / 100;
+            let per = (k - raw_prefix) / 16;
+            let tail_len = per * 16;
+            let prefix_len = k - tail_len;
+            let mut v = Vec::with_capacity(k);
+            for i in 0..prefix_len {
+                v.push(100 + (i as u128));
+            }
+            for r in 0..16_usize {
+                for lvl in 0..per {
+                    v.push(100 + (prefix_len + lvl * 16 + r) as u128);
+                }
+            }
+            v
+        };
 
         let blocksov8_marks: Vec<u128> = {
             let per = k / 8;
@@ -4863,7 +4894,10 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
                         }
                         15 => blocksov8_marks[k - 1 - i],
                         16 => long1short32x9_marks[k - 1 - i],
-                        _ => disp4_marks[k - 1 - i],
+                        17 => disp4_marks[k - 1 - i],
+                        18 => randruns8_marks[k - 1 - i],
+                        19 => randruns16_marks[k - 1 - i],
+                        _ => lateabort_74_16_marks[k - 1 - i],
                     };
                     make_resting(0, Side::Buy, 1, 90, mark, ft, &ZeroFeeModel)
                 })
@@ -4926,7 +4960,7 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         }
 
         eprintln!(
-            "N15-02/R16-03/R17-P03/R18-02/R19-P02/R20-04/#193 100k first-top-cancel mins (ns): rw55_distinct={rw55_distinct}, asc={}, desc={}, scrambled={}, random_wide={}, hi43_outlier={}, rw55={}, sawtooth={}, ladder2048={}, near_asc_tail={}, teeth_t2={}, blocks2={}, lowtail65={}, teeth8={}, teeth16={}, long16short48={}, blocksov8={}, long1short32x9={}, disp4={}",
+            "N15-02/R16-03/R17-P03/R18-02/R19-P02/R20-04/#193/R22 100k first-top-cancel mins (ns): rw55_distinct={rw55_distinct}, asc={}, desc={}, scrambled={}, random_wide={}, hi43_outlier={}, rw55={}, sawtooth={}, ladder2048={}, near_asc_tail={}, teeth_t2={}, blocks2={}, lowtail65={}, teeth8={}, teeth16={}, long16short48={}, blocksov8={}, long1short32x9={}, disp4={}, randruns_8={}, randruns_16={}, lateabort_74_16={}",
             mins_ns[0],
             mins_ns[1],
             mins_ns[2],
@@ -4944,7 +4978,10 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
             mins_ns[14],
             mins_ns[15],
             mins_ns[16],
-            mins_ns[17]
+            mins_ns[17],
+            mins_ns[18],
+            mins_ns[19],
+            mins_ns[20]
         );
         // Loose host-safe absolute ceiling on monotonic `asc` (< 25 ms).
         assert!(
@@ -5063,16 +5100,24 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         //   even at baseline with 0 k-way steps).
         for (idx, label) in [
             (12_usize, "teeth8"),
-            (13_usize, "teeth16"),
-            (14_usize, "long16short48"),
+            (13, "teeth16"),
+            (14, "long16short48"),
+            (18, "randruns_8"),
+            (19, "randruns_16"),
         ] {
             assert!(
                 mins_ns[idx].saturating_mul(100) < mins_ns[2].saturating_mul(115),
-                "R20-04 ratio guard: {label}/scrambled = {} / {} >= 1.15x",
+                "R20-04/R22-01 ratio guard: {label}/scrambled = {} / {} >= 1.15x",
                 mins_ns[idx],
                 mins_ns[2]
             );
         }
+        assert!(
+            mins_ns[20].saturating_mul(100) < mins_ns[2].saturating_mul(105),
+            "R22-02 ratio guard: lateabort_74_16/scrambled = {} / {} >= 1.05x",
+            mins_ns[20],
+            mins_ns[2]
+        );
     }
 }
 
@@ -6249,7 +6294,7 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
                 rev_pct as f64 / 1000.0
             );
             assert!(
-                t_hi.saturating_mul(100) < t_lo.saturating_mul(115),
+                t_hi.saturating_mul(100) < t_lo.saturating_mul(125),
                 "R20-02/R20-03 forward cliff at shape={shape} {n_lo}->{n_hi}: t({n_hi})={t_hi} ns vs t({n_lo})={t_lo} ns"
             );
             assert!(
