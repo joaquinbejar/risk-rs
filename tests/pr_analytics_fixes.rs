@@ -831,9 +831,18 @@ fn issue196_risk_parity_preserves_error_handling() {
         ));
     }
 
-    // Genuine nonconvergence -> ConvergenceFailed.
+    // Genuine nonconvergence -> ConvergenceFailed (3x3 asymmetric PD since 2x2 solves in closed form).
+    let asym_3x3 = CovarianceMatrix::from_flat(
+        3,
+        vec![
+            1.0, 0.8, 0.1, //
+            0.8, 1.0, 0.5, //
+            0.1, 0.5, 1.0,
+        ],
+    )
+    .unwrap();
     assert!(matches!(
-        risk_parity_weights(&valid, 1, 1e-12),
+        risk_parity_weights(&asym_3x3, 1, 1e-12),
         Err(AnalyticsError::ConvergenceFailed(_))
     ));
     let neg_corr = CovarianceMatrix::from_flat(2, vec![1.0, -1.0, -1.0, 1.0]).unwrap();
@@ -2047,4 +2056,71 @@ fn issue218_risk_parity_factor3_large_n_and_ill_conditioned_fast_exit() {
         Err(other) => panic!("unexpected error on near-singular 2x2: {other:?}"),
     }
     assert!(t_fast.elapsed().as_secs_f64() < 0.5);
+}
+
+/// Issue #224: `n == 2` solves in closed form for any PD 2x2 covariance (including extreme
+/// anti-correlations `rho = -(1 - 1e-14)`, `-(1 - 1e-15)`, `-(1 - 1e-16)` and extreme scale
+/// ratios), while `rho == -1.0` and degenerate `n >= 3` PSD matrices return `ConvergenceFailed`
+/// with `"numerically singular"`.
+#[test]
+fn issue224_risk_parity_n2_closed_form_and_numerically_singular_message() {
+    let eps_list = [1.0e-14_f64, 1.0e-15, 1.0e-16];
+    let vol_pairs = [(1.0_f64, 1.0_f64), (1.0, 3.0), (1.0e-6, 1.0e6)];
+
+    for &(s0, s1) in &vol_pairs {
+        let inv0 = 1.0 / s0;
+        let inv1 = 1.0 / s1;
+        let inv_sum = inv0 + inv1;
+        let exp0 = inv0 / inv_sum;
+        let exp1 = inv1 / inv_sum;
+
+        for &eps in &eps_list {
+            let rho = -(1.0 - eps);
+            let cov_01 = rho * s0 * s1;
+            let cov =
+                CovarianceMatrix::from_flat(2, vec![s0 * s0, cov_01, cov_01, s1 * s1]).unwrap();
+            let w = risk_parity_weights(&cov, 200, 1.0e-12).unwrap_or_else(|e| {
+                panic!("n=2 closed form failed for s=({s0:e}, {s1:e}), eps={eps:e}: {e:?}")
+            });
+            assert_eq!(w.len(), 2);
+            assert!(
+                (w[0] - exp0).abs() <= 1.0e-15 && (w[1] - exp1).abs() <= 1.0e-15,
+                "s=({s0:e}, {s1:e}) eps={eps:e}: got {:?}, expected [{exp0}, {exp1}]",
+                w
+            );
+            assert!(((w[0] + w[1]) - 1.0).abs() <= 1.0e-15);
+        }
+    }
+
+    // n = 2 with rho = -1.0 -> ConvergenceFailed("...numerically singular...").
+    let deg_2x2 = CovarianceMatrix::from_flat(2, vec![1.0, -1.0, -1.0, 1.0]).unwrap();
+    match risk_parity_weights(&deg_2x2, 200, 1.0e-10) {
+        Err(AnalyticsError::ConvergenceFailed(msg)) => {
+            assert!(
+                msg.contains("numerically singular"),
+                "unexpected 2x2 message: {msg}"
+            );
+        }
+        other => panic!("expected ConvergenceFailed for 2x2 rho=-1, got {other:?}"),
+    }
+
+    // n = 3 degenerate PSD -> ConvergenceFailed("...numerically singular...").
+    let deg_3x3 = CovarianceMatrix::from_flat(
+        3,
+        vec![
+            1.0, -1.0, 0.0, //
+            -1.0, 1.0, 0.0, //
+            0.0, 0.0, 1.0,
+        ],
+    )
+    .unwrap();
+    match risk_parity_weights(&deg_3x3, 200, 1.0e-10) {
+        Err(AnalyticsError::ConvergenceFailed(msg)) => {
+            assert!(
+                msg.contains("numerically singular"),
+                "unexpected 3x3 message: {msg}"
+            );
+        }
+        other => panic!("expected ConvergenceFailed for 3x3 degenerate PSD, got {other:?}"),
+    }
 }
