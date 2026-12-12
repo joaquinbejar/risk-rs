@@ -703,10 +703,10 @@ impl PendingScopeLedger {
             ScopeKey::Underlying(u) => (&self.underlyings, u.0),
             ScopeKey::Instrument(i) => (&self.instruments, i.0),
         };
-        if let Ok(idx) = usize::try_from(raw_id) {
-            if idx < DENSE_LIMIT {
-                return vec_ref.get(idx);
-            }
+        if let Ok(idx) = usize::try_from(raw_id)
+            && idx < DENSE_LIMIT
+        {
+            return vec_ref.get(idx);
         }
         let (tag, id) = scope_key_parts(scope);
         self.sparse_stats_map
@@ -724,13 +724,13 @@ impl PendingScopeLedger {
             ScopeKey::Underlying(u) => (&mut self.underlyings, u.0),
             ScopeKey::Instrument(i) => (&mut self.instruments, i.0),
         };
-        if let Ok(idx) = usize::try_from(raw_id) {
-            if idx < DENSE_LIMIT {
-                if idx >= vec_ref.len() {
-                    vec_ref.resize(idx + 1, PendingScopeStats::default());
-                }
-                return &mut vec_ref[idx];
+        if let Ok(idx) = usize::try_from(raw_id)
+            && idx < DENSE_LIMIT
+        {
+            if idx >= vec_ref.len() {
+                vec_ref.resize(idx + 1, PendingScopeStats::default());
             }
+            return &mut vec_ref[idx];
         }
         let (tag, id) = scope_key_parts(scope);
         let key = (u64::from(tag), id);
@@ -753,17 +753,17 @@ impl PendingScopeLedger {
     ) -> Option<&PendingScopeInstLots> {
         match scope {
             ScopeKey::Global => {
-                if let Ok(idx) = usize::try_from(instrument.0) {
-                    if idx < DENSE_LIMIT {
-                        return self.global_inst.get(idx);
-                    }
+                if let Ok(idx) = usize::try_from(instrument.0)
+                    && idx < DENSE_LIMIT
+                {
+                    return self.global_inst.get(idx);
                 }
             }
             ScopeKey::Instrument(id) if id == instrument => {
-                if let Ok(idx) = usize::try_from(id.0) {
-                    if idx < DENSE_LIMIT {
-                        return self.instruments_inst.get(idx);
-                    }
+                if let Ok(idx) = usize::try_from(id.0)
+                    && idx < DENSE_LIMIT
+                {
+                    return self.instruments_inst.get(idx);
                 }
             }
             _ => {}
@@ -782,25 +782,25 @@ impl PendingScopeLedger {
     ) -> &mut PendingScopeInstLots {
         match scope {
             ScopeKey::Global => {
-                if let Ok(idx) = usize::try_from(instrument.0) {
-                    if idx < DENSE_LIMIT {
-                        if idx >= self.global_inst.len() {
-                            self.global_inst
-                                .resize(idx + 1, PendingScopeInstLots::default());
-                        }
-                        return &mut self.global_inst[idx];
+                if let Ok(idx) = usize::try_from(instrument.0)
+                    && idx < DENSE_LIMIT
+                {
+                    if idx >= self.global_inst.len() {
+                        self.global_inst
+                            .resize(idx + 1, PendingScopeInstLots::default());
                     }
+                    return &mut self.global_inst[idx];
                 }
             }
             ScopeKey::Instrument(id) if id == instrument => {
-                if let Ok(idx) = usize::try_from(id.0) {
-                    if idx < DENSE_LIMIT {
-                        if idx >= self.instruments_inst.len() {
-                            self.instruments_inst
-                                .resize(idx + 1, PendingScopeInstLots::default());
-                        }
-                        return &mut self.instruments_inst[idx];
+                if let Ok(idx) = usize::try_from(id.0)
+                    && idx < DENSE_LIMIT
+                {
+                    if idx >= self.instruments_inst.len() {
+                        self.instruments_inst
+                            .resize(idx + 1, PendingScopeInstLots::default());
                     }
+                    return &mut self.instruments_inst[idx];
                 }
             }
             _ => {}
@@ -875,31 +875,31 @@ impl PendingScopeLedger {
             if update_lots {
                 match scope {
                     ScopeKey::Global => {
-                        if let Ok(idx) = usize::try_from(instrument.0) {
-                            if idx < DENSE_LIMIT {
-                                if idx >= self.global_inst.len() {
-                                    self.global_inst
-                                        .resize(idx + 1, PendingScopeInstLots::default());
-                                }
-                                let e = &mut self.global_inst[idx];
-                                e.buy_lots = e.buy_lots.saturating_add(delta_buys);
-                                e.sell_lots = e.sell_lots.saturating_add(delta_sells);
-                                continue;
+                        if let Ok(idx) = usize::try_from(instrument.0)
+                            && idx < DENSE_LIMIT
+                        {
+                            if idx >= self.global_inst.len() {
+                                self.global_inst
+                                    .resize(idx + 1, PendingScopeInstLots::default());
                             }
+                            let e = &mut self.global_inst[idx];
+                            e.buy_lots = e.buy_lots.saturating_add(delta_buys);
+                            e.sell_lots = e.sell_lots.saturating_add(delta_sells);
+                            continue;
                         }
                     }
                     ScopeKey::Instrument(id) if id == instrument => {
-                        if let Ok(idx) = usize::try_from(id.0) {
-                            if idx < DENSE_LIMIT {
-                                if idx >= self.instruments_inst.len() {
-                                    self.instruments_inst
-                                        .resize(idx + 1, PendingScopeInstLots::default());
-                                }
-                                let e = &mut self.instruments_inst[idx];
-                                e.buy_lots = e.buy_lots.saturating_add(delta_buys);
-                                e.sell_lots = e.sell_lots.saturating_add(delta_sells);
-                                continue;
+                        if let Ok(idx) = usize::try_from(id.0)
+                            && idx < DENSE_LIMIT
+                        {
+                            if idx >= self.instruments_inst.len() {
+                                self.instruments_inst
+                                    .resize(idx + 1, PendingScopeInstLots::default());
                             }
+                            let e = &mut self.instruments_inst[idx];
+                            e.buy_lots = e.buy_lots.saturating_add(delta_buys);
+                            e.sell_lots = e.sell_lots.saturating_add(delta_sells);
+                            continue;
                         }
                     }
                     _ => {}
@@ -1014,39 +1014,37 @@ impl PendingScopeLedger {
             }
             match scope {
                 ScopeKey::Global => {
-                    if let Ok(idx) = usize::try_from(instrument.0) {
-                        if idx < DENSE_LIMIT {
-                            if idx >= self.global_inst.len() {
-                                self.global_inst
-                                    .resize(idx + 1, PendingScopeInstLots::default());
-                            }
-                            let e = &mut self.global_inst[idx];
-                            e.buy_lots =
-                                e.buy_lots.saturating_sub(old_buys).saturating_add(new_buys);
-                            e.sell_lots = e
-                                .sell_lots
-                                .saturating_sub(old_sells)
-                                .saturating_add(new_sells);
-                            continue;
+                    if let Ok(idx) = usize::try_from(instrument.0)
+                        && idx < DENSE_LIMIT
+                    {
+                        if idx >= self.global_inst.len() {
+                            self.global_inst
+                                .resize(idx + 1, PendingScopeInstLots::default());
                         }
+                        let e = &mut self.global_inst[idx];
+                        e.buy_lots = e.buy_lots.saturating_sub(old_buys).saturating_add(new_buys);
+                        e.sell_lots = e
+                            .sell_lots
+                            .saturating_sub(old_sells)
+                            .saturating_add(new_sells);
+                        continue;
                     }
                 }
                 ScopeKey::Instrument(id) if id == instrument => {
-                    if let Ok(idx) = usize::try_from(id.0) {
-                        if idx < DENSE_LIMIT {
-                            if idx >= self.instruments_inst.len() {
-                                self.instruments_inst
-                                    .resize(idx + 1, PendingScopeInstLots::default());
-                            }
-                            let e = &mut self.instruments_inst[idx];
-                            e.buy_lots =
-                                e.buy_lots.saturating_sub(old_buys).saturating_add(new_buys);
-                            e.sell_lots = e
-                                .sell_lots
-                                .saturating_sub(old_sells)
-                                .saturating_add(new_sells);
-                            continue;
+                    if let Ok(idx) = usize::try_from(id.0)
+                        && idx < DENSE_LIMIT
+                    {
+                        if idx >= self.instruments_inst.len() {
+                            self.instruments_inst
+                                .resize(idx + 1, PendingScopeInstLots::default());
                         }
+                        let e = &mut self.instruments_inst[idx];
+                        e.buy_lots = e.buy_lots.saturating_sub(old_buys).saturating_add(new_buys);
+                        e.sell_lots = e
+                            .sell_lots
+                            .saturating_sub(old_sells)
+                            .saturating_add(new_sells);
+                        continue;
                     }
                 }
                 _ => {}
@@ -1788,20 +1786,20 @@ impl AdmissionGate {
 
     #[inline]
     fn get_account_slot(&self, account: AccountId) -> Option<usize> {
-        if let Some((cached_id, slot)) = self.last_acct {
-            if cached_id == account {
-                return Some(slot);
-            }
+        if let Some((cached_id, slot)) = self.last_acct
+            && cached_id == account
+        {
+            return Some(slot);
         }
         self.account_map.get(account.0)
     }
 
     #[inline]
     fn get_or_create_account_slot(&mut self, account: AccountId) -> usize {
-        if let Some((cached_id, slot)) = self.last_acct {
-            if cached_id == account {
-                return slot;
-            }
+        if let Some((cached_id, slot)) = self.last_acct
+            && cached_id == account
+        {
+            return slot;
         }
         if let Some(slot) = self.account_map.get(account.0) {
             self.last_acct = Some((account, slot));
@@ -1821,10 +1819,10 @@ impl AdmissionGate {
 
     #[inline]
     fn get_line_slot_for_acct(&self, acct_slot: usize, instrument: InstrumentId) -> Option<usize> {
-        if let Some((cached_inst, ls)) = self.accounts[acct_slot].last_line {
-            if cached_inst == instrument {
-                return Some(ls);
-            }
+        if let Some((cached_inst, ls)) = self.accounts[acct_slot].last_line
+            && cached_inst == instrument
+        {
+            return Some(ls);
         }
         let account = self.accounts[acct_slot].account;
         self.line_map.get((account.0, instrument.0))
@@ -1846,10 +1844,10 @@ impl AdmissionGate {
 
     #[inline]
     fn get_or_create_mark_entry_mut(&mut self, instrument: InstrumentId) -> &mut MarkEntry {
-        if let Ok(u) = usize::try_from(instrument.0) {
-            if u < DENSE_LIMIT {
-                return &mut self.dense_marks[u];
-            }
+        if let Ok(u) = usize::try_from(instrument.0)
+            && u < DENSE_LIMIT
+        {
+            return &mut self.dense_marks[u];
         }
         let slot = if let Some(s) = self.sparse_mark_map.get(instrument.0) {
             s
@@ -1864,10 +1862,10 @@ impl AdmissionGate {
 
     #[inline]
     fn get_mark_entry_mut(&mut self, instrument: InstrumentId) -> Option<&mut MarkEntry> {
-        if let Ok(u) = usize::try_from(instrument.0) {
-            if u < DENSE_LIMIT {
-                return Some(&mut self.dense_marks[u]);
-            }
+        if let Ok(u) = usize::try_from(instrument.0)
+            && u < DENSE_LIMIT
+        {
+            return Some(&mut self.dense_marks[u]);
         }
         self.sparse_mark_map
             .get(instrument.0)
@@ -1972,10 +1970,10 @@ impl AdmissionGate {
         contract_num: u128,
         contract_den: u128,
     ) -> usize {
-        if let Some((cached_inst, ls)) = self.accounts[acct_slot].last_line {
-            if cached_inst == instrument {
-                return ls;
-            }
+        if let Some((cached_inst, ls)) = self.accounts[acct_slot].last_line
+            && cached_inst == instrument
+        {
+            return ls;
         }
         if let Some(slot) = self.line_map.get((account.0, instrument.0)) {
             self.accounts[acct_slot].last_line = Some((instrument, slot));
@@ -2275,11 +2273,11 @@ impl AdmissionGate {
 
     #[inline]
     fn get_mark(&self, instrument: InstrumentId) -> Option<&MarkEntry> {
-        if let Ok(u) = usize::try_from(instrument.0) {
-            if u < DENSE_LIMIT {
-                let entry = &self.dense_marks[u];
-                return entry.set.then_some(entry);
-            }
+        if let Ok(u) = usize::try_from(instrument.0)
+            && u < DENSE_LIMIT
+        {
+            let entry = &self.dense_marks[u];
+            return entry.set.then_some(entry);
         }
         self.sparse_mark_map
             .get(instrument.0)
@@ -2460,31 +2458,31 @@ impl AdmissionGate {
 
     #[inline]
     fn find_slot(&self, order_id: OrderId) -> Option<usize> {
-        if let Ok(u) = usize::try_from(order_id.0) {
-            if u < DENSE_LIMIT {
-                return self.dense_order_slots[u];
-            }
+        if let Ok(u) = usize::try_from(order_id.0)
+            && u < DENSE_LIMIT
+        {
+            return self.dense_order_slots[u];
         }
         self.order_map.get(order_id.0)
     }
 
     #[inline]
     fn insert_order_slot(&mut self, order_id: OrderId, slot: usize) {
-        if let Ok(u) = usize::try_from(order_id.0) {
-            if u < DENSE_LIMIT {
-                self.dense_order_slots[u] = Some(slot);
-                return;
-            }
+        if let Ok(u) = usize::try_from(order_id.0)
+            && u < DENSE_LIMIT
+        {
+            self.dense_order_slots[u] = Some(slot);
+            return;
         }
         self.order_map.insert(order_id.0, slot);
     }
 
     #[inline]
     fn remove_order_slot(&mut self, order_id: OrderId) -> Option<usize> {
-        if let Ok(u) = usize::try_from(order_id.0) {
-            if u < DENSE_LIMIT {
-                return self.dense_order_slots[u].take();
-            }
+        if let Ok(u) = usize::try_from(order_id.0)
+            && u < DENSE_LIMIT
+        {
+            return self.dense_order_slots[u].take();
         }
         self.order_map.remove(order_id.0)
     }
@@ -3806,12 +3804,12 @@ impl AdmissionGate {
                     .map_err(|_| RejectReason::InvalidState)?;
                 let (mut rest_b, mut rest_s) =
                     scope_orders.resting_lots(scope_key, order.instrument_id);
-                if let Some(old_o) = old_live_opt {
-                    if old_o.order.instrument_id == order.instrument_id {
-                        match old_o.order.side {
-                            Side::Buy => rest_b = rest_b.saturating_sub(old_o.remaining_lots),
-                            Side::Sell => rest_s = rest_s.saturating_sub(old_o.remaining_lots),
-                        }
+                if let Some(old_o) = old_live_opt
+                    && old_o.order.instrument_id == order.instrument_id
+                {
+                    match old_o.order.side {
+                        Side::Buy => rest_b = rest_b.saturating_sub(old_o.remaining_lots),
+                        Side::Sell => rest_s = rest_s.saturating_sub(old_o.remaining_lots),
                     }
                 }
                 let tot_b = rest_b.saturating_add(pend_inst_buys);
@@ -4126,41 +4124,42 @@ impl AdmissionGate {
             }
         };
 
-        if !is_privileged && !rule_is_noop {
-            if let (Some(scope_view), Some(body_idx)) = (scope_exposure, body_idx_opt) {
-                let replaced_info = old_slot_opt.map(|s| {
-                    let o = &self.live_orders[s];
-                    (o.order.side, o.remaining_lots, o.remaining_notional)
-                });
-                let verdict = self.hierarchy.evaluate_compiled_with_replaced(
-                    ctx,
-                    &self.rule_cache_bodies[body_idx],
-                    order,
-                    i128::from(cur_pos),
-                    resting_reducing,
-                    scope_view,
+        if !is_privileged
+            && !rule_is_noop
+            && let (Some(scope_view), Some(body_idx)) = (scope_exposure, body_idx_opt)
+        {
+            let replaced_info = old_slot_opt.map(|s| {
+                let o = &self.live_orders[s];
+                (o.order.side, o.remaining_lots, o.remaining_notional)
+            });
+            let verdict = self.hierarchy.evaluate_compiled_with_replaced(
+                ctx,
+                &self.rule_cache_bodies[body_idx],
+                order,
+                i128::from(cur_pos),
+                resting_reducing,
+                scope_view,
+                &self.scope_orders,
+                quote,
+                now,
+                replaced_info,
+            );
+            if let crate::types::RiskVerdict::Rejected(reason) = verdict {
+                return Err(reason);
+            }
+            if self.active_pending_count > 0 && rule_has_aggregates {
+                self.flush_unflushed_pending_to_scope_ledger();
+                Self::check_pending_scope_aggregates(
+                    &self.pending_scope_ledger,
                     &self.scope_orders,
+                    &self.live_orders,
+                    &self.rule_cache_bodies[body_idx],
+                    ctx,
+                    order,
+                    scope_view,
                     quote,
-                    now,
-                    replaced_info,
-                );
-                if let crate::types::RiskVerdict::Rejected(reason) = verdict {
-                    return Err(reason);
-                }
-                if self.active_pending_count > 0 && rule_has_aggregates {
-                    self.flush_unflushed_pending_to_scope_ledger();
-                    Self::check_pending_scope_aggregates(
-                        &self.pending_scope_ledger,
-                        &self.scope_orders,
-                        &self.live_orders,
-                        &self.rule_cache_bodies[body_idx],
-                        ctx,
-                        order,
-                        scope_view,
-                        quote,
-                        old_slot_opt,
-                    )?;
-                }
+                    old_slot_opt,
+                )?;
             }
         }
 
@@ -4218,40 +4217,40 @@ impl AdmissionGate {
 
         // Common OptionBuybackPolicy::StrictCash precondition BEFORE reducing exemption.
         let mut cand_buyback_res = 0_i128;
-        if is_short_option_buyback {
-            if let OptionBuybackPolicy::StrictCash(policy) = self.config.option_buyback_policy {
-                let exempt = match policy {
-                    StrictCashDefaultPolicy::AllowPrivilegedOnly => is_privileged,
-                    StrictCashDefaultPolicy::AllowInReduceOnly => {
-                        is_privileged || rule_kill_switch == KillSwitchMode::ReduceOnly
-                    }
-                    StrictCashDefaultPolicy::DenyAlways => false,
-                };
-                if !exempt {
-                    let prem_raw = u128::from(order.qty_lots)
-                        .checked_mul(order.limit_price_ticks)
-                        .and_then(|v| v.checked_mul(order.lot_size))
-                        .and_then(|v| v.checked_mul(order.contract_num))
-                        .ok_or(RejectReason::ArithmeticOverflow)?;
-                    let premium = quantize_fee_quanta(
-                        prem_raw,
-                        order.contract_den,
-                        self.config.cash_quantum,
-                        true,
-                    )
-                    .map_err(|_| RejectReason::ArithmeticOverflow)?;
-                    let cash_needed = premium
-                        .checked_add(cand_fee_term)
-                        .ok_or(RejectReason::ArithmeticOverflow)?;
-                    let free_cash = cash
-                        .checked_sub(existing_res)
-                        .and_then(|v| v.checked_sub(existing_buyback_res))
-                        .ok_or(RejectReason::ArithmeticOverflow)?;
-                    if free_cash < cash_needed {
-                        return Err(RejectReason::InsufficientCash);
-                    }
-                    cand_buyback_res = cash_needed;
+        if is_short_option_buyback
+            && let OptionBuybackPolicy::StrictCash(policy) = self.config.option_buyback_policy
+        {
+            let exempt = match policy {
+                StrictCashDefaultPolicy::AllowPrivilegedOnly => is_privileged,
+                StrictCashDefaultPolicy::AllowInReduceOnly => {
+                    is_privileged || rule_kill_switch == KillSwitchMode::ReduceOnly
                 }
+                StrictCashDefaultPolicy::DenyAlways => false,
+            };
+            if !exempt {
+                let prem_raw = u128::from(order.qty_lots)
+                    .checked_mul(order.limit_price_ticks)
+                    .and_then(|v| v.checked_mul(order.lot_size))
+                    .and_then(|v| v.checked_mul(order.contract_num))
+                    .ok_or(RejectReason::ArithmeticOverflow)?;
+                let premium = quantize_fee_quanta(
+                    prem_raw,
+                    order.contract_den,
+                    self.config.cash_quantum,
+                    true,
+                )
+                .map_err(|_| RejectReason::ArithmeticOverflow)?;
+                let cash_needed = premium
+                    .checked_add(cand_fee_term)
+                    .ok_or(RejectReason::ArithmeticOverflow)?;
+                let free_cash = cash
+                    .checked_sub(existing_res)
+                    .and_then(|v| v.checked_sub(existing_buyback_res))
+                    .ok_or(RejectReason::ArithmeticOverflow)?;
+                if free_cash < cash_needed {
+                    return Err(RejectReason::InsufficientCash);
+                }
+                cand_buyback_res = cash_needed;
             }
         }
 
@@ -6293,10 +6292,10 @@ impl AdmissionEngine for AdmissionGate {
                             true,
                             false,
                         );
-                        if let Some(me) = self.get_mark(hold.instrument) {
-                            if self.acct_lines[prev_line_slot].last_mark_seq != me.seq {
-                                self.mark_line_dirty(prev_acct_slot, prev_line_slot);
-                            }
+                        if let Some(me) = self.get_mark(hold.instrument)
+                            && self.acct_lines[prev_line_slot].last_mark_seq != me.seq
+                        {
+                            self.mark_line_dirty(prev_acct_slot, prev_line_slot);
                         }
                         self.scope_orders.record_replace_order(
                             &hold.scope_chain,
@@ -6410,10 +6409,10 @@ impl AdmissionEngine for AdmissionGate {
             !same_mark_unchanged,
             false,
         );
-        if let Some(me) = self.get_mark(hold.instrument) {
-            if self.acct_lines[line_slot].last_mark_seq != me.seq {
-                self.mark_line_dirty(acct_slot, line_slot);
-            }
+        if let Some(me) = self.get_mark(hold.instrument)
+            && self.acct_lines[line_slot].last_mark_seq != me.seq
+        {
+            self.mark_line_dirty(acct_slot, line_slot);
         }
         self.scope_orders.record_commit_order(
             &hold.scope_chain,

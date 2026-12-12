@@ -387,21 +387,21 @@ fn run_differential_parity_episode(
             assert_eq!(m_new, m_res);
         }
 
-        if let Some(rt) = roundtrip_fn {
-            if step % 7 == 3 {
-                let d_new = rt(&m_new);
-                let d_exact = rt(&m_pre_exact);
-                let d_small = rt(&m_pre_small);
-                let d_res = rt(&m_res);
-                assert_eq!(d_new, m_new);
-                assert_eq!(d_exact, m_new);
-                assert_eq!(d_small, m_new);
-                assert_eq!(d_res, m_new);
-                m_new = d_new;
-                m_pre_exact = d_exact;
-                m_pre_small = d_small;
-                m_res = d_res;
-            }
+        if let Some(rt) = roundtrip_fn
+            && step % 7 == 3
+        {
+            let d_new = rt(&m_new);
+            let d_exact = rt(&m_pre_exact);
+            let d_small = rt(&m_pre_small);
+            let d_res = rt(&m_res);
+            assert_eq!(d_new, m_new);
+            assert_eq!(d_exact, m_new);
+            assert_eq!(d_small, m_new);
+            assert_eq!(d_res, m_new);
+            m_new = d_new;
+            m_pre_exact = d_exact;
+            m_pre_small = d_small;
+            m_res = d_res;
         }
     }
 }

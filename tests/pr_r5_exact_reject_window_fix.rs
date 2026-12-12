@@ -265,12 +265,12 @@ fn run_differential_episode(
             assert_eq!(monitor.current_mode(), expected_mode);
         }
 
-        if let Some(rt) = roundtrip_fn {
-            if step % 7 == 3 {
-                let decoded = rt(&monitor);
-                assert_eq!(decoded, monitor);
-                monitor = decoded;
-            }
+        if let Some(rt) = roundtrip_fn
+            && step % 7 == 3
+        {
+            let decoded = rt(&monitor);
+            assert_eq!(decoded, monitor);
+            monitor = decoded;
         }
     }
 }

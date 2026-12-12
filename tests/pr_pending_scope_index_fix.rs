@@ -303,22 +303,19 @@ impl FullScanOracle {
                         pend_inst_buys = pend_inst_buys.saturating_add(ph.delta_buys);
                         pend_inst_sells = pend_inst_sells.saturating_add(ph.delta_sells);
                     }
-                    if let Some(old_id) = ph.replaces_order {
-                        if ph.target_alive {
-                            if let Some(old_live) = self.live.get(&old_id) {
-                                let extra_not = ph
-                                    .order_notional
-                                    .saturating_sub(old_live.remaining_notional);
-                                match ph.order.side {
-                                    Side::Buy => {
-                                        pend_buy_notional =
-                                            pend_buy_notional.saturating_add(extra_not);
-                                    }
-                                    Side::Sell => {
-                                        pend_sell_notional =
-                                            pend_sell_notional.saturating_add(extra_not);
-                                    }
-                                }
+                    if let Some(old_id) = ph.replaces_order
+                        && ph.target_alive
+                        && let Some(old_live) = self.live.get(&old_id)
+                    {
+                        let extra_not = ph
+                            .order_notional
+                            .saturating_sub(old_live.remaining_notional);
+                        match ph.order.side {
+                            Side::Buy => {
+                                pend_buy_notional = pend_buy_notional.saturating_add(extra_not);
+                            }
+                            Side::Sell => {
+                                pend_sell_notional = pend_sell_notional.saturating_add(extra_not);
                             }
                         }
                     }
@@ -349,12 +346,12 @@ impl FullScanOracle {
                 let (mut rest_b, mut rest_s) = gate
                     .scope_orders()
                     .resting_lots(scope_key, order.instrument_id);
-                if let Some(old_o) = old_live_opt {
-                    if old_o.order.instrument_id == order.instrument_id {
-                        match old_o.order.side {
-                            Side::Buy => rest_b = rest_b.saturating_sub(old_o.remaining_lots),
-                            Side::Sell => rest_s = rest_s.saturating_sub(old_o.remaining_lots),
-                        }
+                if let Some(old_o) = old_live_opt
+                    && old_o.order.instrument_id == order.instrument_id
+                {
+                    match old_o.order.side {
+                        Side::Buy => rest_b = rest_b.saturating_sub(old_o.remaining_lots),
+                        Side::Sell => rest_s = rest_s.saturating_sub(old_o.remaining_lots),
                     }
                 }
                 let tot_b = rest_b.saturating_add(pend_inst_buys);
@@ -584,12 +581,11 @@ impl FullScanOracle {
 
     fn settle(&mut self, idx: usize) -> OraclePending {
         let p = self.pending.remove(idx);
-        if let Some(old_id) = p.replaces_order {
-            if p.target_alive {
-                if let Some(old) = self.live.get_mut(&old_id) {
-                    old.pending_resize = false;
-                }
-            }
+        if let Some(old_id) = p.replaces_order
+            && p.target_alive
+            && let Some(old) = self.live.get_mut(&old_id)
+        {
+            old.pending_resize = false;
         }
         p
     }

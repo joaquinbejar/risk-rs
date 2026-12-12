@@ -314,21 +314,21 @@ const fn fits_decimal(mut mag: u128, mut scale: u32) -> bool {
     const LIMIT_1E8: u128 = MAX_DECIMAL_MANTISSA * 100_000_000;
     const LIMIT_1E4: u128 = MAX_DECIMAL_MANTISSA * 10_000;
     while (scale > MAX_DECIMAL_SCALE || mag > LIMIT_1E8) && scale >= 8 {
-        if mag % 100_000_000 != 0 {
+        if !mag.is_multiple_of(100_000_000) {
             return false;
         }
         mag /= 100_000_000;
         scale -= 8;
     }
     while (scale > MAX_DECIMAL_SCALE || mag > LIMIT_1E4) && scale >= 4 {
-        if mag % 10_000 != 0 {
+        if !mag.is_multiple_of(10_000) {
             return false;
         }
         mag /= 10_000;
         scale -= 4;
     }
     while scale > MAX_DECIMAL_SCALE || mag > MAX_DECIMAL_MANTISSA {
-        if scale == 0 || mag % 10 != 0 {
+        if scale == 0 || !mag.is_multiple_of(10) {
             return false;
         }
         mag /= 10;

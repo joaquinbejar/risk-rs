@@ -782,12 +782,12 @@ impl StressEngine {
         pre: Option<PrecomputedPos>,
         shock: ShockTerms,
     ) -> Result<Decimal, RiskError> {
-        if let Some(p) = pre {
-            if shock.valid && p.max_scale.saturating_add(shock.max_scale) <= 28 {
-                if let Some(pnl) = p.coeffs.eval(shock) {
-                    return Ok(pnl);
-                }
-            }
+        if let Some(p) = pre
+            && shock.valid
+            && p.max_scale.saturating_add(shock.max_scale) <= 28
+            && let Some(pnl) = p.coeffs.eval(shock)
+        {
+            return Ok(pnl);
         }
         Self::position_scenario_pnl(pos, scenario)
     }
