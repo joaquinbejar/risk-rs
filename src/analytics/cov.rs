@@ -30,7 +30,38 @@ impl TryFrom<CovarianceMatrixRaw> for CovarianceMatrix {
     }
 }
 
-/// Verifies that a square `dim x dim` row-major matrix is symmetric within a
+#[cold]
+#[inline(never)]
+fn check_asym_pair_finite_and_tol(
+    a: f64,
+    b: f64,
+    d_i: f64,
+    d_j: f64,
+) -> Result<(), AnalyticsError> {
+    if !a.is_finite() || !b.is_finite() {
+        return Err(AnalyticsError::InvalidInput(
+            "covariance matrix contains non-finite values",
+        ));
+    }
+    let s_i = libm::sqrt(d_i.abs());
+    let s_j = libm::sqrt(d_j.abs());
+    let diag_scale = s_i * s_j;
+    let tol = if diag_scale.is_finite() {
+        1.0e-10 * a.abs().max(b.abs()).max(diag_scale)
+    } else {
+        (1.0e-10 * a.abs())
+            .max(1.0e-10 * b.abs())
+            .max((1.0e-10 * s_i) * s_j)
+    };
+    if (a - b).abs() > tol {
+        return Err(AnalyticsError::InvalidInput(
+            "covariance matrix must be symmetric",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies that a square `dim x dim` row-major matrix is finite and symmetric within a
 /// scale-invariant relative tolerance (`1e-10`).
 pub(crate) fn check_symmetry(dim: usize, data: &[f64]) -> Result<(), AnalyticsError> {
     if dim == 0 || dim.checked_mul(dim) != Some(data.len()) {
@@ -38,38 +69,31 @@ pub(crate) fn check_symmetry(dim: usize, data: &[f64]) -> Result<(), AnalyticsEr
             "covariance matrix dimensions do not match backing storage",
         ));
     }
+    for i in 0..dim {
+        if !data[i * dim + i].is_finite() {
+            return Err(AnalyticsError::InvalidInput(
+                "covariance matrix contains non-finite values",
+            ));
+        }
+    }
     if dim == 1 {
         return Ok(());
     }
-    let mut s = Vec::with_capacity(dim);
-    for i in 0..dim {
-        s.push(libm::sqrt(data[i * dim + i].abs()));
-    }
+    let data = &data[..dim * dim];
     const BLOCK: usize = 64;
     for bi in (0..dim).step_by(BLOCK) {
         let i_end = (bi + BLOCK).min(dim);
         for bj in (bi..dim).step_by(BLOCK) {
             let j_end = (bj + BLOCK).min(dim);
             for i in bi..i_end {
-                let s_i = s[i];
+                let d_i = data[i * dim + i];
                 let j_start = if bi == bj { i + 1 } else { bj };
                 let row_i = &data[i * dim..(i + 1) * dim];
                 for j in j_start..j_end {
                     let a = row_i[j];
                     let b = data[j * dim + i];
-                    let s_j = s[j];
-                    let diag_scale = s_i * s_j;
-                    let tol = if diag_scale.is_finite() {
-                        1.0e-10 * a.abs().max(b.abs()).max(diag_scale)
-                    } else {
-                        (1.0e-10 * a.abs())
-                            .max(1.0e-10 * b.abs())
-                            .max((1.0e-10 * s_i) * s_j)
-                    };
-                    if (a - b).abs() > tol {
-                        return Err(AnalyticsError::InvalidInput(
-                            "covariance matrix must be symmetric",
-                        ));
+                    if !(a == b && a.is_finite()) {
+                        check_asym_pair_finite_and_tol(a, b, d_i, data[j * dim + j])?;
                     }
                 }
             }
@@ -85,13 +109,6 @@ fn validate_square_finite_symmetric(
 ) -> Result<(), AnalyticsError> {
     if dim == 0 || dim.checked_mul(dim) != Some(data.len()) {
         return Err(AnalyticsError::InvalidInput(dim_err_msg));
-    }
-    for &x in data {
-        if !x.is_finite() {
-            return Err(AnalyticsError::InvalidInput(
-                "covariance matrix contains non-finite values",
-            ));
-        }
     }
     check_symmetry(dim, data)
 }
@@ -145,38 +162,65 @@ impl CovarianceMatrix {
         Some(self.data[i * self.dim + j])
     }
 
-    /// Computes quadratic form `w^T * Sigma * w` in fixed row/column order.
+    /// Computes quadratic form `w^T * Sigma * w` in a single cache-blocked pass while
+    /// validating storage dimensions, finiteness, and symmetry.
     ///
     /// # Errors
-    /// Returns [`AnalyticsError::InvalidInput`] if `weights.len() != self.dim` or storage is invalid.
+    /// Returns [`AnalyticsError::InvalidInput`] if `weights.len() != self.dim` or storage is invalid,
+    /// or [`AnalyticsError::NonFiniteResult`] if the accumulated variance is non-finite.
     pub fn portfolio_variance(&self, weights: &[f64]) -> Result<f64, AnalyticsError> {
-        self.validate_matrix()?;
-        self.portfolio_variance_unchecked(weights)
-    }
-
-    /// Computes quadratic form `w^T * Sigma * w` assuming `self.validate_matrix()` already passed.
-    pub(crate) fn portfolio_variance_unchecked(
-        &self,
-        weights: &[f64],
-    ) -> Result<f64, AnalyticsError> {
-        if weights.len() != self.dim {
+        let dim = self.dim;
+        if dim == 0 || dim.checked_mul(dim) != Some(self.data.len()) {
+            return Err(AnalyticsError::InvalidInput(
+                "covariance matrix dimensions do not match backing storage",
+            ));
+        }
+        if weights.len() != dim {
             return Err(AnalyticsError::InvalidInput(
                 "weight vector length must match covariance dimension",
             ));
         }
-        for &wi in weights {
+        let data = &self.data[..dim * dim];
+        let weights = &weights[..dim];
+        let mut total = 0.0_f64;
+        for i in 0..dim {
+            let wi = weights[i];
             if !wi.is_finite() {
                 return Err(AnalyticsError::InvalidInput("non-finite weight"));
             }
-        }
-        let mut total = 0.0_f64;
-        for (i, &wi) in weights.iter().enumerate() {
-            let row = &self.data[i * self.dim..(i + 1) * self.dim];
-            let mut row_dot = 0.0_f64;
-            for (&a_ij, &wj) in row.iter().zip(weights.iter()) {
-                row_dot += a_ij * wj;
+            let d_ii = data[i * dim + i];
+            if !d_ii.is_finite() {
+                return Err(AnalyticsError::InvalidInput(
+                    "covariance matrix contains non-finite values",
+                ));
             }
-            total += wi * row_dot;
+            total += wi * wi * d_ii;
+        }
+        const BLOCK: usize = 64;
+        for bi in (0..dim).step_by(BLOCK) {
+            let i_end = (bi + BLOCK).min(dim);
+            for bj in (bi..dim).step_by(BLOCK) {
+                let j_end = (bj + BLOCK).min(dim);
+                for i in bi..i_end {
+                    let wi = weights[i];
+                    let d_ii = data[i * dim + i];
+                    let row_i = &data[i * dim..(i + 1) * dim];
+                    let j_start = if bi == bj { i + 1 } else { bj };
+                    let mut sym_dot = 0.0_f64;
+                    let mut asym_dot = 0.0_f64;
+                    for j in j_start..j_end {
+                        let a = row_i[j];
+                        let b = data[j * dim + i];
+                        if a == b && a.is_finite() {
+                            sym_dot += a * weights[j];
+                        } else {
+                            check_asym_pair_finite_and_tol(a, b, d_ii, data[j * dim + j])?;
+                            asym_dot += (a + b) * weights[j];
+                        }
+                    }
+                    total += wi * (2.0 * sym_dot + asym_dot);
+                }
+            }
         }
         if !total.is_finite() {
             return Err(AnalyticsError::NonFiniteResult(
@@ -191,37 +235,84 @@ impl CovarianceMatrix {
     /// # Errors
     /// Returns [`AnalyticsError::InvalidInput`] on length mismatch, invalid matrix, or non-finite values.
     pub fn mat_vec_mul(&self, v: &[f64]) -> Result<Vec<f64>, AnalyticsError> {
-        self.validate_matrix()?;
-        self.mat_vec_mul_unchecked(v)
+        self.mat_vec_mul_and_quad(v).map(|(out, _)| out)
     }
 
-    /// Computes `Sigma * v` assuming `self.validate_matrix()` already passed.
-    pub(crate) fn mat_vec_mul_unchecked(&self, v: &[f64]) -> Result<Vec<f64>, AnalyticsError> {
-        if v.len() != self.dim {
+    /// Computes `(Sigma * v, v^T * Sigma * v)` in a single cache-blocked upper-triangle pass
+    /// while validating storage dimensions, finiteness, and symmetry.
+    pub(crate) fn mat_vec_mul_and_quad(
+        &self,
+        v: &[f64],
+    ) -> Result<(Vec<f64>, f64), AnalyticsError> {
+        let dim = self.dim;
+        if dim == 0 || dim.checked_mul(dim) != Some(self.data.len()) {
+            return Err(AnalyticsError::InvalidInput(
+                "covariance matrix dimensions do not match backing storage",
+            ));
+        }
+        if v.len() != dim {
             return Err(AnalyticsError::InvalidInput(
                 "vector length must match covariance dimension",
             ));
         }
-        for &vj in v {
-            if !vj.is_finite() {
+        let data = &self.data[..dim * dim];
+        let v = &v[..dim];
+        let mut out = vec![0.0_f64; dim];
+        for i in 0..dim {
+            let v_i = v[i];
+            if !v_i.is_finite() {
                 return Err(AnalyticsError::InvalidInput("non-finite vector entry"));
             }
-        }
-        let mut out = vec![0.0_f64; self.dim];
-        for (i, dst) in out.iter_mut().enumerate() {
-            let row = &self.data[i * self.dim..(i + 1) * self.dim];
-            let mut acc = 0.0_f64;
-            for (&a_ij, &vj) in row.iter().zip(v.iter()) {
-                acc += a_ij * vj;
+            let d_ii = data[i * dim + i];
+            if !d_ii.is_finite() {
+                return Err(AnalyticsError::InvalidInput(
+                    "covariance matrix contains non-finite values",
+                ));
             }
-            if !acc.is_finite() {
+            out[i] = d_ii * v_i;
+        }
+        const BLOCK: usize = 64;
+        for bi in (0..dim).step_by(BLOCK) {
+            let i_end = (bi + BLOCK).min(dim);
+            for bj in (bi..dim).step_by(BLOCK) {
+                let j_end = (bj + BLOCK).min(dim);
+                for i in bi..i_end {
+                    let v_i = v[i];
+                    let d_ii = data[i * dim + i];
+                    let row_i = &data[i * dim..(i + 1) * dim];
+                    let j_start = if bi == bj { i + 1 } else { bj };
+                    let mut acc_i = 0.0_f64;
+                    for j in j_start..j_end {
+                        let a = row_i[j];
+                        let b = data[j * dim + i];
+                        if a == b && a.is_finite() {
+                            acc_i += a * v[j];
+                            out[j] += a * v_i;
+                        } else {
+                            check_asym_pair_finite_and_tol(a, b, d_ii, data[j * dim + j])?;
+                            acc_i += a * v[j];
+                            out[j] += b * v_i;
+                        }
+                    }
+                    out[i] += acc_i;
+                }
+            }
+        }
+        let mut quad = 0.0_f64;
+        for i in 0..dim {
+            if !out[i].is_finite() {
                 return Err(AnalyticsError::NonFiniteResult(
                     "matrix-vector product is non-finite",
                 ));
             }
-            *dst = acc;
+            quad += v[i] * out[i];
         }
-        Ok(out)
+        if !quad.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "portfolio variance is non-finite",
+            ));
+        }
+        Ok((out, quad))
     }
 }
 
