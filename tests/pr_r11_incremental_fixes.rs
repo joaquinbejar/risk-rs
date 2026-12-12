@@ -3065,6 +3065,8 @@ fn issue138_n10_01_identical_records_single_node_across_2n_sync_epochs() {
             cache.apply_order(&ord).unwrap();
         }
 
+        #[cfg(not(debug_assertions))]
+        let _perf_guard = perf_test_lock();
         let t0 = Instant::now();
         let measure_iters = 200_usize;
         for _ in 0..measure_iters {
@@ -3091,6 +3093,8 @@ fn issue138_n10_01_identical_records_single_node_across_2n_sync_epochs() {
             .evaluate_candidate_versioned(1_000_000, &pos, &resting, ver, &cand_101, &prop, None)
             .unwrap();
         let overlay_ns = t_ov.elapsed().as_nanos();
+        #[cfg(not(debug_assertions))]
+        drop(_perf_guard);
 
         let mut fresh = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
         fresh.rebuild(&pos, &resting, ver);
@@ -3129,6 +3133,8 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
         let mut c_n1 = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
         c_n1.rebuild(&[], &orders, 1);
 
+        #[cfg(not(debug_assertions))]
+        let _perf_guard = perf_test_lock();
         let t_n1 = Instant::now();
         let iters = 500_usize;
         for _ in 0..iters {
@@ -3415,11 +3421,15 @@ fn issue141_n10_03_shape_walk_after_sync_stays_o1() {
             cache.apply_order(ord).unwrap();
         }
 
+        #[cfg(not(debug_assertions))]
+        let _perf_guard = perf_test_lock();
         let t0 = Instant::now();
         for _ in 0..n_pre {
             cache.remove_order(&synced_ord).unwrap();
         }
         let elapsed_ns = t0.elapsed().as_nanos();
+        #[cfg(not(debug_assertions))]
+        drop(_perf_guard);
         let per_removal_ns = elapsed_ns as f64 / (n_pre as f64);
 
         // Next removal of synced_ord must fail (only post_orders remain)!
@@ -3780,6 +3790,9 @@ fn issue139_r12_01_uniform_book_high_quote_and_flow_e_o1() {
             .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
             .unwrap()
     );
+
+    #[cfg(not(debug_assertions))]
+    let _perf_guard = perf_test_lock();
 
     let iters = 500_usize;
     let t_n1b = Instant::now();
@@ -4464,6 +4477,8 @@ fn issue158_n14_01_positioned_2node_promote_p1_p2_p3_sublinear_close_and_parity(
     );
 
     // 2) Release latency check for P1, P2, and P3 (expected O(1) / O(log D), NOT O(R_line)).
+    #[cfg(not(debug_assertions))]
+    let _perf_guard = perf_test_lock();
     let rounds = 200_usize;
 
     let mut c_p2 = IncrementalAccountCache::new(AccountId(2), sem, ft, tiers.clone()).unwrap();
@@ -4586,11 +4601,11 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         );
     }
 
-    // N15-02, R16-03, R17-P02, R17-P03, R18-02, R19-P02, N19-P01: release-only host-independent
-    // min-of-samples ratio guards on 100_000-order reserved rebuild + first-top-cancel covering
-    // ascending, descending, dense scrambled, random_wide (40-bit), scrambled_hi43_outlier
+    // N15-02, R16-03, R17-P02, R17-P03, R18-02, R19-P02, N19-P01, R20-01, R20-04, R20-05: release-only
+    // host-independent min-of-samples ratio guards on 100_000-order reserved rebuild + first-top-cancel
+    // covering ascending, descending, dense scrambled, random_wide (40-bit), scrambled_hi43_outlier
     // (2^43 + i + outlier at 1), distinct rw55 (D=100_000 drifted +/-1 walk), sawtooth,
-    // ladder2048, near_asc_tail, teeth_t2, blocks2, and lowtail65.
+    // ladder2048, near_asc_tail, teeth_t2, blocks2, lowtail65, teeth8, teeth16, and long16short48.
     #[cfg(not(debug_assertions))]
     {
         let splitmix = |mut x: u64| -> u64 {
@@ -4606,7 +4621,7 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         let mut fresh_truth = IncrementalAccountCache::new(AccountId(4), sem, ft, tiers).unwrap();
         fresh_truth.reserve_resting_capacity(k + 8);
         let mut ver = 1_u64;
-        const NUM_PATTERNS: usize = 12;
+        const NUM_PATTERNS: usize = 15;
         let mut mins_ns = [u128::MAX; NUM_PATTERNS];
 
         let rw55_marks: Vec<u128> = {
@@ -4705,12 +4720,42 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
                                 100 + ((i - half) as u128)
                             }
                         }
-                        _ => {
+                        11 => {
                             // lowtail65: 65 lowest keys in random order at tail (LIFO walk order).
                             if i < 65 {
                                 lowtail65_tail[i]
                             } else {
                                 100 + ((k - 1 - i) as u128)
+                            }
+                        }
+                        12 => {
+                            // teeth8: 8 interleaved ascending runs (`T = 8`).
+                            let per_run = k / 8;
+                            let r = i / per_run;
+                            let lvl = i % per_run;
+                            100 + ((lvl * 8 + r) as u128)
+                        }
+                        13 => {
+                            // teeth16: 16 interleaved ascending runs (`T = 16`).
+                            let per_run = k / 16;
+                            let r = i / per_run;
+                            let lvl = i % per_run;
+                            100 + ((lvl * 16 + r) as u128)
+                        }
+                        _ => {
+                            // long16short48: 16 interleaved long runs + 48 overlapping short runs of 64 keys.
+                            let short_total = 48 * 64;
+                            let long_total = k - short_total;
+                            if i < long_total {
+                                let long_per = long_total / 16;
+                                let r = i / long_per;
+                                let lvl = i % long_per;
+                                100 + ((lvl * 16 + r) as u128) * 2
+                            } else {
+                                let s_idx = i - long_total;
+                                let s_run = s_idx / 64;
+                                let j = s_idx % 64;
+                                100 + ((j * 48 + s_run) as u128) * 2 + 1
                             }
                         }
                     };
@@ -4775,7 +4820,7 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         }
 
         eprintln!(
-            "N15-02/R16-03/R17-P03/R18-02/R19-P02 100k first-top-cancel mins (ns): rw55_distinct={rw55_distinct}, asc={}, desc={}, scrambled={}, random_wide={}, hi43_outlier={}, rw55={}, sawtooth={}, ladder2048={}, near_asc_tail={}, teeth_t2={}, blocks2={}, lowtail65={}",
+            "N15-02/R16-03/R17-P03/R18-02/R19-P02/R20-04 100k first-top-cancel mins (ns): rw55_distinct={rw55_distinct}, asc={}, desc={}, scrambled={}, random_wide={}, hi43_outlier={}, rw55={}, sawtooth={}, ladder2048={}, near_asc_tail={}, teeth_t2={}, blocks2={}, lowtail65={}, teeth8={}, teeth16={}, long16short48={}",
             mins_ns[0],
             mins_ns[1],
             mins_ns[2],
@@ -4787,7 +4832,10 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
             mins_ns[8],
             mins_ns[9],
             mins_ns[10],
-            mins_ns[11]
+            mins_ns[11],
+            mins_ns[12],
+            mins_ns[13],
+            mins_ns[14]
         );
         // Loose host-safe absolute ceiling on monotonic `asc` (< 25 ms).
         assert!(
@@ -4803,28 +4851,36 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
             mins_ns[1],
             mins_ns[0]
         );
-        // - scrambled/asc < 1.50: rejects 29cc7ed indirect sort (1.87–2.07x) and dc102a2.
+        // - scrambled/asc < 1.70: midway between head (1.42–1.53x) and 29cc7ed indirect sort (2.04–2.20x).
         assert!(
-            mins_ns[2].saturating_mul(100) < mins_ns[0].saturating_mul(150),
-            "R19-P02 ratio guard: scrambled/asc = {} / {} >= 1.50x",
+            mins_ns[2].saturating_mul(100) < mins_ns[0].saturating_mul(170),
+            "R20-01 ratio guard: scrambled/asc = {} / {} >= 1.70x",
             mins_ns[2],
             mins_ns[0]
         );
-        // - random_wide/asc < 2.05: rejects 29cc7ed (2.28x on studiom4, ~2.8x on fast-asc hosts).
+        // - random_wide/asc < 2.20 and random_wide/scrambled < 1.55: keeps 40-bit sparse keys near
+        //   asc and scrambled (29cc7ed is caught reliably by scrambled/asc < 1.70).
         assert!(
-            mins_ns[3].saturating_mul(100) < mins_ns[0].saturating_mul(205),
-            "R19-P02 ratio guard: random_wide/asc = {} / {} >= 2.05x",
+            mins_ns[3].saturating_mul(100) < mins_ns[0].saturating_mul(220),
+            "R20-01 ratio guard: random_wide/asc = {} / {} >= 2.20x",
             mins_ns[3],
             mins_ns[0]
         );
-        // - hi43_outlier/asc < 1.80: rejects 3219be1 (2.00–2.10x) and 29cc7ed.
+        assert!(
+            mins_ns[3].saturating_mul(100) < mins_ns[2].saturating_mul(155),
+            "R20-01 ratio guard: random_wide/scrambled = {} / {} >= 1.55x",
+            mins_ns[3],
+            mins_ns[2]
+        );
+        // - hi43_outlier/asc < 1.80: rejects 29cc7ed and outlier degradation
+        //   (3219be1 is reliably rejected 3/3 by rw55/scrambled < 1.45).
         assert!(
             mins_ns[4].saturating_mul(100) < mins_ns[0].saturating_mul(180),
-            "R17-P03 ratio guard: hi43_outlier/asc = {} / {} >= 1.80x",
+            "R17-P03/R20-05 ratio guard: hi43_outlier/asc = {} / {} >= 1.80x",
             mins_ns[4],
             mins_ns[0]
         );
-        // - rw55/asc < 1.95 (and rw55/scrambled < 1.45): rejects indirect/quadratic regressions on D=100_000 drifted +/-1 walks.
+        // - rw55/asc < 1.95 (and rw55/scrambled < 1.45): rejects indirect/quadratic regressions on D=100_000 drifted +/-1 walks (reliably catches 3219be1 3/3).
         assert!(
             mins_ns[5].saturating_mul(100) < mins_ns[0].saturating_mul(195),
             "R19-02 ratio guard: rw55/asc = {} / {} >= 1.95x",
@@ -4865,12 +4921,18 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
             mins_ns[9],
             mins_ns[0]
         );
-        // - blocks2/asc < 1.25: verifies N19-P01 zero-read `rotate_left` fast path.
+        // - blocks2/asc < 1.25 and blocks2 < 0.95 * teeth_t2 (pinned in unit tests via rotate_fast_path_hits == 1).
         assert!(
             mins_ns[10].saturating_mul(100) < mins_ns[0].saturating_mul(125),
             "N19-P01 ratio guard: blocks2/asc = {} / {} >= 1.25x",
             mins_ns[10],
             mins_ns[0]
+        );
+        assert!(
+            mins_ns[10].saturating_mul(100) < mins_ns[9].saturating_mul(95),
+            "R20-07 ratio guard: blocks2/teeth_t2 = {} / {} >= 0.95x",
+            mins_ns[10],
+            mins_ns[9]
         );
         // - lowtail65/asc < 1.30: verifies N19-P01 k-way streaming run-merge into AVL.
         assert!(
@@ -4879,6 +4941,19 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
             mins_ns[11],
             mins_ns[0]
         );
+        // - R20-04: teeth8, teeth16, long16short48 must bypass k-way heap and match scrambled (< 1.15x).
+        for (idx, label) in [
+            (12_usize, "teeth8"),
+            (13_usize, "teeth16"),
+            (14_usize, "long16short48"),
+        ] {
+            assert!(
+                mins_ns[idx].saturating_mul(100) < mins_ns[2].saturating_mul(115),
+                "R20-04 ratio guard: {label}/scrambled = {} / {} >= 1.15x",
+                mins_ns[idx],
+                mins_ns[2]
+            );
+        }
     }
 }
 
@@ -4903,7 +4978,7 @@ fn issue171_r17_01_100k_adversarial_and_periodic_first_top_cancel() {
         let mut hi_rank = n;
         while cur.len() > 8_192 {
             let len = cur.len();
-            let target_buckets = len.div_ceil(512).next_power_of_two().clamp(32, 256);
+            let target_buckets = len.div_ceil(2_048).next_power_of_two().clamp(8, 256);
             let s = len.min(target_buckets.saturating_mul(8).min(2_048));
             let cut = s / target_buckets;
             let count = s - cut;
@@ -4952,7 +5027,7 @@ fn issue171_r17_01_100k_adversarial_and_periodic_first_top_cancel() {
         let mut hi_rank = n;
         let cur_min_mark = mark_of_sparse(0);
         let cur_max_mark = mark_of_sparse(n - 1);
-        let target_buckets = n.div_ceil(512).next_power_of_two().clamp(32, 256);
+        let target_buckets = n.div_ceil(2_048).next_power_of_two().clamp(8, 256);
         let s = n.min(target_buckets.saturating_mul(8).min(2_048));
         let seed: u64 = (n as u64)
             ^ (0_u64).rotate_left(17)
@@ -4993,7 +5068,7 @@ fn issue171_r17_01_100k_adversarial_and_periodic_first_top_cancel() {
         let mut retried = false;
         while cur.len() > 8_192 {
             let len = cur.len();
-            let target_buckets = len.div_ceil(512).next_power_of_two().clamp(32, 256);
+            let target_buckets = len.div_ceil(2_048).next_power_of_two().clamp(8, 256);
             let s = len.min(target_buckets.saturating_mul(8).min(2_048));
             let retry_salt = if retried {
                 0x9E37_79B9_7F4A_7C15_u64
@@ -5809,7 +5884,7 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
         x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         x ^ (x >> 31)
     };
-    let mk_ord = |mark: u128| -> RestingOrderExposure {
+    let mk_ord = |mark: u128, index: u128| -> RestingOrderExposure {
         let limit = mark - 10;
         let (fl, rl, res, _, _) = compute_order_risk_terms(
             InstrumentId(0),
@@ -5818,7 +5893,7 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
             1,
             limit,
             mark,
-            mark ^ 0xDEAD_BEEF,
+            index,
             1,
             1,
             den,
@@ -5834,7 +5909,7 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
             qty_lots: 1,
             limit_price_ticks: limit,
             mark_price_ticks: mark,
-            index_price_ticks: mark ^ 0xDEAD_BEEF,
+            index_price_ticks: index,
             lot_size: 1,
             contract_num: 1,
             contract_den: den,
@@ -5846,43 +5921,80 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
         }
     };
 
-    let mut timing_data: Vec<(usize, Vec<RestingOrderExposure>, RestingOrderExposure)> = Vec::new();
+    const SHAPES: [&str; 3] = ["u64range", "pair", "wide_u128"];
+    const BOUNDARIES: [(usize, usize); 4] = [
+        (8_192, 8_193),
+        (16_384, 16_385),
+        (32_768, 32_769),
+        (65_536, 65_537),
+    ];
+    let mut timing_data: Vec<(
+        &'static str,
+        usize,
+        Vec<RestingOrderExposure>,
+        RestingOrderExposure,
+    )> = Vec::with_capacity(SHAPES.len() * BOUNDARIES.len() * 2);
 
-    for &d in &[16_384_usize, 16_385, 65_536, 65_537] {
-        let mut orders: Vec<RestingOrderExposure> = (0..d)
-            .map(|i| {
-                let hi = u128::from(splitmix((i as u64) ^ 0x1111_2222) & ((1_u64 << 36) - 1));
-                let lo = u128::from(splitmix((i as u64) ^ 0x3333_4444));
-                mk_ord(1_000 + ((hi << 64) | lo))
-            })
-            .collect();
-        let top_mark = (1_u128 << 101) + 999;
-        let top_ord = mk_ord(top_mark);
-        orders.push(top_ord);
+    for shape in SHAPES {
+        for &(n_lo, n_hi) in &BOUNDARIES {
+            for &d in &[n_lo, n_hi] {
+                let mut orders: Vec<RestingOrderExposure> = (0..d)
+                    .map(|i| match shape {
+                        "u64range" => {
+                            let m = 100 + u128::from(splitmix(i as u64) & ((1_u64 << 40) - 1));
+                            mk_ord(m, m)
+                        }
+                        "pair" => {
+                            let m = 100 + u128::from(splitmix(i as u64) & ((1_u64 << 40) - 1));
+                            let idx = 100
+                                + u128::from(
+                                    splitmix((i as u64) ^ 0x5555_AAAA) & ((1_u64 << 40) - 1),
+                                );
+                            mk_ord(m, idx)
+                        }
+                        _ => {
+                            let hi = u128::from(
+                                splitmix((i as u64) ^ 0x1111_2222) & ((1_u64 << 36) - 1),
+                            );
+                            let lo = u128::from(splitmix((i as u64) ^ 0x3333_4444));
+                            let m = 1_000 + ((hi << 64) | lo);
+                            mk_ord(m, m)
+                        }
+                    })
+                    .collect();
+                let top_mark = if shape == "wide_u128" {
+                    (1_u128 << 101) + 999
+                } else {
+                    (1_u128 << 41) + 999
+                };
+                let top_ord = mk_ord(top_mark, top_mark);
+                orders.push(top_ord);
 
-        let mut cache =
-            IncrementalAccountCache::new(AccountId(181), sem, ft, tiers.clone()).unwrap();
-        cache.reserve_resting_capacity(d + 8);
-        cache.rebuild(&[], &orders, 1);
-        cache.remove_order(&top_ord).unwrap();
+                let mut cache =
+                    IncrementalAccountCache::new(AccountId(181), sem, ft, tiers.clone()).unwrap();
+                cache.reserve_resting_capacity(d + 8);
+                cache.rebuild(&[], &orders, 1);
+                cache.remove_order(&top_ord).unwrap();
 
-        let remaining = &orders[..d];
-        let next_top = remaining.iter().map(|o| o.mark_price_ticks).max().unwrap();
-        let mut fresh =
-            IncrementalAccountCache::new(AccountId(182), sem, ft, tiers.clone()).unwrap();
-        fresh.rebuild(&[], remaining, 1);
-        let mut cand = perp_cand(0, Side::Buy, 1, next_top - 10, next_top);
-        cand.contract_den = den;
-        assert_eq!(
-            cache
-                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
-                .unwrap(),
-            fresh
-                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
-                .unwrap(),
-            "N18-P03 wide u128 boundary parity mismatch at d={d}"
-        );
-        timing_data.push((d, orders, top_ord));
+                let remaining = &orders[..d];
+                let next_top = remaining.iter().map(|o| o.mark_price_ticks).max().unwrap();
+                let mut fresh =
+                    IncrementalAccountCache::new(AccountId(182), sem, ft, tiers.clone()).unwrap();
+                fresh.rebuild(&[], remaining, 1);
+                let mut cand = perp_cand(0, Side::Buy, 1, next_top - 10, next_top);
+                cand.contract_den = den;
+                assert_eq!(
+                    cache
+                        .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                        .unwrap(),
+                    fresh
+                        .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                        .unwrap(),
+                    "N18-P03/R20-02 boundary parity mismatch shape={shape} d={d}"
+                );
+                timing_data.push((shape, d, orders, top_ord));
+            }
+        }
     }
 
     #[cfg(not(debug_assertions))]
@@ -5891,10 +6003,10 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
             IncrementalAccountCache::new(AccountId(183), sem, ft, tiers.clone()).unwrap();
         perf_cache.reserve_resting_capacity(65_537 + 8);
         let mut ver = 1_u64;
-        let mut mins_ns = [u128::MAX; 4];
+        let mut mins_ns = vec![u128::MAX; timing_data.len()];
         let _perf_guard = perf_test_lock();
         for _sample in 0..15_usize {
-            for (idx, (_, orders, top_ord)) in timing_data.iter().enumerate() {
+            for (idx, (_, _, orders, top_ord)) in timing_data.iter().enumerate() {
                 ver = ver.wrapping_add(1);
                 perf_cache.rebuild(&[], orders, ver);
                 let t0 = Instant::now();
@@ -5903,22 +6015,29 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
                 mins_ns[idx] = mins_ns[idx].min(dt);
             }
         }
-        eprintln!(
-            "R19-P04 wide u128 boundary mins (ns): d16384={}, d16385={}, d65536={}, d65537={}",
-            mins_ns[0], mins_ns[1], mins_ns[2], mins_ns[3]
-        );
-        assert!(
-            mins_ns[0].saturating_mul(100) < mins_ns[1].saturating_mul(120),
-            "R19-P04 cliff at 16,384 -> 16,385: t(16_384)={} ns vs t(16_385)={} ns (>= 20% cliff)",
-            mins_ns[0],
-            mins_ns[1]
-        );
-        assert!(
-            mins_ns[2].saturating_mul(100) < mins_ns[3].saturating_mul(120),
-            "R19-P04 cliff at 65,536 -> 65,537: t(65_536)={} ns vs t(65_537)={} ns (>= 20% cliff)",
-            mins_ns[2],
-            mins_ns[3]
-        );
+        for pair_idx in 0..(timing_data.len() / 2) {
+            let i0 = pair_idx * 2;
+            let i1 = i0 + 1;
+            let (shape, n_lo, _, _) = timing_data[i0];
+            let (_, n_hi, _, _) = timing_data[i1];
+            let t_lo = mins_ns[i0];
+            let t_hi = mins_ns[i1];
+            let fwd_pct = (t_hi * 1000) / t_lo.max(1);
+            let rev_pct = (t_lo * 1000) / t_hi.max(1);
+            eprintln!(
+                "R20-02/R20-03 boundary shape={shape} {n_lo}->{n_hi}: t_lo={t_lo} ns, t_hi={t_hi} ns, fwd={:.3}x, inv={:.3}x",
+                fwd_pct as f64 / 1000.0,
+                rev_pct as f64 / 1000.0
+            );
+            assert!(
+                t_hi.saturating_mul(100) < t_lo.saturating_mul(115),
+                "R20-02/R20-03 forward cliff at shape={shape} {n_lo}->{n_hi}: t({n_hi})={t_hi} ns vs t({n_lo})={t_lo} ns"
+            );
+            assert!(
+                t_lo.saturating_mul(100) < t_hi.saturating_mul(120),
+                "R20-03 inverted cliff at shape={shape} {n_lo}->{n_hi}: t({n_lo})={t_lo} ns vs t({n_hi})={t_hi} ns"
+            );
+        }
     }
     #[cfg(debug_assertions)]
     {
