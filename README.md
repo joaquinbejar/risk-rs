@@ -1,34 +1,451 @@
+[![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+[![Crates.io](https://img.shields.io/crates/v/risk-rs.svg)](https://crates.io/crates/risk-rs)
+[![Downloads](https://img.shields.io/crates/d/risk-rs.svg)](https://crates.io/crates/risk-rs)
+[![Stars](https://img.shields.io/github/stars/joaquinbejar/risk-rs.svg)](https://github.com/joaquinbejar/risk-rs/stargazers)
+[![Issues](https://img.shields.io/github/issues/joaquinbejar/risk-rs.svg)](https://github.com/joaquinbejar/risk-rs/issues)
+[![PRs](https://img.shields.io/github/issues-pr/joaquinbejar/risk-rs.svg)](https://github.com/joaquinbejar/risk-rs/pulls)
+[![Documentation](https://img.shields.io/docsrs/risk-rs)](https://docs.rs/risk-rs)
+
 # risk-rs
 
-A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, stress-testing, and quantitative risk engine for exchanges and trading systems, written in pure Rust (`#![forbid(unsafe_code)]`).
+A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, stress-testing, and quantitative risk engine for exchanges and trading systems written in pure Rust (`#![forbid(unsafe_code)]`). `risk-rs` performs no I/O, reads no wall clocks, enforces integer/fixed-point arithmetic in its core evaluation path (`[lints.clippy] float_arithmetic = "deny"`), and executes hot-path checks with **zero heap allocations** so identical inputs always produce identical risk verdicts across platforms.
 
-## Current Scope (`v0.4.0`)
+## Key Features
 
-- **Core Pre-Trade & Hierarchical Gate (`PreTradeGate`, `HierarchicalGate`)**: Zero-I/O, zero-float 6-level hierarchy (`Global -> Venue -> Account -> Strategy -> Underlying -> Instrument`) separating `min`-composed scalar rules from per-scope aggregate exposure checks (`ScopeExposureView`, `ScopeOrderLedger`), non-forgeable single-mint `PrivilegedCap`, checked `u128` price bands, look-ahead/stale MD guards, LULD circuit breakers, short-locate tracking, and automated `RiskMonitor` kill switches.
-- **Deterministic Rate Limits (`rate_limit`)**: Allocation-free `RingSlidingWindow`, `BucketedSlidingWindow`, path-independent zero-division `ScaledTokenBucket`, and OTR tracking with backward-timestamp safety.
-- **Transactional Admission & Incremental Cache (`AdmissionGate`, `IncrementalAccountCache`, `DenseScenarioCache`)**: Move-only `AdmissionHold` (`reserve / resize / commit / rollback / release`), `PendingCancel` invariants, `WorstCaseFillSubset` vs `AllOrdersFilled`, fragmentation-safe `FeeModel` with `SellFeeBound`, `OptionBuybackPolicy`, `FeeTreatment::{RestingFeesIncluded, Adr0014}`, exact `2^126` overflow immunity guard, and optional `MarginRsOracle` (`feature = "margin"`).
-- **Unit-Typed Greeks & Stress Testing (`feature = "decimal"`)**: `Delta`, `Gamma`, `VegaPerVolPoint`, `ThetaPerDay`, `RhoPerRatePoint`, `Vanna`, `Volga`, expiry-bucketed `PortfolioGreeks`, OI/DTL/venue concentration checks, and full-reval + 2nd-order Taylor `StressEngine`.
-- **Quantitative & Tail-Risk Analytics (`feature = "analytics"`)**: Sample/EWMA/Ledoit-Wolf covariance shrinkage, Jacobi PSD projection, Delta-Normal Euler VaR/ES, Maillard-guarded Cornish-Fisher, Historical/FHS, seeded antithetic `Xoshiro256++` Monte Carlo with `FullRevalPricer`, EVT (GPD/POT), Drawdown/Ulcer/Calmar, Kelly, and Risk Parity via pinned `libm` (zero `mul_add`).
+- **6-Level Hierarchical Pre-Trade Gate (`PreTradeGate`, `HierarchicalGate`)**:
+  - Single-level `PreTradeGate` (`O(1)` dense lookup for instrument IDs `< 4_096`, `BTreeMap` fallback for sparse IDs) and 6-level `HierarchicalGate` (`Global -> Venue -> Account -> Strategy -> Underlying -> Instrument`, `RiskContext::scope_chain`).
+  - Separates `min`/`stricter`-composed scalar limits (`EffectiveOrderRule`: kill switch, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`) from independent per-scope aggregate exposure checks (`ScopeAggregateThresholds` + `OtrConfig` evaluated against `ScopeExposureView` and `ScopeOrderLedger`).
+  - Precompiled stack rules (`CompiledScopeRule` via `compile_rule`) with monotonic `config_epoch` invalidation, checked `u128` price bands (`check_price_band_and_freshness`), look-ahead and staleness guards, LULD volatility circuit breakers (`LuldBreaker`), short-locate tracking (`BorrowTracker`), and automated kill-switch triggers (`RiskMonitor`).
+- **Deterministic Rate Limiters & OTR (`rate_limit`)**:
+  - Allocation-free `RingSlidingWindow`, fixed-memory `BucketedSlidingWindow` for high-volume thresholds, path-independent zero-division `ScaledTokenBucket` (`10^-9` scaled integer tokens), and regulatory Order-to-Trade Ratio checks (`check_otr`, `OtrConfig`).
+  - All limiters accept caller-supplied `TimestampNs`, read no wall clocks, and clamp backward timestamps safely without resetting windows or refilling tokens.
+- **Transactional Admission Gate (`AdmissionGate`, `AdmissionEngine`)**:
+  - Move-only `AdmissionHold` (`#[must_use]`, debug-mode drop guard) enforcing atomic `reserve` / `resize` / `commit` / `try_commit` / `rollback` / `release` lifecycles, plus `HoldToken` (process-local gate-bound) and `ReplayToken` (durable journal token with optional `logical_gate_id`).
+  - `PendingCancel` invariant (`mark_pending_cancel`) keeps all collateral and scope limits intact until terminal `release`.
+  - Non-forgeable single-mint `PrivilegedCap` (neither `Copy` nor `Clone`, minted strictly by `AdmissionGate::new` / `with_capacities` or transferred via `clone_with_cap`) gating `evaluate_privileged` for `LiquidationCloseout`, `AdlForcedMatch`, and `AdminIntervention`.
+  - Configurable `FillSubsetSemantics` (`WorstCaseFillSubset` vs `AllOrdersFilled`), `FeeTreatment` (`RestingFeesIncluded` vs `Adr0014`), fragmentation-safe `FeeModel` (`SellFeeBound`, `FeeScheduleIdentity`, `ZeroFeeModel`, `ProportionalFeeModel`, `UnderlyingCappedFeeModel`), and `OptionBuybackPolicy` (`CollateralDelta`, `StrictCash`, `PerInstrumentExemption`).
+- **Incremental Account & Dense Scenario Caches (`IncrementalAccountCache`, `DenseScenarioCache`)**:
+  - Exact `O(1)` / `O(S)` incremental evaluation with `LinearTierTable`, `O(1)` versioned cache checks (`ack_state_version`, `evaluate_candidate_versioned`), per-line differing-mark overlay memoization, intrusive resting-order and balanced AVL mark-pair indices, and a `2^126` overflow immunity guard (`ABS >= 2^126`) with transparent fallback to [`MarginOracle`](src/traits.rs) (including optional [`MarginRsOracle`](src/margin_adapter.rs) under `feature = "margin"`).
+  - Flat stride-`S` `DenseScenarioCache` supporting `O(S)` incremental `apply_leg_delta` / `apply_order_delta` / `evaluate_candidate_delta` and `evaluate_portfolio_b`.
+- **Unit-Typed Portfolio Greeks & Stress Engine (`feature = "decimal"`)**:
+  - Unit-typed `Decimal` sensitivities (`Delta`, `Gamma`, `VegaPerVolPoint`, `ThetaPerDay`, `RhoPerRatePoint`, `Vanna`, `Volga`), `ExpiryBucket` term-structure attribution, `PortfolioGreeks`, OI/DTL/venue concentration checks (`check_oi_concentration`, `check_days_to_liquidate`, `check_venue_exposure`), and `StressEngine` supporting exact full revaluation and 2nd-order Taylor expansion across `StressScenario` grids.
+- **Quantitative & Tail-Risk Analytics (`feature = "analytics"`)**:
+  - All floating-point code in `risk-rs` is isolated strictly to `src/analytics/` using pinned `libm` transcendentals, banning `f64::mul_add` (FMA) and non-deterministic parallel reductions.
+  - Provides `sample_covariance`, `ewma_covariance`, `ledoit_wolf_scaled_identity`, `ledoit_wolf_constant_correlation`, `project_psd_jacobi`, `cholesky_lower`, `parametric_var_es`, `cornish_fisher_var` (with Maillard monotonicity guard), `historical_var_es`, `filtered_historical_var_es`, seeded antithetic `monte_carlo_var_es` (`Xoshiro256PlusPlus` / `SplitMix64` + `FullRevalPricer`), `fit_gpd_pot` / `evt_var_es`, `compute_drawdown_metrics`, `kelly_weights`, `volatility_target_scale`, and `risk_parity_weights`.
 
-## Feature Flags
+## Design Goals
 
-| Feature | Enables | Dependencies |
+1. **Deterministic & Reproducible**: Identical sequences of inputs, configurations, and caller-supplied `TimestampNs` / PRNG seeds produce bit-for-bit identical verdicts, reserves, and analytics outputs across platforms.
+2. **Zero Hot-Path Heap Allocations**: After startup registration and capacity pre-sizing, hot-path evaluations (`PreTradeGate::evaluate`, `HierarchicalGate::evaluate`, rate limiters, `IncrementalAccountCache`, `DenseScenarioCache`, and `AdmissionGate`) execute with **0 heap allocations** (verified by `alloc-tests`).
+3. **Exact Integer Core + Isolated `decimal` / `analytics` Feature Gates**: Core pre-trade and admission math runs in checked `i128` / `u128` integer arithmetic (`float_arithmetic = "deny"`). Fixed-point `Decimal` Greeks/stress (`decimal`) and `libm`-pinned `f64` tail-risk estimators (`analytics`) are opt-in behind feature flags.
+4. **Fail-Closed Safety**: Arithmetic overflow (`2^126` guard or checked integer ops), invalid fee certifications (`FeeUncertified`), stale or look-ahead market data (`StaleMarketData`, `LookAheadMarketData`), and un-settled `AdmissionHold` drops in debug builds fail closed rather than silently saturating or relaxing limits.
+5. **Minimal Dependency Footprint**: Default builds depend solely on `thiserror` (no `tokio`, no `tracing`, no `HashMap`/`HashSet`, no `serde` or `rust_decimal` unless explicitly enabled).
+
+## Use Cases
+
+- **Exchange & Matching-Engine Gateways**: Run `AdmissionGate` + `HierarchicalGate` in front of matching or clearing pipelines to enforce collateral/margin reservations, atomic replace/resize checks, `PendingCancel` invariants, and regulatory OTR/LULD limits.
+- **Trading Firms & OMS Risk Checks**: Embed `PreTradeGate`, `ScaledTokenBucket`, `RingSlidingWindow`, and `RiskMonitor` directly inside low-latency execution paths for deterministic kill switches, drawdown circuit breakers, and short-locate enforcement.
+- **Portfolio & Margin Risk Engines**: Combine `IncrementalAccountCache`, `DenseScenarioCache`, `PortfolioGreeks`, `StressEngine`, and `MarginRsOracle` (`margin-rs`) for real-time pre-trade margining, scenario stress budgets, and intraday tail-risk analytics.
+
+### Scope & Non-Goals
+
+`risk-rs` is a pure, embeddable risk library. It deliberately does **not** own:
+
+- Order execution, matching engines, L2/L3 order books, or order lifecycle state machines.
+- FIX, WebSocket, or binary network framing and exchange/broker session adapters.
+- Persistence, write-ahead logs (WAL), or recovery transport (hosts persist `ReplayToken`s and reconcile via `AdmissionEngine::reconcile_scope_orders`).
+- Wall clocks, async runtimes, background threads, or internal I/O.
+- Authoritative account balances, positions, or fills (hosts expose read-only state via `AccountExposureView`, `ScopeExposureView`, and `PriceSource`).
+
+## Domain Model & Subsystems
+
+### 6-Level Risk Hierarchy (`HierarchicalGate`)
+
+Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain `Global -> Venue -> Account -> Strategy -> Underlying -> Instrument` (`RiskContext::scope_chain()`). Scalar rules and aggregate exposure limits compose differently to enforce strict hierarchy monotonicity:
+
+| Limit Category | Fields | Composition Across Levels | Authoritative Data Source |
+|---|---|---|---|
+| **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted` | Merged by `min` / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
+| **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
+| **Order-to-Trade Ratio (`OtrConfig`)** | `free_allowance`, `max_ratio`, `exempt_reduce_only` | Checked per configured scope (`order_messages + 1 <= free_allowance + max_ratio * max(1, fills)`); cancels always exempt | `ScopeOrderLedger` |
+
+### Transactional Admission Lifecycle & Semantics (`AdmissionGate`)
+
+`AdmissionGate` implements `AdmissionEngine` with a two-phase hold model so failed downstream order submissions never leak collateral or open-order counts:
+
+| Operation / Policy | Signature / Variants | Semantics & Invariants |
 |---|---|---|
-| `default` | Integer core (`AdmissionGate`, `HierarchicalGate`, rate limits, incremental cache) | `thiserror` |
-| `serde` | Serialization derives (and `rust_decimal/serde` if `decimal` enabled) | `serde` |
-| `decimal` | Unit-typed `PortfolioGreeks`, concentration/DTL, `StressEngine` | `rust_decimal` |
-| `margin` | `MarginRsOracle` differential/fallback adapter (implies `decimal`) | `margin-rs` |
-| `analytics` | Covariance, VaR/ES/MC, EVT/Drawdown, Kelly/Risk Parity (`libm`) | `libm` |
+| **Reserve / Resize** | `reserve(...)`, `reserve_with_positions_version(...)`, `resize(...)`, `resize_with_positions_version(...)` | Evaluates 6-level hierarchy + margin/cash/fee checks and returns a move-only `AdmissionHold`. |
+| **Commit / Rollback / Release** | `commit(hold, order_id)`, `try_commit(hold, order_id)`, `rollback(hold)`, `rollback_token(HoldToken)`, `rollback_replay_token(ReplayToken)`, `release(order_id)` | `commit` moves the hold into resting state; `rollback*` cancels an unsettled hold with zero resting mutation; `release` zeroes reserves on terminal `Filled`/`Cancelled`/`Expired` orders. |
+| **Pending Cancel & Fills** | `mark_pending_cancel(order_id)`, `on_fill(order_id, filled_lots, fill_cash_quanta, fee_quanta)` | `PendingCancel` retains full reserves and `open_orders` counts until terminal `release`; partial/full fills decrement remaining reserves atomically. |
+| **Privileged Closeout** | `evaluate_privileged(&PrivilegedCap, PrivilegedOrigin, ...)` | Bypasses normal admission restrictions for `LiquidationCloseout`, `AdlForcedMatch`, or `AdminIntervention` only with the gate's single-mint `PrivilegedCap`. |
+| **`FillSubsetSemantics`** | `WorstCaseFillSubset` *(default)*, `AllOrdersFilled` | `WorstCaseFillSubset` guarantees solvency across every partial/full fill subset (never nets `Buy` + `Sell` orders to zero); `AllOrdersFilled` requires `FeeTreatment::Adr0014`. |
+| **`FeeTreatment` & `FeeModel`** | `RestingFeesIncluded` *(default)*, `Adr0014`; `SellFeeBound::{NonIncreasing, BoundedByNotionalDelta, RequiresCertifiedIntervalBound}` | `RestingFeesIncluded` enforces index-independent fragmentation-safe per-lot fees (`max_fee_per_lot_index_independent`) and sell slack bounds; `Adr0014` excludes resting fees from `D_adm` and scenario shocks while deducting `max_fee_order` on LHS. |
+| **`OptionBuybackPolicy`** | `CollateralDelta` *(default)*, `StrictCash(StrictCashDefaultPolicy)`, `PerInstrumentExemption` | Controls short-option buyback eligibility when cash is low or negative (`AllowPrivilegedOnly`, `AllowInReduceOnly`, `DenyAlways`). |
+| **Overflow Immunity (`2^126`)** | `IncrementalAccountCache` -> `MarginOracle` | Quantities/exposure terms reaching `ABS >= 2^126` transparently fall back to full-precision `MarginOracle::evaluate_margin` rather than overflowing `i128`. |
 
-## Benchmarks
+### Deterministic Rate Limiters (`rate_limit`)
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for latency percentiles (`p50`/`p99`/`p99.9`), sustained throughput (`ops/sec`), Criterion microbenchmarks, and bottleneck analysis.
+| Type / Function | Complexity & Memory | Key Guarantees |
+|---|---|---|
+| `RingSlidingWindow` | `O(1)` amortized, `O(max_commands)` ring buffer | Exact sliding window (`check_and_record`); optional cancel exemption; clamps backward timestamps. |
+| `BucketedSlidingWindow` | `O(1)` amortized, `O(num_buckets)` slots | Fixed-bucket sliding window for high-volume limits (e.g., `100_000` cmds/min) covering `>= window_ns` regardless of phase. |
+| `ScaledTokenBucket` | `O(1)`, zero division on refill (`u128`, `10^-9` scale) | Path-independent refills (`refill`, `try_consume`); sub-step refills match a single `dt` step identically. |
+| `check_otr` | `O(1)` stateless check | Enforces `free_allowance + max_ratio * max(1, fills)` with optional `exempt_reduce_only` and cancel exemption. |
 
-```sh
-cargo bench --all-features --bench throughput_bench   # Percentile latency and throughput suite
-cargo bench --all-features --bench core_bench         # Criterion microbenchmarks
+### Optional Modules (`decimal`, `margin`, `analytics`)
+
+| Feature | Module(s) | Key Types & Functions |
+|---|---|---|
+| `decimal` | `greeks`, `stress` | `PortfolioGreeks`, `UnitGreeks` (`Delta`, `Gamma`, `VegaPerVolPoint`, `ThetaPerDay`, `RhoPerRatePoint`, `Vanna`, `Volga`), `ExpiryBucket`, `GreeksLimits`, `check_oi_concentration`, `check_days_to_liquidate`, `check_venue_exposure`, `StressEngine`, `StressScenario`, `StressReport` |
+| `margin` | `margin_adapter` *(implies `decimal`)* | `MarginRsOracle` bridging `margin-rs` (`TieredLinearIm`) with `U768` wide arithmetic for differential testing and out-of-domain fallback |
+| `analytics` | `analytics::{cov, var, tail, sizing, rng}` | `CovarianceMatrix`, `sample_covariance`, `ewma_covariance`, `ledoit_wolf_scaled_identity`, `ledoit_wolf_constant_correlation`, `project_psd_jacobi`, `cholesky_lower`, `parametric_var_es`, `cornish_fisher_var`, `historical_var_es`, `filtered_historical_var_es`, `monte_carlo_var_es`, `FullRevalPricer`, `fit_gpd_pot`, `evt_var_es`, `compute_drawdown_metrics`, `kelly_weights`, `risk_parity_weights`, `volatility_target_scale`, `SplitMix64`, `Xoshiro256PlusPlus` |
+
+## Crate Architecture
+
+```text
+risk-rs/
+├── src/
+│   ├── lib.rs                 # Crate root (#![forbid(unsafe_code)], #![deny(missing_docs)]), re-exports
+│   ├── types.rs               # IDs, ScopeKey, RiskContext, NewOrderInput, Policy enums, RejectReason, RiskError
+│   ├── traits.rs              # AccountExposureView, ScopeExposureView, PriceSource, MarginOracle, FeeModel
+│   ├── limits.rs              # ScopeLimits, ScopeOrderLedger, CompiledScopeRule, LuldBreaker, BorrowTracker
+│   ├── gate.rs                # PreTradeGate, HierarchicalGate, risk-reducing helpers
+│   ├── rate_limit.rs          # RingSlidingWindow, BucketedSlidingWindow, ScaledTokenBucket, check_otr
+│   ├── kill_switch.rs         # RiskMonitor, RiskMonitorConfig, RiskAction, ExactRejectWindow
+│   ├── admission.rs           # AdmissionGate, AdmissionEngine, AdmissionHold, HoldToken, ReplayToken, PrivilegedCap
+│   ├── incremental.rs         # LinearTierTable, IncrementalAccountCache, DenseScenarioCache
+│   ├── greeks.rs              # [decimal] Unit-typed PortfolioGreeks, ExpiryBucket, OI/DTL/venue concentration
+│   ├── stress.rs              # [decimal] StressEngine (full reval + 2nd-order Taylor), StressReport
+│   ├── margin_adapter.rs      # [margin] MarginRsOracle wrapping margin-rs TieredLinearIm
+│   └── analytics/             # [analytics] Pinned-libm deterministic quantitative & tail-risk estimators
+│       ├── mod.rs             # AnalyticsError & module exports (#![allow(clippy::float_arithmetic)])
+│       ├── cov.rs             # Sample, EWMA, Ledoit-Wolf shrinkage, Jacobi PSD projection, Cholesky
+│       ├── var.rs             # Parametric/Cornish-Fisher/Historical/FHS/Monte Carlo VaR & ES
+│       ├── tail.rs            # EVT (GPD/POT) & Drawdown/Ulcer/Calmar metrics
+│       ├── sizing.rs          # Kelly weights, volatility targeting, risk parity
+│       └── rng.rs             # Deterministic SplitMix64 & Xoshiro256PlusPlus PRNGs
+├── alloc-tests/               # Isolated zero-heap-allocation counting GlobalAlloc verification crate
+│   ├── Cargo.toml
+│   └── src/lib.rs
+├── benches/
+│   ├── core_bench.rs          # Criterion microbenchmark suite
+│   └── throughput_bench.rs    # Batched Instant::now() percentile & sustained throughput suite
+└── tests/                     # Integration, property-based (proptest), and regression test suites
 ```
 
-## License
+### Feature Flags (`risk-rs`)
 
-Licensed under the MIT License. See [LICENSE](LICENSE) for details.
+| Feature | Default | Enables | Dependencies |
+|---|---|---|---|
+| `default` | Yes | Integer core (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `rate_limit`, `kill_switch`, `IncrementalAccountCache`, `DenseScenarioCache`) | `thiserror` |
+| `serde` | No | `Serialize` / `Deserialize` derives across core types (plus `rust_decimal/serde` if `decimal` is enabled) | `serde` |
+| `decimal` | No | Unit-typed `PortfolioGreeks`, OI/DTL/venue concentration checks, and `StressEngine` | `rust_decimal` |
+| `margin` | No | `MarginRsOracle` differential & fallback adapter (implies `decimal`) | `margin-rs` |
+| `analytics` | No | Covariance shrinkage, VaR/ES/Monte Carlo, EVT/drawdown, Kelly/risk parity (`libm`) | `libm` |
+
+Add `risk-rs` to your `Cargo.toml` (minimal integer core or with optional modules):
+
+```toml
+[dependencies]
+# Minimal zero-float integer core (thiserror only)
+risk-rs = "0.4"
+
+# Or enable Greeks, stress testing, margin-rs oracle, analytics, and serde
+# risk-rs = { version = "0.4", features = ["serde", "margin", "analytics"] }
+```
+
+## Status
+
+`risk-rs` is currently at **`v0.4.0`** (Rust Edition **2024**, MSRV **`1.85`**). The crate enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `[lints.clippy] float_arithmetic = "deny"` outside `src/analytics/` (where `f64::mul_add` is banned and all transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), clippy, and rustdoc gates verified.
+
+## Quick Start
+
+### Pre-Trade Gate, Rate Limiter & 6-Level Hierarchy
+
+```rust
+use risk_rs::{
+    AccountExposureView, AccountId, HierarchicalGate, InstrumentId, InstrumentKind,
+    KillSwitchMode, NewOrderInput, OrderCheckInput, OrderLimits, PositionEntry, PreTradeGate,
+    RiskContext, RiskError, RiskVerdict, ScaledTokenBucket, ScopeAggregateThresholds,
+    ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side, StrategyId, TimestampNs,
+    UnderlyingId, VenueId,
+};
+
+struct DemoHost {
+    collateral: i128,
+}
+
+impl AccountExposureView for DemoHost {
+    fn cash_quanta(&self, _: AccountId) -> Result<i128, RiskError> { Ok(self.collateral) }
+    fn collateral_quanta(&self, _: AccountId) -> Result<i128, RiskError> { Ok(self.collateral) }
+    fn base_quanta(&self, _: AccountId, _: u64) -> Result<i128, RiskError> { Ok(0) }
+    fn position_lots(&self, _: AccountId, _: InstrumentId) -> Result<i64, RiskError> { Ok(0) }
+    fn basis_quanta(&self, _: AccountId, _: InstrumentId) -> Result<i128, RiskError> { Ok(0) }
+    fn open_positions(&self, _: AccountId) -> Result<&[PositionEntry], RiskError> { Ok(&[]) }
+}
+
+impl ScopeExposureView for DemoHost {
+    fn scope_position_lots(&self, _: ScopeKey, _: InstrumentId) -> Result<i64, RiskError> { Ok(0) }
+    fn scope_gross_notional(&self, _: ScopeKey) -> Result<i128, RiskError> { Ok(0) }
+    fn scope_net_notional(&self, _: ScopeKey) -> Result<i128, RiskError> { Ok(0) }
+    fn scope_equity_quanta(&self, _: ScopeKey) -> Result<Option<i128>, RiskError> {
+        Ok(Some(self.collateral))
+    }
+}
+
+fn main() -> Result<(), RiskError> {
+    // 1. Fast single-level pre-trade check
+    let mut gate = PreTradeGate::new();
+    gate.set_limits(
+        1,
+        OrderLimits {
+            max_order_qty: Some(100),
+            max_position_abs: Some(500),
+            max_open_orders: Some(16),
+        },
+    );
+    let verdict = gate.evaluate(&OrderCheckInput {
+        instrument_id: 1,
+        side: Side::Buy,
+        qty: 25,
+        current_position: 100,
+        open_orders: 2,
+        resting_reducing: 0,
+    });
+    assert_eq!(verdict, RiskVerdict::Approved);
+
+    // 2. Deterministic zero-division token bucket (10 tokens cap, 5 tokens/sec)
+    let mut bucket = ScaledTokenBucket::new(10, 5, TimestampNs(0), true)?;
+    assert!(bucket.try_consume(TimestampNs(1_000_000_000), 4, false)?);
+    assert_eq!(bucket.whole_tokens(), 6);
+
+    // 3. 6-level hierarchical gate with compiled rule
+    let mut hgate = HierarchicalGate::new();
+    hgate.set_scope_limits(
+        ScopeKey::Global,
+        ScopeLimits {
+            max_order_qty: Some(50),
+            ..ScopeLimits::default()
+        },
+    )?;
+    hgate.set_scope_limits(
+        ScopeKey::Account(AccountId(1)),
+        ScopeLimits {
+            kill_switch: KillSwitchMode::Active,
+            aggregates: ScopeAggregateThresholds {
+                max_open_orders: Some(8),
+                ..ScopeAggregateThresholds::default()
+            },
+            ..ScopeLimits::default()
+        },
+    )?;
+
+    let ctx = RiskContext {
+        venue: VenueId(1),
+        account: AccountId(1),
+        strategy: StrategyId(1),
+        underlying: UnderlyingId(1),
+        instrument: InstrumentId(1),
+    };
+    let mut ledger = ScopeOrderLedger::new();
+    for scope in ctx.scope_chain() {
+        ledger.register_scope(scope);
+    }
+    let host = DemoHost { collateral: 1_000_000 };
+    let rule = hgate.compile_rule(&ctx);
+    let order = NewOrderInput {
+        instrument_id: InstrumentId(1),
+        kind: InstrumentKind::LinearFutureOrPerp,
+        side: Side::Buy,
+        qty_lots: 10,
+        limit_price_ticks: 50_000,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        mark_price_ticks: 50_000,
+        index_price_ticks: 50_000,
+        tick_size: 1,
+        is_cancel: false,
+    };
+
+    assert_eq!(
+        hgate.evaluate_compiled(
+            &rule,
+            &ctx,
+            &order,
+            0,
+            0,
+            &host,
+            &ledger,
+            None,
+            TimestampNs(1_000_000_000),
+            false,
+        ),
+        RiskVerdict::Approved
+    );
+    Ok(())
+}
+```
+
+### Transactional Admission Lifecycle (`AdmissionGate`)
+
+```rust
+use risk_rs::{
+    AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
+    FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, LinearTierTable,
+    NewOrderInput, OrderId, PositionEntry, RejectReason, RiskContext, RiskError,
+    ScopeExposureView, ScopeKey, Side, StrategyId, TimestampNs, UnderlyingId, VenueId,
+    ZeroFeeModel,
+};
+
+struct LedgerHost {
+    collateral: i128,
+}
+
+impl AccountExposureView for LedgerHost {
+    fn cash_quanta(&self, _: AccountId) -> Result<i128, RiskError> { Ok(self.collateral) }
+    fn collateral_quanta(&self, _: AccountId) -> Result<i128, RiskError> { Ok(self.collateral) }
+    fn base_quanta(&self, _: AccountId, _: u64) -> Result<i128, RiskError> { Ok(0) }
+    fn position_lots(&self, _: AccountId, _: InstrumentId) -> Result<i64, RiskError> { Ok(0) }
+    fn basis_quanta(&self, _: AccountId, _: InstrumentId) -> Result<i128, RiskError> { Ok(0) }
+    fn open_positions(&self, _: AccountId) -> Result<&[PositionEntry], RiskError> { Ok(&[]) }
+}
+
+impl ScopeExposureView for LedgerHost {
+    fn scope_position_lots(&self, _: ScopeKey, _: InstrumentId) -> Result<i64, RiskError> { Ok(0) }
+    fn scope_gross_notional(&self, _: ScopeKey) -> Result<i128, RiskError> { Ok(0) }
+    fn scope_net_notional(&self, _: ScopeKey) -> Result<i128, RiskError> { Ok(0) }
+    fn scope_equity_quanta(&self, _: ScopeKey) -> Result<Option<i128>, RiskError> {
+        Ok(Some(self.collateral))
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let tiers = LinearTierTable::flat(1_000, 500, 1)?; // 10% IM, 5% MM
+    let config = AdmissionGateConfig {
+        fill_subset_semantics: FillSubsetSemantics::WorstCaseFillSubset,
+        fee_treatment: FeeTreatment::RestingFeesIncluded,
+        ..AdmissionGateConfig::with_capacities(256)
+    };
+    let (mut gate, _cap) = AdmissionGate::new(config, tiers)?;
+
+    let ctx = RiskContext {
+        venue: VenueId(1),
+        account: AccountId(1),
+        strategy: StrategyId(1),
+        underlying: UnderlyingId(1),
+        instrument: InstrumentId(1),
+    };
+    gate.pre_register(AccountId(1), &ctx.scope_chain());
+
+    let host = LedgerHost { collateral: 1_000_000 };
+    let order = NewOrderInput {
+        instrument_id: InstrumentId(1),
+        kind: InstrumentKind::LinearFutureOrPerp,
+        side: Side::Buy,
+        qty_lots: 10,
+        limit_price_ticks: 1_000,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        mark_price_ticks: 1_000,
+        index_price_ticks: 1_000,
+        tick_size: 1,
+        is_cancel: false,
+    };
+
+    // 1. Reserve collateral and scope limits -> returns move-only AdmissionHold
+    let hold = gate
+        .reserve(
+            &ctx,
+            &order,
+            &host,
+            &host,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1_000),
+        )
+        .map_err(|r: RejectReason| format!("rejected: {r:?}"))?;
+
+    // 2. Commit hold under venue OrderId (or call gate.rollback(hold) on send failure)
+    let order_id = OrderId(42);
+    gate.commit(hold, order_id);
+
+    // 3. Apply fill and release when terminal
+    gate.on_fill(order_id, 10, -10_000, 0);
+    gate.release(order_id);
+    assert_eq!(gate.account_reserved(AccountId(1)), (0, 0));
+    Ok(())
+}
+```
+
+## Performance Analysis
+
+Full per-batch mean latency percentiles (`p50`, `p95`, `p99`, `p99.9`), sustained throughput (`ops/sec`), Criterion point estimates with 95% confidence intervals, memory footprint tables, and methodology live in [**`BENCHMARKS.md`**](BENCHMARKS.md).
+
+Representative single-threaded baselines measured on Apple Silicon (M5 Max `arm64`, `rustc 1.100.1`, `--all-features`, release profile `lto = "thin"`, `codegen-units = 1`; absolute numbers are hardware- and workload-dependent):
+
+| Benchmark | Batch | Batch-Mean p50 (`throughput_bench`) | Batch-Mean p99.9 (`throughput_bench`) | Sustained Throughput | Criterion Point Estimate |
+|---|---:|---:|---:|---:|---:|
+| `evaluate_kill_switch_halted` | 4096 | **0.73 ns** | 0.97 ns | **1,347.57 M ops/s** | **732.50 ps** |
+| `evaluate_reject_position_limit` | 4096 | **2.21 ns** | 2.98 ns | **446.15 M ops/s** | **2.2527 ns** |
+| `evaluate_approve_dense_1024` | 4096 | **2.28 ns** | 3.12 ns | **430.18 M ops/s** | **2.4049 ns** |
+| `scaled_token_bucket_consume` | 4096 | **2.67 ns** | 3.36 ns | **369.75 M ops/s** | **1.8972 ns** |
+| `evaluate_approve_sparse_1024` | 4096 | **8.87 ns** | 15.86 ns | **112.26 M ops/s** | **8.4938 ns** |
+| `dense_scenario_cache_s15_evaluate_candidate_delta` (`O(S)`, `S = 15`) | 1024 | **15.26 ns** | 23.32 ns | **65.80 M ops/s** | **14.789 ns** |
+| `dense_scenario_cache_s15_apply_leg_delta` (`O(S)`, `S = 15`) | 1024 | **22.79 ns** | 30.35 ns | **43.82 M ops/s** | **23.358 ns** |
+| `incremental_cache_evaluate_versioned_100p_100r` | 512 | **45.90 ns** | 199.79 ns | **19.02 M ops/s** | **46.502 ns** |
+| `portfolio_greeks_apply_fill` (`500` pos, `10` underlyings) | 1024 | **55.91 ns** | 67.91 ns | **17.81 M ops/s** | **56.484 ns** |
+| `hierarchical_gate_6level_compiled_replaced` | 64 | **79.44 ns** | 98.31 ns | **12.45 M ops/s** | **81.758 ns** |
+| `admission_reserve_rollback_hold` | 256 | **115.39 ns** | 177.41 ns | **8.54 M ops/s** | **113.47 ns** |
+| `admission_reserve_commit_release` | 256 | **220.05 ns** | 294.60 ns | **4.52 M ops/s** | **216.69 ns** |
+| `hierarchical_gate_6level` *(uncompiled)* | 64 | **322.91 ns** | 548.17 ns | **3.11 M ops/s** | **265.93 ns** |
+| `stress_grid_500_options_15_scenarios` | 1 | **10.75 µs** | 11.96 µs | **0.09 M ops/s** | **10.354 µs** |
+| `margin_rs_oracle_wide_64p_64r_5tier_18dp` | 4 | **22.85 µs** | 28.40 µs | **0.04 M ops/s** | **21.891 µs** |
+| `ledoit_wolf_cov_32x32` | 4 | **34.25 µs** | 37.63 µs | **0.03 M ops/s** | **33.124 µs** |
+| `mc_var_10k_paths_50_assets` *(dense cov)* | 1 | **3.46 ms** | 3.59 ms | **—** | **3.3398 ms** |
+
+### Memory & Allocation Guarantees
+
+- **Zero Hot-Path Heap Allocations**: Verified by [`alloc-tests/src/lib.rs`](alloc-tests/src/lib.rs) (`risk-alloc-tests`) using a custom `#[global_allocator]` counting wrapper across `PreTradeGate::evaluate`, `HierarchicalGate::evaluate`, `RingSlidingWindow`, `BucketedSlidingWindow`, `ScaledTokenBucket`, `IncrementalAccountCache` (including mixed-mark position-less `rebuild` / `apply_order` / `remove_order` / `on_fill` and differing-mark overlays when pre-sized), and `AdmissionGate` (`reserve`, `reserve_with_positions_version`, `resize`, `commit`, `on_fill`, `rollback`, `rollback_token`, `release` after startup capacity sizing and pre-registration).
+- **Predictable Contiguous & Slab Storage**:
+  - `PreTradeGate`, `HierarchicalGate`, and `ScopeOrderLedger` use `O(1)` dense `Vec` tables for IDs `< 4_096` and open-addressing SplitMix64 `SlotMap` hash tables for sparse IDs.
+  - `AdmissionGate` pre-allocates order/pending/line slabs, open-addressing `SlotHashTable` indices, and a 4-way set-associative generation-stamped `RuleCache` (`reserve_order_capacity`, `reserve_rule_cache_with_bodies`).
+  - `IncrementalAccountCache` stores resting orders in `240 B` `RestingNode`s, lazy `32 B` `ShapeNode`s, and intrusive `64 B` balanced AVL `MarkPairNode`s (`248.4 B/order` unreserved lazy index on `1M` orders; `348.61 MiB` full pre-reserved `1M`-order footprint with `materialize_scratch` via `reserve_resting_capacity`, or `275.48 MiB` via `reserve_resting_capacity_with_mark_pairs(1_000_000, 1_024)`). See [`BENCHMARKS.md`](BENCHMARKS.md) for the full footprint breakdown.
+
+## Makefile Commands
+
+This project includes a [`Makefile`](Makefile) for formatting, linting, testing, documentation, benchmarks, and pre-push verification:
+
+```sh
+make fmt          # Check rustfmt formatting (cargo fmt --check)
+make clippy       # Run clippy across all targets (default and --all-features, -D warnings)
+make test         # Run unit and integration test suites (default and --all-features)
+make doc          # Build rustdoc with RUSTDOCFLAGS="-D warnings" (--all-features --no-deps)
+make bench        # Run Criterion microbenchmarks (cargo bench --bench core_bench)
+make throughput   # Run batched percentile & throughput suite (cargo bench --bench throughput_bench)
+make alloc-test   # Run the zero-heap-allocation GlobalAlloc verification suite (release)
+make pre-push     # Run full local gate: fmt, clippy, test, doc, alloc-test, and compile all benches
+```
+
+## Contribution and Contact
+
+Contributions are welcome! To contribute:
+
+1. Fork the repository.
+2. Create a feature or bug-fix branch.
+3. Make your changes and run `make pre-push` to verify formatting, clippy lints, tests, docs, zero-allocation checks, and benchmark compilation.
+4. Commit your changes and push your branch to your fork.
+5. Open a pull request against `main`.
+
+### Contact Information
+
+- **Author**: Joaquín Béjar García
+- **Email**: jb@taunais.com
+- **Telegram**: [@joaquin_bejar](https://t.me/joaquin_bejar)
+- **Repository**: <https://github.com/joaquinbejar/risk-rs>
+- **Documentation**: <https://docs.rs/risk-rs>
+
+**License**: MIT
