@@ -25,12 +25,12 @@ A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, 
   - Non-forgeable single-mint `PrivilegedCap` (neither `Copy` nor `Clone`, minted strictly by `AdmissionGate::new` / `with_capacities` or transferred via `clone_with_cap`) gating `evaluate_privileged` for `LiquidationCloseout`, `AdlForcedMatch`, and `AdminIntervention`.
   - Configurable `FillSubsetSemantics` (`WorstCaseFillSubset` vs `AllOrdersFilled`), `FeeTreatment` (`RestingFeesIncluded` vs `Adr0014`), fragmentation-safe `FeeModel` (`SellFeeBound`, `FeeScheduleIdentity`, `ZeroFeeModel`, `ProportionalFeeModel`, `UnderlyingCappedFeeModel`), and `OptionBuybackPolicy` (`CollateralDelta`, `StrictCash`, `PerInstrumentExemption`).
 - **Incremental Account & Dense Scenario Caches (`IncrementalAccountCache`, `DenseScenarioCache`)**:
-  - Exact `O(1)` / `O(S)` incremental evaluation with `LinearTierTable`, `O(1)` versioned cache checks (`ack_state_version`, `evaluate_candidate_versioned`), per-line differing-mark overlay memoization, intrusive resting-order and balanced AVL mark-pair indices, and a `2^126` overflow immunity guard (`ABS >= 2^126`) with transparent fallback to [`MarginOracle`](src/traits.rs) (including optional [`MarginRsOracle`](src/margin_adapter.rs) under `feature = "margin"`).
+  - Exact `O(1)` / `O(S)` incremental evaluation with `LinearTierTable`, `O(1)` versioned cache checks (`ack_state_version`, `evaluate_candidate_versioned`), per-line differing-mark overlay memoization, intrusive resting-order and balanced AVL mark-pair indices, and a `2^126` overflow immunity guard (`ABS >= 2^126`) with transparent fallback to [`MarginOracle`](risk-core/src/traits/oracle.rs) (including optional [`MarginRsOracle`](risk-portfolio/src/margin_adapter/oracle.rs) under `feature = "margin"`).
   - Flat stride-`S` `DenseScenarioCache` supporting `O(S)` incremental `apply_leg_delta` / `apply_order_delta` / `evaluate_candidate_delta` and `evaluate_portfolio_b`.
 - **Unit-Typed Portfolio Greeks & Stress Engine (`feature = "decimal"`)**:
   - Unit-typed `Decimal` sensitivities (`Delta`, `Gamma`, `VegaPerVolPoint`, `ThetaPerDay`, `RhoPerRatePoint`, `Vanna`, `Volga`), `ExpiryBucket` term-structure attribution, `PortfolioGreeks`, OI/DTL/venue concentration checks (`check_oi_concentration`, `check_days_to_liquidate`, `check_venue_exposure`), and `StressEngine` supporting exact full revaluation and 2nd-order Taylor expansion across `StressScenario` grids.
 - **Quantitative & Tail-Risk Analytics (`feature = "analytics"`)**:
-  - All floating-point code in `risk-rs` is isolated strictly to `src/analytics/` using pinned `libm` transcendentals, banning `f64::mul_add` (FMA) and non-deterministic parallel reductions.
+  - All floating-point code is isolated strictly in the `risk-analytics` crate using pinned `libm` transcendentals, banning `f64::mul_add` (FMA) and non-deterministic parallel reductions.
   - Provides `sample_covariance`, `ewma_covariance`, `ledoit_wolf_scaled_identity`, `ledoit_wolf_constant_correlation`, `project_psd_jacobi`, `cholesky_lower`, `parametric_var_es`, `cornish_fisher_var` (with Maillard monotonicity guard), `historical_var_es`, `filtered_historical_var_es`, seeded antithetic `monte_carlo_var_es` (`Xoshiro256PlusPlus` / `SplitMix64` + `FullRevalPricer`), `fit_gpd_pot` / `evt_var_es`, `compute_drawdown_metrics`, `kelly_weights`, `volatility_target_scale`, and `risk_parity_weights`.
 
 ## Design Goals
@@ -101,76 +101,94 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | `margin` | `margin_adapter` *(implies `decimal`)* | `MarginRsOracle` bridging `margin-rs` (`TieredLinearIm`) with `U768` wide arithmetic for differential testing and out-of-domain fallback |
 | `analytics` | `analytics::{cov, var, tail, sizing, rng}` | `CovarianceMatrix`, `sample_covariance`, `ewma_covariance`, `ledoit_wolf_scaled_identity`, `ledoit_wolf_constant_correlation`, `project_psd_jacobi`, `cholesky_lower`, `parametric_var_es`, `cornish_fisher_var`, `historical_var_es`, `filtered_historical_var_es`, `monte_carlo_var_es`, `FullRevalPricer`, `fit_gpd_pot`, `evt_var_es`, `compute_drawdown_metrics`, `kelly_weights`, `risk_parity_weights`, `volatility_target_scale`, `SplitMix64`, `Xoshiro256PlusPlus` |
 
-## Crate Architecture
+## Workspace & Crate Architecture
 
 ```text
-risk-rs/
-├── src/
-│   ├── lib.rs                 # Crate root (#![forbid(unsafe_code)], #![deny(missing_docs)]), re-exports
-│   ├── types.rs               # IDs, ScopeKey, RiskContext, NewOrderInput, Policy enums, RejectReason, RiskError
-│   ├── traits.rs              # AccountExposureView, ScopeExposureView, PriceSource, MarginOracle, FeeModel
-│   ├── limits.rs              # ScopeLimits, ScopeOrderLedger, CompiledScopeRule, LuldBreaker, BorrowTracker
-│   ├── gate.rs                # PreTradeGate, HierarchicalGate, risk-reducing helpers
-│   ├── rate_limit.rs          # RingSlidingWindow, BucketedSlidingWindow, ScaledTokenBucket, check_otr
-│   ├── kill_switch.rs         # RiskMonitor, RiskMonitorConfig, RiskAction, ExactRejectWindow
-│   ├── admission.rs           # AdmissionGate, AdmissionEngine, AdmissionHold, HoldToken, ReplayToken, PrivilegedCap
-│   ├── incremental.rs         # LinearTierTable, IncrementalAccountCache, DenseScenarioCache
-│   ├── greeks.rs              # [decimal] Unit-typed PortfolioGreeks, ExpiryBucket, OI/DTL/venue concentration
-│   ├── stress.rs              # [decimal] StressEngine (full reval + 2nd-order Taylor), StressReport
-│   ├── margin_adapter.rs      # [margin] MarginRsOracle wrapping margin-rs TieredLinearIm
-│   └── analytics/             # [analytics] Pinned-libm deterministic quantitative & tail-risk estimators
-│       ├── mod.rs             # AnalyticsError & module exports (#![allow(clippy::float_arithmetic)])
-│       ├── cov.rs             # Sample, EWMA, Ledoit-Wolf shrinkage, Jacobi PSD projection, Cholesky
-│       ├── var.rs             # Parametric/Cornish-Fisher/Historical/FHS/Monte Carlo VaR & ES
-│       ├── tail.rs            # EVT (GPD/POT) & Drawdown/Ulcer/Calmar metrics
-│       ├── sizing.rs          # Kelly weights, volatility targeting, risk parity
-│       └── rng.rs             # Deterministic SplitMix64 & Xoshiro256PlusPlus PRNGs
-├── alloc-tests/               # Isolated zero-heap-allocation counting GlobalAlloc verification crate
-│   ├── Cargo.toml
-│   └── src/lib.rs
-├── benches/
-│   ├── core_bench.rs          # Criterion microbenchmark suite
-│   └── throughput_bench.rs    # Batched Instant::now() percentile & sustained throughput suite
-└── tests/                     # Integration, property-based (proptest), and regression test suites
+risk-rs (workspace)
+├── risk-core/                     # Deterministic integer core (float_arithmetic = "deny")
+│   └── src/
+│       ├── lib.rs                 # Crate root (#![forbid(unsafe_code)], #![deny(missing_docs)])
+│       ├── prelude.rs             # risk_core::prelude::*
+│       ├── types/                 # IDs, ScopeKey, RiskContext, NewOrderInput, RejectReason, RiskError
+│       ├── traits/                # AccountExposureView, ScopeExposureView, PriceSource, MarginOracle, FeeModel
+│       ├── rate_limit/            # RingSlidingWindow, BucketedSlidingWindow, ScaledTokenBucket, check_otr
+│       ├── kill_switch/           # RiskMonitor, RiskMonitorConfig, RiskAction, ExactRejectWindow
+│       ├── limits/                # ScopeLimits, ScopeOrderLedger, CompiledScopeRule, LuldBreaker, BorrowTracker
+│       ├── gate/                  # PreTradeGate, HierarchicalGate, risk-reducing helpers
+│       ├── incremental/           # LinearTierTable, IncrementalAccountCache, DenseScenarioCache
+│       └── admission/             # AdmissionGate, AdmissionEngine, AdmissionHold, HoldToken, ReplayToken, PrivilegedCap
+├── risk-portfolio/                # [decimal/margin] Unit-typed Greeks, stress engine, margin-rs adapter
+│   └── src/
+│       ├── lib.rs                 # Crate root (float_arithmetic = "deny")
+│       ├── prelude.rs             # risk_portfolio::prelude::*
+│       ├── greeks/                # Unit-typed PortfolioGreeks, ExpiryBucket, OI/DTL/venue concentration
+│       ├── stress/                # StressEngine (full reval + 2nd-order Taylor), StressReport
+│       └── margin_adapter/        # [margin] MarginRsOracle wrapping margin-rs TieredLinearIm + U768
+├── risk-analytics/                # [analytics] Standalone pinned-libm quantitative & tail-risk estimators
+│   └── src/
+│       ├── lib.rs                 # Crate root (#![forbid(unsafe_code)], #![deny(missing_docs)])
+│       ├── prelude.rs             # risk_analytics::prelude::*
+│       ├── error.rs               # AnalyticsError
+│       ├── rng.rs                 # Deterministic SplitMix64 & Xoshiro256PlusPlus PRNGs
+│       ├── cov.rs                 # Sample, EWMA, Ledoit-Wolf shrinkage, Jacobi PSD projection, Cholesky
+│       ├── var.rs                 # Parametric/Cornish-Fisher/Historical/FHS/Monte Carlo VaR & ES
+│       ├── tail.rs                # EVT (GPD/POT) & Drawdown/Ulcer/Calmar metrics
+│       └── sizing.rs              # Kelly weights, volatility targeting, risk parity
+├── risk-rs/                       # Facade crate re-exporting all subsystems & unified prelude (`risk_rs::prelude::*`)
+│   ├── src/
+│   │   ├── lib.rs
+│   │   └── prelude.rs
+│   ├── benches/                   # Criterion (core_bench) & throughput percentile (throughput_bench) suites
+│   └── tests/                     # Integration, property-based (proptest), and regression test suites
+├── examples/                      # Runnable integration examples (`risk-examples`, publish = false)
+│   ├── src/bin/                   # 6 end-to-end binaries covering all workspace crates
+│   └── tests/run_all_examples.rs  # Integration test harness running every example binary
+├── alloc-tests/                   # Excluded zero-heap-allocation counting GlobalAlloc verification crate
+├── rules/global_rules.md          # Mandatory workspace architecture, determinism, and lint rules
+├── scripts/check_public_hygiene.sh
+├── CHANGELOG.md
+└── CONTRIBUTING.md
 ```
 
 ### Feature Flags (`risk-rs`)
 
 | Feature | Default | Enables | Dependencies |
 |---|---|---|---|
-| `default` | Yes | Integer core (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `rate_limit`, `kill_switch`, `IncrementalAccountCache`, `DenseScenarioCache`) | `thiserror` |
-| `serde` | No | `Serialize` / `Deserialize` derives across core types (plus `rust_decimal/serde` if `decimal` is enabled) | `serde` |
-| `decimal` | No | Unit-typed `PortfolioGreeks`, OI/DTL/venue concentration checks, and `StressEngine` | `rust_decimal` |
-| `margin` | No | `MarginRsOracle` differential & fallback adapter (implies `decimal`) | `margin-rs` |
-| `analytics` | No | Covariance shrinkage, VaR/ES/Monte Carlo, EVT/drawdown, Kelly/risk parity (`libm`) | `libm` |
+| `default` | Yes | Integer core (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `rate_limit`, `kill_switch`, `IncrementalAccountCache`, `DenseScenarioCache`) | `risk-core` (`thiserror`) |
+| `serde` | No | `Serialize` / `Deserialize` derives across enabled crates | `risk-core/serde`, `risk-portfolio?/serde`, `risk-analytics?/serde`, `rust_decimal?/serde` |
+| `decimal` | No | Unit-typed `PortfolioGreeks`, OI/DTL/venue concentration checks, and `StressEngine` | `risk-portfolio`, `rust_decimal` |
+| `margin` | No | `MarginRsOracle` differential & fallback adapter (implies `decimal`) | `risk-portfolio/margin` (`margin-rs`) |
+| `analytics` | No | Covariance shrinkage, VaR/ES/Monte Carlo, EVT/drawdown, Kelly/risk parity (`libm`) | `risk-analytics` (`libm`) |
 
 Add `risk-rs` to your `Cargo.toml` (minimal integer core or with optional modules):
 
 ```toml
 [dependencies]
-# Minimal zero-float integer core (thiserror only)
-risk-rs = "0.4"
+# Minimal zero-float integer core (risk-core + thiserror only)
+risk-rs = "0.5"
 
 # Or enable Greeks, stress testing, margin-rs oracle, analytics, and serde
-# risk-rs = { version = "0.4", features = ["serde", "margin", "analytics"] }
+# risk-rs = { version = "0.5", features = ["serde", "margin", "analytics"] }
 ```
+
+### Crates.io Publish Order
+
+When releasing workspace crates to crates.io, publish in topological dependency order:
+
+1. `risk-core`
+2. `risk-portfolio` and `risk-analytics` (independent of each other; `risk-portfolio` depends on `risk-core`)
+3. `risk-rs` (facade re-exporting all workspace crates)
 
 ## Status
 
-`risk-rs` is currently at **`v0.4.2`** (Rust Edition **2024**, MSRV **`1.88`**). The crate enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `[lints.clippy] float_arithmetic = "deny"` outside `src/analytics/` (where `f64::mul_add` is banned and all transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), clippy, and rustdoc gates verified.
+`risk-rs` is currently at **`v0.5.0`** (Rust Edition **2024**, MSRV **`1.90`**). All library crates enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`; `risk-core`, `risk-portfolio`, and `risk-rs` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, package-tarball, and rustdoc gates verified.
 
 ## Quick Start
 
 ### Pre-Trade Gate, Rate Limiter & 6-Level Hierarchy
 
 ```rust
-use risk_rs::{
-    AccountExposureView, AccountId, HierarchicalGate, InstrumentId, InstrumentKind,
-    KillSwitchMode, NewOrderInput, OrderCheckInput, OrderLimits, PositionEntry, PreTradeGate,
-    RiskContext, RiskError, RiskVerdict, ScaledTokenBucket, ScopeAggregateThresholds,
-    ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side, StrategyId, TimestampNs,
-    UnderlyingId, VenueId,
-};
+use risk_rs::prelude::*;
 
 struct DemoHost {
     collateral: i128,
@@ -291,13 +309,7 @@ fn main() -> Result<(), RiskError> {
 ### Transactional Admission Lifecycle (`AdmissionGate`)
 
 ```rust
-use risk_rs::{
-    AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, LinearTierTable,
-    NewOrderInput, OrderId, PositionEntry, RejectReason, RiskContext, RiskError,
-    ScopeExposureView, ScopeKey, Side, StrategyId, TimestampNs, UnderlyingId, VenueId,
-    ZeroFeeModel,
-};
+use risk_rs::prelude::*;
 
 struct LedgerHost {
     collateral: i128,
@@ -417,26 +429,30 @@ Representative single-threaded baselines measured on Apple Silicon (M5 Max `arm6
 
 ## Makefile Commands
 
-This project includes a [`Makefile`](Makefile) for formatting, linting, testing, documentation, benchmarks, and pre-push verification:
+This project includes a [`Makefile`](Makefile) for formatting, linting, MSRV, feature-matrix, testing, documentation, benchmarks, hygiene, and pre-push verification:
 
 ```sh
-make fmt          # Check rustfmt formatting (cargo fmt --check)
-make clippy       # Run clippy across all targets (default and --all-features, -D warnings)
-make test         # Run unit and integration test suites (default and --all-features)
-make doc          # Build rustdoc with RUSTDOCFLAGS="-D warnings" (--all-features --no-deps)
-make bench        # Run Criterion microbenchmarks (cargo bench --bench core_bench)
-make throughput   # Run batched percentile & throughput suite (cargo bench --bench throughput_bench)
-make alloc-test   # Run the zero-heap-allocation GlobalAlloc verification suite (release)
-make pre-push     # Run full local gate: fmt, clippy, test, doc, alloc-test, and compile all benches
+make fmt             # Check rustfmt formatting (cargo fmt --all -- --check)
+make clippy          # Run clippy across workspace targets (default and --all-features, -D warnings)
+make msrv            # Verify MSRV compilation under Rust 1.90.0 (default and --all-features)
+make feature-matrix  # Check every feature combination across all workspace crates
+make test            # Run workspace unit, doc, example, and integration tests (default and --all-features)
+make release         # Run release-mode workspace tests and performance guards
+make doc             # Build workspace rustdoc with RUSTDOCFLAGS="-D warnings"
+make bench           # Run Criterion microbenchmarks (cargo bench -p risk-rs --all-features --bench core_bench)
+make throughput      # Run batched percentile & throughput suite (throughput_bench)
+make alloc-test      # Run the zero-heap-allocation GlobalAlloc verification suite (release)
+make hygiene         # Verify public hygiene (scripts/check_public_hygiene.sh)
+make pre-push        # Run full gate: fmt, clippy, msrv, feature-matrix, test, doc, alloc-test, hygiene, bench-check
 ```
 
-## Contribution and Contact
+## Contribution, Governance & Contact
 
-Contributions are welcome! To contribute:
+Contributions are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md), [`rules/global_rules.md`](rules/global_rules.md), and [`CHANGELOG.md`](CHANGELOG.md), then:
 
 1. Fork the repository.
 2. Create a feature or bug-fix branch.
-3. Make your changes and run `make pre-push` to verify formatting, clippy lints, tests, docs, zero-allocation checks, and benchmark compilation.
+3. Make your changes and run `make pre-push` to verify formatting, clippy lints, MSRV, feature matrix, tests, docs, zero-allocation checks, public hygiene, and benchmark compilation.
 4. Commit your changes and push your branch to your fork.
 5. Open a pull request against `main`.
 

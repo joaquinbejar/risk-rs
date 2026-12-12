@@ -1,0 +1,53 @@
+[package]
+name = "risk-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/risk-rs"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic, sans-I/O pre-trade and portfolio risk engine for exchanges and trading systems"
+
+[features]
+default = []
+serde = [
+    "risk-core/serde",
+    "risk-portfolio?/serde",
+    "risk-analytics?/serde",
+    "rust_decimal?/serde",
+]
+decimal = ["dep:risk-portfolio", "dep:rust_decimal"]
+margin = ["decimal", "risk-portfolio/margin"]
+analytics = ["dep:risk-analytics"]
+
+[dependencies]
+risk-core.workspace = true
+risk-portfolio = { workspace = true, optional = true }
+risk-analytics = { workspace = true, optional = true }
+rust_decimal = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion.workspace = true
+libm.workspace = true
+margin-rs.workspace = true
+proptest.workspace = true
+serde.workspace = true
+
+[[bench]]
+name = "core_bench"
+harness = false
+
+[[bench]]
+name = "throughput_bench"
+harness = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"

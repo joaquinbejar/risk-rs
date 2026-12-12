@@ -1,0 +1,25 @@
+//! Transactional admission gate (`reserve / resize / commit / rollback / release`),
+//! move-only [`AdmissionHold`], single-mint [`PrivilegedCap`], `PendingCancel` invariant,
+//! and short-option buyback policies (ADR 0003 & ADR 0004).
+//!
+//! Uses `O(1)` open-addressing hash tables (zero `HashMap`, zero allocations for
+//! arbitrary `OrderId`/`AccountId`/`InstrumentId` within capacity), intrusive
+//! per-account order/pending/line lists, `free_slots` slab allocators, and cached
+//! per-instrument line aggregates for `O(1)` incremental admission (**I10**).
+
+mod config;
+mod engine;
+mod gate;
+mod gate_eval;
+mod gate_lifecycle;
+mod pending_ledger;
+mod slot_table;
+mod tokens;
+
+#[cfg(test)]
+mod tests;
+
+pub use config::AdmissionGateConfig;
+pub use engine::AdmissionEngine;
+pub use gate::AdmissionGate;
+pub use tokens::{AdmissionHold, HoldToken, PrivilegedCap, ReplayToken};

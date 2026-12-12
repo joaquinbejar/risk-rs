@@ -1,0 +1,50 @@
+//! Deterministic, sans-I/O integer pre-trade and transactional admission risk core.
+//!
+//! `risk-core` forbids `unsafe` code, performs no I/O, reads no wall clocks, and
+//! bans floating-point arithmetic (`[lints.clippy] float_arithmetic = "deny"`).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod admission;
+pub mod gate;
+pub mod incremental;
+pub mod kill_switch;
+pub mod limits;
+pub mod prelude;
+pub mod rate_limit;
+pub mod traits;
+pub mod types;
+
+pub use admission::{
+    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, HoldToken, PrivilegedCap,
+    ReplayToken,
+};
+pub use gate::{
+    HierarchicalGate, PreTradeGate, is_per_instrument_reducing, is_risk_reducing_input,
+};
+pub use incremental::{
+    CacheStats, DenseScenarioCache, DenseScenarioConfig, IncrementalAccountCache, LinearMarginTier,
+    LinearTierTable, compute_order_risk_terms, per_lot_mark_delta_and_principal,
+};
+pub use kill_switch::{RiskAction, RiskMonitor, RiskMonitorConfig};
+pub use limits::{
+    BorrowTracker, CompiledScopeRule, EffectiveOrderRule, LuldBreaker, ScopeAggregateThresholds,
+    ScopeLimits, ScopeOrderLedger, ScopeThresholdList, check_account_position_limit,
+    check_price_band_and_freshness, compute_order_notional,
+};
+pub use rate_limit::{
+    BucketedSlidingWindow, OtrConfig, RingSlidingWindow, ScaledTokenBucket, check_otr,
+};
+pub use traits::{
+    AccountExposureView, FeeModel, FeeScheduleIdentity, MarginOracle, MarginQuery, MarginResult,
+    PriceSource, ProportionalFeeModel, RestingOrderExposure, ScopeExposureView,
+    UnderlyingCappedFeeModel, ZeroFeeModel,
+};
+pub use types::{
+    AccountId, AssetId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind,
+    KillSwitchActionFilter, KillSwitchMode, NewOrderInput, OptionBuybackPolicy, OrderCheckInput,
+    OrderId, OrderLimits, OrderShape, PositionEntry, PrivilegedOrigin, ReferenceQuote,
+    RejectReason, RiskContext, RiskError, RiskVerdict, ScopeKey, SellFeeBound, Side, StrategyId,
+    StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId,
+};
