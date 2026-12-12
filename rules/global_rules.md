@@ -11,7 +11,7 @@ This document defines the mandatory engineering rules, workspace boundaries, and
 | `risk-core` | Pure integer/fixed-point core: IDs, domain traits, rate limiters, kill-switch monitor, pre-trade/hierarchical gates, `IncrementalAccountCache`, `DenseScenarioCache`, `AdmissionGate` | `thiserror`, optional `serde` | `[lints.clippy] float_arithmetic = "deny"` |
 | `risk-portfolio` | Unit-typed `Decimal` `PortfolioGreeks`, concentration checks, `StressEngine`, and optional `MarginRsOracle` (`margin-rs` + `U768`) | `risk-core`, `rust_decimal`, `thiserror`, optional `serde`, optional `margin-rs` | `[lints.clippy] float_arithmetic = "deny"` |
 | `risk-analytics` | Deterministic IEEE-754 quantitative & tail-risk estimators (covariance shrinkage, Cholesky, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity) | `libm`, `thiserror`, optional `serde` | All transcendentals pinned to `libm`; `f64::mul_add` (FMA) **prohibited** |
-| `risk-rs` | Public facade crate re-exporting workspace modules, top-level API, `prelude`, feature gates, benchmarks, and integration suites | `risk-core`, optional `risk-portfolio`, `risk-analytics`, `rust_decimal`, `serde` | `[lints.clippy] float_arithmetic = "deny"` |
+| `risk-rs` | Public facade crate re-exporting workspace modules, top-level API, `prelude`, feature gates, benchmarks, and integration suites | `risk-core`, optional `risk-portfolio`, `risk-analytics`, `rust_decimal` (with `serde` feature forwarding) | `[lints.clippy] float_arithmetic = "deny"` |
 | `examples` (`risk-examples`) | Publishable = `false` binary integration examples and `tests/run_all_examples.rs` harness | `risk-rs` (`serde`, `decimal`, `margin`, `analytics`) | Follows target crate conventions |
 | `alloc-tests` | Isolated workspace-excluded crate enforcing `0` hot-path heap allocations via custom `#[global_allocator]` | `risk-rs` | `[lints.clippy] float_arithmetic = "deny"` |
 
@@ -67,7 +67,7 @@ missing_docs = "deny"
 
 ## 5. Error Handling & Testing
 
-- Prefer typed `thiserror` error enums (`RiskError`, `AnalyticsError`, `StressError`) and domain `RejectReason` variants over opaque strings.
+- Prefer typed `thiserror` error enums (`RiskError`, `AnalyticsError`) and domain `RejectReason` variants over opaque strings.
 - Avoid `.unwrap()` / `.expect()` in production library paths; keep them restricted to tests/examples or structurally invariant proofs.
 - Maintain `compile_fail` doctests on ownership/typestate safety invariants (including `HoldToken` / `AdmissionHold` guards) and ensure `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps` passes with zero warnings.
 - Run property-based tests (`proptest`), integration tests (`risk-rs/tests/`), example binaries (`risk-examples`), and `alloc-tests` before proposing merges.
@@ -80,11 +80,12 @@ missing_docs = "deny"
 - **Workspace dependencies**: Declare shared dependencies in root `[workspace.dependencies]` using clean **`X.X`** constraints (e.g., `thiserror = "2.0"`, `serde = "1.0"`, `criterion = "0.8"`, `proptest = "1.12"`).
 - **Mandatory pre-push checks**: Run `make pre-push` before pushing changes:
   1. `make fmt` (`cargo fmt --all -- --check`)
-  2. `make clippy` (`-D warnings` across default and `--all-features`)
-  3. `make msrv` (`+1.90.0` default and `--all-features`)
+  2. `make clippy` (`-D warnings` on `risk-rs --no-default-features`, `--workspace --exclude risk-examples`, and `--all-features --workspace`)
+  3. `make msrv` (`+1.90.0` `--workspace --exclude risk-examples` and `--all-features --workspace`)
   4. `make feature-matrix` (all feature combinations across all crates)
-  5. `make test` (`default` and `--all-features`)
+  5. `make test` (`risk-core --no-default-features`, `risk-rs --no-default-features`, `--workspace --exclude risk-examples`, and `--all-features --workspace`)
   6. `make doc` (`RUSTDOCFLAGS="-D warnings"`)
   7. `make alloc-test` (`alloc-tests` in `--release`)
   8. `make hygiene` (`scripts/check_public_hygiene.sh`)
-  9. `cargo bench -p risk-rs --all-features --no-run`
+  9. `make package-check` (`cargo package --list` across all 4 publishable crates)
+  10. `make bench-check` (`cargo bench -p risk-rs --all-features --no-run`)

@@ -19,7 +19,6 @@ serde = [
     "risk-portfolio?/serde",
     "risk-analytics?/serde",
     "rust_decimal?/serde",
-    "dep:serde",
 ]
 decimal = ["dep:risk-portfolio", "dep:rust_decimal"]
 margin = ["decimal", "risk-portfolio/margin"]
@@ -30,13 +29,13 @@ risk-core.workspace = true
 risk-portfolio = { workspace = true, optional = true }
 risk-analytics = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
 libm.workspace = true
 margin-rs.workspace = true
 proptest.workspace = true
+serde.workspace = true
 
 [[bench]]
 name = "core_bench"

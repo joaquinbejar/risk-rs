@@ -155,7 +155,7 @@ risk-rs (workspace)
 | Feature | Default | Enables | Dependencies |
 |---|---|---|---|
 | `default` | Yes | Integer core (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `rate_limit`, `kill_switch`, `IncrementalAccountCache`, `DenseScenarioCache`) | `risk-core` (`thiserror`) |
-| `serde` | No | `Serialize` / `Deserialize` derives across enabled crates | `serde`, `rust_decimal?/serde` |
+| `serde` | No | `Serialize` / `Deserialize` derives across enabled crates | `risk-core/serde`, `risk-portfolio?/serde`, `risk-analytics?/serde`, `rust_decimal?/serde` |
 | `decimal` | No | Unit-typed `PortfolioGreeks`, OI/DTL/venue concentration checks, and `StressEngine` | `risk-portfolio`, `rust_decimal` |
 | `margin` | No | `MarginRsOracle` differential & fallback adapter (implies `decimal`) | `risk-portfolio/margin` (`margin-rs`) |
 | `analytics` | No | Covariance shrinkage, VaR/ES/Monte Carlo, EVT/drawdown, Kelly/risk parity (`libm`) | `risk-analytics` (`libm`) |

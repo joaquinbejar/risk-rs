@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `risk-analytics`: standalone `libm`-pinned quantitative and tail-risk estimators (covariance shrinkage, Cholesky, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity).
   - `risk-rs`: facade crate preserving the unified public API, feature gates (`serde`, `decimal`, `margin`, `analytics`), integration test suites, and benchmarks.
   - `examples` (`risk-examples`, `publish = false`): end-to-end runnable integration examples covered by `tests/run_all_examples.rs`.
+- Bumped MSRV from `1.88` to `1.90` (`rust-version = "1.90"`) to align the workspace baseline and Edition `2024` tooling across all crates alongside `criterion = "0.8"` and `proptest = "1.12"`.
 - Split monolithic `incremental.rs` and `admission.rs` modules into focused, cohesive submodules under `risk-core/src/incremental/` and `risk-core/src/admission/`.
 - Promoted `IncrementalAccountCache::order_cash_signed_cq` and `IncrementalAccountCache::signed_value_cq` to public helpers so `risk-portfolio` calls `risk-core` directly without duplicating cash/value math.
 - Added unified `prelude` modules across `risk-core`, `risk-portfolio`, `risk-analytics`, and `risk-rs` (`risk_rs::prelude::*`).
@@ -32,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Resolved `parametric_var_es`, `incremental` `pair64w` / `burst64` / `Z4` release performance guards (`#250`, `#251`), debug stack-frame bounds under small thread stacks (`#207`, `#233`), `risk_parity_weights` CCD and Spinu Newton stability (`#218`, `#222`, `#242`), and fast symmetry / overflow guards in covariance and portfolio variance (`#238`, `#243`).
 
-## [0.4.0] - 2026-12-11
+## [0.4.0] - 2026-12-12
 
 ### Added
 - 6-level `HierarchicalGate`, transactional `AdmissionGate` / `AdmissionEngine` with move-only `AdmissionHold`, `HoldToken`, `ReplayToken`, and `PrivilegedCap`.

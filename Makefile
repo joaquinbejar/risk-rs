@@ -7,7 +7,7 @@ fmt:
 
 clippy:
 	cargo clippy -p risk-rs --all-targets --no-default-features -- -D warnings
-	cargo clippy --all-targets --workspace -- -D warnings
+	cargo clippy --all-targets --workspace --exclude risk-examples -- -D warnings
 	cargo clippy --all-targets --all-features --workspace -- -D warnings
 
 msrv:
@@ -15,7 +15,7 @@ msrv:
 		echo "Rust $(MSRV) toolchain not installed; install with: rustup toolchain install $(MSRV)" >&2; \
 		exit 1; \
 	fi
-	cargo +$(MSRV) check --workspace --locked
+	cargo +$(MSRV) check --workspace --exclude risk-examples --locked
 	cargo +$(MSRV) check --workspace --all-features --locked
 
 feature-matrix:
@@ -37,7 +37,7 @@ feature-matrix:
 test:
 	cargo test -p risk-core --no-default-features --locked
 	cargo test -p risk-rs --no-default-features --locked
-	cargo test --workspace --locked
+	cargo test --workspace --exclude risk-examples --locked
 	cargo test --all-features --workspace --locked
 
 release:
