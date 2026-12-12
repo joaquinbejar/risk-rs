@@ -5470,6 +5470,273 @@ impl IncrementalAccountCache {
     }
 
     #[inline(never)]
+    fn sort_medium_3way_partition_piece(
+        arena: &[MarkPairNode],
+        piece: &mut [u32],
+        scratch: &mut MaterializeSortScratch,
+        known_bounds: Option<(u128, u128, u128, u128, bool)>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
+    ) {
+        let len = piece.len();
+        if len <= 1 {
+            return;
+        }
+        if len <= 64 {
+            Self::sort_small_mark_pairs_slice(arena, piece);
+            return;
+        }
+        let (min_m, max_m, min_i, max_i, all_eq) = if let Some(b) = known_bounds {
+            b
+        } else {
+            let max_node = arena.len().saturating_sub(1);
+            let first = &arena[(piece[0] as usize).min(max_node)];
+            let (mut mm, mut xm, mut mi, mut xi) =
+                (first.mark, first.mark, first.index, first.index);
+            let mut eq = first.mark == first.index;
+            for &idx in &piece[1..] {
+                let node = &arena[(idx as usize).min(max_node)];
+                mm = mm.min(node.mark);
+                xm = xm.max(node.mark);
+                mi = mi.min(node.index);
+                xi = xi.max(node.index);
+                eq &= node.mark == node.index;
+            }
+            (mm, xm, mi, xi, eq)
+        };
+        if min_m == max_m && min_i == max_i {
+            return;
+        }
+        if len <= SAMPLE_SORT_LEAF_U64_CAP {
+            Self::sort_leaf_u64_with_tmp(
+                arena,
+                piece,
+                &mut scratch.leaf_u64,
+                &mut scratch.leaf_u64_tmp,
+                &mut scratch.radix_hist,
+                min_m,
+                max_m,
+                min_i,
+                max_i,
+                all_eq,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
+        } else if ((max_m - min_m) >> 63) == 0 {
+            Self::sort_medium_3way_leaf(
+                arena,
+                piece,
+                scratch,
+                &(min_m, max_m, min_i, max_i, all_eq),
+                #[cfg(test)]
+                stats,
+            );
+        } else {
+            Self::sort_small_mark_pairs_slice(arena, piece);
+        }
+    }
+
+    #[inline(never)]
+    fn try_sort_medium_3way_outlier_split(
+        arena: &[MarkPairNode],
+        sub: &mut [u32],
+        scratch: &mut MaterializeSortScratch,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
+    ) -> bool {
+        let n = sub.len();
+        if n <= 64 {
+            return false;
+        }
+        let max_node = arena.len().saturating_sub(1);
+        let step = n / 10;
+        let mut samples = [0_u128; 9];
+        for (k, slot) in samples.iter_mut().enumerate() {
+            let idx = sub[(k + 1) * step];
+            *slot = arena[(idx as usize).min(max_node)].mark;
+        }
+        for i in 1..9 {
+            let key = samples[i];
+            let mut j = i;
+            while j > 0 && samples[j - 1] > key {
+                samples[j] = samples[j - 1];
+                j -= 1;
+            }
+            samples[j] = key;
+        }
+        if samples[7] - samples[1] > (1_u128 << 62) {
+            return false;
+        }
+
+        let pivot = samples[4];
+        let lo_bound = pivot.saturating_sub(1_u128 << 62);
+        let hi_bound = pivot.saturating_add((1_u128 << 62) - 1);
+        if n > SAMPLE_SORT_LEAF_U64_CAP + 64 && samples[0] < samples[8] {
+            // For n in 8,257..=12,288 with clustered body, split in ONE pass into:
+            //   [..lt]       < lo_bound
+            //   [lt..l_cnt]  in lo_bound..=pivot (span <= 2^62, fits <= 8,192)
+            //   [l_cnt..gt]  in pivot+1..=hi_bound (span <= 2^62, fits <= 8,192)
+            //   [gt..]       > hi_bound
+            // so both body halves use fast single-u64 radix leaves with zero wide_mark tie-break.
+            let mut lt = 0_usize;
+            let mut l_cnt = 0_usize;
+            let mut i = 0_usize;
+            let mut gt = n;
+            let mut l_min_m = u128::MAX;
+            let mut l_max_m = 0_u128;
+            let mut l_min_i = u128::MAX;
+            let mut l_max_i = 0_u128;
+            let mut l_eq = true;
+            let mut r_min_m = u128::MAX;
+            let mut r_max_m = 0_u128;
+            let mut r_min_i = u128::MAX;
+            let mut r_max_i = 0_u128;
+            let mut r_eq = true;
+            while i < gt {
+                let idx = sub[i];
+                let node = &arena[(idx as usize).min(max_node)];
+                let m = node.mark;
+                if m > hi_bound {
+                    gt -= 1;
+                    sub.swap(i, gt);
+                } else if m <= pivot {
+                    sub.swap(i, l_cnt);
+                    if m < lo_bound {
+                        sub.swap(l_cnt, lt);
+                        lt += 1;
+                    } else {
+                        l_min_m = l_min_m.min(m);
+                        l_max_m = l_max_m.max(m);
+                        l_min_i = l_min_i.min(node.index);
+                        l_max_i = l_max_i.max(node.index);
+                        l_eq &= m == node.index;
+                    }
+                    l_cnt += 1;
+                    i += 1;
+                } else {
+                    r_min_m = r_min_m.min(m);
+                    r_max_m = r_max_m.max(m);
+                    r_min_i = r_min_i.min(node.index);
+                    r_max_i = r_max_i.max(node.index);
+                    r_eq &= m == node.index;
+                    i += 1;
+                }
+            }
+            let left_body = l_cnt - lt;
+            let right_body = gt - l_cnt;
+            if left_body > 0
+                && right_body > 0
+                && left_body <= SAMPLE_SORT_LEAF_U64_CAP
+                && right_body <= SAMPLE_SORT_LEAF_U64_CAP
+            {
+                if lt > 1 {
+                    Self::sort_medium_3way_partition_piece(
+                        arena,
+                        &mut sub[..lt],
+                        scratch,
+                        None,
+                        #[cfg(test)]
+                        stats.as_deref_mut(),
+                    );
+                }
+                if left_body > 1 {
+                    Self::sort_medium_3way_partition_piece(
+                        arena,
+                        &mut sub[lt..l_cnt],
+                        scratch,
+                        Some((l_min_m, l_max_m, l_min_i, l_max_i, l_eq)),
+                        #[cfg(test)]
+                        stats.as_deref_mut(),
+                    );
+                }
+                if right_body > 1 {
+                    Self::sort_medium_3way_partition_piece(
+                        arena,
+                        &mut sub[l_cnt..gt],
+                        scratch,
+                        Some((r_min_m, r_max_m, r_min_i, r_max_i, r_eq)),
+                        #[cfg(test)]
+                        stats.as_deref_mut(),
+                    );
+                }
+                if n - gt > 1 {
+                    Self::sort_medium_3way_partition_piece(
+                        arena,
+                        &mut sub[gt..],
+                        scratch,
+                        None,
+                        #[cfg(test)]
+                        stats,
+                    );
+                }
+                return true;
+            }
+            if lt == 0 && gt == n && (l_cnt == 0 || l_cnt == n) {
+                return false;
+            }
+        }
+
+        let mut lt = 0_usize;
+        let mut i = 0_usize;
+        let mut gt = n;
+        let mut mid_min_m = u128::MAX;
+        let mut mid_max_m = 0_u128;
+        let mut mid_min_i = u128::MAX;
+        let mut mid_max_i = 0_u128;
+        let mut mid_all_eq = true;
+        while i < gt {
+            let node = &arena[(sub[i] as usize).min(max_node)];
+            let m = node.mark;
+            if m < lo_bound {
+                sub.swap(i, lt);
+                lt += 1;
+                i += 1;
+            } else if m > hi_bound {
+                gt -= 1;
+                sub.swap(i, gt);
+            } else {
+                mid_min_m = mid_min_m.min(m);
+                mid_max_m = mid_max_m.max(m);
+                mid_min_i = mid_min_i.min(node.index);
+                mid_max_i = mid_max_i.max(node.index);
+                mid_all_eq &= m == node.index;
+                i += 1;
+            }
+        }
+
+        if lt > 1 {
+            Self::sort_medium_3way_partition_piece(
+                arena,
+                &mut sub[..lt],
+                scratch,
+                None,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
+        }
+        let mid_len = gt - lt;
+        if mid_len > 1 {
+            Self::sort_medium_3way_partition_piece(
+                arena,
+                &mut sub[lt..gt],
+                scratch,
+                Some((mid_min_m, mid_max_m, mid_min_i, mid_max_i, mid_all_eq)),
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
+        }
+        if n - gt > 1 {
+            Self::sort_medium_3way_partition_piece(
+                arena,
+                &mut sub[gt..],
+                scratch,
+                None,
+                #[cfg(test)]
+                stats,
+            );
+        }
+        true
+    }
+
+    #[inline(never)]
     fn sort_medium_3way_wide_mark(
         arena: &[MarkPairNode],
         sub: &mut [u32],
@@ -5479,6 +5746,17 @@ impl IncrementalAccountCache {
     ) {
         let &(min_mark, max_mark, min_idx, max_idx, all_index_eq_mark) = bounds;
         let mark_span = max_mark - min_mark;
+        if mark_span > u64::MAX as u128
+            && Self::try_sort_medium_3way_outlier_split(
+                arena,
+                sub,
+                scratch,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            )
+        {
+            return;
+        }
         let idx_span = max_idx - min_idx;
         let leaf = &mut scratch.leaf_u64[..SAMPLE_SORT_LEAF_U64_CAP];
         let leaf_tmp = &mut scratch.leaf_u64_tmp[..SAMPLE_SORT_LEAF_U64_CAP];
@@ -6823,6 +7101,7 @@ impl IncrementalAccountCache {
             &mut scratch.kway_heap,
             &mut scratch.kway_avl,
             false,
+            false,
         ) {
             KWayMergeOutcome::Completed { root, top } => (root, top),
             KWayMergeOutcome::EarlyAbort | KWayMergeOutcome::SuffixAbort { .. } => {
@@ -6898,6 +7177,7 @@ impl IncrementalAccountCache {
         min_abort_rem: usize,
         window_sift_swaps: usize,
         window_run_switches: usize,
+        is_sparse: bool,
     ) -> Option<KWayMergeOutcome> {
         if short_total <= 512 && emitted < 1_024 {
             return None;
@@ -6908,6 +7188,11 @@ impl IncrementalAccountCache {
             return None;
         }
         let active = heap_len + 1;
+        // Burst-shaped inputs (<= 16 active runs remaining with <= 12.5% of d left) finish
+        // faster via k-way merge than compact + sample-sort + re-push.
+        if active <= 16 && rem <= (d >> 3) {
+            return None;
+        }
         let max_swaps = if window_run_switches.saturating_mul(8) <= window.saturating_mul(5)
             || (active <= 8 && rem.saturating_mul(3) <= d)
         {
@@ -6922,7 +7207,16 @@ impl IncrementalAccountCache {
                     .saturating_sub((active - 10).saturating_mul(3))
                     .max(12)
             };
-            let allow_x16 = if d <= 131_072 {
+            // On sparse lines (mark_span > 4 * d), sample sort cannot use dense_shift_fast,
+            // so low-k regular interleaved runs (active <= 10 with >= 96.875% run switching,
+            // e.g. teeth_5_1..teeth_9_1) keep target_x16 across all d, while unpredictable
+            // randruns_5..10 keep the d-ramped allowance so R24-07 aborts still fire.
+            let allow_x16 = if is_sparse
+                && active <= 10
+                && window_run_switches.saturating_mul(32) >= window.saturating_mul(31)
+            {
+                target_x16
+            } else if d <= 131_072 {
                 6_usize
             } else if d >= 262_144 {
                 target_x16
@@ -6959,14 +7253,15 @@ impl IncrementalAccountCache {
         kway_heap: &mut Vec<KWayHeapEntry>,
         kway_avl: &mut StreamAvlBuilder,
         abort_enabled: bool,
+        is_sparse: bool,
     ) -> KWayMergeOutcome {
         if abort_enabled {
             Self::try_link_kway_merge_into_avl_impl::<true>(
-                arena, buf, split_pos, kway_heap, kway_avl,
+                arena, buf, split_pos, kway_heap, kway_avl, is_sparse,
             )
         } else {
             Self::try_link_kway_merge_into_avl_impl::<false>(
-                arena, buf, split_pos, kway_heap, kway_avl,
+                arena, buf, split_pos, kway_heap, kway_avl, is_sparse,
             )
         }
     }
@@ -7062,6 +7357,7 @@ impl IncrementalAccountCache {
         min_abort_rem: usize,
         window_sift_swaps: usize,
         window_run_switches: usize,
+        is_sparse: bool,
         kway_avl: &mut StreamAvlBuilder,
         local_stack: &[StreamAvlFrame; 36],
         sp: usize,
@@ -7081,6 +7377,7 @@ impl IncrementalAccountCache {
             min_abort_rem,
             window_sift_swaps,
             window_run_switches,
+            is_sparse,
         )?;
         if matches!(outcome, KWayMergeOutcome::SuffixAbort { .. }) {
             kway_avl.stack = *local_stack;
@@ -7098,6 +7395,7 @@ impl IncrementalAccountCache {
         split_pos: &[u32],
         kway_heap: &mut Vec<KWayHeapEntry>,
         kway_avl: &mut StreamAvlBuilder,
+        is_sparse: bool,
     ) -> KWayMergeOutcome {
         let d = buf.len();
         let k = split_pos.len() + 1;
@@ -7152,6 +7450,7 @@ impl IncrementalAccountCache {
                         min_abort_rem,
                         window_sift_swaps,
                         window_run_switches,
+                        is_sparse,
                         kway_avl,
                         &local_stack,
                         sp,
@@ -8631,6 +8930,8 @@ impl IncrementalAccountCache {
             }
             (root, top)
         } else {
+            let mark_span = order_state.max_mark - order_state.min_mark;
+            let is_sparse = mark_span > (d as u128).saturating_mul(4);
             match Self::try_link_kway_merge_into_avl(
                 &mut self.mark_pair_arena,
                 &mut self.mark_pair_materialize_buf,
@@ -8638,6 +8939,7 @@ impl IncrementalAccountCache {
                 &mut self.materialize_scratch.kway_heap,
                 &mut self.materialize_scratch.kway_avl,
                 m >= 4,
+                is_sparse,
             ) {
                 KWayMergeOutcome::Completed { root, top } => {
                     #[cfg(test)]
@@ -17354,8 +17656,112 @@ mod tests {
             }
         }
 
+        // #202 (R26-04): sparse teeth_5_1 and teeth_9_1 must complete via k-way across small/mid d.
+        {
+            let gen_teeth_sparse = |t: usize, n: usize, step: u128| -> Vec<(u128, u128)> {
+                let mut v = Vec::with_capacity(n);
+                let base_per = n / t;
+                let extra = n % t;
+                for r in 0..t {
+                    let cnt = base_per + usize::from(r < extra);
+                    for lvl in 0..cnt {
+                        let m = 100 + ((lvl * t + r) as u128) * step;
+                        v.push((m, m));
+                    }
+                }
+                v
+            };
+            check_case(
+                "teeth_5_sparse_dkway",
+                &gen_teeth_sparse(5, d_kway, 10),
+                1,
+                0,
+            );
+            check_case(
+                "teeth_9_sparse_dkway",
+                &gen_teeth_sparse(9, d_kway, 10),
+                1,
+                0,
+            );
+        }
+
         #[cfg(not(debug_assertions))]
         {
+            let gen_teeth_exact = |t: usize, n: usize, step: u128| -> Vec<(u128, u128)> {
+                let mut v = Vec::with_capacity(n);
+                let base_per = n / t;
+                let extra = n % t;
+                for r in 0..t {
+                    let cnt = base_per + usize::from(r < extra);
+                    for lvl in 0..cnt {
+                        let m = 100 + ((lvl * t + r) as u128) * step;
+                        v.push((m, m));
+                    }
+                }
+                v
+            };
+            // #202 (R26-04): sparse teeth_5_1 & teeth_9_1 complete at d = 131_073 & 200_000,
+            // while dense teeth_5..9 and dense teethc8c2 / teethc16c2 abort <= 200_000.
+            for &d_mid in &[131_073_usize, 200_000] {
+                for &t in &[5_usize, 9] {
+                    check_case(
+                        &format!("teeth_{t}_sparse_d{d_mid}"),
+                        &gen_teeth_exact(t, d_mid, 10),
+                        1,
+                        0,
+                    );
+                }
+                for &t in &[5_usize, 7, 8, 9] {
+                    check_case(
+                        &format!("teeth_{t}_dense_d{d_mid}"),
+                        &gen_teeth_exact(t, d_mid, 1),
+                        0,
+                        1,
+                    );
+                }
+            }
+            for &d_tc in &[100_000_usize, 200_000] {
+                for &t in &[8_usize, 16] {
+                    let base_per = d_tc / t;
+                    let extra = d_tc % t;
+                    let mut v = Vec::with_capacity(d_tc);
+                    for r in 0..t {
+                        let cnt = base_per + usize::from(r < extra);
+                        for lvl in 0..cnt {
+                            let raw = lvl * t + r;
+                            let m = 100 + (raw / 2) as u128;
+                            let x = 1_000 + u128::from((r * base_per + lvl) as u64);
+                            v.push((m, x));
+                        }
+                    }
+                    check_case(&format!("teethc{t}c2_d{d_tc}"), &v, 0, 1);
+                }
+            }
+            // #202 (R26-04): proportional burst_16_400 (6.4% tail) also completes across 131k..1M.
+            for &d_bp in &[131_072_usize, 262_144, 500_000, 1_000_000] {
+                let burst_len = (d_bp * 400) / 100_000;
+                let burst_sparse = gen_burst_sparse(16, burst_len, d_bp);
+                let burst_dense: Vec<(u128, u128)> = burst_sparse
+                    .iter()
+                    .map(|&(m, _)| {
+                        let v = 100 + (m - 100) / 10;
+                        (v, v)
+                    })
+                    .collect();
+                check_case(
+                    &format!("burst_16_400_prop_dense_d{d_bp}"),
+                    &burst_dense,
+                    1,
+                    0,
+                );
+                check_case(
+                    &format!("burst_16_400_prop_sparse_d{d_bp}"),
+                    &burst_sparse,
+                    1,
+                    0,
+                );
+            }
+
             // Large-d (262,144 / 499,999 / 524,288 / 1,000,000) k-way counter pins (R24-05 / R25-04):
             // teeth_t5..t9 & burst_16_400 complete (dense & sparse), while teeth_t16 & burst64_f660 abort.
             for &d_large in &[262_144_usize, 499_999, 524_288, 1_000_000] {
@@ -17473,6 +17879,7 @@ mod tests {
                                 xi: u128,
                                 all_eq: bool| {
                 let n = buf.len();
+                let is_sparse = xm.saturating_sub(mm) > (n as u128).saturating_mul(4);
                 match IncrementalAccountCache::try_link_kway_merge_into_avl(
                     arena,
                     buf,
@@ -17480,6 +17887,7 @@ mod tests {
                     &mut scratch.kway_heap,
                     &mut scratch.kway_avl,
                     true,
+                    is_sparse,
                 ) {
                     KWayMergeOutcome::Completed { root, top } => {
                         std::hint::black_box((root, top));
@@ -17642,6 +18050,7 @@ mod tests {
                             &mut scratch.kway_heap,
                             &mut scratch.kway_avl,
                             false,
+                            false,
                         );
                         if let KWayMergeOutcome::Completed { root, top } = res {
                             std::hint::black_box((root, top));
@@ -17691,6 +18100,7 @@ mod tests {
                     &mut scratch.kway_heap,
                     &mut scratch.kway_avl,
                     true,
+                    true,
                 );
                 assert!(
                     matches!(res_warm, KWayMergeOutcome::Completed { .. }),
@@ -17703,6 +18113,7 @@ mod tests {
                     &splits,
                     &mut scratch.kway_heap,
                     &mut scratch.kway_avl,
+                    false,
                     false,
                 );
                 if let KWayMergeOutcome::Completed { root, top } = res_warm_off {
@@ -17720,6 +18131,7 @@ mod tests {
                             &mut scratch.kway_heap,
                             &mut scratch.kway_avl,
                             true,
+                            true,
                         );
                         let dt_on = t_on.elapsed().as_nanos();
                         assert!(
@@ -17735,6 +18147,7 @@ mod tests {
                             &splits,
                             &mut scratch.kway_heap,
                             &mut scratch.kway_avl,
+                            false,
                             false,
                         );
                         let dt_off = t_off.elapsed().as_nanos();
@@ -17752,6 +18165,7 @@ mod tests {
                             &mut scratch.kway_heap,
                             &mut scratch.kway_avl,
                             false,
+                            false,
                         );
                         let dt_off = t_off.elapsed().as_nanos();
                         if let KWayMergeOutcome::Completed { root, top } = res_off {
@@ -17766,6 +18180,7 @@ mod tests {
                             &splits,
                             &mut scratch.kway_heap,
                             &mut scratch.kway_avl,
+                            true,
                             true,
                         );
                         let dt_on = t_on.elapsed().as_nanos();
@@ -17843,6 +18258,7 @@ mod tests {
                         &mut scratch.kway_heap,
                         &mut scratch.kway_avl,
                         false,
+                        false,
                     );
                     if let KWayMergeOutcome::Completed { root, top } = res_warm {
                         std::hint::black_box((root, top));
@@ -17874,6 +18290,7 @@ mod tests {
                                 &mut scratch.kway_heap,
                                 &mut scratch.kway_avl,
                                 false,
+                                false,
                             );
                             if let KWayMergeOutcome::Completed { root, top } = res {
                                 std::hint::black_box((root, top));
@@ -17889,6 +18306,7 @@ mod tests {
                                 &splits,
                                 &mut scratch.kway_heap,
                                 &mut scratch.kway_avl,
+                                false,
                                 false,
                             );
                             if let KWayMergeOutcome::Completed { root, top } = res {
@@ -17977,6 +18395,7 @@ mod tests {
                                 &mut scratch.kway_heap,
                                 &mut scratch.kway_avl,
                                 false,
+                                false,
                             );
                             let d1 = t1.elapsed().as_nanos().max(1);
                             assert!(matches!(r1, KWayMergeOutcome::Completed { .. }));
@@ -17990,6 +18409,7 @@ mod tests {
                                 &splits,
                                 &mut scratch.kway_heap,
                                 &mut scratch.kway_avl,
+                                false,
                                 false,
                             );
                             let d1 = t1.elapsed().as_nanos().max(1);
@@ -18094,6 +18514,161 @@ mod tests {
                     med <= 1_150,
                     "R25-13 (#233) blocks8 32768->32769 per_key={:.3}x > 1.150x",
                     med as f64 / 1_000.0
+                );
+            }
+
+            // #202 (R26-04): release paired-median pins vs forced k-way (<= 1.150x) for:
+            // - sparse teeth_5_1 & teeth_9_1 at d = 131_073 & 200_000,
+            // - burst_16_400 (sparse & dense, fixed 400 & proportional 6.4%) at d = 262_144 & 500_000.
+            let mut pin_vs_forced_kway = |label: &str, pairs: &[(u128, u128)]| {
+                let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(pairs);
+                let mut buf = init_buf.clone();
+                buf.copy_from_slice(&init_buf);
+                run_budgeted(
+                    &mut arena,
+                    &mut buf,
+                    &splits,
+                    &mut scratch,
+                    mm,
+                    xm,
+                    mi,
+                    xi,
+                    all_eq,
+                );
+                buf.copy_from_slice(&init_buf);
+                let warm_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                    &mut arena,
+                    &mut buf,
+                    &splits,
+                    &mut scratch.kway_heap,
+                    &mut scratch.kway_avl,
+                    false,
+                    false,
+                );
+                assert!(matches!(warm_off, KWayMergeOutcome::Completed { .. }));
+
+                let mut ratios = Vec::with_capacity(11);
+                for iter in 0..11_usize {
+                    let (dt_on, dt_off) = if (iter & 1) == 0 {
+                        buf.copy_from_slice(&init_buf);
+                        let t0 = std::time::Instant::now();
+                        run_budgeted(
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch,
+                            mm,
+                            xm,
+                            mi,
+                            xi,
+                            all_eq,
+                        );
+                        let d0 = t0.elapsed().as_nanos();
+
+                        buf.copy_from_slice(&init_buf);
+                        let t1 = std::time::Instant::now();
+                        let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch.kway_heap,
+                            &mut scratch.kway_avl,
+                            false,
+                            false,
+                        );
+                        let d1 = t1.elapsed().as_nanos().max(1);
+                        if let KWayMergeOutcome::Completed { root, top } = res {
+                            std::hint::black_box((root, top));
+                        }
+                        (d0, d1)
+                    } else {
+                        buf.copy_from_slice(&init_buf);
+                        let t1 = std::time::Instant::now();
+                        let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch.kway_heap,
+                            &mut scratch.kway_avl,
+                            false,
+                            false,
+                        );
+                        let d1 = t1.elapsed().as_nanos().max(1);
+                        if let KWayMergeOutcome::Completed { root, top } = res {
+                            std::hint::black_box((root, top));
+                        }
+
+                        buf.copy_from_slice(&init_buf);
+                        let t0 = std::time::Instant::now();
+                        run_budgeted(
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch,
+                            mm,
+                            xm,
+                            mi,
+                            xi,
+                            all_eq,
+                        );
+                        let d0 = t0.elapsed().as_nanos();
+                        (d0, d1)
+                    };
+                    ratios.push((dt_on * 1_000) / dt_off);
+                }
+                ratios.sort_unstable();
+                let med = ratios[5];
+                eprintln!(
+                    "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x",
+                    med as f64 / 1_000.0
+                );
+                assert!(
+                    med <= 1_150,
+                    "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x > 1.150x",
+                    med as f64 / 1_000.0
+                );
+            };
+
+            for &d_mid in &[131_073_usize, 200_000] {
+                for &t in &[5_usize, 9] {
+                    let sparse = gen_teeth_exact(t, d_mid, 10);
+                    pin_vs_forced_kway(&format!("teeth_{t}_1_sparse_d{d_mid}"), &sparse);
+                }
+            }
+            for &d_burst in &[262_144_usize, 500_000] {
+                let burst_fix_sparse = gen_burst_sparse(16, 400, d_burst);
+                let burst_fix_dense: Vec<(u128, u128)> = burst_fix_sparse
+                    .iter()
+                    .map(|&(m, _)| {
+                        let v = 100 + (m - 100) / 10;
+                        (v, v)
+                    })
+                    .collect();
+                pin_vs_forced_kway(
+                    &format!("burst_16_400_fix_dense_d{d_burst}"),
+                    &burst_fix_dense,
+                );
+                pin_vs_forced_kway(
+                    &format!("burst_16_400_fix_sparse_d{d_burst}"),
+                    &burst_fix_sparse,
+                );
+
+                let prop_len = (d_burst * 400) / 100_000;
+                let burst_prop_sparse = gen_burst_sparse(16, prop_len, d_burst);
+                let burst_prop_dense: Vec<(u128, u128)> = burst_prop_sparse
+                    .iter()
+                    .map(|&(m, _)| {
+                        let v = 100 + (m - 100) / 10;
+                        (v, v)
+                    })
+                    .collect();
+                pin_vs_forced_kway(
+                    &format!("burst_16_400_prop_dense_d{d_burst}"),
+                    &burst_prop_dense,
+                );
+                pin_vs_forced_kway(
+                    &format!("burst_16_400_prop_sparse_d{d_burst}"),
+                    &burst_prop_sparse,
                 );
             }
         }
@@ -18500,6 +19075,65 @@ mod tests {
                     "#226 {shape} n={n} triggered guard path"
                 );
             }
+        }
+        // #226 edge parity: bottom outlier, two-sided outliers, and varying index with outlier.
+        for &n in &[8_193_usize, 10_000, 12_288] {
+            let bottom_outl: Vec<(u128, u128)> = (0..n)
+                .map(|i| {
+                    let m = if i == 0 {
+                        1_u128
+                    } else {
+                        (1_u128 << 100)
+                            + u128::from(
+                                IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xB077)
+                                    & ((1_u64 << 30) - 1),
+                            )
+                    };
+                    (m, m)
+                })
+                .collect();
+            let st_bot = run_sample_sort(&bottom_outl);
+            assert_eq!(st_bot.guard_triggers, 0);
+
+            let two_sided: Vec<(u128, u128)> = (0..n)
+                .map(|i| {
+                    let m = if i == 0 {
+                        1_u128
+                    } else if i + 1 == n {
+                        1_u128 << 101
+                    } else {
+                        (1_u128 << 60)
+                            + u128::from(
+                                IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x7705)
+                                    & ((1_u64 << 30) - 1),
+                            )
+                    };
+                    (m, m)
+                })
+                .collect();
+            let st_two = run_sample_sort(&two_sided);
+            assert_eq!(st_two.guard_triggers, 0);
+
+            let var_idx_outl: Vec<(u128, u128)> = (0..n)
+                .map(|i| {
+                    let m = if i + 1 == n {
+                        100 + (1_u128 << 100)
+                    } else {
+                        100 + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x41D7)
+                                & ((1_u64 << 20) - 1),
+                        )
+                    };
+                    let x = 1_000
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x9999)
+                                & ((1_u64 << 40) - 1),
+                        );
+                    (m, x)
+                })
+                .collect();
+            let st_var = run_sample_sort(&var_idx_outl);
+            assert_eq!(st_var.guard_triggers, 0);
         }
         for t in [16_usize, 32, 64] {
             let n = 10_000_usize;
@@ -19090,9 +19724,9 @@ mod tests {
                 }
 
                 // #226: outl20, outl30, outlier at n = 8,193, 10,000, 12,288 vs n = 8,192 and 12,289
-                // (<= 1.600x per key; measured release medians vs_8192 / vs_12289:
-                // outl20 1.303x..1.373x / 1.070x..1.126x, outl30 1.261x..1.352x / 1.016x..1.057x,
-                // outlier 1.086x..1.175x / 1.244x..1.400x).
+                // (<= 1.350x per key; measured release medians vs_8192 / vs_12289:
+                // outl20 0.982x..1.232x / 0.830x..1.047x, outl30 1.035x..1.245x / 0.845x..1.013x,
+                // outlier 0.773x..0.950x / 0.860x..1.136x).
                 for shape in ["outl20", "outl30", "outlier"] {
                     let mut base_lo = prep_shape(shape, 8_192);
                     let mut base_hi = prep_shape(shape, 12_289);
@@ -19237,13 +19871,13 @@ mod tests {
                             med_hi as f64 / 1_000.0
                         );
                         assert!(
-                            med_lo <= 1_600,
-                            "#226 {shape} n={n_mid}: per_key vs 8192 = {:.3}x > 1.600x",
+                            med_lo <= 1_350,
+                            "#226 {shape} n={n_mid}: per_key vs 8192 = {:.3}x > 1.350x",
                             med_lo as f64 / 1_000.0
                         );
                         assert!(
-                            med_hi <= 1_600,
-                            "#226 {shape} n={n_mid}: per_key vs 12289 = {:.3}x > 1.600x",
+                            med_hi <= 1_350,
+                            "#226 {shape} n={n_mid}: per_key vs 12289 = {:.3}x > 1.350x",
                             med_hi as f64 / 1_000.0
                         );
                     }
