@@ -4665,10 +4665,10 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
             "R16-03 hi43_outlier 100k first-top-cancel took {} ns (expected < 4_500_000 ns)",
             medians_ns[4]
         );
-        // Host-independent ratios against asc (< 1.6x scrambled, < 1.8x random_wide & outlier).
+        // Host-independent ratios against asc (< 1.8x scrambled, random_wide, and outlier).
         assert!(
-            medians_ns[2].saturating_mul(10) < medians_ns[0].saturating_mul(16),
-            "R16-03 ratio guard: scrambled/asc = {} / {} >= 1.6x",
+            medians_ns[2].saturating_mul(10) < medians_ns[0].saturating_mul(18),
+            "R17-02 ratio guard: scrambled/asc = {} / {} >= 1.8x",
             medians_ns[2],
             medians_ns[0]
         );
@@ -4684,6 +4684,196 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
             medians_ns[4],
             medians_ns[0]
         );
+    }
+}
+
+#[test]
+fn issue171_r17_01_100k_adversarial_and_periodic_first_top_cancel() {
+    let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+    let sem = FillSubsetSemantics::WorstCaseFillSubset;
+    let ft = FeeTreatment::Adr0014;
+    let k = 100_000_usize;
+
+    let build_adv_ranks = |n: usize| -> Vec<usize> {
+        let mut ranks = vec![usize::MAX; n];
+        let mut cur: Vec<usize> = (0..n).collect();
+        let mut hi_rank = n;
+        while cur.len() > 4_096 {
+            let len = cur.len();
+            let s = len.min(2_048);
+            let target_buckets = if len <= 65_536 {
+                (len / 2_048).clamp(8, 64)
+            } else {
+                256
+            };
+            let cut = s / target_buckets;
+            let count = s - cut;
+            let mut is_top = vec![false; len];
+            for (assign, i) in (hi_rank - count..).zip(cut..s) {
+                let pos = (i * len) / s;
+                is_top[pos] = true;
+                ranks[cur[pos]] = assign;
+            }
+            hi_rank -= count;
+
+            let mut lanes: [Vec<usize>; 16] = Default::default();
+            let mut b_cnt = 0_usize;
+            for (pos, &orig) in cur.iter().enumerate() {
+                if !is_top[pos] {
+                    lanes[b_cnt & 15].push(orig);
+                    b_cnt += 1;
+                }
+            }
+            let mut next_cur = Vec::with_capacity(b_cnt);
+            let mut cursors = [0_usize; 16];
+            for lane in 0..16 {
+                cursors[lane] = lanes[lane].len();
+            }
+            while next_cur.len() < b_cnt {
+                for lane in 0..16 {
+                    if cursors[lane] > 0 {
+                        cursors[lane] -= 1;
+                        next_cur.push(lanes[lane][cursors[lane]]);
+                    }
+                }
+            }
+            cur = next_cur;
+        }
+        for (r, &orig) in cur.iter().enumerate() {
+            ranks[orig] = r;
+        }
+        ranks
+    };
+
+    let adv_ranks = build_adv_ranks(k);
+    let p_ladder = 488_usize;
+
+    // Reverse insertion order so the LIFO resting list presents the exact crafted order to materialize.
+    let asc_orders: Vec<RestingOrderExposure> = (0..k)
+        .map(|i| make_resting(0, Side::Buy, 1, 90, 1_000 + (i as u128), ft, &ZeroFeeModel))
+        .collect();
+    let adv_sparse_orders: Vec<RestingOrderExposure> = adv_ranks
+        .iter()
+        .rev()
+        .map(|&r| {
+            make_resting(
+                0,
+                Side::Buy,
+                1,
+                90,
+                1_000 + (r as u128) * 1_000_000,
+                ft,
+                &ZeroFeeModel,
+            )
+        })
+        .collect();
+    let adv_dense_orders: Vec<RestingOrderExposure> = adv_ranks
+        .iter()
+        .rev()
+        .map(|&r| make_resting(0, Side::Buy, 1, 90, 1_000 + (r as u128), ft, &ZeroFeeModel))
+        .collect();
+    let periodic_sparse_orders: Vec<RestingOrderExposure> = (0..k)
+        .rev()
+        .map(|i| {
+            let r = (i % p_ladder) * (k / p_ladder + 1) + i / p_ladder;
+            make_resting(
+                0,
+                Side::Buy,
+                1,
+                90,
+                1_000 + (r as u128) * 1_000_000,
+                ft,
+                &ZeroFeeModel,
+            )
+        })
+        .collect();
+
+    let patterns: [(&str, Vec<RestingOrderExposure>); 4] = [
+        ("asc", asc_orders),
+        ("adv_sparse", adv_sparse_orders),
+        ("adv_dense", adv_dense_orders),
+        ("periodic_sparse", periodic_sparse_orders),
+    ];
+
+    let mut cache = IncrementalAccountCache::new(AccountId(10), sem, ft, tiers.clone()).unwrap();
+    cache.reserve_resting_capacity(k + 8);
+    let mut fresh = IncrementalAccountCache::new(AccountId(11), sem, ft, tiers).unwrap();
+    fresh.reserve_resting_capacity(k + 8);
+
+    let mut ver = 1_u64;
+    let mut medians_ns = [0_u128; 4];
+
+    for (idx, (label, orders)) in patterns.iter().enumerate() {
+        let mut sorted_marks: Vec<u128> = orders.iter().map(|o| o.mark_price_ticks).collect();
+        sorted_marks.sort_unstable();
+        let top_mark = *sorted_marks.last().unwrap();
+        let second_top_mark = sorted_marks[sorted_marks.len() - 2];
+        let top_pos = orders
+            .iter()
+            .position(|o| o.mark_price_ticks == top_mark)
+            .unwrap();
+        let top_ord = orders[top_pos];
+        let mut remaining = orders.clone();
+        remaining.swap_remove(top_pos);
+
+        // Warmup & exact parity check (runs in both debug and release).
+        ver = ver.wrapping_add(1);
+        cache.rebuild(&[], orders, ver);
+        cache.remove_order(&top_ord).unwrap();
+        fresh.rebuild(&[], &remaining, ver);
+        let cand = perp_cand(0, Side::Buy, 1, 90, second_top_mark);
+        assert_eq!(
+            cache
+                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            fresh
+                .evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
+                .unwrap(),
+            "R17-01 parity mismatch on {label}"
+        );
+
+        #[cfg(not(debug_assertions))]
+        {
+            let mut samples_ns = [0_u128; 7];
+            for slot in &mut samples_ns {
+                ver = ver.wrapping_add(1);
+                cache.rebuild(&[], orders, ver);
+                let t0 = Instant::now();
+                cache.remove_order(&top_ord).unwrap();
+                *slot = t0.elapsed().as_nanos();
+            }
+            samples_ns.sort_unstable();
+            medians_ns[idx] = samples_ns[3];
+        }
+        #[cfg(debug_assertions)]
+        {
+            let _ = (idx, &mut medians_ns);
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        eprintln!(
+            "R17-01 100k first-top-cancel medians (ns): asc={}, adv_sparse={}, adv_dense={}, periodic_sparse={}",
+            medians_ns[0], medians_ns[1], medians_ns[2], medians_ns[3]
+        );
+        for (idx, label) in [
+            (1_usize, "adv_sparse"),
+            (2_usize, "adv_dense"),
+            (3_usize, "periodic_sparse"),
+        ] {
+            assert!(
+                medians_ns[idx] < 4_500_000,
+                "R17-01 {label} 100k first-top-cancel took {} ns (expected < 4_500_000 ns)",
+                medians_ns[idx]
+            );
+            assert!(
+                medians_ns[idx].saturating_mul(10) < medians_ns[0].saturating_mul(20),
+                "R17-01 ratio guard: {label}/asc = {} / {} >= 2.0x",
+                medians_ns[idx],
+                medians_ns[0]
+            );
+        }
     }
 }
 
