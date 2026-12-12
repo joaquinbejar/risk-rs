@@ -118,10 +118,11 @@ pub fn volatility_target_scale(
 /// scale-invariant relative risk-contribution error makes rapid progress, so well-conditioned
 /// large portfolios solve without per-iteration `O(n^3)` Cholesky factorizations. If CCD does
 /// not converge or stalls, it switches to damped Spinu (2013) log-barrier Newton minimizing
-/// the strictly convex objective `f(z) = 0.5 * z^T * R * z - (1 / N) * sum_i ln(z_i)` with
-/// its exact SPD Hessian `H_u = D_z * R * D_z + (1 / N) * I` in log-step coordinates
-/// `u = dz / z` (adding minimal adaptive diagonal ridge only if Cholesky fails numerically),
-/// Armijo backtracking strictly on `f(z)`, and early stagnation exit.
+/// the strictly convex objective `f(z) = 0.5 * z^T * R * z - (1 / N) * sum_i ln(z_i)` in
+/// log-step coordinates `u = dz / z`: primary exact Jacobian `M = D_z * R * D_z + diag(rc)`
+/// falling back to the strictly SPD log-barrier Hessian `H_B = D_z * R * D_z + (1 / N) * I`
+/// (with adaptive diagonal ridge sweep if Cholesky fails numerically), backtracking line search,
+/// and stagnation exit.
 ///
 /// The covariance matrix `cov` must be symmetric (within [`CovarianceMatrix`] `1e-10` relative
 /// tolerance) positive semidefinite with strictly positive diagonal variances. Well-conditioned
@@ -421,8 +422,8 @@ pub fn risk_parity_weights(
                     ));
                 }
 
-                // Exact SPD Hessian of f(z) in log-step coordinates u = dz / z:
-                // H_u = D_z R D_z + target * I, gradient g_u = rc - target = -rhs.
+                // Scale-free relative system M u = target - rc, where
+                // M = D_z R D_z + diag(rc) is the Jacobian of z * (R z) - target w.r.t. u = dz / z.
                 for i in 0..n {
                     rhs[i] = target - rc[i];
                     let zi = z[i];
@@ -432,37 +433,35 @@ pub fn risk_parity_weights(
                         h[i * n + j] = val;
                         h[j * n + i] = val;
                     }
-                    h[i * n + i] = target + zi * zi;
+                    h[i * n + i] = rc[i] + zi * zi;
                 }
 
+                let mut used_barrier_hessian = false;
                 let mut solved = cholesky_solve_spd(n, &h, &rhs, &mut l, &mut u);
-                if !solved {
-                    for ridge in [1.0e-12_f64, 1.0e-10, 1.0e-8, 1.0e-6, 1.0e-4] {
-                        for i in 0..n {
-                            h[i * n + i] = target + (1.0 + ridge) * z[i] * z[i];
-                        }
-                        if cholesky_solve_spd(n, &h, &rhs, &mut l, &mut u) {
-                            solved = true;
-                            break;
-                        }
-                    }
-                }
-                if !solved {
-                    return Err(AnalyticsError::ConvergenceFailed(
-                        "risk parity Newton system is not positive definite",
-                    ));
-                }
+                let mut grad_dot_u = if solved { -dot_slice(&rhs, &u) } else { 0.0 };
 
-                let grad_dot_u = -dot_slice(&rhs, &u);
-                if !grad_dot_u.is_finite() {
-                    return Err(AnalyticsError::ConvergenceFailed(
-                        "risk parity Newton direction is not a descent direction",
-                    ));
-                }
-                if grad_dot_u >= 0.0 {
-                    return Err(AnalyticsError::ConvergenceFailed(
-                        "risk parity solver stalled",
-                    ));
+                // If M is non-PD (e.g., negative rc_i or singular R z == 0) or fails to give a
+                // strict descent direction for f(z), fall back to the strictly PD log-barrier
+                // Hessian H_B = D_z R D_z + target * I with adaptive ridge sweep if needed.
+                if !solved || !grad_dot_u.is_finite() || grad_dot_u >= 0.0 {
+                    used_barrier_hessian = true;
+                    solved = solve_barrier_hessian(n, &z, target, &rhs, &mut h, &mut l, &mut u);
+                    if !solved {
+                        return Err(AnalyticsError::ConvergenceFailed(
+                            "risk parity Newton system is not positive definite",
+                        ));
+                    }
+                    grad_dot_u = -dot_slice(&rhs, &u);
+                    if !grad_dot_u.is_finite() {
+                        return Err(AnalyticsError::ConvergenceFailed(
+                            "risk parity Newton direction is not a descent direction",
+                        ));
+                    }
+                    if grad_dot_u >= 0.0 {
+                        return Err(AnalyticsError::ConvergenceFailed(
+                            "risk parity solver stalled",
+                        ));
+                    }
                 }
 
                 // Detect degenerate PSD matrices with a non-negative null direction dz >= 0
@@ -482,18 +481,12 @@ pub fn risk_parity_weights(
                     ));
                 }
 
-                let mut u_abs_max = 0.0_f64;
-                for &ui in &u {
-                    let abs_ui = ui.abs();
-                    if abs_ui > u_abs_max {
-                        u_abs_max = abs_ui;
-                    }
-                }
-
-                let Some((f_next, rel_rc_err_next, alpha_used)) = backtrack_line_search(
+                let mut u_abs_max = abs_max(&u);
+                let mut accepted = backtrack_line_search(
                     n,
                     &corr,
                     target,
+                    tol,
                     &z,
                     &u,
                     u_abs_max,
@@ -503,7 +496,49 @@ pub fn risk_parity_weights(
                     &mut z_cand,
                     &mut rz_cand,
                     &mut rc_cand,
-                ) else {
+                );
+
+                // If the Jacobian step stalled due to ill-conditioning, retry once with H_B.
+                if accepted.is_none()
+                    && !used_barrier_hessian
+                    && solve_barrier_hessian(n, &z, target, &rhs, &mut h, &mut l, &mut u)
+                {
+                    grad_dot_u = -dot_slice(&rhs, &u);
+                    if grad_dot_u.is_finite() && grad_dot_u < 0.0 {
+                        if is_degenerate_null_direction(
+                            n,
+                            &corr,
+                            &z,
+                            &rz,
+                            &u,
+                            z_norm_sq,
+                            &mut z_cand,
+                            &mut rz_cand,
+                        ) {
+                            return Err(AnalyticsError::ConvergenceFailed(
+                                "risk parity numerically singular covariance admits no strictly positive equal-risk solution",
+                            ));
+                        }
+                        u_abs_max = abs_max(&u);
+                        accepted = backtrack_line_search(
+                            n,
+                            &corr,
+                            target,
+                            tol,
+                            &z,
+                            &u,
+                            u_abs_max,
+                            f_curr,
+                            rel_rc_err_curr,
+                            grad_dot_u,
+                            &mut z_cand,
+                            &mut rz_cand,
+                            &mut rc_cand,
+                        );
+                    }
+                }
+
+                let Some((f_next, rel_rc_err_next)) = accepted else {
                     return Err(AnalyticsError::ConvergenceFailed(
                         "risk parity Newton line search failed to make progress",
                     ));
@@ -519,12 +554,10 @@ pub fn risk_parity_weights(
                 }
 
                 let f_scale = f_curr.abs().max(1.0);
-                let err_improved = rel_rc_err_next <= 0.95 * rel_rc_err_curr;
-                if !err_improved
-                    && ((f_curr - f_next) < 1.0e-15 * f_scale || (alpha_used * u_abs_max) < 1.0e-14)
+                if rel_rc_err_next > 0.99 * rel_rc_err_curr && (f_curr - f_next) < 1.0e-14 * f_scale
                 {
                     stall_count += 1;
-                    if stall_count >= 3 {
+                    if stall_count >= 10 {
                         return Err(AnalyticsError::ConvergenceFailed(
                             "risk parity solver stalled",
                         ));
@@ -748,11 +781,76 @@ fn is_degenerate_null_direction(
         && rz_dot_dz <= 1.0e-13 * scale
 }
 
+#[inline]
+fn abs_max(v: &[f64]) -> f64 {
+    let mut max_val = 0.0_f64;
+    for &x in v {
+        let abs_x = x.abs();
+        if abs_x > max_val {
+            max_val = abs_x;
+        }
+    }
+    max_val
+}
+
+/// Replaces the diagonal of `h` (whose off-diagonals already hold `D_z R D_z`) with the
+/// strictly positive definite log-barrier Hessian `H_B = D_z R D_z + target * I` and falls
+/// back through an adaptive diagonal ridge sweep if Cholesky encounters rounding loss.
+fn solve_barrier_hessian(
+    n: usize,
+    z: &[f64],
+    target: f64,
+    rhs: &[f64],
+    h: &mut [f64],
+    l: &mut [f64],
+    u: &mut [f64],
+) -> bool {
+    for i in 0..n {
+        h[i * n + i] = target + z[i] * z[i];
+    }
+    if cholesky_solve_spd(n, h, rhs, l, u) {
+        return true;
+    }
+    for ridge in [1.0e-12_f64, 1.0e-10, 1.0e-8, 1.0e-6, 1.0e-4] {
+        for i in 0..n {
+            h[i * n + i] = target + (1.0 + ridge) * z[i] * z[i];
+        }
+        if cholesky_solve_spd(n, h, rhs, l, u) {
+            return true;
+        }
+    }
+    false
+}
+
+fn barrier_noise_floor(n: usize, corr: &[f64], z: &[f64], target: f64) -> f64 {
+    let mut abs_quad = 0.0_f64;
+    let mut abs_log_sum = 0.0_f64;
+    for i in 0..n {
+        let row = &corr[i * n..(i + 1) * n];
+        let mut abs_rz_i = 0.0_f64;
+        for (&r_ij, &zj) in row.iter().zip(z.iter()) {
+            abs_rz_i += r_ij.abs() * zj;
+        }
+        abs_quad += z[i] * abs_rz_i;
+        let ln_z = libm::log(z[i]);
+        if ln_z.is_finite() {
+            abs_log_sum += ln_z.abs();
+        }
+    }
+    let mag = (0.5 * abs_quad + target * abs_log_sum + 1.0).max(1.0);
+    if mag.is_finite() {
+        f64::EPSILON * mag
+    } else {
+        0.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn backtrack_line_search(
     n: usize,
     corr: &[f64],
     target: f64,
+    tol: f64,
     z: &[f64],
     u: &[f64],
     u_abs_max: f64,
@@ -762,7 +860,7 @@ fn backtrack_line_search(
     z_cand: &mut [f64],
     rz_cand: &mut [f64],
     rc_cand: &mut [f64],
-) -> Option<(f64, f64, f64)> {
+) -> Option<(f64, f64)> {
     let mut alpha = 1.0_f64;
     for &ui in u {
         if ui < 0.0 {
@@ -773,6 +871,8 @@ fn backtrack_line_search(
         }
     }
     let f_scale = f_curr.abs().max(1.0);
+    let f_noise = barrier_noise_floor(n, corr, z, target);
+    let f_slack = (1.0e-12 * f_scale).max(8.0 * f_noise);
 
     for _ in 0..80 {
         let mut valid_pos = true;
@@ -787,10 +887,11 @@ fn backtrack_line_search(
         if valid_pos
             && let Ok((f_cand, rel_rc_err)) =
                 eval_barrier_state(n, corr, z_cand, target, rz_cand, rc_cand)
-            && (f_cand <= f_curr + 1.0e-4 * alpha * grad_dot_u
-                || (f_cand <= f_curr + 1.0e-13 * f_scale && rel_rc_err < 0.9 * rel_rc_err_curr))
+            && (rel_rc_err <= tol
+                || f_cand <= f_curr + 1.0e-4 * alpha * grad_dot_u
+                || (f_cand <= f_curr + f_slack && rel_rc_err < rel_rc_err_curr))
         {
-            return Some((f_cand, rel_rc_err, alpha));
+            return Some((f_cand, rel_rc_err));
         }
         if alpha * u_abs_max < 1.0e-16 {
             break;
