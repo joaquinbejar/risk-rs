@@ -1236,9 +1236,10 @@ fn issue209_asymmetric_struct_literal_and_transpose_rejected_by_all_consumers() 
     }
 }
 
-/// Issue #209 (R23-10): `risk_parity_weights` rejects relative correlation asymmetry `1e-11`
-/// (`> 1e-12`) with `InvalidInput`, while tiny rounding-noise asymmetry (`<= 1e-13`) succeeds
-/// and returns bit-identical weights for `A` and `A^T`.
+/// Issue #209 / #219: `risk_parity_weights` shares `CovarianceMatrix::validate_matrix` (`1e-10`
+/// relative symmetry tolerance) rather than a stricter `1e-12` correlation symmetry threshold,
+/// accepting small asymmetries (`1e-13`, `1e-11`) while rejecting `2e-10` with `InvalidInput`,
+/// and returning bit-identical weights for `A` and `A^T`.
 #[test]
 fn issue209_risk_parity_correlation_symmetry_threshold_and_transpose_invariance() {
     let sigmas = [1.0_f64, 2.0, 4.0];
@@ -1263,15 +1264,19 @@ fn issue209_risk_parity_correlation_symmetry_threshold_and_transpose_invariance(
             }
         }
         (
-            CovarianceMatrix::from_flat(3, a).unwrap(),
-            CovarianceMatrix::from_flat(3, a_t).unwrap(),
+            CovarianceMatrix { dim: 3, data: a },
+            CovarianceMatrix { dim: 3, data: a_t },
         )
     };
 
     for scale in [1.0_f64, 1.0e-100_f64] {
-        // 1e-11 correlation asymmetry passes validate_matrix (<= 1e-10) but is rejected (> 1e-12)
-        // by risk_parity_weights as InvalidInput for both A and A^T.
-        let (a_bad, at_bad) = build_pair(1.0e-11, scale);
+        // 2e-10 correlation asymmetry exceeds validate_matrix's 1e-10 relative bound and is
+        // rejected consistently by from_flat and risk_parity_weights as InvalidInput.
+        let (a_bad, at_bad) = build_pair(2.0e-10, scale);
+        assert!(matches!(
+            CovarianceMatrix::from_flat(3, a_bad.data.clone()),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
         assert!(matches!(
             risk_parity_weights(&a_bad, 400, 1e-12),
             Err(AnalyticsError::InvalidInput(_))
@@ -1281,18 +1286,23 @@ fn issue209_risk_parity_correlation_symmetry_threshold_and_transpose_invariance(
             Err(AnalyticsError::InvalidInput(_))
         ));
 
-        // Tiny rounding-noise asymmetry (1e-13 <= 1e-12) succeeds with identical weights for A and A^T.
-        let (a_ok, at_ok) = build_pair(1.0e-13, scale);
-        let w_a = risk_parity_weights(&a_ok, 400, 1e-12).unwrap();
-        let w_at = risk_parity_weights(&at_ok, 400, 1e-12).unwrap();
-        assert_eq!(w_a.len(), 3);
-        assert!((w_a.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
-        for i in 0..3 {
-            assert_eq!(
-                w_a[i].to_bits(),
-                w_at[i].to_bits(),
-                "scale {scale:e} asset {i}: A and A^T weights must be bit-identical"
-            );
+        // Relative asymmetries within 1e-10 (1e-11 and 1e-13) succeed consistently across
+        // from_flat and risk_parity_weights with bit-identical weights for A and A^T.
+        for eps in [1.0e-11_f64, 1.0e-13] {
+            let (a_ok, at_ok) = build_pair(eps, scale);
+            assert!(CovarianceMatrix::from_flat(3, a_ok.data.clone()).is_ok());
+            assert!(CovarianceMatrix::from_flat(3, at_ok.data.clone()).is_ok());
+            let w_a = risk_parity_weights(&a_ok, 400, 1e-12).unwrap();
+            let w_at = risk_parity_weights(&at_ok, 400, 1e-12).unwrap();
+            assert_eq!(w_a.len(), 3);
+            assert!((w_a.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+            for i in 0..3 {
+                assert_eq!(
+                    w_a[i].to_bits(),
+                    w_at[i].to_bits(),
+                    "scale {scale:e} eps {eps:e} asset {i}: A and A^T weights must be bit-identical"
+                );
+            }
         }
     }
 }
@@ -1471,4 +1481,369 @@ fn issue212_risk_parity_degenerate_psd_early_exit() {
         elapsed.as_secs_f64() < 1.0,
         "degenerate PSD early exit took too long: {elapsed:?}"
     );
+}
+
+/// Issue #219: `CovarianceMatrix::from_flat`, `portfolio_variance`, `parametric_var_es`,
+/// and `risk_parity_weights` agree on symmetry acceptance across relative asymmetries
+/// `5e-12, 2e-11, 5e-11, 9e-11` at scales `1e-4, 1.0, 1e4` (plus `[[1, 0.5], [0.5*(1+1e-11), 1]]`),
+/// and reject `2e-10` consistently, including across 64x64 cache-blocked tiles on large matrices.
+#[test]
+fn issue219_symmetry_consistency_across_analytics_apis() {
+    let check_all_ok = |dim: usize, raw: Vec<f64>, label: &str| {
+        let cov = CovarianceMatrix::from_flat(dim, raw)
+            .unwrap_or_else(|e| panic!("{label}: from_flat failed: {e:?}"));
+        let w = vec![1.0 / (dim as f64); dim];
+        let mu = vec![0.001_f64; dim];
+        let var = cov
+            .portfolio_variance(&w)
+            .unwrap_or_else(|e| panic!("{label}: portfolio_variance failed: {e:?}"));
+        assert!(var > 0.0 && var.is_finite());
+        let report = parametric_var_es(&mu, &cov, &w, 0.99)
+            .unwrap_or_else(|e| panic!("{label}: parametric_var_es failed: {e:?}"));
+        assert!(report.var.is_finite() && report.expected_shortfall >= report.var);
+        let rp = risk_parity_weights(&cov, 200, 1e-10)
+            .unwrap_or_else(|e| panic!("{label}: risk_parity_weights failed: {e:?}"));
+        assert_eq!(rp.len(), dim);
+        assert!((rp.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+    };
+
+    for scale in [1.0e-4_f64, 1.0, 1.0e4] {
+        // Explicit #219 scenario: [[1, 0.5], [0.5 * (1 + 1e-11), 1]] scaled.
+        check_all_ok(
+            2,
+            vec![
+                1.0 * scale,
+                0.5 * scale,
+                0.5 * (1.0 + 1.0e-11) * scale,
+                1.0 * scale,
+            ],
+            &format!("explicit 2x2 scale={scale:e}"),
+        );
+
+        for rel_asym in [5.0e-12_f64, 2.0e-11, 5.0e-11, 9.0e-11] {
+            check_all_ok(
+                2,
+                vec![
+                    1.0 * scale,
+                    0.5 * scale,
+                    (0.5 + rel_asym) * scale,
+                    1.0 * scale,
+                ],
+                &format!("rel_asym={rel_asym:e} scale={scale:e}"),
+            );
+        }
+
+        // Above 1e-10 relative threshold -> all consumers reject with InvalidInput.
+        let bad_data = vec![
+            1.0 * scale,
+            0.5 * scale,
+            (0.5 + 2.0e-10) * scale,
+            1.0 * scale,
+        ];
+        assert!(matches!(
+            CovarianceMatrix::from_flat(2, bad_data.clone()),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        let bad_cov = CovarianceMatrix {
+            dim: 2,
+            data: bad_data,
+        };
+        assert!(matches!(
+            bad_cov.portfolio_variance(&[0.5, 0.5]),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parametric_var_es(&[0.0, 0.0], &bad_cov, &[0.5, 0.5], 0.99),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            risk_parity_weights(&bad_cov, 200, 1e-10),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+    }
+
+    // Verify 64x64 blocked symmetry check detects off-diagonal block asymmetry on n = 200.
+    let n = 200_usize;
+    let mut big = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            big[i * n + j] = if i == j { 1.0 } else { 0.1 };
+        }
+    }
+    let big_ok = CovarianceMatrix::from_flat(n, big.clone()).unwrap();
+    let w_big = vec![1.0 / (n as f64); n];
+    let mu_big = vec![0.0; n];
+    let rep_big = parametric_var_es(&mu_big, &big_ok, &w_big, 0.95).unwrap();
+    assert!(
+        (rep_big.portfolio_vol * rep_big.portfolio_vol
+            - big_ok.portfolio_variance(&w_big).unwrap())
+        .abs()
+            <= 1e-12
+    );
+
+    // Inject > 1e-10 asymmetry into an off-diagonal 64x64 tile (row 10, col 130).
+    big[10 * n + 130] += 1.0e-9;
+    assert!(matches!(
+        CovarianceMatrix::from_flat(n, big.clone()),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    let big_bad = CovarianceMatrix { dim: n, data: big };
+    assert!(matches!(
+        big_bad.portfolio_variance(&w_big),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        parametric_var_es(&mu_big, &big_bad, &w_big, 0.95),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+}
+
+/// Issue #218: Ill-conditioned `n = 2`, equicorrelation `n = 3, 10, 50` (`eps = 1e-7..1e-14`),
+/// and random ill-conditioned spectra (`lmin = 1e-8..1e-14`) either converge accurately to ERC
+/// or fail fast via stagnation / line-search exit in well under 100 iterations even when
+/// `max_iters = 1_000_000`.
+#[test]
+fn issue218_risk_parity_ill_conditioned_and_stagnation_fast_exit() {
+    let verify_erc_or_fast_fail = |cov: &CovarianceMatrix,
+                                   max_iters: usize,
+                                   tol: f64,
+                                   expected_weights: Option<&[f64]>,
+                                   rc_eval_tol: f64,
+                                   label: &str| {
+        let n = cov.dim;
+        let target = 1.0 / (n as f64);
+        match risk_parity_weights(cov, max_iters, tol) {
+            Ok(w) => {
+                assert_eq!(w.len(), n, "{label}: length mismatch");
+                assert!(
+                    w.iter().all(|&wi| wi.is_finite() && wi > 0.0),
+                    "{label}: weights must be strictly positive finite"
+                );
+                assert!(
+                    (w.iter().sum::<f64>() - 1.0).abs() <= 1.0e-12,
+                    "{label}: weights must sum to 1"
+                );
+                if let Some(exp_w) = expected_weights {
+                    for (i, (&wi, &ewi)) in w.iter().zip(exp_w.iter()).enumerate() {
+                        assert!(
+                            (wi - ewi).abs() <= 1.0e-6,
+                            "{label}: expected weight {ewi}, got w[{i}]={wi}"
+                        );
+                    }
+                } else {
+                    let sw = cov.mat_vec_mul(&w).unwrap();
+                    let pvar = cov.portfolio_variance(&w).unwrap();
+                    assert!(pvar.is_finite() && pvar > 0.0, "{label}: pvar={pvar}");
+                    for i in 0..n {
+                        let rc_frac = (w[i] * sw[i]) / pvar;
+                        assert!(
+                            (rc_frac - target).abs() <= rc_eval_tol,
+                            "{label}: asset {i} rc_frac={rc_frac} != {target} (tol={rc_eval_tol:e})"
+                        );
+                    }
+                }
+            }
+            Err(AnalyticsError::ConvergenceFailed(_)) => {}
+            Err(other) => panic!("{label}: unexpected error {other:?}"),
+        }
+    };
+
+    let t_start = std::time::Instant::now();
+    let huge_iters = 1_000_000_usize;
+    let tol = 1.0e-9_f64;
+
+    // 1. n = 2 near-singular PD: rho = -(1 - eps) for eps in 1e-8..1e-13 (unit & heterogeneous).
+    for eps in [1.0e-8_f64, 1.0e-9, 1.0e-10, 1.0e-11, 1.0e-12, 1.0e-13] {
+        let rho = -(1.0 - eps);
+        let unit = CovarianceMatrix::from_flat(2, vec![1.0, rho, rho, 1.0]).unwrap();
+        verify_erc_or_fast_fail(
+            &unit,
+            huge_iters,
+            tol,
+            Some(&[0.5, 0.5]),
+            1.0e-8,
+            &format!("2x2 unit eps={eps:e}"),
+        );
+
+        let sig = [0.05_f64, 20.0];
+        let inv_sum = 1.0 / sig[0] + 1.0 / sig[1];
+        let het_exact = [(1.0 / sig[0]) / inv_sum, (1.0 / sig[1]) / inv_sum];
+        let het = CovarianceMatrix::from_flat(
+            2,
+            vec![
+                sig[0] * sig[0],
+                sig[0] * sig[1] * rho,
+                sig[0] * sig[1] * rho,
+                sig[1] * sig[1],
+            ],
+        )
+        .unwrap();
+        verify_erc_or_fast_fail(
+            &het,
+            huge_iters,
+            tol,
+            Some(&het_exact),
+            1.0e-4,
+            &format!("2x2 het eps={eps:e}"),
+        );
+    }
+
+    // 2. Equicorrelation n = 3, 10, 50 with eps = 1e-7..1e-14 (with huge max_iters to prove fast exit).
+    for n in [3_usize, 10, 50] {
+        let base_rho = -1.0 / ((n - 1) as f64);
+        let eq_w = vec![1.0 / (n as f64); n];
+        for eps in [1.0e-7_f64, 1.0e-8, 1.0e-10, 1.0e-12, 1.0e-14] {
+            let rho = base_rho + eps;
+            let mut unit_data = vec![0.0_f64; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    unit_data[i * n + j] = if i == j { 1.0 } else { rho };
+                }
+            }
+            let unit = CovarianceMatrix::from_flat(n, unit_data).unwrap();
+            verify_erc_or_fast_fail(
+                &unit,
+                huge_iters,
+                tol,
+                Some(&eq_w),
+                1.0e-8,
+                &format!("equicorr n={n} unit eps={eps:e}"),
+            );
+
+            if n <= 10 {
+                let mut het_data = vec![0.0_f64; n * n];
+                let sigmas: Vec<f64> = (0..n).map(|i| 0.01 * 1.6_f64.powi(i as i32)).collect();
+                for i in 0..n {
+                    for j in 0..n {
+                        let r = if i == j { 1.0 } else { rho };
+                        het_data[i * n + j] = sigmas[i] * sigmas[j] * r;
+                    }
+                }
+                let het = CovarianceMatrix::from_flat(n, het_data).unwrap();
+                let rc_tol = (1.0e-13 / eps).max(1.0e-8);
+                verify_erc_or_fast_fail(
+                    &het,
+                    huge_iters,
+                    tol,
+                    None,
+                    rc_tol,
+                    &format!("equicorr n={n} het eps={eps:e}"),
+                );
+            }
+        }
+    }
+
+    // 3. Random ill-conditioned spectra (lmin = 1e-8..1e-14, vols spread 1e-2..1e2).
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for n in [3_usize, 10, 30] {
+        for lmin in [1.0e-8_f64, 1.0e-10, 1.0e-12, 1.0e-14] {
+            // Build orthogonal Q via deterministic Givens sweeps on identity.
+            let mut q = vec![0.0_f64; n * n];
+            for i in 0..n {
+                q[i * n + i] = 1.0;
+            }
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let angle = lcg_f64(&mut seed) * std::f64::consts::PI;
+                    let c = angle.cos();
+                    let s = angle.sin();
+                    for k in 0..n {
+                        let q_ki = q[k * n + i];
+                        let q_kj = q[k * n + j];
+                        q[k * n + i] = c * q_ki - s * q_kj;
+                        q[k * n + j] = s * q_ki + c * q_kj;
+                    }
+                }
+            }
+            let eigs: Vec<f64> = (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        lmin
+                    } else {
+                        0.1 + (i as f64) / (n as f64)
+                    }
+                })
+                .collect();
+            let vols: Vec<f64> = (0..n)
+                .map(|i| 10.0_f64.powf(-2.0 + 4.0 * (i as f64) / ((n - 1) as f64)))
+                .collect();
+
+            let mut mat = vec![0.0_f64; n * n];
+            for i in 0..n {
+                for j in i..n {
+                    let mut sum = 0.0_f64;
+                    for k in 0..n {
+                        sum += q[i * n + k] * eigs[k] * q[j * n + k];
+                    }
+                    let val = vols[i] * vols[j] * sum;
+                    mat[i * n + j] = val;
+                    mat[j * n + i] = val;
+                }
+            }
+            let cov = CovarianceMatrix::from_flat(n, mat).unwrap();
+            let rc_tol = (1.0e-13 / lmin).max(1.0e-8);
+            verify_erc_or_fast_fail(
+                &cov,
+                10_000,
+                tol,
+                None,
+                rc_tol,
+                &format!("random spectrum n={n} lmin={lmin:e}"),
+            );
+        }
+    }
+
+    let elapsed = t_start.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "ill-conditioned suite took too long (expected fast convergence or early stall): {elapsed:?}"
+    );
+}
+
+/// Issue #218: Large well-conditioned factor-model portfolios (`n = 100, 200`) converge
+/// accurately via the O(n^2) CCD fast path without per-iteration O(n^3) Cholesky solves.
+#[test]
+fn issue218_risk_parity_large_well_conditioned_ccd_fast_path() {
+    let mut seed = 0x517c_c1b7_2722_0a95_u64;
+    for n in [100_usize, 200] {
+        let k = 3_usize;
+        let mut b = vec![0.0_f64; n * k];
+        for v in &mut b {
+            *v = lcg_f64(&mut seed) * 0.4;
+        }
+        let mut data = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in i..n {
+                let mut dot = 0.0_f64;
+                for f in 0..k {
+                    dot += b[i * k + f] * b[j * k + f];
+                }
+                if i == j {
+                    dot += 0.04 + 0.02 * ((i % 7) as f64);
+                }
+                data[i * n + j] = dot;
+                data[j * n + i] = dot;
+            }
+        }
+        let cov = CovarianceMatrix::from_flat(n, data).unwrap();
+        let t0 = std::time::Instant::now();
+        let w = risk_parity_weights(&cov, 200, 1.0e-9).unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(w.len(), n);
+        assert!(w.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+        assert!((w.iter().sum::<f64>() - 1.0).abs() <= 1.0e-12);
+
+        let sw = cov.mat_vec_mul(&w).unwrap();
+        let pvar = cov.portfolio_variance(&w).unwrap();
+        let target = 1.0 / (n as f64);
+        for (i, (&wi, &swi)) in w.iter().zip(sw.iter()).enumerate() {
+            let rc_frac = (wi * swi) / pvar;
+            assert!(
+                (rc_frac - target).abs() <= 1.0e-9,
+                "n={n} asset {i}: rc_frac={rc_frac} != {target}"
+            );
+        }
+        println!("[issue218 ccd fast path n={n}] elapsed={elapsed:?}");
+    }
 }
