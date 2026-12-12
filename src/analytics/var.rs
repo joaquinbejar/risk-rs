@@ -145,8 +145,12 @@ pub fn parametric_var_es(
     weights: &[f64],
     alpha: f64,
 ) -> Result<ParametricVarReport, AnalyticsError> {
-    cov.validate_matrix()?;
     let n = cov.dim;
+    if n == 0 || n.checked_mul(n) != Some(cov.data.len()) {
+        return Err(AnalyticsError::InvalidInput(
+            "covariance matrix dimensions do not match backing storage",
+        ));
+    }
     if mean_returns.len() != n || weights.len() != n {
         return Err(AnalyticsError::InvalidInput(
             "mean_returns and weights length must match covariance dimension",
@@ -166,14 +170,13 @@ pub fn parametric_var_es(
         portfolio_mean += weights[i] * mean_returns[i];
     }
 
-    let port_var = cov.portfolio_variance_unchecked(weights)?;
+    let (sigma_w, port_var) = cov.mat_vec_mul_and_quad(weights)?;
     if port_var <= 0.0 {
         return Err(AnalyticsError::NotPositiveDefinite(
             "portfolio variance must be strictly positive for Euler VaR attribution",
         ));
     }
     let portfolio_vol = libm::sqrt(port_var);
-    let sigma_w = cov.mat_vec_mul_unchecked(weights)?;
     let z = norm_inv_cdf(alpha)?;
 
     let var = -portfolio_mean + z * portfolio_vol;

@@ -1602,9 +1602,204 @@ fn issue219_symmetry_consistency_across_analytics_apis() {
         Err(AnalyticsError::InvalidInput(_))
     ));
     assert!(matches!(
+        big_bad.mat_vec_mul(&w_big),
+        Err(AnalyticsError::InvalidInput(_))
+    ));
+    assert!(matches!(
         parametric_var_es(&mu_big, &big_bad, &w_big, 0.95),
         Err(AnalyticsError::InvalidInput(_))
     ));
+}
+
+/// Issue #219: Edge cases for fused zero-allocation symmetry validation (`dim == 1`, symmetric
+/// non-finite `+inf`, asymmetric `NaN`/`+inf`, and exact quadratic-form / `Sigma * w` values under
+/// tolerated `1e-11` asymmetry).
+#[test]
+fn issue219_fused_symmetry_edge_cases_and_tolerated_asymmetry_values() {
+    // 1. dim == 1 non-finite diagonal rejected across all entry points.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            CovarianceMatrix::from_flat(1, vec![bad]),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        let bad_1 = CovarianceMatrix {
+            dim: 1,
+            data: vec![bad],
+        };
+        assert!(matches!(
+            bad_1.portfolio_variance(&[1.0]),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            bad_1.mat_vec_mul(&[1.0]),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parametric_var_es(&[0.0], &bad_1, &[1.0], 0.99),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+    }
+
+    // 2. Symmetric non-finite (+inf == +inf) off-diagonal and asymmetric (NaN, inf) rejected.
+    for (a, b) in [
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        (f64::NAN, f64::NAN),
+        (f64::INFINITY, 0.1),
+        (0.1, f64::NAN),
+    ] {
+        assert!(matches!(
+            CovarianceMatrix::from_flat(2, vec![1.0, a, b, 1.0]),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        let cov = CovarianceMatrix {
+            dim: 2,
+            data: vec![1.0, a, b, 1.0],
+        };
+        assert!(matches!(
+            cov.portfolio_variance(&[0.5, 0.5]),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cov.mat_vec_mul(&[0.5, 0.5]),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parametric_var_es(&[0.0, 0.0], &cov, &[0.5, 0.5], 0.99),
+            Err(AnalyticsError::InvalidInput(_))
+        ));
+    }
+
+    // 3. Tolerated asymmetry (1e-11) computes exact w^T Sigma w and Sigma * w.
+    let a01 = 0.5_f64;
+    let a10 = 0.5_f64 * (1.0 + 1.0e-11);
+    let cov = CovarianceMatrix::from_flat(2, vec![1.0, a01, a10, 2.0]).unwrap();
+    let w = [0.3_f64, 0.7];
+    let mu = [0.01_f64, 0.02];
+
+    let expected_sw0 = 1.0 * w[0] + a01 * w[1];
+    let expected_sw1 = a10 * w[0] + 2.0 * w[1];
+    let expected_var = w[0] * expected_sw0 + w[1] * expected_sw1;
+
+    let pv = cov.portfolio_variance(&w).unwrap();
+    assert!((pv - expected_var).abs() <= 1.0e-15);
+
+    let sw = cov.mat_vec_mul(&w).unwrap();
+    assert!((sw[0] - expected_sw0).abs() <= 1.0e-15);
+    assert!((sw[1] - expected_sw1).abs() <= 1.0e-15);
+
+    let rep = parametric_var_es(&mu, &cov, &w, 0.99).unwrap();
+    assert!((rep.portfolio_vol * rep.portfolio_vol - expected_var).abs() <= 1.0e-15);
+    assert!((rep.component_var.iter().sum::<f64>() - rep.var).abs() <= 1.0e-14);
+}
+
+/// Issue #219: Release performance regression guard for fused `portfolio_variance` and
+/// `parametric_var_es` at `n = 100, 400` against an unvalidated `w^T Sigma w` baseline.
+#[test]
+fn issue219_fused_portfolio_variance_and_parametric_var_release_perf() {
+    #[inline(never)]
+    fn naive_unvalidated_quad(data: &[f64], weights: &[f64], n: usize) -> f64 {
+        let mut total = 0.0_f64;
+        for i in 0..n {
+            let row = &data[i * n..(i + 1) * n];
+            let mut row_dot = 0.0_f64;
+            for j in 0..n {
+                row_dot += row[j] * weights[j];
+            }
+            total += weights[i] * row_dot;
+        }
+        total
+    }
+
+    for (n, iters) in [(100_usize, 10_000_usize), (400_usize, 500_usize)] {
+        let effective_iters = if cfg!(debug_assertions) {
+            (iters / 200).max(5)
+        } else {
+            iters
+        };
+        let rounds = if cfg!(debug_assertions) {
+            1_usize
+        } else {
+            3_usize
+        };
+
+        let mut data = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in i..n {
+                let v = if i == j {
+                    0.04 + 0.001 * ((i % 13) as f64)
+                } else {
+                    0.002 + 0.0001 * (((i + j) % 7) as f64)
+                };
+                data[i * n + j] = v;
+                data[j * n + i] = v;
+            }
+        }
+        let cov = CovarianceMatrix::from_flat(n, data).unwrap();
+        let w: Vec<f64> = (0..n)
+            .map(|i| 1.0 / (n as f64) + 1e-4 * (i as f64))
+            .collect();
+        let mu = vec![0.001_f64; n];
+
+        // Warmup.
+        std::hint::black_box(naive_unvalidated_quad(&cov.data, &w, n));
+        std::hint::black_box(cov.portfolio_variance(&w).unwrap());
+        std::hint::black_box(parametric_var_es(&mu, &cov, &w, 0.99).unwrap());
+
+        let mut best_base_ns = f64::INFINITY;
+        let mut best_pv_ns = f64::INFINITY;
+        let mut best_pvar_ns = f64::INFINITY;
+
+        for _ in 0..rounds {
+            let t_base = std::time::Instant::now();
+            for _ in 0..effective_iters {
+                let q = naive_unvalidated_quad(
+                    std::hint::black_box(&cov.data),
+                    std::hint::black_box(&w),
+                    n,
+                );
+                std::hint::black_box(q);
+            }
+            best_base_ns =
+                best_base_ns.min(t_base.elapsed().as_nanos() as f64 / effective_iters as f64);
+
+            let t_pv = std::time::Instant::now();
+            for _ in 0..effective_iters {
+                let q = std::hint::black_box(&cov)
+                    .portfolio_variance(std::hint::black_box(&w))
+                    .unwrap();
+                std::hint::black_box(q);
+            }
+            best_pv_ns = best_pv_ns.min(t_pv.elapsed().as_nanos() as f64 / effective_iters as f64);
+
+            let t_pvar = std::time::Instant::now();
+            for _ in 0..effective_iters {
+                let rep = parametric_var_es(
+                    std::hint::black_box(&mu),
+                    std::hint::black_box(&cov),
+                    std::hint::black_box(&w),
+                    0.99,
+                )
+                .unwrap();
+                std::hint::black_box(rep);
+            }
+            best_pvar_ns =
+                best_pvar_ns.min(t_pvar.elapsed().as_nanos() as f64 / effective_iters as f64);
+        }
+
+        let pv_ratio = best_pv_ns / best_base_ns;
+        let pvar_ratio = best_pvar_ns / best_base_ns;
+        println!(
+            "[issue219 perf n={n:3} iters={effective_iters}] naive_quad={best_base_ns:.1} ns, portfolio_variance={best_pv_ns:.1} ns ({pv_ratio:.2}x), parametric_var_es={best_pvar_ns:.1} ns ({pvar_ratio:.2}x)"
+        );
+
+        if !cfg!(debug_assertions) {
+            assert!(
+                pv_ratio <= 1.25,
+                "n={n}: portfolio_variance ({best_pv_ns:.1} ns) exceeded 1.25x naive baseline ({best_base_ns:.1} ns): {pv_ratio:.2}x"
+            );
+        }
+    }
 }
 
 /// Issue #218: Ill-conditioned `n = 2`, equicorrelation `n = 3, 10, 50` (`eps = 1e-7..1e-14`),
