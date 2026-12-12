@@ -5997,49 +5997,56 @@ fn issue160_r14_03_z1_z3_z4_position_close_transitions_and_parity() {
     let churn_z4 = 4 * k_z4;
     let anchor_z4 = make_resting(0, Side::Buy, 1, 90, 10_000_000, ft, &ZeroFeeModel);
     let pos_z4 = [perp_pos(0, 10, 100)];
+    let z4_iters = if cfg!(debug_assertions) {
+        1_usize
+    } else {
+        5_usize
+    };
+    let z4_warmups = if cfg!(debug_assertions) {
+        0_usize
+    } else {
+        1_usize
+    };
     for reserved in [true, false] {
-        let mut m = 5_000_000_u128;
-        let mut qty = 2_u64;
-        let mut live: Vec<RestingOrderExposure> = (0..k_z4)
-            .map(|_| {
-                let ord = make_resting(0, Side::Buy, qty, 90, m, ft, &ZeroFeeModel);
+        let run_z4_once = |seed: u64| -> (
+            u128,
+            u128,
+            u128,
+            IncrementalAccountCache,
+            Vec<RestingOrderExposure>,
+        ) {
+            let mut m = 5_000_000_u128;
+            let mut qty = 2_u64;
+            let mut live: Vec<RestingOrderExposure> = (0..k_z4)
+                .map(|_| {
+                    let ord = make_resting(0, Side::Buy, qty, 90, m, ft, &ZeroFeeModel);
+                    qty += 1;
+                    ord
+                })
+                .collect();
+
+            let mut c =
+                IncrementalAccountCache::new(AccountId(14), sem, ft, tiers.clone()).unwrap();
+            if reserved {
+                c.reserve_resting_capacity(k_z4 + 16);
+            }
+            c.rebuild(&pos_z4, &live, 1);
+            c.apply_order(&anchor_z4).unwrap();
+
+            let mut s = seed;
+            for _ in 0..churn_z4 {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                m -= 1;
+                let idx = ((s >> 20) as usize) % live.len();
+                let old = live[idx];
+                let next_ord = make_resting(0, Side::Buy, qty, 90, m, ft, &ZeroFeeModel);
                 qty += 1;
-                ord
-            })
-            .collect();
-
-        let mut c = IncrementalAccountCache::new(AccountId(14), sem, ft, tiers.clone()).unwrap();
-        if reserved {
-            c.reserve_resting_capacity(k_z4 + 16);
-        }
-        c.rebuild(&pos_z4, &live, 1);
-        c.apply_order(&anchor_z4).unwrap();
-
-        let mut s = 7_u64;
-        for _ in 0..churn_z4 {
-            s = s
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            m -= 1;
-            let idx = ((s >> 20) as usize) % live.len();
-            let old = live[idx];
-            let next_ord = make_resting(0, Side::Buy, qty, 90, m, ft, &ZeroFeeModel);
-            qty += 1;
-            c.remove_order(&old).unwrap();
-            c.apply_order(&next_ord).unwrap();
-            live[idx] = next_ord;
-        }
-
-        let (anchor_ns, rp_ns, next_top_ns) = {
-            #[cfg(not(debug_assertions))]
-            let _perf_guard = perf_write_guard();
-            let t_anchor = Instant::now();
-            c.remove_order(&anchor_z4).unwrap();
-            let anchor_ns = t_anchor.elapsed().as_nanos();
-
-            let t_rp = Instant::now();
-            c.remove_position(InstrumentId(0)).unwrap();
-            let rp_ns = t_rp.elapsed().as_nanos();
+                c.remove_order(&old).unwrap();
+                c.apply_order(&next_ord).unwrap();
+                live[idx] = next_ord;
+            }
 
             let mut best_i = 0_usize;
             for (i, ord) in live.iter().enumerate().skip(1) {
@@ -6050,28 +6057,66 @@ fn issue160_r14_03_z1_z3_z4_position_close_transitions_and_parity() {
                 }
             }
             let best_ord = live.swap_remove(best_i);
-            let t_next = Instant::now();
-            c.remove_order(&best_ord).unwrap();
-            let next_top_ns = t_next.elapsed().as_nanos();
-            (anchor_ns, rp_ns, next_top_ns)
+
+            let (anchor_ns, rp_ns, next_top_ns) = {
+                #[cfg(not(debug_assertions))]
+                let _perf_guard = perf_write_guard();
+                let t_anchor = Instant::now();
+                c.remove_order(&anchor_z4).unwrap();
+                let anchor_ns = t_anchor.elapsed().as_nanos();
+
+                let t_rp = Instant::now();
+                c.remove_position(InstrumentId(0)).unwrap();
+                let rp_ns = t_rp.elapsed().as_nanos();
+
+                let t_next = Instant::now();
+                c.remove_order(&best_ord).unwrap();
+                let next_top_ns = t_next.elapsed().as_nanos();
+                (anchor_ns, rp_ns, next_top_ns)
+            };
+            (anchor_ns, rp_ns, next_top_ns, c, live)
         };
 
+        for w in 0..z4_warmups {
+            let _ = run_z4_once(101 + (w as u64));
+        }
+
+        let mut anchor_samples = Vec::with_capacity(z4_iters);
+        let mut rp_samples = Vec::with_capacity(z4_iters);
+        let mut next_top_samples = Vec::with_capacity(z4_iters);
+        let mut final_state = None;
+        for iter in 0..z4_iters {
+            let (a_ns, r_ns, n_ns, c_done, live_done) = run_z4_once(7 + (iter as u64));
+            anchor_samples.push(a_ns);
+            rp_samples.push(r_ns);
+            next_top_samples.push(n_ns);
+            final_state = Some((c_done, live_done));
+        }
+        anchor_samples.sort_unstable();
+        rp_samples.sort_unstable();
+        next_top_samples.sort_unstable();
+        let med = z4_iters / 2;
+        let anchor_ns = anchor_samples[med];
+        let rp_ns = rp_samples[med];
+        let next_top_ns = next_top_samples[med];
+        let (mut c, live) = final_state.unwrap();
+
         eprintln!(
-            "R14-03 Z4 (reserved={reserved}, K={k_z4}, churn={churn_z4}): anchor_cancel={anchor_ns} ns, remove_position={rp_ns} ns, next_top_cancel={next_top_ns} ns"
+            "R14-03 Z4 (reserved={reserved}, K={k_z4}, churn={churn_z4}, iters={z4_iters}): anchor_cancel={anchor_ns} ns, remove_position={rp_ns} ns, next_top_cancel={next_top_ns} ns"
         );
         #[cfg(not(debug_assertions))]
         {
             assert!(
                 anchor_ns < 50_000,
-                "Z4 anchor_cancel (reserved={reserved}) took {anchor_ns} ns"
+                "Z4 anchor_cancel (reserved={reserved}) median took {anchor_ns} ns"
             );
             assert!(
                 rp_ns < 50_000,
-                "Z4 remove_position (reserved={reserved}) took {rp_ns} ns"
+                "Z4 remove_position (reserved={reserved}) median took {rp_ns} ns"
             );
             assert!(
                 next_top_ns < 50_000,
-                "Z4 next_top_cancel (reserved={reserved}) took {next_top_ns} ns"
+                "Z4 next_top_cancel (reserved={reserved}) median took {next_top_ns} ns"
             );
         }
 

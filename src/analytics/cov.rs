@@ -337,9 +337,32 @@ impl CovarianceMatrix {
                 "vector length must match covariance dimension",
             ));
         }
+        let mut out = vec![0.0_f64; dim];
+        let quad = self.mat_vec_mul_and_quad_into(v, &mut out)?;
+        Ok((out, quad))
+    }
+
+    /// Computes `Sigma * v` into `out` and returns `v^T * Sigma * v` in a single cache-blocked
+    /// upper-triangle pass while validating storage dimensions, finiteness, and symmetry.
+    pub(crate) fn mat_vec_mul_and_quad_into(
+        &self,
+        v: &[f64],
+        out: &mut [f64],
+    ) -> Result<f64, AnalyticsError> {
+        let dim = self.dim;
+        if dim == 0 || dim.checked_mul(dim) != Some(self.data.len()) {
+            return Err(AnalyticsError::InvalidInput(
+                "covariance matrix dimensions do not match backing storage",
+            ));
+        }
+        if v.len() != dim || out.len() != dim {
+            return Err(AnalyticsError::InvalidInput(
+                "vector length must match covariance dimension",
+            ));
+        }
         let data = &self.data[..dim * dim];
         let v = &v[..dim];
-        let mut out = vec![0.0_f64; dim];
+        let out = &mut out[..dim];
         for i in 0..dim {
             let v_i = v[i];
             if !v_i.is_finite() {
@@ -360,16 +383,33 @@ impl CovarianceMatrix {
                 let j_end = (bj + BLOCK).min(dim);
                 for i in bi..i_end {
                     let v_i = v[i];
-                    let row_i = &data[i * dim..(i + 1) * dim];
                     let j_start = if bi == bj { i + 1 } else { bj };
+                    if j_start >= j_end {
+                        continue;
+                    }
+                    let row_block = &data[i * dim + j_start..i * dim + j_end];
+                    let v_block = &v[j_start..j_end];
+                    let len = j_end - j_start;
                     let mut acc_i = 0.0_f64;
                     let mut all_fast_ok = true;
-                    for j in j_start..j_end {
-                        let a = row_i[j];
-                        let b = data[j * dim + i];
-                        all_fast_ok &= sym_pair_fast_ok(a, b);
-                        acc_i += a * v[j];
-                        out[j] += b * v_i;
+                    if v_i == 0.0 {
+                        for k in 0..len {
+                            let j = j_start + k;
+                            let a = row_block[k];
+                            let b = data[j * dim + i];
+                            all_fast_ok &= sym_pair_fast_ok(a, b);
+                            acc_i += a * v_block[k];
+                        }
+                    } else {
+                        let out_block = &mut out[j_start..j_end];
+                        for k in 0..len {
+                            let j = j_start + k;
+                            let a = row_block[k];
+                            let b = data[j * dim + i];
+                            all_fast_ok &= sym_pair_fast_ok(a, b);
+                            acc_i += a * v_block[k];
+                            out_block[k] += b * v_i;
+                        }
                     }
                     if !all_fast_ok {
                         validate_off_diag_block(data, dim, i, j_start, j_end)?;
@@ -392,7 +432,7 @@ impl CovarianceMatrix {
                 "portfolio variance is non-finite",
             ));
         }
-        Ok((out, quad))
+        Ok(quad)
     }
 }
 

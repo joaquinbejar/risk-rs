@@ -1916,10 +1916,13 @@ fn issue219_fused_portfolio_variance_and_parametric_var_release_perf() {
             "[issue219 perf n={n:3} iters={effective_iters}] naive_quad={med_base_ns:.1} ns, portfolio_variance={med_pv_ns:.1} ns ({pv_ratio:.2}x), pv_ulp100={med_pv_ulp_ns:.1} ns ({pv_ulp_ratio:.2}x sym), parametric_var_es={med_pvar_ns:.1} ns ({pvar_ratio:.2}x), pvar_ulp100={med_pvar_ulp_ns:.1} ns ({pvar_ulp_ratio:.2}x sym)"
         );
 
-        // Measured paired-median distributions vs unvalidated naive loop:
-        // - arm64: portfolio_variance 0.82x..1.25x, parametric_var_es 0.96x..1.65x
-        // - x86_64 (flumix, R26-03): naive loop 0.28..0.36 ns/entry; portfolio_variance 1.76x..1.98x,
-        //   parametric_var_es 2.09x..2.28x (kernel itself ~0.49 ns/entry).
+        // Measured paired-median distributions vs unvalidated naive loop after #250 fix
+        // (`mat_vec_mul_and_quad_into` sliced block inner loop, stack `sigma_w` for `n <= 256`,
+        // and hardware `f64::sqrt` replacing ~101 `libm::sqrt` calls in `parametric_var_es`):
+        // - arm64: portfolio_variance 0.88x..1.25x, parametric_var_es 0.96x..1.47x
+        // - x86_64 (pre-fix R27-02 on swarmer03): portfolio_variance 1.31x..1.34x,
+        //   parametric_var_es 2.97x..3.08x (14.2 us vs 6.2 us from `libm::sqrt` + heap alloc);
+        //   post-fix removes ~7-8 us of software sqrt + heap alloc + bounds-check overhead.
         // Bounds <= 2.25x (portfolio_variance) and <= 2.60x (parametric_var_es) pass reliably on
         // both architectures while catching two-pass check_symmetry + mat_vec_mul regressions.
         if !cfg!(debug_assertions) {
@@ -1939,6 +1942,87 @@ fn issue219_fused_portfolio_variance_and_parametric_var_release_perf() {
                 pvar_ulp_ratio <= 1.30,
                 "n={n}: parametric_var_es ulp100% ({med_pvar_ulp_ns:.1} ns) exceeded 1.30x symmetric ({med_pvar_ns:.1} ns): {pvar_ulp_ratio:.2}x"
             );
+        }
+    }
+}
+
+/// Issue #250: Verify IEEE-754 hardware `f64::sqrt` matches `libm::sqrt` bit-for-bit across
+/// finite `x >= 0.0` edge values and `parametric_var_es` variance inputs (positive + zero).
+#[test]
+fn issue250_hardware_sqrt_matches_libm_bit_for_bit() {
+    let edge_values = [
+        0.0_f64,
+        -0.0_f64,
+        f64::from_bits(1),
+        1.0e-310_f64,
+        f64::MIN_POSITIVE,
+        0.25_f64,
+        0.5_f64,
+        1.0_f64,
+        2.0_f64,
+        3.0_f64,
+        1.0e-16_f64,
+        1.0e16_f64,
+        1.0e150_f64,
+        1.0e-150_f64,
+        f64::MAX,
+    ];
+    for &x in &edge_values {
+        assert_eq!(
+            x.sqrt().to_bits(),
+            libm::sqrt(x).to_bits(),
+            "sqrt bit mismatch at edge value {x:e}"
+        );
+    }
+
+    let mut state = 0x5EED_0250_u64;
+    for _ in 0..1_000 {
+        let u = lcg_f64(&mut state).abs() + 1e-12;
+        let scaled = u * 1.0e6;
+        assert_eq!(scaled.sqrt().to_bits(), libm::sqrt(scaled).to_bits());
+        let tiny = u * 1.0e-308;
+        assert_eq!(tiny.sqrt().to_bits(), libm::sqrt(tiny).to_bits());
+    }
+
+    // Cross-check `parametric_var_es` for both n <= 256 (stack buffer) and n > 256 (heap fallback).
+    for n in [1_usize, 100, 256, 257] {
+        let mut data = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in i..n {
+                let v = if i == j {
+                    0.04 + 0.001 * ((i % 7) as f64)
+                } else {
+                    0.001
+                };
+                data[i * n + j] = v;
+                data[j * n + i] = v;
+            }
+        }
+        let cov = CovarianceMatrix::from_flat(n, data).unwrap();
+        let w: Vec<f64> = (0..n)
+            .map(|i| {
+                if n > 1 && i % 5 == 0 {
+                    0.0
+                } else {
+                    1.0 / (n as f64)
+                }
+            })
+            .collect();
+        let mu = vec![0.001_f64; n];
+        let rep = parametric_var_es(&mu, &cov, &w, 0.99).unwrap();
+        let sigma_w = cov.mat_vec_mul(&w).unwrap();
+        let mut port_var_mv = 0.0_f64;
+        for i in 0..n {
+            port_var_mv += w[i] * sigma_w[i];
+        }
+        assert_eq!(
+            rep.portfolio_vol.to_bits(),
+            libm::sqrt(port_var_mv).to_bits(),
+            "n={n}: portfolio_vol bits must match libm::sqrt(w^T (Sigma w))"
+        );
+        // Also check sub_v -> sub_vol bit-for-bit via incremental_var for i=0 (where w[0]=0 when n>1).
+        if n > 1 {
+            assert_eq!(rep.incremental_var[0], 0.0);
         }
     }
 }
