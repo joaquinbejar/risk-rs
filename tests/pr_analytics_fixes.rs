@@ -861,3 +861,287 @@ fn issue196_risk_parity_preserves_error_handling() {
         Err(AnalyticsError::NotPositiveDefinite(_))
     ));
 }
+
+/// Issue #201: `risk_parity_weights` rejects impossible pairwise correlations (`|r_ij| > 1`)
+/// and 3x3+ indefinite correlation matrices whose pairwise correlations all lie in `[-1, 1]`.
+#[test]
+fn issue201_risk_parity_rejects_impossible_correlations_and_indefinite_matrices() {
+    // Exact issue #201 reproducer: [[1, 2], [2, 1]] (r = 2.0, eigenvalues 3 and -1).
+    let repro = CovarianceMatrix::from_flat(2, vec![1.0, 2.0, 2.0, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&repro, 200, 1e-10),
+        Err(AnalyticsError::NotPositiveDefinite(_))
+    ));
+
+    // Scaled variants and negative impossible correlation [[1, -2], [-2, 1]].
+    for scale in [1.0e-200_f64, 1.0, 1.0e200] {
+        let pos_bad = CovarianceMatrix::from_flat(
+            2,
+            vec![1.0 * scale, 2.0 * scale, 2.0 * scale, 1.0 * scale],
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                risk_parity_weights(&pos_bad, 200, 1e-10),
+                Err(AnalyticsError::NotPositiveDefinite(_))
+            ),
+            "scale {scale:e}: expected NotPositiveDefinite for [[1, 2], [2, 1]]"
+        );
+
+        let neg_bad = CovarianceMatrix::from_flat(
+            2,
+            vec![1.0 * scale, -2.0 * scale, -2.0 * scale, 1.0 * scale],
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                risk_parity_weights(&neg_bad, 200, 1e-10),
+                Err(AnalyticsError::NotPositiveDefinite(_))
+            ),
+            "scale {scale:e}: expected NotPositiveDefinite for [[1, -2], [-2, 1]]"
+        );
+    }
+
+    // Just outside CORR_BOUND_TOL = 1e-12 -> rejected as NotPositiveDefinite.
+    let just_over =
+        CovarianceMatrix::from_flat(2, vec![1.0, 1.0 + 1.0e-11, 1.0 + 1.0e-11, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&just_over, 200, 1e-10),
+        Err(AnalyticsError::NotPositiveDefinite(_))
+    ));
+    let just_under =
+        CovarianceMatrix::from_flat(2, vec![1.0, -1.0 - 1.0e-11, -1.0 - 1.0e-11, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&just_under, 200, 1e-10),
+        Err(AnalyticsError::NotPositiveDefinite(_))
+    ));
+
+    // 3x3 impossible correlation matrix with all pairwise |r_ij| <= 1:
+    // [[1, 0.9, 0.9], [0.9, 1, -0.9], [0.9, -0.9, 1]] (min eigenvalue = -0.8).
+    let indef_3x3_base = [
+        1.0, 0.9, 0.9, //
+        0.9, 1.0, -0.9, //
+        0.9, -0.9, 1.0,
+    ];
+    for scale in [1.0e-200_f64, 1.0, 1.0e200] {
+        let data: Vec<f64> = indef_3x3_base.iter().map(|&v| v * scale).collect();
+        let indef = CovarianceMatrix::from_flat(3, data).unwrap();
+        assert!(
+            matches!(
+                risk_parity_weights(&indef, 200, 1e-10),
+                Err(AnalyticsError::NotPositiveDefinite(_))
+            ),
+            "3x3 indef scale {scale:e}: expected NotPositiveDefinite"
+        );
+    }
+}
+
+/// Issue #201: `risk_parity_weights` accepts valid high-correlation PD/PSD inputs and
+/// ULP-rounded boundary correlations within `1e-12`, returning finite normalized ERC weights.
+#[test]
+fn issue201_risk_parity_accepts_valid_high_correlation_and_boundary_psd() {
+    // 1. High correlation r = 0.999999 for 2x2 and 3x3 (including asymmetric sigmas).
+    let corr_2x2_hi = CovarianceMatrix::from_flat(2, vec![1.0, 0.999_999, 0.999_999, 1.0]).unwrap();
+    let w2 = risk_parity_weights(&corr_2x2_hi, 400, 1e-12).unwrap();
+    assert!(w2.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+    assert!((w2.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+    assert!((w2[0] - 0.5).abs() <= 1e-10 && (w2[1] - 0.5).abs() <= 1e-10);
+
+    let sigmas = [1.0_f64, 2.0, 4.0];
+    let mut hi_3x3_data = vec![0.0_f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            let r = if i == j { 1.0 } else { 0.999_999 };
+            hi_3x3_data[i * 3 + j] = sigmas[i] * sigmas[j] * r;
+        }
+    }
+    let hi_3x3 = CovarianceMatrix::from_flat(3, hi_3x3_data).unwrap();
+    let w3 = risk_parity_weights(&hi_3x3, 400, 1e-12).unwrap();
+    assert!(w3.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+    assert!((w3.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+    let sw3 = hi_3x3.mat_vec_mul(&w3).unwrap();
+    let pvar3 = hi_3x3.portfolio_variance(&w3).unwrap();
+    for i in 0..3 {
+        assert!(((w3[i] * sw3[i]) / pvar3 - 1.0 / 3.0).abs() <= 1e-10);
+    }
+
+    // 2. Valid rank-1 singular PSD matrices (r = 1.0) for 2x2 and 3x3.
+    let rank1_2x2 = CovarianceMatrix::from_flat(2, vec![1.0; 4]).unwrap();
+    let wr1_2 = risk_parity_weights(&rank1_2x2, 400, 1e-12).unwrap();
+    assert!((wr1_2.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+    assert!((wr1_2[0] - 0.5).abs() <= 1e-10 && (wr1_2[1] - 0.5).abs() <= 1e-10);
+
+    let rank1_3x3 = CovarianceMatrix::from_flat(3, vec![1.0; 9]).unwrap();
+    let wr1_3 = risk_parity_weights(&rank1_3x3, 400, 1e-12).unwrap();
+    assert!((wr1_3.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+    for &wi in &wr1_3 {
+        assert!((wi - 1.0 / 3.0).abs() <= 1e-10);
+    }
+
+    // Valid rank-2 singular PSD 3x3 matrix: R = B * B^T where B = [[1,0],[0,1],[s,s]], s = sqrt(0.5).
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let rank2_3x3 = CovarianceMatrix::from_flat(
+        3,
+        vec![
+            1.0, 0.0, s, //
+            0.0, 1.0, s, //
+            s, s, 1.0,
+        ],
+    )
+    .unwrap();
+    let wr2_3 = risk_parity_weights(&rank2_3x3, 400, 1e-12).unwrap();
+    assert!(wr2_3.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+    assert!((wr2_3.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+
+    // 3. Near-boundary ULP-rounded 1.0 + 1e-14 scaled by 1e200 and 1e-200.
+    let eps_corr = 1.0 + 1.0e-14;
+    for scale in [1.0e-200_f64, 1.0, 1.0e200] {
+        let boundary_2 =
+            CovarianceMatrix::from_flat(2, vec![scale, eps_corr * scale, eps_corr * scale, scale])
+                .unwrap();
+        let wb2 = risk_parity_weights(&boundary_2, 400, 1e-12).unwrap();
+        assert!(wb2.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+        assert!((wb2.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+        assert!((wb2[0] - 0.5).abs() <= 1e-10 && (wb2[1] - 0.5).abs() <= 1e-10);
+
+        let boundary_3 = CovarianceMatrix::from_flat(
+            3,
+            vec![
+                scale,
+                eps_corr * scale,
+                eps_corr * scale,
+                eps_corr * scale,
+                scale,
+                eps_corr * scale,
+                eps_corr * scale,
+                eps_corr * scale,
+                scale,
+            ],
+        )
+        .unwrap();
+        let wb3 = risk_parity_weights(&boundary_3, 400, 1e-12).unwrap();
+        assert!(wb3.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+        assert!((wb3.iter().sum::<f64>() - 1.0).abs() <= 1e-12);
+        for &wi in &wb3 {
+            assert!((wi - 1.0 / 3.0).abs() <= 1e-10);
+        }
+    }
+
+    // Near-boundary -1.0 - 1e-14 is clamped to -1.0 (not rejected as NotPositiveDefinite) and
+    // hits the same ConvergenceFailed path as [[1, -1], [-1, 1]].
+    let boundary_neg =
+        CovarianceMatrix::from_flat(2, vec![1.0, -1.0 - 1.0e-14, -1.0 - 1.0e-14, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&boundary_neg, 200, 1e-10),
+        Err(AnalyticsError::ConvergenceFailed(_))
+    ));
+}
+
+/// Issue #201: Measure pairwise correlation bound-check cost vs shifted Cholesky PSD-check
+/// cost and full `risk_parity_weights` solver cost for `n = 2, 10, 50` (run with
+/// `cargo test --release --all-features --test pr_analytics_fixes -- --nocapture`).
+#[test]
+fn issue201_risk_parity_cholesky_vs_pairwise_timing() {
+    let iters: usize = if cfg!(debug_assertions) { 200 } else { 20_000 };
+
+    for n in [2_usize, 10, 50] {
+        // Construct a well-conditioned PD equicorrelation matrix with varied diagonal scales.
+        let mut data = vec![0.0_f64; n * n];
+        let sigmas: Vec<f64> = (0..n).map(|i| 0.5 + 0.05 * (i as f64)).collect();
+        for i in 0..n {
+            for j in 0..n {
+                let r = if i == j { 1.0 } else { 0.35 };
+                data[i * n + j] = sigmas[i] * sigmas[j] * r;
+            }
+        }
+        let cov = CovarianceMatrix::from_flat(n, data).unwrap();
+
+        // 1. Pairwise correlation normalization + bound check only.
+        let t_pair_start = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut s = vec![0.0_f64; n];
+            for (i, si) in s.iter_mut().enumerate() {
+                *si = libm::sqrt(cov.get(i, i));
+            }
+            let mut corr = vec![0.0_f64; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    let mut r_ij = if i == j {
+                        1.0
+                    } else {
+                        (cov.get(i, j) / s[i]) / s[j]
+                    };
+                    if i != j {
+                        assert!(r_ij.is_finite() && r_ij.abs() <= 1.0 + 1.0e-12);
+                        if r_ij.abs() > 1.0 {
+                            r_ij = r_ij.clamp(-1.0, 1.0);
+                        }
+                    }
+                    corr[i * n + j] = r_ij;
+                }
+            }
+            std::hint::black_box(corr);
+        }
+        let pair_ns = t_pair_start.elapsed().as_nanos() as f64 / iters as f64;
+
+        // 2. Pairwise check + shifted Cholesky PSD check (for n >= 3).
+        let t_chol_start = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut s = vec![0.0_f64; n];
+            for (i, si) in s.iter_mut().enumerate() {
+                *si = libm::sqrt(cov.get(i, i));
+            }
+            let mut corr = vec![0.0_f64; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    let mut r_ij = if i == j {
+                        1.0
+                    } else {
+                        (cov.get(i, j) / s[i]) / s[j]
+                    };
+                    if i != j {
+                        assert!(r_ij.is_finite() && r_ij.abs() <= 1.0 + 1.0e-12);
+                        if r_ij.abs() > 1.0 {
+                            r_ij = r_ij.clamp(-1.0, 1.0);
+                        }
+                    }
+                    corr[i * n + j] = r_ij;
+                }
+            }
+            if n >= 3 {
+                let mut l = vec![0.0_f64; n * n];
+                for i in 0..n {
+                    let mut row_norm_sq = 0.0_f64;
+                    for j in 0..i {
+                        let mut sum = 0.0_f64;
+                        for k in 0..j {
+                            sum += l[i * n + k] * l[j * n + k];
+                        }
+                        let l_ij = (corr[i * n + j] - sum) / l[j * n + j];
+                        l[i * n + j] = l_ij;
+                        row_norm_sq += l_ij * l_ij;
+                    }
+                    let diag = (1.0 + 1.0e-12) - row_norm_sq;
+                    assert!(diag.is_finite() && diag > 0.0);
+                    l[i * n + i] = libm::sqrt(diag);
+                }
+                std::hint::black_box(l);
+            }
+            std::hint::black_box(corr);
+        }
+        let pair_plus_chol_ns = t_chol_start.elapsed().as_nanos() as f64 / iters as f64;
+
+        // 3. Full risk_parity_weights call.
+        let t_full_start = std::time::Instant::now();
+        for _ in 0..iters {
+            let w = risk_parity_weights(std::hint::black_box(&cov), 200, 1e-10).unwrap();
+            std::hint::black_box(w);
+        }
+        let full_ns = t_full_start.elapsed().as_nanos() as f64 / iters as f64;
+        let chol_overhead_ns = (pair_plus_chol_ns - pair_ns).max(0.0);
+
+        println!(
+            "[issue201 timing n={n:2} iters={iters}] pairwise={pair_ns:.1} ns, pairwise+cholesky={pair_plus_chol_ns:.1} ns, cholesky_overhead={chol_overhead_ns:.1} ns, full_risk_parity={full_ns:.1} ns"
+        );
+    }
+}

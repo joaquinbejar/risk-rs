@@ -113,8 +113,20 @@ pub fn volatility_target_scale(
 /// `w_i > 0`, where marginal risk contributions `RC_i = w_i * (Sigma * w)_i / sigma_p`
 /// match within `tol` using deterministic Spinu (2013) Newton coordinate updates.
 ///
+/// The covariance matrix `cov` must be symmetric positive semidefinite with strictly
+/// positive diagonal variances. Positive definite inputs guarantee unique convergence;
+/// indefinite matrices (including impossible pairwise correlations `|r_ij| > 1` or
+/// negative-eigenvalue correlation structures) return
+/// [`AnalyticsError::NotPositiveDefinite`], while degenerate positive semidefinite
+/// inputs such as `[[1, -1], [-1, 1]]` that admit no strictly positive equal-risk
+/// solution return [`AnalyticsError::ConvergenceFailed`].
+///
 /// # Errors
-/// Returns [`AnalyticsError::ConvergenceFailed`] or [`AnalyticsError::NotPositiveDefinite`].
+/// Returns [`AnalyticsError::InvalidInput`] on invalid parameters or storage,
+/// [`AnalyticsError::NotPositiveDefinite`] on non-positive variances or indefinite
+/// covariance structure, [`AnalyticsError::ConvergenceFailed`] if the solver fails to
+/// converge within `max_iters`, or [`AnalyticsError::NonFiniteResult`] on numerical
+/// overflow.
 pub fn risk_parity_weights(
     cov: &CovarianceMatrix,
     max_iters: usize,
@@ -150,20 +162,53 @@ pub fn risk_parity_weights(
 
     // Precondition Sigma = D * R * D into correlation coordinates z = D * y so
     // z_i * (R * z)_i = y_i * (Sigma * y)_i = 1 / N with O(1) entries.
+    const CORR_BOUND_TOL: f64 = 1.0e-12;
+    const PSD_JITTER: f64 = 1.0e-12;
     let mut corr = vec![0.0_f64; n * n];
     for i in 0..n {
         for j in 0..n {
-            let r_ij = if i == j {
+            let mut r_ij = if i == j {
                 1.0
             } else {
                 (cov.get(i, j) / s[i]) / s[j]
             };
-            if !r_ij.is_finite() {
-                return Err(AnalyticsError::NotPositiveDefinite(
-                    "non-finite correlation entry in risk parity solver",
-                ));
+            if i != j {
+                if !r_ij.is_finite() || r_ij.abs() > 1.0 + CORR_BOUND_TOL {
+                    return Err(AnalyticsError::NotPositiveDefinite(
+                        "correlation entry exceeds [-1, 1] bounds",
+                    ));
+                }
+                if r_ij.abs() > 1.0 {
+                    r_ij = r_ij.clamp(-1.0, 1.0);
+                }
             }
             corr[i * n + j] = r_ij;
+        }
+    }
+
+    // For n == 2, |r_01| <= 1 already guarantees PSD. For n >= 3, check PSD on
+    // R + 1e-12 * I via lower-triangular Cholesky so valid singular PSD and
+    // high-correlation PD matrices pass while indefinite matrices fail.
+    if n >= 3 {
+        let mut l = vec![0.0_f64; n * n];
+        for i in 0..n {
+            let mut row_norm_sq = 0.0_f64;
+            for j in 0..i {
+                let mut sum = 0.0_f64;
+                for k in 0..j {
+                    sum += l[i * n + k] * l[j * n + k];
+                }
+                let l_ij = (corr[i * n + j] - sum) / l[j * n + j];
+                l[i * n + j] = l_ij;
+                row_norm_sq += l_ij * l_ij;
+            }
+            let diag = (1.0 + PSD_JITTER) - row_norm_sq;
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(AnalyticsError::NotPositiveDefinite(
+                    "covariance matrix is not positive semidefinite",
+                ));
+            }
+            l[i * n + i] = libm::sqrt(diag);
         }
     }
 
