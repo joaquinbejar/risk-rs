@@ -1058,8 +1058,7 @@ impl MarginOracle for MarginRsOracle {
                     ord.lot_size,
                     ord.contract_num,
                     ord.contract_den,
-                )
-                .map_err(|_| RiskError::ArithmeticOverflow)?;
+                )?;
                 entry.raw_cash_net = entry
                     .raw_cash_net
                     .checked_add(cash_move)
@@ -1129,8 +1128,7 @@ impl MarginOracle for MarginRsOracle {
                         spec.lot_size,
                         spec.num,
                         spec.den,
-                    )
-                    .map_err(|_| RiskError::ArithmeticOverflow)?;
+                    )?;
                     let value_new = IncrementalAccountCache::signed_value_cq(
                         self.cash_quantum,
                         net_lots,
@@ -1138,8 +1136,7 @@ impl MarginOracle for MarginRsOracle {
                         spec.lot_size,
                         spec.num,
                         spec.den,
-                    )
-                    .map_err(|_| RiskError::ArithmeticOverflow)?;
+                    )?;
                     let dv = spec
                         .raw_cash_net
                         .checked_add(value_new)

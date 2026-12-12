@@ -2,8 +2,8 @@
 //! for differential oracle verification and out-of-domain fallback evaluation
 //! (`feature = "margin"`, ADR 0002 §2 & ADR 0003 §4).
 
-pub mod oracle;
-pub mod u768;
+mod oracle;
+mod u768;
 
 #[cfg(test)]
 mod tests;

@@ -1,10 +1,10 @@
 //! Core primitive identifiers, order/account snapshots, policy enums, and error types
 //! for `risk-core`.
 
-pub mod enums;
-pub mod error;
-pub mod ids;
-pub mod orders;
+mod enums;
+mod error;
+mod ids;
+mod orders;
 
 pub use enums::{
     FeeTreatment, FillSubsetSemantics, InstrumentKind, KillSwitchActionFilter, KillSwitchMode,

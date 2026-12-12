@@ -1,9 +1,9 @@
 //! Read-only host interfaces, margin oracle trait, and relative-to-limit `FeeModel`
 //! contracts.
 
-pub mod exposure;
-pub mod fee;
-pub mod oracle;
+mod exposure;
+mod fee;
+mod oracle;
 
 pub use exposure::{AccountExposureView, PriceSource, ScopeExposureView};
 pub(crate) use fee::quantize_fee_quanta;

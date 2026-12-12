@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `examples` (`risk-examples`, `publish = false`): end-to-end runnable integration examples covered by `tests/run_all_examples.rs`.
 - Bumped MSRV from `1.88` to `1.90` (`rust-version = "1.90"`) to align the workspace baseline and Edition `2024` tooling across all crates alongside `criterion = "0.8"` and `proptest = "1.12"`.
 - Split monolithic `incremental.rs` and `admission.rs` modules into focused, cohesive submodules under `risk-core/src/incremental/` and `risk-core/src/admission/`.
-- Promoted `IncrementalAccountCache::order_cash_signed_cq` and `IncrementalAccountCache::signed_value_cq` to public helpers so `risk-portfolio` calls `risk-core` directly without duplicating cash/value math.
+- Exposed `IncrementalAccountCache::order_cash_signed_cq` and `IncrementalAccountCache::signed_value_cq` as `#[doc(hidden)]` cross-crate helpers so `risk-portfolio` calls `risk-core` directly without duplicating cash/value math or committing them to public semver API.
 - Added unified `prelude` modules across `risk-core`, `risk-portfolio`, `risk-analytics`, and `risk-rs` (`risk_rs::prelude::*`).
 - Standardized workspace dependency specifications to clean `X.X` constraints (including `criterion = "0.8"`, `proptest = "1.12"`, `rust_decimal = "1.43"`, `margin-rs = "0.3"`, `thiserror = "2.0"`, `serde = "1.0"`, `libm = "0.2"`).
 - Added workspace engineering governance and release automation: `rules/global_rules.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `scripts/check_public_hygiene.sh`, and expanded `Makefile` (`msrv`, `feature-matrix`, `hygiene`, `pre-push`).

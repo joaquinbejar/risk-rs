@@ -1543,6 +1543,7 @@ impl IncrementalAccountCache {
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] if any multiplier or quantum is zero, or
     /// [`RiskError::ArithmeticOverflow`] on checked integer overflow.
+    #[doc(hidden)]
     #[inline]
     pub fn order_cash_signed_cq(
         cash_quantum: u128,
@@ -1576,6 +1577,7 @@ impl IncrementalAccountCache {
     /// # Errors
     /// Returns [`RiskError::InvalidInput`] if any multiplier or quantum is zero, or
     /// [`RiskError::ArithmeticOverflow`] on checked integer overflow.
+    #[doc(hidden)]
     #[inline]
     pub fn signed_value_cq(
         cash_quantum: u128,

@@ -5,9 +5,9 @@
 //! zero division on token-bucket refills, and treat backward timestamps (`now < last`) safely
 //! without resetting windows or refilling tokens.
 
-pub mod otr;
-pub mod token_bucket;
-pub mod window;
+mod otr;
+mod token_bucket;
+mod window;
 
 pub use otr::{OtrConfig, check_otr};
 pub use token_bucket::ScaledTokenBucket;

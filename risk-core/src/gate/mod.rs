@@ -1,9 +1,9 @@
 //! Fast stateless `PreTradeGate` (`v0.1.0` compatible + `resting_reducing`) and
 //! 6-level `HierarchicalGate` (ADR 0004).
 
-pub mod hierarchical;
-pub mod pre_trade;
-pub mod reducing;
+mod hierarchical;
+mod pre_trade;
+mod reducing;
 
 pub use hierarchical::HierarchicalGate;
 pub use pre_trade::PreTradeGate;

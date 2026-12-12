@@ -1,12 +1,12 @@
 //! Hierarchical limits, scalar vs scope-aggregated rules, price bands/LULD,
 //! admission-owned `ScopeOrderLedger`, and short-locate borrow tracking (ADR 0004).
 
-pub mod borrow;
-pub mod checks;
-pub mod ledger;
-pub mod luld;
-pub mod rules;
-pub mod slot_map;
+mod borrow;
+mod checks;
+mod ledger;
+mod luld;
+mod rules;
+mod slot_map;
 
 pub use borrow::BorrowTracker;
 pub use checks::{

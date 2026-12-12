@@ -1,9 +1,9 @@
 //! Deterministic, unit-typed `Decimal` portfolio Greeks aggregation, bucketed
 //! sensitivity limits, and concentration/liquidity checks (ADR 0005 §1–2).
 
-pub mod checks;
-pub mod portfolio;
-pub mod types;
+mod checks;
+mod portfolio;
+mod types;
 
 pub use checks::{
     VenueExposure, VenueExposureLimits, check_days_to_liquidate, check_oi_concentration,
