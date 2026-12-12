@@ -5,8 +5,8 @@
 #![allow(clippy::float_arithmetic)]
 
 use risk_rs::analytics::{
-    AnalyticsError, CovarianceMatrix, FullRevalPricer, cholesky_lower, cornish_fisher_var,
-    evt_var_es, filtered_historical_var_es, fit_gpd_pot, historical_var_es,
+    AnalyticsError, CovarianceMatrix, FullRevalPricer, cholesky_lower, compute_drawdown_metrics,
+    cornish_fisher_var, evt_var_es, filtered_historical_var_es, fit_gpd_pot, historical_var_es,
     ledoit_wolf_constant_correlation, ledoit_wolf_scaled_identity, monte_carlo_var_es,
     norm_inv_cdf, parametric_var_es, project_psd_jacobi,
 };
@@ -513,4 +513,105 @@ fn issue31_cyclic_jacobi_scale_invariance_and_ledoit_wolf_symmetry() {
             assert_eq!(lw_cc.get(i, j).to_bits(), lw_cc.get(j, i).to_bits());
         }
     }
+}
+
+/// Issue #190: `compute_drawdown_metrics` must return `Err(AnalyticsError::NonFiniteResult)`
+/// instead of `Ok` with `inf` or silently masked `0.0` when annualization or ratios overflow.
+#[test]
+fn issue190_drawdown_nonfinite_annualization_and_ratios_return_error() {
+    // Exact issue #190 reproduction: 2^(10000 / 2) overflows f64.
+    let err_repro = compute_drawdown_metrics(&[1.0, 0.5, 2.0], 10_000.0).unwrap_err();
+    assert!(
+        matches!(err_repro, AnalyticsError::NonFiniteResult(_)),
+        "expected NonFiniteResult on #190 reproduction, got {err_repro:?}"
+    );
+
+    // Extreme finite periods_per_year = f64::MAX must not underflow ann_years to 0.0 and mask CAGR as 0.0.
+    let err_max_dd = compute_drawdown_metrics(&[1.0, 0.5, 2.0], f64::MAX).unwrap_err();
+    assert!(
+        matches!(err_max_dd, AnalyticsError::NonFiniteResult(_)),
+        "expected NonFiniteResult with periods_per_year=f64::MAX and drawdown, got {err_max_dd:?}"
+    );
+
+    let err_max_mono = compute_drawdown_metrics(&[1.0, 2.0], f64::MAX).unwrap_err();
+    assert!(
+        matches!(err_max_mono, AnalyticsError::NonFiniteResult(_)),
+        "expected NonFiniteResult with periods_per_year=f64::MAX on monotone growth, got {err_max_mono:?}"
+    );
+
+    // Extreme finite equity ratio overflow (1e200 / 1e-200 = +inf).
+    let err_ratio = compute_drawdown_metrics(&[1.0e-200, 5.0e-201, 1.0e200], 1.0).unwrap_err();
+    assert!(
+        matches!(err_ratio, AnalyticsError::NonFiniteResult(_)),
+        "expected NonFiniteResult on total_ratio overflow, got {err_ratio:?}"
+    );
+
+    // Finite CAGR with tiny max_drawdown overflowing calmar_ratio (cagr / max_dd == inf).
+    let err_calmar = compute_drawdown_metrics(&[1.0, 1.0 - 1.0e-15, 1.0e300], 2.0).unwrap_err();
+    assert!(
+        matches!(err_calmar, AnalyticsError::NonFiniteResult(_)),
+        "expected NonFiniteResult on Calmar ratio overflow, got {err_calmar:?}"
+    );
+
+    // Separate case where calmar_ratio is finite while sterling_ratio overflows (cagr / ulcer_index == inf).
+    let dd_small = 1.0_f64 - (1.0_f64 - 1.0e-15_f64);
+    let ulcer_small = (dd_small * dd_small / 4.0_f64).sqrt();
+    let cagr_finite = 1.5e293_f64 - 1.0_f64;
+    assert!((cagr_finite / dd_small).is_finite());
+    assert!(!(cagr_finite / ulcer_small).is_finite());
+    let err_sterling =
+        compute_drawdown_metrics(&[1.0, 1.0 - 1.0e-15, 1.0, 1.5e293], 3.0).unwrap_err();
+    assert!(
+        matches!(err_sterling, AnalyticsError::NonFiniteResult(_)),
+        "expected NonFiniteResult on Sterling ratio overflow, got {err_sterling:?}"
+    );
+}
+
+/// Issue #190: verify ordinary finite drawdown metrics and flat/monotone zero-drawdown cases
+/// remain unchanged.
+#[test]
+fn issue190_drawdown_ordinary_finite_cases_preserved() {
+    // Positive return with drawdown.
+    let pos = compute_drawdown_metrics(&[100.0, 110.0, 99.0, 105.0, 121.0], 252.0).unwrap();
+    assert!((pos.max_drawdown - 0.10).abs() <= 1e-12);
+    assert_eq!(pos.max_drawdown_duration, 2);
+    assert!(pos.ulcer_index.is_finite() && pos.ulcer_index > 0.0);
+    let calmar_pos = pos.calmar_ratio.expect("calmar_ratio should be Some");
+    let sterling_pos = pos.sterling_ratio.expect("sterling_ratio should be Some");
+    assert!(calmar_pos.is_finite() && calmar_pos > 0.0);
+    assert!(sterling_pos.is_finite() && sterling_pos > 0.0);
+
+    // Negative return with drawdown -> finite negative Calmar and Sterling ratios.
+    let neg = compute_drawdown_metrics(&[100.0, 80.0, 90.0], 252.0).unwrap();
+    assert!((neg.max_drawdown - 0.20).abs() <= 1e-12);
+    assert_eq!(neg.max_drawdown_duration, 2);
+    assert!(neg.ulcer_index.is_finite() && neg.ulcer_index > 0.0);
+    let calmar_neg = neg.calmar_ratio.expect("calmar_ratio should be Some");
+    let sterling_neg = neg.sterling_ratio.expect("sterling_ratio should be Some");
+    assert!(calmar_neg.is_finite() && calmar_neg < 0.0);
+    assert!(sterling_neg.is_finite() && sterling_neg < 0.0);
+
+    // Zero drawdown monotone rising.
+    let rising = compute_drawdown_metrics(&[100.0, 105.0, 110.0], 252.0).unwrap();
+    assert_eq!(rising.max_drawdown, 0.0);
+    assert_eq!(rising.max_drawdown_duration, 0);
+    assert_eq!(rising.ulcer_index, 0.0);
+    assert_eq!(rising.calmar_ratio, None);
+    assert_eq!(rising.sterling_ratio, None);
+
+    // Zero drawdown flat.
+    let flat = compute_drawdown_metrics(&[100.0, 100.0, 100.0], 252.0).unwrap();
+    assert_eq!(flat.max_drawdown, 0.0);
+    assert_eq!(flat.max_drawdown_duration, 0);
+    assert_eq!(flat.ulcer_index, 0.0);
+    assert_eq!(flat.calmar_ratio, None);
+    assert_eq!(flat.sterling_ratio, None);
+
+    // Zero drawdown flat with extreme periods_per_year = f64::MAX (1.0^f64::MAX == 1.0 -> CAGR == 0.0).
+    let flat_max = compute_drawdown_metrics(&[1.0, 1.0], f64::MAX).unwrap();
+    assert_eq!(flat_max.max_drawdown, 0.0);
+    assert_eq!(flat_max.max_drawdown_duration, 0);
+    assert_eq!(flat_max.ulcer_index, 0.0);
+    assert_eq!(flat_max.calmar_ratio, None);
+    assert_eq!(flat_max.sterling_ratio, None);
 }

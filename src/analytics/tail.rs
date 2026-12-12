@@ -136,7 +136,11 @@ pub fn evt_var_es(fit: &GpdFit, alpha: f64) -> Result<(f64, f64), AnalyticsError
 /// over an equity curve with strictly positive points.
 ///
 /// # Errors
-/// Returns [`AnalyticsError::InvalidInput`] for `< 2` observations or non-positive equity values.
+/// Returns [`AnalyticsError::InvalidInput`] for `< 2` observations, non-positive/non-finite
+/// equity values, or non-finite / `<= 0.0` `periods_per_year`.
+/// Returns [`AnalyticsError::NonFiniteResult`] when annualization or a reported metric
+/// (`total_ratio`, `cagr`, `max_drawdown`, `ulcer_index`, `calmar_ratio`, or `sterling_ratio`)
+/// is non-finite.
 pub fn compute_drawdown_metrics(
     equity_curve: &[f64],
     periods_per_year: f64,
@@ -179,22 +183,52 @@ pub fn compute_drawdown_metrics(
 
     let n_f = equity_curve.len() as f64;
     let ulcer_index = libm::sqrt(sq_dd_sum / n_f);
+    if !max_dd.is_finite() || !ulcer_index.is_finite() {
+        return Err(AnalyticsError::NonFiniteResult(
+            "drawdown magnitude or ulcer index is non-finite",
+        ));
+    }
 
     let total_ratio = equity_curve[equity_curve.len() - 1] / equity_curve[0];
-    let ann_years = ((equity_curve.len() - 1) as f64) / periods_per_year;
-    let cagr = if ann_years > 0.0 {
-        libm::pow(total_ratio, 1.0 / ann_years) - 1.0
-    } else {
-        0.0
-    };
+    if !total_ratio.is_finite() {
+        return Err(AnalyticsError::NonFiniteResult(
+            "drawdown total return ratio is non-finite",
+        ));
+    }
+
+    let inv_ann_years = periods_per_year / ((equity_curve.len() - 1) as f64);
+    if !inv_ann_years.is_finite() {
+        return Err(AnalyticsError::NonFiniteResult(
+            "annualization exponent is non-finite",
+        ));
+    }
+
+    let cagr = libm::pow(total_ratio, inv_ann_years) - 1.0;
+    if !cagr.is_finite() {
+        return Err(AnalyticsError::NonFiniteResult(
+            "annualized return (CAGR) is non-finite",
+        ));
+    }
 
     let calmar_ratio = if max_dd > 0.0 {
-        Some(cagr / max_dd)
+        let ratio = cagr / max_dd;
+        if !ratio.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "Calmar ratio is non-finite",
+            ));
+        }
+        Some(ratio)
     } else {
         None
     };
     let sterling_ratio = if ulcer_index > 0.0 {
-        Some(cagr / ulcer_index)
+        let ratio = cagr / ulcer_index;
+        if !ratio.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "Sterling ratio is non-finite",
+            ));
+        }
+        Some(ratio)
     } else {
         None
     };
