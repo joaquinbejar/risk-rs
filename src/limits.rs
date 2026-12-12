@@ -441,12 +441,12 @@ impl ScopeLimits {
     /// # Errors
     /// Returns [`RiskError::InvalidConfig`] if `price_band_bps >= 10_000`.
     pub const fn validate(&self) -> Result<(), RiskError> {
-        if let Some(band) = self.price_band_bps {
-            if band >= 10_000 {
-                return Err(RiskError::InvalidConfig(
-                    "price_band_bps must be strictly less than 10_000",
-                ));
-            }
+        if let Some(band) = self.price_band_bps
+            && band >= 10_000
+        {
+            return Err(RiskError::InvalidConfig(
+                "price_band_bps must be strictly less than 10_000",
+            ));
         }
         Ok(())
     }
@@ -765,10 +765,10 @@ impl ScopeOrderLedger {
             ScopeKey::Underlying(u) => (&self.underlyings, &self.sparse_underlyings, u.0),
             ScopeKey::Instrument(i) => (&self.instruments, &self.sparse_instruments, i.0),
         };
-        if let Ok(idx) = usize::try_from(raw_id) {
-            if idx < SCOPE_DENSE_LIMIT {
-                return vec_ref.get(idx);
-            }
+        if let Ok(idx) = usize::try_from(raw_id)
+            && idx < SCOPE_DENSE_LIMIT
+        {
+            return vec_ref.get(idx);
         }
         sparse_ref.get(raw_id)
     }
@@ -783,13 +783,13 @@ impl ScopeOrderLedger {
             ScopeKey::Underlying(u) => (&mut self.underlyings, &mut self.sparse_underlyings, u.0),
             ScopeKey::Instrument(i) => (&mut self.instruments, &mut self.sparse_instruments, i.0),
         };
-        if let Ok(idx) = usize::try_from(raw_id) {
-            if idx < SCOPE_DENSE_LIMIT {
-                if idx >= vec_ref.len() {
-                    vec_ref.resize(idx + 1, ScopeOrderStats::default());
-                }
-                return &mut vec_ref[idx];
+        if let Ok(idx) = usize::try_from(raw_id)
+            && idx < SCOPE_DENSE_LIMIT
+        {
+            if idx >= vec_ref.len() {
+                vec_ref.resize(idx + 1, ScopeOrderStats::default());
             }
+            return &mut vec_ref[idx];
         }
         sparse_ref.get_or_insert_with(raw_id, ScopeOrderStats::default)
     }
@@ -802,17 +802,17 @@ impl ScopeOrderLedger {
     ) -> Option<&ScopeInstrumentExposure> {
         match scope {
             ScopeKey::Global => {
-                if let Ok(idx) = usize::try_from(instrument.0) {
-                    if idx < SCOPE_DENSE_LIMIT {
-                        return self.global_inst.get(idx);
-                    }
+                if let Ok(idx) = usize::try_from(instrument.0)
+                    && idx < SCOPE_DENSE_LIMIT
+                {
+                    return self.global_inst.get(idx);
                 }
             }
             ScopeKey::Instrument(id) if id == instrument => {
-                if let Ok(idx) = usize::try_from(id.0) {
-                    if idx < SCOPE_DENSE_LIMIT {
-                        return self.instruments_inst.get(idx);
-                    }
+                if let Ok(idx) = usize::try_from(id.0)
+                    && idx < SCOPE_DENSE_LIMIT
+                {
+                    return self.instruments_inst.get(idx);
                 }
             }
             _ => {}
@@ -828,25 +828,25 @@ impl ScopeOrderLedger {
     ) -> &mut ScopeInstrumentExposure {
         match scope {
             ScopeKey::Global => {
-                if let Ok(idx) = usize::try_from(instrument.0) {
-                    if idx < SCOPE_DENSE_LIMIT {
-                        if idx >= self.global_inst.len() {
-                            self.global_inst
-                                .resize(idx + 1, ScopeInstrumentExposure::default());
-                        }
-                        return &mut self.global_inst[idx];
+                if let Ok(idx) = usize::try_from(instrument.0)
+                    && idx < SCOPE_DENSE_LIMIT
+                {
+                    if idx >= self.global_inst.len() {
+                        self.global_inst
+                            .resize(idx + 1, ScopeInstrumentExposure::default());
                     }
+                    return &mut self.global_inst[idx];
                 }
             }
             ScopeKey::Instrument(id) if id == instrument => {
-                if let Ok(idx) = usize::try_from(id.0) {
-                    if idx < SCOPE_DENSE_LIMIT {
-                        if idx >= self.instruments_inst.len() {
-                            self.instruments_inst
-                                .resize(idx + 1, ScopeInstrumentExposure::default());
-                        }
-                        return &mut self.instruments_inst[idx];
+                if let Ok(idx) = usize::try_from(id.0)
+                    && idx < SCOPE_DENSE_LIMIT
+                {
+                    if idx >= self.instruments_inst.len() {
+                        self.instruments_inst
+                            .resize(idx + 1, ScopeInstrumentExposure::default());
                     }
+                    return &mut self.instruments_inst[idx];
                 }
             }
             _ => {}
@@ -882,23 +882,23 @@ impl ScopeOrderLedger {
     ) {
         match scope {
             ScopeKey::Global => {
-                if let Ok(idx) = usize::try_from(instrument.0) {
-                    if idx < SCOPE_DENSE_LIMIT {
-                        if let Some(exp) = self.global_inst.get_mut(idx) {
-                            exp.apply_sub(side, lots, notional);
-                        }
-                        return;
+                if let Ok(idx) = usize::try_from(instrument.0)
+                    && idx < SCOPE_DENSE_LIMIT
+                {
+                    if let Some(exp) = self.global_inst.get_mut(idx) {
+                        exp.apply_sub(side, lots, notional);
                     }
+                    return;
                 }
             }
             ScopeKey::Instrument(id) if id == instrument => {
-                if let Ok(idx) = usize::try_from(id.0) {
-                    if idx < SCOPE_DENSE_LIMIT {
-                        if let Some(exp) = self.instruments_inst.get_mut(idx) {
-                            exp.apply_sub(side, lots, notional);
-                        }
-                        return;
+                if let Ok(idx) = usize::try_from(id.0)
+                    && idx < SCOPE_DENSE_LIMIT
+                {
+                    if let Some(exp) = self.instruments_inst.get_mut(idx) {
+                        exp.apply_sub(side, lots, notional);
                     }
+                    return;
                 }
             }
             _ => {}
@@ -930,31 +930,31 @@ impl ScopeOrderLedger {
         }
         match scope {
             ScopeKey::Global => {
-                if let Ok(idx) = usize::try_from(instrument.0) {
-                    if idx < SCOPE_DENSE_LIMIT {
-                        if idx >= self.global_inst.len() {
-                            self.global_inst
-                                .resize(idx + 1, ScopeInstrumentExposure::default());
-                        }
-                        let exp = &mut self.global_inst[idx];
-                        exp.apply_sub(old_side, old_lots, old_notional);
-                        exp.apply_add(new_side, new_lots, new_notional);
-                        return;
+                if let Ok(idx) = usize::try_from(instrument.0)
+                    && idx < SCOPE_DENSE_LIMIT
+                {
+                    if idx >= self.global_inst.len() {
+                        self.global_inst
+                            .resize(idx + 1, ScopeInstrumentExposure::default());
                     }
+                    let exp = &mut self.global_inst[idx];
+                    exp.apply_sub(old_side, old_lots, old_notional);
+                    exp.apply_add(new_side, new_lots, new_notional);
+                    return;
                 }
             }
             ScopeKey::Instrument(id) if id == instrument => {
-                if let Ok(idx) = usize::try_from(id.0) {
-                    if idx < SCOPE_DENSE_LIMIT {
-                        if idx >= self.instruments_inst.len() {
-                            self.instruments_inst
-                                .resize(idx + 1, ScopeInstrumentExposure::default());
-                        }
-                        let exp = &mut self.instruments_inst[idx];
-                        exp.apply_sub(old_side, old_lots, old_notional);
-                        exp.apply_add(new_side, new_lots, new_notional);
-                        return;
+                if let Ok(idx) = usize::try_from(id.0)
+                    && idx < SCOPE_DENSE_LIMIT
+                {
+                    if idx >= self.instruments_inst.len() {
+                        self.instruments_inst
+                            .resize(idx + 1, ScopeInstrumentExposure::default());
                     }
+                    let exp = &mut self.instruments_inst[idx];
+                    exp.apply_sub(old_side, old_lots, old_notional);
+                    exp.apply_add(new_side, new_lots, new_notional);
+                    return;
                 }
             }
             _ => {}
@@ -1067,10 +1067,10 @@ impl ScopeOrderLedger {
         {
             return Err(RejectReason::MaxOpenOrdersExceeded);
         }
-        if let Some(otr_cfg) = otr {
-            if !check_otr(order_messages, fills, otr_cfg, is_cancel, is_reduce_only) {
-                return Err(RejectReason::OtrLimitExceeded);
-            }
+        if let Some(otr_cfg) = otr
+            && !check_otr(order_messages, fills, otr_cfg, is_cancel, is_reduce_only)
+        {
+            return Err(RejectReason::OtrLimitExceeded);
         }
         Ok(())
     }
@@ -1395,10 +1395,10 @@ pub fn check_price_band_and_freshness(
     if quote.timestamp.0 > now.0 {
         return Err(RejectReason::LookAheadMarketData);
     }
-    if let Some(max_age) = max_md_age_ns {
-        if now.0 - quote.timestamp.0 > max_age {
-            return Err(RejectReason::StaleMarketData);
-        }
+    if let Some(max_age) = max_md_age_ns
+        && now.0 - quote.timestamp.0 > max_age
+    {
+        return Err(RejectReason::StaleMarketData);
     }
     let Some(band) = band_bps else {
         return Ok(());

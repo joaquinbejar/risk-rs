@@ -386,10 +386,10 @@ impl RiskMonitor {
     /// Checks heartbeat deadman switch at `now`.
     pub fn check_deadman(&mut self, now: TimestampNs) -> Vec<RiskAction> {
         let mut actions = Vec::new();
-        if let Some(timeout) = self.config.deadman_timeout_ns {
-            if now.0.saturating_sub(self.last_heartbeat.0) > timeout {
-                self.trip_mode(KillSwitchMode::Halted, "DEADMAN_TIMEOUT", &mut actions);
-            }
+        if let Some(timeout) = self.config.deadman_timeout_ns
+            && now.0.saturating_sub(self.last_heartbeat.0) > timeout
+        {
+            self.trip_mode(KillSwitchMode::Halted, "DEADMAN_TIMEOUT", &mut actions);
         }
         actions
     }

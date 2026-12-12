@@ -639,16 +639,16 @@ fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
     let mut acc1 = 0.0_f64;
     let mut acc2 = 0.0_f64;
     let mut acc3 = 0.0_f64;
-    let mut ca = a.chunks_exact(4);
-    let mut cb = b.chunks_exact(4);
-    for (xa, xb) in ca.by_ref().zip(cb.by_ref()) {
+    let (chunks_a, rem_a) = a.as_chunks::<4>();
+    let (chunks_b, rem_b) = b.as_chunks::<4>();
+    for (xa, xb) in chunks_a.iter().zip(chunks_b.iter()) {
         acc0 += xa[0] * xb[0];
         acc1 += xa[1] * xb[1];
         acc2 += xa[2] * xb[2];
         acc3 += xa[3] * xb[3];
     }
     let mut tail = 0.0_f64;
-    for (&x, &y) in ca.remainder().iter().zip(cb.remainder().iter()) {
+    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
         tail += x * y;
     }
     (acc0 + acc1) + (acc2 + acc3) + tail

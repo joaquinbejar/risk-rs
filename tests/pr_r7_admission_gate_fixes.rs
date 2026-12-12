@@ -1270,12 +1270,12 @@ fn issue83_fuzz_300_seeds_fill_or_release_while_resize_in_flight() {
                             let ridx = rng.range(0, (resizes.len() - 1) as u64) as usize;
                             let (mr, hr) = resizes.swap_remove(ridx);
                             if rng.range(0, 1) == 0 {
-                                if gate.try_commit(hr, OrderId(mr.order_id)).is_ok() {
-                                    if let Some(o) = live.iter_mut().find(|o| o.id == mr.order_id) {
-                                        o.side = mr.new_side;
-                                        o.rem_lots = mr.new_qty;
-                                        o.limit = mr.new_limit;
-                                    }
+                                if gate.try_commit(hr, OrderId(mr.order_id)).is_ok()
+                                    && let Some(o) = live.iter_mut().find(|o| o.id == mr.order_id)
+                                {
+                                    o.side = mr.new_side;
+                                    o.rem_lots = mr.new_qty;
+                                    o.limit = mr.new_limit;
                                 }
                             } else {
                                 gate.rollback(hr);

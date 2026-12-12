@@ -79,23 +79,23 @@ impl PreTradeGate {
     }
 
     fn state_mut(&mut self, instrument_id: u64) -> &mut InstrumentState {
-        if let Ok(idx) = usize::try_from(instrument_id) {
-            if idx < DENSE_LIMIT {
-                if idx >= self.dense.len() {
-                    self.dense.resize(idx + 1, InstrumentState::default());
-                }
-                return &mut self.dense[idx];
+        if let Ok(idx) = usize::try_from(instrument_id)
+            && idx < DENSE_LIMIT
+        {
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, InstrumentState::default());
             }
+            return &mut self.dense[idx];
         }
         self.sparse.entry(instrument_id).or_default()
     }
 
     #[inline]
     fn state(&self, instrument_id: u64) -> Option<&InstrumentState> {
-        if let Ok(idx) = usize::try_from(instrument_id) {
-            if idx < DENSE_LIMIT {
-                return self.dense.get(idx);
-            }
+        if let Ok(idx) = usize::try_from(instrument_id)
+            && idx < DENSE_LIMIT
+        {
+            return self.dense.get(idx);
         }
         self.sparse.get(&instrument_id)
     }
@@ -514,13 +514,13 @@ impl HierarchicalGate {
         raw_id: u64,
         limits: ScopeLimits,
     ) -> Option<ScopeLimits> {
-        if let Ok(idx) = usize::try_from(raw_id) {
-            if idx < DENSE_LIMIT {
-                if idx >= dense.len() {
-                    dense.resize(idx + 1, None);
-                }
-                return dense[idx].replace(limits);
+        if let Ok(idx) = usize::try_from(raw_id)
+            && idx < DENSE_LIMIT
+        {
+            if idx >= dense.len() {
+                dense.resize(idx + 1, None);
             }
+            return dense[idx].replace(limits);
         }
         sparse.insert(raw_id, limits)
     }
@@ -531,10 +531,10 @@ impl HierarchicalGate {
         sparse: &'a SlotMap<u64, ScopeLimits>,
         raw_id: u64,
     ) -> Option<&'a ScopeLimits> {
-        if let Ok(idx) = usize::try_from(raw_id) {
-            if idx < DENSE_LIMIT {
-                return dense.get(idx).and_then(|o| o.as_ref());
-            }
+        if let Ok(idx) = usize::try_from(raw_id)
+            && idx < DENSE_LIMIT
+        {
+            return dense.get(idx).and_then(|o| o.as_ref());
         }
         sparse.get(raw_id)
     }
@@ -624,48 +624,47 @@ impl HierarchicalGate {
         if (tiers & (1_u8 << 0)) != 0 {
             f(ScopeKey::Global, &self.global);
         }
-        if (tiers & (1_u8 << 1)) != 0 {
-            if let Some(lim) =
+        if (tiers & (1_u8 << 1)) != 0
+            && let Some(lim) =
                 Self::get_dense_or_sparse(&self.dense_venues, &self.sparse_venues, ctx.venue.0)
-            {
-                f(ScopeKey::Venue(ctx.venue), lim);
-            }
+        {
+            f(ScopeKey::Venue(ctx.venue), lim);
         }
-        if (tiers & (1_u8 << 2)) != 0 {
-            if let Some(lim) = Self::get_dense_or_sparse(
+        if (tiers & (1_u8 << 2)) != 0
+            && let Some(lim) = Self::get_dense_or_sparse(
                 &self.dense_accounts,
                 &self.sparse_accounts,
                 ctx.account.0,
-            ) {
-                f(ScopeKey::Account(ctx.account), lim);
-            }
+            )
+        {
+            f(ScopeKey::Account(ctx.account), lim);
         }
-        if (tiers & (1_u8 << 3)) != 0 {
-            if let Some(lim) = Self::get_dense_or_sparse(
+        if (tiers & (1_u8 << 3)) != 0
+            && let Some(lim) = Self::get_dense_or_sparse(
                 &self.dense_strategies,
                 &self.sparse_strategies,
                 ctx.strategy.0,
-            ) {
-                f(ScopeKey::Strategy(ctx.strategy), lim);
-            }
+            )
+        {
+            f(ScopeKey::Strategy(ctx.strategy), lim);
         }
-        if (tiers & (1_u8 << 4)) != 0 {
-            if let Some(lim) = Self::get_dense_or_sparse(
+        if (tiers & (1_u8 << 4)) != 0
+            && let Some(lim) = Self::get_dense_or_sparse(
                 &self.dense_underlyings,
                 &self.sparse_underlyings,
                 ctx.underlying.0,
-            ) {
-                f(ScopeKey::Underlying(ctx.underlying), lim);
-            }
+            )
+        {
+            f(ScopeKey::Underlying(ctx.underlying), lim);
         }
-        if (tiers & (1_u8 << 5)) != 0 {
-            if let Some(lim) = Self::get_dense_or_sparse(
+        if (tiers & (1_u8 << 5)) != 0
+            && let Some(lim) = Self::get_dense_or_sparse(
                 &self.dense_instruments,
                 &self.sparse_instruments,
                 ctx.instrument.0,
-            ) {
-                f(ScopeKey::Instrument(ctx.instrument), lim);
-            }
+            )
+        {
+            f(ScopeKey::Instrument(ctx.instrument), lim);
         }
     }
 
@@ -978,8 +977,8 @@ impl HierarchicalGate {
 
         if self.aggregate_tiers != 0 {
             for &(scope_key, lim_opt) in &scope_lims[..agg_len] {
-                if let Some(lim) = lim_opt {
-                    if let Err(reason) = Self::check_scope_aggregate(
+                if let Some(lim) = lim_opt
+                    && let Err(reason) = Self::check_scope_aggregate(
                         scope_key,
                         &lim.aggregates,
                         lim.otr.as_ref(),
@@ -990,9 +989,9 @@ impl HierarchicalGate {
                         scope_orders,
                         replaces_existing,
                         replaced,
-                    ) {
-                        return RiskVerdict::Rejected(reason);
-                    }
+                    )
+                {
+                    return RiskVerdict::Rejected(reason);
                 }
             }
         }

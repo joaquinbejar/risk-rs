@@ -6298,10 +6298,11 @@ impl IncrementalAccountCache {
         }
         let low_bits_zero = base_shift == 0 || (or_keys & ((1_u64 << base_shift) - 1)) == 0;
         #[cfg(test)]
-        if base_shift > 0 && low_bits_zero {
-            if let Some(st) = stats {
-                st.low_bits_zero_hits += 1;
-            }
+        if base_shift > 0
+            && low_bits_zero
+            && let Some(st) = stats
+        {
+            st.low_bits_zero_hits += 1;
         }
         (in_src, low_bits_zero)
     }
@@ -7983,12 +7984,11 @@ impl IncrementalAccountCache {
         let shift = (64 - span_u64.leading_zeros()).saturating_sub(8);
         let num_buckets = ((span_u64 >> shift) as usize) + 1;
         #[cfg(test)]
-        if range.depth == 0 {
-            if let Some(st) = stats.as_deref_mut() {
-                if st.first_pass_buckets == 0 {
-                    st.first_pass_buckets = num_buckets;
-                }
-            }
+        if range.depth == 0
+            && let Some(st) = stats.as_deref_mut()
+            && st.first_pass_buckets == 0
+        {
+            st.first_pass_buckets = num_buckets;
         }
         let base = range.min_mark;
         scratch.counts[..num_buckets].fill(0);
@@ -8344,20 +8344,18 @@ impl IncrementalAccountCache {
         for j in 1..effective_buckets {
             let orig_pos = (j * s) / effective_buckets;
             let mut pos = orig_pos;
-            if nudge_mark_ties {
-                if let Some(&prev) = scratch.sorted_splitters.last() {
-                    while pos + 1 < s
-                        && (pos - orig_pos) < max_nudge
-                        && scratch.samples[pos].0 == prev.0
-                    {
-                        pos += 1;
-                    }
-                    #[cfg(test)]
-                    if pos != orig_pos {
-                        if let Some(st) = stats.as_deref_mut() {
-                            st.mark_tie_nudge_hits += 1;
-                        }
-                    }
+            if nudge_mark_ties && let Some(&prev) = scratch.sorted_splitters.last() {
+                while pos + 1 < s
+                    && (pos - orig_pos) < max_nudge
+                    && scratch.samples[pos].0 == prev.0
+                {
+                    pos += 1;
+                }
+                #[cfg(test)]
+                if pos != orig_pos
+                    && let Some(st) = stats.as_deref_mut()
+                {
+                    st.mark_tie_nudge_hits += 1;
                 }
             }
             let cand = scratch.samples[pos];
@@ -8792,12 +8790,11 @@ impl IncrementalAccountCache {
         let mark_span = range.max_mark - range.min_mark;
         let num_buckets = k + 1;
         #[cfg(test)]
-        if range.depth == 0 {
-            if let Some(st) = stats.as_deref_mut() {
-                if st.first_pass_buckets == 0 {
-                    st.first_pass_buckets = num_buckets;
-                }
-            }
+        if range.depth == 0
+            && let Some(st) = stats.as_deref_mut()
+            && st.first_pass_buckets == 0
+        {
+            st.first_pass_buckets = num_buckets;
         }
         let classify_mark_only = !index_varies
             || (k >= 2 && scratch.sorted_splitters.windows(2).all(|w| w[0].0 < w[1].0));
@@ -13069,19 +13066,19 @@ impl DenseScenarioCache {
         new_leg: Option<&[i128]>,
     ) -> Result<(), RiskError> {
         let s = self.config.num_scenarios;
-        if let Some(old) = old_leg {
-            if old.len() != s {
-                return Err(RiskError::InvalidInput(
-                    "leg scenario slice length must equal num_scenarios S",
-                ));
-            }
+        if let Some(old) = old_leg
+            && old.len() != s
+        {
+            return Err(RiskError::InvalidInput(
+                "leg scenario slice length must equal num_scenarios S",
+            ));
         }
-        if let Some(new) = new_leg {
-            if new.len() != s {
-                return Err(RiskError::InvalidInput(
-                    "leg scenario slice length must equal num_scenarios S",
-                ));
-            }
+        if let Some(new) = new_leg
+            && new.len() != s
+        {
+            return Err(RiskError::InvalidInput(
+                "leg scenario slice length must equal num_scenarios S",
+            ));
         }
         match (old_leg, new_leg) {
             (Some(old), Some(new)) => {
@@ -13172,19 +13169,19 @@ impl DenseScenarioCache {
         new_d_adm: i128,
     ) -> Result<(), RiskError> {
         let s = self.config.num_scenarios;
-        if let Some(old) = old_order_losses {
-            if old.len() != s {
-                return Err(RiskError::InvalidInput(
-                    "order scenario slice length must equal num_scenarios S",
-                ));
-            }
+        if let Some(old) = old_order_losses
+            && old.len() != s
+        {
+            return Err(RiskError::InvalidInput(
+                "order scenario slice length must equal num_scenarios S",
+            ));
         }
-        if let Some(new) = new_order_losses {
-            if new.len() != s {
-                return Err(RiskError::InvalidInput(
-                    "order scenario slice length must equal num_scenarios S",
-                ));
-            }
+        if let Some(new) = new_order_losses
+            && new.len() != s
+        {
+            return Err(RiskError::InvalidInput(
+                "order scenario slice length must equal num_scenarios S",
+            ));
         }
 
         let old_d = if old_order_losses.is_some() && old_d_adm > 0 {
@@ -13403,7 +13400,9 @@ impl DenseScenarioCache {
         linear_floor: i128,
     ) -> Result<i128, RiskError> {
         let s = self.config.num_scenarios;
-        if leg_losses_by_scenario.len() % s != 0 || order_losses_by_scenario.len() % s != 0 {
+        if !leg_losses_by_scenario.len().is_multiple_of(s)
+            || !order_losses_by_scenario.len().is_multiple_of(s)
+        {
             return Err(RiskError::InvalidInput(
                 "scenario vector length must be a multiple of num_scenarios stride S",
             ));
