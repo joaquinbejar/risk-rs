@@ -166,23 +166,31 @@ pub fn risk_parity_weights(
     const PSD_JITTER: f64 = 1.0e-12;
     let mut corr = vec![0.0_f64; n * n];
     for i in 0..n {
-        for j in 0..n {
-            let mut r_ij = if i == j {
-                1.0
-            } else {
-                (cov.get(i, j) / s[i]) / s[j]
-            };
-            if i != j {
-                if !r_ij.is_finite() || r_ij.abs() > 1.0 + CORR_BOUND_TOL {
-                    return Err(AnalyticsError::NotPositiveDefinite(
-                        "correlation entry exceeds [-1, 1] bounds",
-                    ));
-                }
-                if r_ij.abs() > 1.0 {
-                    r_ij = r_ij.clamp(-1.0, 1.0);
-                }
+        corr[i * n + i] = 1.0;
+        for j in (i + 1)..n {
+            let r_ij = (cov.data[i * n + j] / s[i]) / s[j];
+            let r_ji = (cov.data[j * n + i] / s[i]) / s[j];
+            if !r_ij.is_finite() || !r_ji.is_finite() {
+                return Err(AnalyticsError::NotPositiveDefinite(
+                    "correlation entry exceeds [-1, 1] bounds",
+                ));
             }
-            corr[i * n + j] = r_ij;
+            if (r_ij - r_ji).abs() > CORR_BOUND_TOL {
+                return Err(AnalyticsError::InvalidInput(
+                    "covariance matrix must be symmetric",
+                ));
+            }
+            let mut r = 0.5 * (r_ij + r_ji);
+            if !r.is_finite() || r.abs() > 1.0 + CORR_BOUND_TOL {
+                return Err(AnalyticsError::NotPositiveDefinite(
+                    "correlation entry exceeds [-1, 1] bounds",
+                ));
+            }
+            if r.abs() > 1.0 {
+                r = r.clamp(-1.0, 1.0);
+            }
+            corr[i * n + j] = r;
+            corr[j * n + i] = r;
         }
     }
 

@@ -145,6 +145,7 @@ pub fn parametric_var_es(
     weights: &[f64],
     alpha: f64,
 ) -> Result<ParametricVarReport, AnalyticsError> {
+    cov.validate_matrix()?;
     let n = cov.dim;
     if mean_returns.len() != n || weights.len() != n {
         return Err(AnalyticsError::InvalidInput(
@@ -507,6 +508,7 @@ pub fn monte_carlo_var_es(
     seed: u64,
     pricer: Option<&dyn FullRevalPricer>,
 ) -> Result<EmpiricalTailReport, AnalyticsError> {
+    cov.validate_matrix()?;
     let n = cov.dim;
     if num_paths < 2 || mean_returns.len() != n || weights.len() != n {
         return Err(AnalyticsError::InvalidInput(
