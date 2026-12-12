@@ -30,6 +30,12 @@ impl TryFrom<CovarianceMatrixRaw> for CovarianceMatrix {
     }
 }
 
+#[inline(always)]
+fn sym_pair_fast_ok(a: f64, b: f64) -> bool {
+    let aa = a.abs();
+    ((a - b).abs() <= 0.99e-10 * aa) & (aa < f64::INFINITY)
+}
+
 #[cold]
 #[inline(never)]
 fn validate_off_diag_block(
@@ -44,7 +50,7 @@ fn validate_off_diag_block(
     for j in j_start..j_end {
         let a = row_i[j];
         let b = data[j * dim + i];
-        if !(a == b && a.is_finite()) {
+        if !sym_pair_fast_ok(a, b) {
             check_asym_pair_finite_and_tol(a, b, d_ii, data[j * dim + j])?;
         }
     }
@@ -150,15 +156,16 @@ pub(crate) fn check_symmetry(dim: usize, data: &[f64]) -> Result<(), AnalyticsEr
         for bj in (bi..dim).step_by(BLOCK) {
             let j_end = (bj + BLOCK).min(dim);
             for i in bi..i_end {
-                let d_i = data[i * dim + i];
                 let j_start = if bi == bj { i + 1 } else { bj };
                 let row_i = &data[i * dim..(i + 1) * dim];
+                let mut all_fast_ok = true;
                 for j in j_start..j_end {
                     let a = row_i[j];
                     let b = data[j * dim + i];
-                    if !(a == b && a.is_finite()) {
-                        check_asym_pair_finite_and_tol(a, b, d_i, data[j * dim + j])?;
-                    }
+                    all_fast_ok &= sym_pair_fast_ok(a, b);
+                }
+                if !all_fast_ok {
+                    validate_off_diag_block(data, dim, i, j_start, j_end)?;
                 }
             }
         }
@@ -269,29 +276,24 @@ impl CovarianceMatrix {
                 let j_end = (bj + BLOCK).min(dim);
                 for i in bi..i_end {
                     let wi = weights[i];
-                    let d_ii = data[i * dim + i];
                     let row_i = &data[i * dim..(i + 1) * dim];
                     let j_start = if bi == bj { i + 1 } else { bj };
                     if wi == 0.0 {
                         validate_off_diag_block(data, dim, i, j_start, j_end)?;
                         continue;
                     }
-                    let mut sym_dot = 0.0_f64;
-                    let mut asym_dot = 0.0_f64;
+                    let mut pair_dot = 0.0_f64;
+                    let mut all_fast_ok = true;
                     for j in j_start..j_end {
                         let a = row_i[j];
                         let b = data[j * dim + i];
-                        if a == b && a.is_finite() {
-                            sym_dot += a * weights[j];
-                        } else {
-                            check_asym_pair_finite_and_tol(a, b, d_ii, data[j * dim + j])?;
-                            let wj = weights[j];
-                            asym_dot += a * wj + b * wj;
-                        }
+                        all_fast_ok &= sym_pair_fast_ok(a, b);
+                        pair_dot += (a + b) * weights[j];
                     }
-                    let half = wi * sym_dot;
-                    let asym_term = wi * asym_dot;
-                    let block_contrib = half + half + asym_term;
+                    if !all_fast_ok {
+                        validate_off_diag_block(data, dim, i, j_start, j_end)?;
+                    }
+                    let block_contrib = wi * pair_dot;
                     if block_contrib.is_finite() {
                         total += block_contrib;
                     } else {
@@ -358,21 +360,19 @@ impl CovarianceMatrix {
                 let j_end = (bj + BLOCK).min(dim);
                 for i in bi..i_end {
                     let v_i = v[i];
-                    let d_ii = data[i * dim + i];
                     let row_i = &data[i * dim..(i + 1) * dim];
                     let j_start = if bi == bj { i + 1 } else { bj };
                     let mut acc_i = 0.0_f64;
+                    let mut all_fast_ok = true;
                     for j in j_start..j_end {
                         let a = row_i[j];
                         let b = data[j * dim + i];
-                        if a == b && a.is_finite() {
-                            acc_i += a * v[j];
-                            out[j] += a * v_i;
-                        } else {
-                            check_asym_pair_finite_and_tol(a, b, d_ii, data[j * dim + j])?;
-                            acc_i += a * v[j];
-                            out[j] += b * v_i;
-                        }
+                        all_fast_ok &= sym_pair_fast_ok(a, b);
+                        acc_i += a * v[j];
+                        out[j] += b * v_i;
+                    }
+                    if !all_fast_ok {
+                        validate_off_diag_block(data, dim, i, j_start, j_end)?;
                     }
                     out[i] += acc_i;
                 }
