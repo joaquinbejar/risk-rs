@@ -1827,8 +1827,13 @@ struct SampleSortTestStats {
     first_pass_buckets: usize,
     tie_break_index_u64_hits: usize,
     tie_break_full_u64_hits: usize,
+    eytzinger_u64_hits: usize,
+    eytzinger_u128_hits: usize,
     eytzinger_u128_pair_hits: usize,
     medium_3way_leaf_hits: usize,
+    low_bits_zero_hits: usize,
+    sparse_first_hits: usize,
+    mark_tie_nudge_hits: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3758,7 +3763,7 @@ impl IncrementalAccountCache {
         parent_min_idx: u128,
         parent_idx_span: u128,
         depth: u8,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let len = slice.len();
         let max_node = arena.len().saturating_sub(1);
@@ -3772,7 +3777,7 @@ impl IncrementalAccountCache {
                 return;
             }
             #[cfg(test)]
-            if let Some(st) = stats {
+            if let Some(st) = stats.as_deref_mut() {
                 st.tie_break_index_u64_hits += 1;
             }
             let mut min_lo = u64::MAX;
@@ -3800,6 +3805,8 @@ impl IncrementalAccountCache {
                 radix_hist,
                 or_keys,
                 idx_shift,
+                #[cfg(test)]
+                stats.as_deref_mut(),
             );
             if !in_src {
                 slice.copy_from_slice(&tmp_slice[..len]);
@@ -3810,6 +3817,8 @@ impl IncrementalAccountCache {
                     &mut tmp_slice[..len],
                     radix_hist,
                     idx_shift,
+                    #[cfg(test)]
+                    stats,
                 );
             }
             return;
@@ -4034,6 +4043,8 @@ impl IncrementalAccountCache {
             radix_hist,
             or_keys,
             sub_shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         if !in_src {
             grp.copy_from_slice(&tmp_slice[..grp_len]);
@@ -4044,6 +4055,8 @@ impl IncrementalAccountCache {
                 &mut tmp_slice[..grp_len],
                 radix_hist,
                 sub_shift,
+                #[cfg(test)]
+                stats.as_deref_mut(),
             );
         }
         if !mark_only {
@@ -4306,6 +4319,7 @@ impl IncrementalAccountCache {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn sort_leaf_radix_single_u64<const BY_MARK: bool>(
         arena: &[MarkPairNode],
         slice: &[u32],
@@ -4314,6 +4328,7 @@ impl IncrementalAccountCache {
         hist_slice: &mut [u16],
         base: u128,
         span: u128,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> bool {
         let max_node = arena.len().saturating_sub(1);
         let shift = (64 - (span as u64).leading_zeros()).saturating_sub(40);
@@ -4326,7 +4341,13 @@ impl IncrementalAccountCache {
             or_keys |= k;
         }
         let (in_src, fully_sorted) = Self::radix_sort_u64_pair_slice_shifted(
-            dst_leaf, tmp_slice, hist_slice, or_keys, shift,
+            dst_leaf,
+            tmp_slice,
+            hist_slice,
+            or_keys,
+            shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         let (sorted, scratch_tmp) = if in_src {
             (dst_leaf, tmp_slice)
@@ -4334,7 +4355,14 @@ impl IncrementalAccountCache {
             (tmp_slice, dst_leaf)
         };
         if shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(sorted, scratch_tmp, hist_slice, shift);
+            Self::tie_break_leaf_u64_in_register(
+                sorted,
+                scratch_tmp,
+                hist_slice,
+                shift,
+                #[cfg(test)]
+                stats,
+            );
         }
         in_src
     }
@@ -4460,7 +4488,7 @@ impl IncrementalAccountCache {
         mark_span: u128,
         min_idx: u128,
         idx_span: u128,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> bool {
         let max_node = arena.len().saturating_sub(1);
         let shift = (64 - (mark_span as u64).leading_zeros()).saturating_sub(40);
@@ -4471,7 +4499,13 @@ impl IncrementalAccountCache {
             or_keys |= k;
         }
         let (in_src, fully_sorted) = Self::radix_sort_u64_pair_slice_shifted(
-            dst_leaf, tmp_slice, hist_slice, or_keys, shift,
+            dst_leaf,
+            tmp_slice,
+            hist_slice,
+            or_keys,
+            shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         let (sorted, scratch_tmp) = if in_src {
             (dst_leaf, tmp_slice)
@@ -4479,7 +4513,14 @@ impl IncrementalAccountCache {
             (tmp_slice, dst_leaf)
         };
         if shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(sorted, scratch_tmp, hist_slice, shift);
+            Self::tie_break_leaf_u64_in_register(
+                sorted,
+                scratch_tmp,
+                hist_slice,
+                shift,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
         }
         Self::tie_break_leaf_u64_index(
             arena,
@@ -4527,7 +4568,15 @@ impl IncrementalAccountCache {
         let in_src = if mark_span == 0 {
             if idx_span <= u64::MAX as u128 {
                 Self::sort_leaf_radix_single_u64::<false>(
-                    arena, slice, dst_leaf, tmp_slice, hist_slice, min_idx, idx_span,
+                    arena,
+                    slice,
+                    dst_leaf,
+                    tmp_slice,
+                    hist_slice,
+                    min_idx,
+                    idx_span,
+                    #[cfg(test)]
+                    stats,
                 )
             } else {
                 Self::sort_leaf_radix_wide_idx(
@@ -4546,7 +4595,15 @@ impl IncrementalAccountCache {
         } else if idx_span == 0 || all_index_eq_mark {
             if mark_span <= u64::MAX as u128 {
                 Self::sort_leaf_radix_single_u64::<true>(
-                    arena, slice, dst_leaf, tmp_slice, hist_slice, min_mark, mark_span,
+                    arena,
+                    slice,
+                    dst_leaf,
+                    tmp_slice,
+                    hist_slice,
+                    min_mark,
+                    mark_span,
+                    #[cfg(test)]
+                    stats,
                 )
             } else {
                 Self::sort_leaf_radix_wide_mark(
@@ -5130,6 +5187,7 @@ impl IncrementalAccountCache {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn sort_medium_3way_chunk_exact(
         arena: &[MarkPairNode],
         src_indices: &[u32],
@@ -5138,6 +5196,7 @@ impl IncrementalAccountCache {
         radix_hist: &mut [u16],
         shift: u32,
         mut key_of: impl FnMut(&MarkPairNode) -> u64,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let max_node = arena.len().saturating_sub(1);
         let mut or_keys = 0_u64;
@@ -5146,13 +5205,27 @@ impl IncrementalAccountCache {
             *d_slot = (k, idx);
             or_keys |= k;
         }
-        let (in_src, fully_sorted) =
-            Self::radix_sort_u64_pair_slice_shifted(dst, tmp, radix_hist, or_keys, shift);
+        let (in_src, fully_sorted) = Self::radix_sort_u64_pair_slice_shifted(
+            dst,
+            tmp,
+            radix_hist,
+            or_keys,
+            shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
+        );
         if !in_src {
             dst.copy_from_slice(tmp);
         }
         if shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(dst, tmp, radix_hist, shift);
+            Self::tie_break_leaf_u64_in_register(
+                dst,
+                tmp,
+                radix_hist,
+                shift,
+                #[cfg(test)]
+                stats,
+            );
         }
     }
 
@@ -5167,7 +5240,7 @@ impl IncrementalAccountCache {
         min_idx: u128,
         idx_span: u128,
         shift64: u32,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let max_node = arena.len().saturating_sub(1);
         let mut or_keys = 0_u64;
@@ -5176,13 +5249,27 @@ impl IncrementalAccountCache {
             *d_slot = (k, idx);
             or_keys |= k;
         }
-        let (in_src, fully_sorted) =
-            Self::radix_sort_u64_pair_slice_shifted(dst, tmp, radix_hist, or_keys, 32);
+        let (in_src, fully_sorted) = Self::radix_sort_u64_pair_slice_shifted(
+            dst,
+            tmp,
+            radix_hist,
+            or_keys,
+            32,
+            #[cfg(test)]
+            stats.as_deref_mut(),
+        );
         if !in_src {
             dst.copy_from_slice(tmp);
         }
         if !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(dst, tmp, radix_hist, 32);
+            Self::tie_break_leaf_u64_in_register(
+                dst,
+                tmp,
+                radix_hist,
+                32,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
         }
         if shift64 > 0 && dst.windows(2).any(|w| w[0].0 == w[1].0) {
             Self::tie_break_medium_chunk_index(
@@ -5212,7 +5299,7 @@ impl IncrementalAccountCache {
         mark_only: bool,
         min_idx: u128,
         idx_span: u128,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let max_node = arena.len().saturating_sub(1);
         let mut or_keys = 0_u64;
@@ -5221,13 +5308,27 @@ impl IncrementalAccountCache {
             *d_slot = (k, idx);
             or_keys |= k;
         }
-        let (in_src, fully_sorted) =
-            Self::radix_sort_u64_pair_slice_shifted(dst, tmp, radix_hist, or_keys, 32);
+        let (in_src, fully_sorted) = Self::radix_sort_u64_pair_slice_shifted(
+            dst,
+            tmp,
+            radix_hist,
+            or_keys,
+            32,
+            #[cfg(test)]
+            stats.as_deref_mut(),
+        );
         if !in_src {
             dst.copy_from_slice(tmp);
         }
         if !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(dst, tmp, radix_hist, 32);
+            Self::tie_break_leaf_u64_in_register(
+                dst,
+                tmp,
+                radix_hist,
+                32,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
         }
         if shift64 == 0 {
             if !mark_only && dst.windows(2).any(|w| w[0].0 == w[1].0) {
@@ -5267,6 +5368,7 @@ impl IncrementalAccountCache {
         scratch: &mut MaterializeSortScratch,
         min_idx: u128,
         idx_span: u128,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let leaf = &mut scratch.leaf_u64[..SAMPLE_SORT_LEAF_U64_CAP];
         let leaf_tmp = &mut scratch.leaf_u64_tmp[..SAMPLE_SORT_LEAF_U64_CAP];
@@ -5283,6 +5385,8 @@ impl IncrementalAccountCache {
             radix_hist,
             shift,
             |node| (node.index - min_idx) as u64,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         {
             let (c1_dst, c1_rest) = leaf_tmp.split_at_mut(m1);
@@ -5294,6 +5398,8 @@ impl IncrementalAccountCache {
                 radix_hist,
                 shift,
                 |node| (node.index - min_idx) as u64,
+                #[cfg(test)]
+                stats,
             );
         }
         Self::merge_2way_u64_exact(&leaf[..m0], &leaf_tmp[..m1], sub);
@@ -5306,6 +5412,7 @@ impl IncrementalAccountCache {
         scratch: &mut MaterializeSortScratch,
         min_mark: u128,
         mark_span: u128,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         let leaf = &mut scratch.leaf_u64[..SAMPLE_SORT_LEAF_U64_CAP];
         let leaf_tmp = &mut scratch.leaf_u64_tmp[..SAMPLE_SORT_LEAF_U64_CAP];
@@ -5322,6 +5429,8 @@ impl IncrementalAccountCache {
             radix_hist,
             shift,
             |node| (node.mark - min_mark) as u64,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         {
             let (c1_dst, c1_rest) = leaf_tmp.split_at_mut(m1);
@@ -5333,6 +5442,8 @@ impl IncrementalAccountCache {
                 radix_hist,
                 shift,
                 |node| (node.mark - min_mark) as u64,
+                #[cfg(test)]
+                stats,
             );
         }
         Self::merge_2way_u64_exact(&leaf[..m0], &leaf_tmp[..m1], sub);
@@ -5376,6 +5487,8 @@ impl IncrementalAccountCache {
                 (((node.mark - min_mark) as u64) << mark_shift)
                     | (((node.index - min_idx) >> idx_shift) as u64)
             },
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         if idx_shift > 0 && leaf[..m0].windows(2).any(|w| w[0].0 == w[1].0) {
             Self::tie_break_medium_chunk_index(
@@ -5402,6 +5515,8 @@ impl IncrementalAccountCache {
                     (((node.mark - min_mark) as u64) << mark_shift)
                         | (((node.index - min_idx) >> idx_shift) as u64)
                 },
+                #[cfg(test)]
+                stats.as_deref_mut(),
             );
             if idx_shift > 0 && c1_dst.windows(2).any(|w| w[0].0 == w[1].0) {
                 Self::tie_break_medium_chunk_index(
@@ -5814,9 +5929,25 @@ impl IncrementalAccountCache {
         let mark_span = max_mark - min_mark;
         let idx_span = max_idx - min_idx;
         if mark_span == 0 && idx_span <= u64::MAX as u128 {
-            Self::sort_medium_3way_single_idx(arena, sub, scratch, min_idx, idx_span);
+            Self::sort_medium_3way_single_idx(
+                arena,
+                sub,
+                scratch,
+                min_idx,
+                idx_span,
+                #[cfg(test)]
+                stats,
+            );
         } else if (idx_span == 0 || all_index_eq_mark) && mark_span <= u64::MAX as u128 {
-            Self::sort_medium_3way_single_mark(arena, sub, scratch, min_mark, mark_span);
+            Self::sort_medium_3way_single_mark(
+                arena,
+                sub,
+                scratch,
+                min_mark,
+                mark_span,
+                #[cfg(test)]
+                stats,
+            );
         } else if mark_span > 0 && !all_index_eq_mark && idx_span > 0 && (mark_span >> 63) == 0 {
             Self::sort_medium_3way_packed_u64(
                 arena,
@@ -6065,6 +6196,7 @@ impl IncrementalAccountCache {
         hist: &mut [u16],
         or_keys: u64,
         base_shift: u32,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> (bool, bool) {
         let len = src.len();
         if base_shift >= 64 {
@@ -6104,7 +6236,6 @@ impl IncrementalAccountCache {
         }
         let mut active_passes = 0_usize;
         let mut first_active = None;
-        let mut last_active = None;
         for p in 0..passes {
             if ((eff_or >> (p * 8)) & 255) != 0 {
                 let h = &hist[(p * 256)..((p + 1) * 256)];
@@ -6113,7 +6244,6 @@ impl IncrementalAccountCache {
                     if first_active.is_none() {
                         first_active = Some(p);
                     }
-                    last_active = Some(p);
                     active_passes += 1;
                 }
             }
@@ -6124,27 +6254,11 @@ impl IncrementalAccountCache {
                 let non_empty = h.iter().filter(|&&c| c != 0).count();
                 non_empty < (len >> 5).min(192)
             });
-            let sparse_cluster_last = active_passes < passes
-                && last_active.is_some_and(|p| {
-                    let h = &hist[(p * 256)..((p + 1) * 256)];
-                    let non_empty = h.iter().filter(|&&c| c != 0).count();
-                    non_empty <= 16
-                })
-                && {
-                    let cluster_cap = (len >> 3).clamp(16, 96);
-                    (0..passes).all(|p| {
-                        if ((eff_or >> (p * 8)) & 255) == 0 {
-                            return true;
-                        }
-                        let h = &hist[(p * 256)..((p + 1) * 256)];
-                        let first_b = ((src[0].0 >> (eff_shift + (p as u32) * 8)) & 255) as usize;
-                        if usize::from(h[first_b]) == len {
-                            return true;
-                        }
-                        h.iter().filter(|&&c| c != 0).count() <= cluster_cap
-                    })
-                };
-            if sparse_first || sparse_cluster_last {
+            if sparse_first {
+                #[cfg(test)]
+                if let Some(st) = stats.as_deref_mut() {
+                    st.sparse_first_hits += 1;
+                }
                 src.sort_unstable_by_key(|&(k, _)| k);
                 return (true, true);
             }
@@ -6183,6 +6297,12 @@ impl IncrementalAccountCache {
             in_src = !in_src;
         }
         let low_bits_zero = base_shift == 0 || (or_keys & ((1_u64 << base_shift) - 1)) == 0;
+        #[cfg(test)]
+        if base_shift > 0 && low_bits_zero {
+            if let Some(st) = stats {
+                st.low_bits_zero_hits += 1;
+            }
+        }
         (in_src, low_bits_zero)
     }
 
@@ -6192,7 +6312,16 @@ impl IncrementalAccountCache {
         hist: &mut [u16],
         or_keys: u64,
     ) -> bool {
-        Self::radix_sort_u64_pair_slice_shifted(src, tmp, hist, or_keys, 0).0
+        Self::radix_sort_u64_pair_slice_shifted(
+            src,
+            tmp,
+            hist,
+            or_keys,
+            0,
+            #[cfg(test)]
+            None,
+        )
+        .0
     }
 
     fn tie_break_leaf_u64_in_register(
@@ -6200,6 +6329,7 @@ impl IncrementalAccountCache {
         tmp: &mut [(u64, u32)],
         hist: &mut [u16],
         shift: u32,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) {
         if shift == 0 || shift >= 64 || slice.len() <= 1 {
             return;
@@ -6234,6 +6364,8 @@ impl IncrementalAccountCache {
                             hist,
                             or_diff,
                             0,
+                            #[cfg(test)]
+                            stats.as_deref_mut(),
                         );
                         if !in_src {
                             slice[s..e].copy_from_slice(&tmp[..grp_len]);
@@ -6370,21 +6502,36 @@ impl IncrementalAccountCache {
         tmp_slice: &mut [(u64, u32)],
         radix_hist: &mut [u16],
         base: u128,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> bool {
         let or_keys = Self::gather_16lanes_into_leaf(arena, lanes, cnt, slice, |node| {
             let raw = if BY_MARK { node.mark } else { node.index };
             (raw - base) as u64
         });
         let shift = (64 - or_keys.leading_zeros()).saturating_sub(32);
-        let (in_src, fully_sorted) =
-            Self::radix_sort_u64_pair_slice_shifted(slice, tmp_slice, radix_hist, or_keys, shift);
+        let (in_src, fully_sorted) = Self::radix_sort_u64_pair_slice_shifted(
+            slice,
+            tmp_slice,
+            radix_hist,
+            or_keys,
+            shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
+        );
         let (sorted, scratch_tmp) = if in_src {
             (slice, tmp_slice)
         } else {
             (tmp_slice, slice)
         };
         if shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(sorted, scratch_tmp, radix_hist, shift);
+            Self::tie_break_leaf_u64_in_register(
+                sorted,
+                scratch_tmp,
+                radix_hist,
+                shift,
+                #[cfg(test)]
+                stats,
+            );
         }
         in_src
     }
@@ -6400,7 +6547,7 @@ impl IncrementalAccountCache {
         radix_hist: &mut [u16],
         min_idx: u128,
         idx_span: u128,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> bool {
         let shift = (128 - idx_span.leading_zeros()).saturating_sub(40);
         let or_keys = Self::gather_16lanes_into_leaf(arena, lanes, cnt, slice, |node| {
@@ -6413,6 +6560,8 @@ impl IncrementalAccountCache {
             radix_hist,
             or_keys,
             radix_shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         let (sorted, scratch_tmp) = if in_src {
             (slice, tmp_slice)
@@ -6420,7 +6569,14 @@ impl IncrementalAccountCache {
             (tmp_slice, slice)
         };
         if radix_shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(sorted, scratch_tmp, radix_hist, radix_shift);
+            Self::tie_break_leaf_u64_in_register(
+                sorted,
+                scratch_tmp,
+                radix_hist,
+                radix_shift,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
         }
         if shift > 0 && sorted.windows(2).any(|w| w[0].0 == w[1].0) {
             Self::tie_break_leaf_u64_index(
@@ -6451,7 +6607,7 @@ impl IncrementalAccountCache {
         max_mark: u128,
         min_idx: u128,
         idx_span: u128,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> bool {
         let base_hi = (min_mark >> 64) as u64;
         let or_keys = Self::gather_16lanes_into_leaf(arena, lanes, cnt, slice, |node| {
@@ -6464,6 +6620,8 @@ impl IncrementalAccountCache {
             radix_hist,
             or_keys,
             radix_shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         let (sorted, scratch_tmp) = if in_src {
             (slice, tmp_slice)
@@ -6471,7 +6629,14 @@ impl IncrementalAccountCache {
             (tmp_slice, slice)
         };
         if radix_shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(sorted, scratch_tmp, radix_hist, radix_shift);
+            Self::tie_break_leaf_u64_in_register(
+                sorted,
+                scratch_tmp,
+                radix_hist,
+                radix_shift,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
         }
         if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
             let tie_min = (min_mark >> 64) << 64;
@@ -6525,21 +6690,35 @@ impl IncrementalAccountCache {
         min_mark: u128,
         min_idx: u128,
         idx_span: u128,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> bool {
         let or_keys = Self::gather_16lanes_into_leaf(arena, lanes, cnt, slice, |node| {
             (node.mark - min_mark) as u64
         });
         let shift = (64 - or_keys.leading_zeros()).saturating_sub(32);
-        let (in_src, fully_sorted) =
-            Self::radix_sort_u64_pair_slice_shifted(slice, tmp_slice, radix_hist, or_keys, shift);
+        let (in_src, fully_sorted) = Self::radix_sort_u64_pair_slice_shifted(
+            slice,
+            tmp_slice,
+            radix_hist,
+            or_keys,
+            shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
+        );
         let (sorted, scratch_tmp) = if in_src {
             (slice, tmp_slice)
         } else {
             (tmp_slice, slice)
         };
         if shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(sorted, scratch_tmp, radix_hist, shift);
+            Self::tie_break_leaf_u64_in_register(
+                sorted,
+                scratch_tmp,
+                radix_hist,
+                shift,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
         }
         Self::tie_break_leaf_u64_index(
             arena,
@@ -6568,7 +6747,7 @@ impl IncrementalAccountCache {
         max_mark: u128,
         min_idx: u128,
         idx_span: u128,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> bool {
         let base_hi = (min_mark >> 64) as u64;
         let hi_span = ((max_mark >> 64) as u64).saturating_sub(base_hi);
@@ -6608,6 +6787,8 @@ impl IncrementalAccountCache {
             radix_hist,
             or_keys,
             radix_shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         let (sorted, scratch_tmp) = if in_src {
             (slice, tmp_slice)
@@ -6615,7 +6796,14 @@ impl IncrementalAccountCache {
             (tmp_slice, slice)
         };
         if radix_shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(sorted, scratch_tmp, radix_hist, radix_shift);
+            Self::tie_break_leaf_u64_in_register(
+                sorted,
+                scratch_tmp,
+                radix_hist,
+                radix_shift,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
         }
         if !packed_ok && sorted.windows(2).any(|w| w[0].0 == w[1].0) {
             let tie_min = (min_mark >> 64) << 64;
@@ -6653,7 +6841,7 @@ impl IncrementalAccountCache {
         mark_only: bool,
         min_idx: u128,
         idx_span: u128,
-        #[cfg(test)] stats: Option<&mut SampleSortTestStats>,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> bool {
         let shift = (128 - mark_span.leading_zeros()).saturating_sub(40);
         let or_keys = Self::gather_16lanes_into_leaf(arena, lanes, cnt, slice, |node| {
@@ -6666,6 +6854,8 @@ impl IncrementalAccountCache {
             radix_hist,
             or_keys,
             radix_shift,
+            #[cfg(test)]
+            stats.as_deref_mut(),
         );
         let (sorted, scratch_tmp) = if in_src {
             (slice, tmp_slice)
@@ -6673,7 +6863,14 @@ impl IncrementalAccountCache {
             (tmp_slice, slice)
         };
         if radix_shift > 0 && !fully_sorted {
-            Self::tie_break_leaf_u64_in_register(sorted, scratch_tmp, radix_hist, radix_shift);
+            Self::tie_break_leaf_u64_in_register(
+                sorted,
+                scratch_tmp,
+                radix_hist,
+                radix_shift,
+                #[cfg(test)]
+                stats.as_deref_mut(),
+            );
         }
         if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
             if !mark_only && shift == 0 {
@@ -6741,7 +6938,15 @@ impl IncrementalAccountCache {
         let in_src = if mark_span == 0 {
             if idx_span <= u64::MAX as u128 {
                 Self::gather_lanes_leaf_single_u64::<false>(
-                    arena, lanes, cnt, slice, tmp_slice, radix_hist, min_idx,
+                    arena,
+                    lanes,
+                    cnt,
+                    slice,
+                    tmp_slice,
+                    radix_hist,
+                    min_idx,
+                    #[cfg(test)]
+                    stats,
                 )
             } else {
                 Self::gather_lanes_leaf_wide_idx(
@@ -6760,7 +6965,15 @@ impl IncrementalAccountCache {
         } else if idx_span == 0 || all_index_eq_mark {
             if mark_span <= u64::MAX as u128 {
                 Self::gather_lanes_leaf_single_u64::<true>(
-                    arena, lanes, cnt, slice, tmp_slice, radix_hist, min_mark,
+                    arena,
+                    lanes,
+                    cnt,
+                    slice,
+                    tmp_slice,
+                    radix_hist,
+                    min_mark,
+                    #[cfg(test)]
+                    stats,
                 )
             } else if (mark_span >> 96) != 0 {
                 Self::gather_lanes_leaf_hi64_mark_only(
@@ -7520,46 +7733,90 @@ impl IncrementalAccountCache {
     }
 
     #[inline(never)]
+    fn link_disjoint_runs_raw_loop(
+        arena: &mut [MarkPairNode],
+        buf: &[u32],
+        runs: &[DisjointRunDesc],
+    ) -> (u32, u32) {
+        let d = buf.len();
+        let mut local_stack = [StreamAvlFrame {
+            node_idx: EMPTY_NODE,
+            right_n: 0,
+            bf: 0,
+        }; 36];
+        let (mut sp, mut cur_child, mut last_idx) = StreamAvlBuilder::init_raw(d, &mut local_stack);
+        for r in runs {
+            for &node_idx in &buf[r.start as usize..r.end as usize] {
+                StreamAvlBuilder::push_raw(
+                    &mut local_stack,
+                    &mut sp,
+                    &mut cur_child,
+                    &mut last_idx,
+                    arena,
+                    node_idx,
+                );
+            }
+        }
+        debug_assert_eq!(sp, 0);
+        let root = cur_child;
+        if root != EMPTY_NODE {
+            arena[root as usize].avl_parent = EMPTY_NODE;
+        }
+        (root, last_idx)
+    }
+
+    #[inline(never)]
     fn try_link_disjoint_runs_into_avl(
         arena: &mut [MarkPairNode],
         buf: &[u32],
         split_pos: &[u32],
-        kway_avl: &mut StreamAvlBuilder,
     ) -> Option<(u32, u32)> {
         let d = buf.len();
         let k = split_pos.len() + 1;
         debug_assert!((3..=65).contains(&k));
         let mut runs = [DisjointRunDesc { start: 0, end: 0 }; 65];
         let mut prev = 0_usize;
-        for (r, &end_u32) in split_pos.iter().enumerate() {
+        let mut rev_disjoint = true;
+        let mut prev_first = (0_u128, 0_u128);
+        let mut prev_last = (0_u128, 0_u128);
+        for r in 0..k {
+            let end = if r + 1 < k { split_pos[r] as usize } else { d };
+            let first_node = &arena[buf[prev] as usize];
+            let last_node = &arena[buf[end - 1] as usize];
+            let cur_first = (first_node.mark, first_node.index);
+            let cur_last = (last_node.mark, last_node.index);
+            if r > 0 {
+                if (cur_first < prev_first && cur_last > prev_first)
+                    || (prev_first < cur_first && prev_last > cur_first)
+                {
+                    return None;
+                }
+                rev_disjoint &= cur_last <= prev_first;
+            }
             runs[r] = DisjointRunDesc {
                 start: prev as u32,
-                end: end_u32,
+                end: end as u32,
             };
-            prev = end_u32 as usize;
+            prev_first = cur_first;
+            prev_last = cur_last;
+            prev = end;
         }
-        runs[k - 1] = DisjointRunDesc {
-            start: prev as u32,
-            end: d as u32,
-        };
-        runs[..k].sort_unstable_by_key(|r| {
-            let first = &arena[buf[r.start as usize] as usize];
-            (first.mark, first.index)
-        });
-        for w in runs[..k].windows(2) {
-            let prev_last = &arena[buf[w[0].end as usize - 1] as usize];
-            let next_first = &arena[buf[w[1].start as usize] as usize];
-            if (prev_last.mark, prev_last.index) > (next_first.mark, next_first.index) {
-                return None;
+        if rev_disjoint {
+            runs[..k].reverse();
+        } else {
+            runs[..k].sort_unstable_by_key(|r| {
+                let first = &arena[buf[r.start as usize] as usize];
+                (first.mark, first.index)
+            });
+            for w in runs[..k].windows(2) {
+                let prev_last = &arena[buf[w[0].end as usize - 1] as usize];
+                let next_first = &arena[buf[w[1].start as usize] as usize];
+                if (prev_last.mark, prev_last.index) > (next_first.mark, next_first.index) {
+                    return None;
+                }
             }
         }
-        kway_avl.reset(d);
-        for r in &runs[..k] {
-            for &node_idx in &buf[r.start as usize..r.end as usize] {
-                kway_avl.push(arena, node_idx);
-            }
-        }
-        Some(kway_avl.finish(arena))
+        Some(Self::link_disjoint_runs_raw_loop(arena, buf, &runs[..k]))
     }
 
     #[inline(never)]
@@ -7991,6 +8248,7 @@ impl IncrementalAccountCache {
             sub_lo,
             range,
             range.min_idx != range.max_idx,
+            None,
         )
     }
 
@@ -8002,6 +8260,7 @@ impl IncrementalAccountCache {
         sub_lo: usize,
         range: &SampleSortPendingRange,
         index_varies: bool,
+        #[cfg(test)] mut stats: Option<&mut SampleSortTestStats>,
     ) -> usize {
         let n = sub.len();
         let target_buckets = Self::sample_sort_target_buckets(
@@ -8093,6 +8352,12 @@ impl IncrementalAccountCache {
                     {
                         pos += 1;
                     }
+                    #[cfg(test)]
+                    if pos != orig_pos {
+                        if let Some(st) = stats.as_deref_mut() {
+                            st.mark_tie_nudge_hits += 1;
+                        }
+                    }
                 }
             }
             let cand = scratch.samples[pos];
@@ -8169,6 +8434,10 @@ impl IncrementalAccountCache {
         let idx_span = max_idx - min_idx;
         if classify_mark_only {
             if use_hi64_splitters {
+                #[cfg(test)]
+                if let Some(st) = stats {
+                    st.eytzinger_u64_hits += 1;
+                }
                 Self::build_eytzinger_pow2_with(
                     splitters,
                     &mut scratch.eytzinger_u64,
@@ -8187,6 +8456,10 @@ impl IncrementalAccountCache {
                 );
             } else if mark_span <= u64::MAX as u128 && (!is_padded || mark_span < u64::MAX as u128)
             {
+                #[cfg(test)]
+                if let Some(st) = stats {
+                    st.eytzinger_u64_hits += 1;
+                }
                 let base = min_mark;
                 Self::build_eytzinger_pow2_with(
                     splitters,
@@ -8205,6 +8478,10 @@ impl IncrementalAccountCache {
                     |node| (node.mark - base) as u64,
                 );
             } else if !is_padded || max_mark < u128::MAX {
+                #[cfg(test)]
+                if let Some(st) = stats {
+                    st.eytzinger_u128_hits += 1;
+                }
                 Self::build_eytzinger_pow2_with(
                     splitters,
                     &mut scratch.eytzinger_u128,
@@ -8235,6 +8512,10 @@ impl IncrementalAccountCache {
             && idx_span <= u64::MAX as u128
             && (!is_padded || idx_span < u64::MAX as u128)
         {
+            #[cfg(test)]
+            if let Some(st) = stats {
+                st.eytzinger_u64_hits += 1;
+            }
             let base_i = min_idx;
             Self::build_eytzinger_pow2_with(
                 splitters,
@@ -8269,6 +8550,10 @@ impl IncrementalAccountCache {
                     || mark_bits + idx_bits < 64
                     || (((mark_span as u64) << idx_bits) | (idx_span as u64)) < u64::MAX)
             {
+                #[cfg(test)]
+                if let Some(st) = stats {
+                    st.eytzinger_u64_hits += 1;
+                }
                 let base_m = min_mark;
                 let base_i = min_idx;
                 Self::build_eytzinger_pow2_with(
@@ -8295,6 +8580,10 @@ impl IncrementalAccountCache {
                     || mark_bits + idx_bits < 128
                     || ((mark_span << idx_bits) | idx_span) < u128::MAX)
             {
+                #[cfg(test)]
+                if let Some(st) = stats {
+                    st.eytzinger_u128_hits += 1;
+                }
                 let base_m = min_mark;
                 let base_i = min_idx;
                 Self::build_eytzinger_pow2_with(
@@ -8729,6 +9018,8 @@ impl IncrementalAccountCache {
                 sub_lo,
                 &range,
                 index_varies,
+                #[cfg(test)]
+                stats.as_deref_mut(),
             );
 
             if k == 0 {
@@ -8829,9 +9120,35 @@ impl IncrementalAccountCache {
     }
 
     #[inline(never)]
-    fn materialize_sort_and_link_avl(&mut self, order_state: &MaterializeOrderState) -> (u32, u32) {
-        let d = self.mark_pair_materialize_buf.len();
+    #[allow(clippy::too_many_arguments)]
+    fn sort_and_link_avl_slice(
+        arena: &mut [MarkPairNode],
+        buf: &mut [u32],
+        scratch: &mut MaterializeSortScratch,
+        min_mark: u128,
+        max_mark: u128,
+        min_index: u128,
+        max_index: u128,
+        all_index_eq_mark: bool,
+    ) -> (u32, u32) {
+        let d = buf.len();
         Self::sample_sort_mark_pairs(
+            arena,
+            buf,
+            scratch,
+            min_mark,
+            max_mark,
+            min_index,
+            max_index,
+            all_index_eq_mark,
+        );
+        let root = Self::link_sorted_mark_pair_avl(arena, buf, 0, d, EMPTY_NODE);
+        (root, buf[d - 1])
+    }
+
+    #[inline(never)]
+    fn materialize_sort_and_link_avl(&mut self, order_state: &MaterializeOrderState) -> (u32, u32) {
+        Self::sort_and_link_avl_slice(
             &mut self.mark_pair_arena,
             &mut self.mark_pair_materialize_buf,
             &mut self.materialize_scratch,
@@ -8840,47 +9157,91 @@ impl IncrementalAccountCache {
             order_state.min_index,
             order_state.max_index,
             order_state.all_index_eq_mark,
-        );
-        let root = Self::link_sorted_mark_pair_avl(
-            &mut self.mark_pair_arena,
-            &self.mark_pair_materialize_buf,
-            0,
-            d,
-            EMPTY_NODE,
-        );
-        (root, self.mark_pair_materialize_buf[d - 1])
+        )
     }
 
     #[inline(never)]
-    fn materialize_suffix_abort_into_avl(
-        &mut self,
-        rem: usize,
-        sub_min_mark: u128,
-        order_state: &MaterializeOrderState,
+    #[allow(clippy::too_many_arguments)]
+    fn link_multi_runs_into_avl(
+        arena: &mut [MarkPairNode],
+        buf: &mut [u32],
+        split_pos: &[u32],
+        scratch: &mut MaterializeSortScratch,
+        min_mark: u128,
+        max_mark: u128,
+        min_index: u128,
+        max_index: u128,
+        all_index_eq_mark: bool,
     ) -> (u32, u32) {
-        let (sub_min_i, sub_max_i) = if order_state.all_index_eq_mark {
-            (sub_min_mark, order_state.max_mark)
-        } else {
-            (order_state.min_index, order_state.max_index)
-        };
-        Self::sample_sort_mark_pairs(
-            &mut self.mark_pair_arena,
-            &mut self.mark_pair_materialize_buf[..rem],
-            &mut self.materialize_scratch,
-            sub_min_mark,
-            order_state.max_mark,
-            sub_min_i,
-            sub_max_i,
-            order_state.all_index_eq_mark,
-        );
-        for &idx in &self.mark_pair_materialize_buf[..rem] {
-            self.materialize_scratch
-                .kway_avl
-                .push(&mut self.mark_pair_arena, idx);
+        if let Some((root, top)) = Self::try_link_disjoint_runs_into_avl(arena, buf, split_pos) {
+            #[cfg(test)]
+            {
+                scratch.disjoint_runs_fast_path_hits += 1;
+            }
+            return (root, top);
         }
-        self.materialize_scratch
-            .kway_avl
-            .finish(&mut self.mark_pair_arena)
+        let d = buf.len();
+        let m = split_pos.len();
+        let mark_span = max_mark - min_mark;
+        let is_sparse = mark_span > (d as u128).saturating_mul(4);
+        match Self::try_link_kway_merge_into_avl(
+            arena,
+            buf,
+            split_pos,
+            &mut scratch.kway_heap,
+            &mut scratch.kway_avl,
+            m >= 4,
+            is_sparse,
+        ) {
+            KWayMergeOutcome::Completed { root, top } => {
+                #[cfg(test)]
+                {
+                    scratch.kway_merge_hits += 1;
+                }
+                (root, top)
+            }
+            KWayMergeOutcome::EarlyAbort => {
+                #[cfg(test)]
+                {
+                    scratch.kway_merge_aborts += 1;
+                }
+                Self::sort_and_link_avl_slice(
+                    arena,
+                    buf,
+                    scratch,
+                    min_mark,
+                    max_mark,
+                    min_index,
+                    max_index,
+                    all_index_eq_mark,
+                )
+            }
+            KWayMergeOutcome::SuffixAbort { rem, sub_min_mark } => {
+                #[cfg(test)]
+                {
+                    scratch.kway_merge_aborts += 1;
+                }
+                let (sub_min_i, sub_max_i) = if all_index_eq_mark {
+                    (sub_min_mark, max_mark)
+                } else {
+                    (min_index, max_index)
+                };
+                Self::sample_sort_mark_pairs(
+                    arena,
+                    &mut buf[..rem],
+                    scratch,
+                    sub_min_mark,
+                    max_mark,
+                    sub_min_i,
+                    sub_max_i,
+                    all_index_eq_mark,
+                );
+                for &idx in &buf[..rem] {
+                    scratch.kway_avl.push(arena, idx);
+                }
+                scratch.kway_avl.finish(arena)
+            }
+        }
     }
 
     #[inline(never)]
@@ -8918,51 +9279,20 @@ impl IncrementalAccountCache {
                     &mut self.materialize_scratch.kway_avl,
                 )
             }
-        } else if let Some((root, top)) = Self::try_link_disjoint_runs_into_avl(
-            &mut self.mark_pair_arena,
-            &self.mark_pair_materialize_buf,
-            &self.materialize_scratch.descent_pos[..m],
-            &mut self.materialize_scratch.kway_avl,
-        ) {
-            #[cfg(test)]
-            {
-                self.materialize_scratch.disjoint_runs_fast_path_hits += 1;
-            }
-            (root, top)
         } else {
-            let mark_span = order_state.max_mark - order_state.min_mark;
-            let is_sparse = mark_span > (d as u128).saturating_mul(4);
-            match Self::try_link_kway_merge_into_avl(
+            let mut splits_local = [0_u32; MAX_RUN_SPLITS];
+            splits_local[..m].copy_from_slice(&self.materialize_scratch.descent_pos[..m]);
+            Self::link_multi_runs_into_avl(
                 &mut self.mark_pair_arena,
                 &mut self.mark_pair_materialize_buf,
-                &self.materialize_scratch.descent_pos[..m],
-                &mut self.materialize_scratch.kway_heap,
-                &mut self.materialize_scratch.kway_avl,
-                m >= 4,
-                is_sparse,
-            ) {
-                KWayMergeOutcome::Completed { root, top } => {
-                    #[cfg(test)]
-                    {
-                        self.materialize_scratch.kway_merge_hits += 1;
-                    }
-                    (root, top)
-                }
-                KWayMergeOutcome::EarlyAbort => {
-                    #[cfg(test)]
-                    {
-                        self.materialize_scratch.kway_merge_aborts += 1;
-                    }
-                    self.materialize_sort_and_link_avl(order_state)
-                }
-                KWayMergeOutcome::SuffixAbort { rem, sub_min_mark } => {
-                    #[cfg(test)]
-                    {
-                        self.materialize_scratch.kway_merge_aborts += 1;
-                    }
-                    self.materialize_suffix_abort_into_avl(rem, sub_min_mark, order_state)
-                }
-            }
+                &splits_local[..m],
+                &mut self.materialize_scratch,
+                order_state.min_mark,
+                order_state.max_mark,
+                order_state.min_index,
+                order_state.max_index,
+                order_state.all_index_eq_mark,
+            )
         }
     }
 
@@ -17158,8 +17488,168 @@ mod tests {
         }
     }
 
+    #[cfg(not(debug_assertions))]
+    fn kway_test_randruns(k: usize, n: usize, seed: u64) -> Vec<(u128, u128)> {
+        let mut runs = vec![Vec::new(); k];
+        for i in 0..n {
+            let r = (IncrementalAccountCache::sample_sort_mix64((i as u64) ^ seed) as usize) % k;
+            let m = 100 + (i as u128);
+            runs[r].push((m, m));
+        }
+        let mut v = Vec::with_capacity(n);
+        for run in runs {
+            v.extend(run);
+        }
+        v
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn kway_test_teethalt_64(n: usize) -> Vec<(u128, u128)> {
+        let t = 64_usize;
+        let per = n / t;
+        let mut v = Vec::with_capacity(per * t);
+        for r in 0..t {
+            for lvl in 0..per {
+                let phase = if (lvl & 1) == 0 { r } else { (t - 1) - r };
+                let m = 100 + (lvl * t + phase) as u128;
+                v.push((m, m));
+            }
+        }
+        v
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn kway_test_lateabort(pct: usize, t: usize, n: usize) -> Vec<(u128, u128)> {
+        let raw_prefix = (n * pct) / 100;
+        let rem = n - raw_prefix;
+        let per = rem / t;
+        let tail_len = per * t;
+        let prefix_len = n - tail_len;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..prefix_len {
+            let m = 100 + (i as u128);
+            v.push((m, m));
+        }
+        for r in 0..t {
+            for lvl in 0..per {
+                let m = 100 + (prefix_len + lvl * t + r) as u128;
+                v.push((m, m));
+            }
+        }
+        v
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn kway_test_teeth(t: usize, n: usize) -> Vec<(u128, u128)> {
+        let per = n / t;
+        let mut v = Vec::with_capacity(per * t);
+        for r in 0..t {
+            for lvl in 0..per {
+                let m = 100 + (lvl * t + r) as u128;
+                v.push((m, m));
+            }
+        }
+        v
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn kway_test_teeth_exact(t: usize, n: usize, step: u128) -> Vec<(u128, u128)> {
+        let mut v = Vec::with_capacity(n);
+        let base_per = n / t;
+        let extra = n % t;
+        for r in 0..t {
+            let cnt = base_per + usize::from(r < extra);
+            for lvl in 0..cnt {
+                let m = 100 + ((lvl * t + r) as u128) * step;
+                v.push((m, m));
+            }
+        }
+        v
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn kway_test_long16short48(n: usize) -> Vec<(u128, u128)> {
+        let short_runs = 48_usize;
+        let short_len = 64_usize.min((n / 2) / short_runs);
+        let short_total = short_runs * short_len;
+        let long_per = (n - short_total) / 16;
+        let mut v = Vec::with_capacity(n);
+        for r in 0..16_usize {
+            for lvl in 0..long_per {
+                let m = 100 + ((lvl * 16 + r) * 2) as u128;
+                v.push((m, m));
+            }
+        }
+        for sr in 0..short_runs {
+            for j in 0..short_len {
+                let m = 100 + ((j * short_runs + sr) * 2 + 1) as u128;
+                v.push((m, m));
+            }
+        }
+        v
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn kway_test_long1_short63x64(n: usize) -> Vec<(u128, u128)> {
+        let short_runs = 63_usize;
+        let short_len = 64_usize.min((n / 2) / short_runs);
+        let long_len = n - short_runs * short_len;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..long_len {
+            let m = 100 + (i as u128) * 2;
+            v.push((m, m));
+        }
+        for sr in 0..short_runs {
+            for j in 0..short_len {
+                let m = 100 + ((j * short_runs + sr) * 2 + 1) as u128;
+                v.push((m, m));
+            }
+        }
+        v
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn kway_test_burst64_f660(n: usize) -> Vec<(u128, u128)> {
+        let t = 64_usize;
+        let raw_prefix = (n * 660) / 1000;
+        let rem = n - raw_prefix;
+        let per = rem / t;
+        let tail_len = per * t;
+        let prefix_len = n - tail_len;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..prefix_len {
+            let m = 100 + (i as u128);
+            v.push((m, m));
+        }
+        for r in 0..t {
+            for lvl in 0..per {
+                let m = 100 + (prefix_len + lvl * t + r) as u128;
+                v.push((m, m));
+            }
+        }
+        v
+    }
+
+    fn kway_test_burst_sparse(t: usize, burst_len: usize, n: usize) -> Vec<(u128, u128)> {
+        let total_burst = t * burst_len;
+        let prefix_len = n - total_burst;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..prefix_len {
+            let m = 100 + (i as u128) * 10;
+            v.push((m, m));
+        }
+        for r in 0..t {
+            for lvl in 0..burst_len {
+                let m = 100 + ((prefix_len + lvl * t + r) as u128) * 10;
+                v.push((m, m));
+            }
+        }
+        v
+    }
+
     #[test]
     fn issue193_r21_kway_budget_counters_and_parity() {
+        let _read_guard = unit_perf_read_guard();
         let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
         let sem = FillSubsetSemantics::WorstCaseFillSubset;
         let ft = FeeTreatment::Adr0014;
@@ -17351,186 +17841,7 @@ mod tests {
             check_case("long16short48", &v, 0, 1);
         }
 
-        let gen_randruns = |k: usize, n: usize, seed: u64| -> Vec<(u128, u128)> {
-            let mut runs = vec![Vec::new(); k];
-            for i in 0..n {
-                let r =
-                    (IncrementalAccountCache::sample_sort_mix64((i as u64) ^ seed) as usize) % k;
-                let m = 100 + (i as u128);
-                runs[r].push((m, m));
-            }
-            let mut v = Vec::with_capacity(n);
-            for run in runs {
-                v.extend(run);
-            }
-            v
-        };
-        let gen_teethalt_64 = |n: usize| -> Vec<(u128, u128)> {
-            let t = 64_usize;
-            let per = n / t;
-            let mut v = Vec::with_capacity(per * t);
-            for r in 0..t {
-                for lvl in 0..per {
-                    let phase = if (lvl & 1) == 0 { r } else { (t - 1) - r };
-                    let m = 100 + (lvl * t + phase) as u128;
-                    v.push((m, m));
-                }
-            }
-            v
-        };
-        let gen_lateabort = |pct: usize, t: usize, n: usize| -> Vec<(u128, u128)> {
-            let raw_prefix = (n * pct) / 100;
-            let rem = n - raw_prefix;
-            let per = rem / t;
-            let tail_len = per * t;
-            let prefix_len = n - tail_len;
-            let mut v = Vec::with_capacity(n);
-            for i in 0..prefix_len {
-                let m = 100 + (i as u128);
-                v.push((m, m));
-            }
-            for r in 0..t {
-                for lvl in 0..per {
-                    let m = 100 + (prefix_len + lvl * t + r) as u128;
-                    v.push((m, m));
-                }
-            }
-            v
-        };
-
-        let gen_teeth = |t: usize, n: usize| -> Vec<(u128, u128)> {
-            let per = n / t;
-            let mut v = Vec::with_capacity(per * t);
-            for r in 0..t {
-                for lvl in 0..per {
-                    let m = 100 + (lvl * t + r) as u128;
-                    v.push((m, m));
-                }
-            }
-            v
-        };
-        let gen_long16short48 = |n: usize| -> Vec<(u128, u128)> {
-            let short_runs = 48_usize;
-            let short_len = 64_usize.min((n / 2) / short_runs);
-            let short_total = short_runs * short_len;
-            let long_per = (n - short_total) / 16;
-            let mut v = Vec::with_capacity(n);
-            for r in 0..16_usize {
-                for lvl in 0..long_per {
-                    let m = 100 + ((lvl * 16 + r) * 2) as u128;
-                    v.push((m, m));
-                }
-            }
-            for sr in 0..short_runs {
-                for j in 0..short_len {
-                    let m = 100 + ((j * short_runs + sr) * 2 + 1) as u128;
-                    v.push((m, m));
-                }
-            }
-            v
-        };
-        let gen_long1_short63x64 = |n: usize| -> Vec<(u128, u128)> {
-            let short_runs = 63_usize;
-            let short_len = 64_usize.min((n / 2) / short_runs);
-            let long_len = n - short_runs * short_len;
-            let mut v = Vec::with_capacity(n);
-            for i in 0..long_len {
-                let m = 100 + (i as u128) * 2;
-                v.push((m, m));
-            }
-            for sr in 0..short_runs {
-                for j in 0..short_len {
-                    let m = 100 + ((j * short_runs + sr) * 2 + 1) as u128;
-                    v.push((m, m));
-                }
-            }
-            v
-        };
-        let gen_burst64_f660 = |n: usize| -> Vec<(u128, u128)> {
-            let t = 64_usize;
-            let raw_prefix = (n * 660) / 1000;
-            let rem = n - raw_prefix;
-            let per = rem / t;
-            let tail_len = per * t;
-            let prefix_len = n - tail_len;
-            let mut v = Vec::with_capacity(n);
-            for i in 0..prefix_len {
-                let m = 100 + (i as u128);
-                v.push((m, m));
-            }
-            for r in 0..t {
-                for lvl in 0..per {
-                    let m = 100 + (prefix_len + lvl * t + r) as u128;
-                    v.push((m, m));
-                }
-            }
-            v
-        };
-
-        // R22-P01/R22-P02: small-d (2k, 3k, 10k) parity and abort counters.
-        for &d_small in &[2_000_usize, 3_000, 10_000] {
-            check_case(
-                &format!("teeth_t65_d{d_small}"),
-                &gen_teeth(65, d_small),
-                0,
-                1,
-            );
-            check_case(
-                &format!("long16short48_d{d_small}"),
-                &gen_long16short48(d_small),
-                0,
-                1,
-            );
-            check_case(
-                &format!("burst64_f660_d{d_small}"),
-                &gen_burst64_f660(d_small),
-                0,
-                1,
-            );
-            check_case(
-                &format!("long1_short63x64_d{d_small}"),
-                &gen_long1_short63x64(d_small),
-                0,
-                1,
-            );
-        }
-
-        // randruns_5 across multiple seeds, randruns_8, randruns_12, randruns_16 -> abort (hits=0, aborts=1)
-        for &seed in &[
-            0x5241_4E44_0001_u64,
-            0x5241_4E44_0002_u64,
-            0x5241_4E44_0003_u64,
-            0x5241_4E44_0004_u64,
-            0x5241_4E44_0005_u64,
-        ] {
-            let v = gen_randruns(5, d_kway, seed);
-            check_case(&format!("randruns_5_seed_{seed:#x}"), &v, 0, 1);
-        }
-        for &k in &[8_usize, 12, 16] {
-            let v = gen_randruns(k, d_kway, 0x5241_4E44_u64 ^ (k as u64));
-            check_case(&format!("randruns_{k}"), &v, 0, 1);
-        }
-        check_case("teethalt_64", &gen_teethalt_64(d_kway), 0, 1);
-        check_case("lateabort_74_16", &gen_lateabort(74, 16, d_kway), 0, 1);
-        check_case("lateabort_50_8", &gen_lateabort(50, 8, d_kway), 0, 1);
-        check_case("lateabort_98_16", &gen_lateabort(98, 16, d_kway), 1, 0);
-
-        let gen_burst_sparse = |t: usize, burst_len: usize, n: usize| -> Vec<(u128, u128)> {
-            let total_burst = t * burst_len;
-            let prefix_len = n - total_burst;
-            let mut v = Vec::with_capacity(n);
-            for i in 0..prefix_len {
-                let m = 100 + (i as u128) * 10;
-                v.push((m, m));
-            }
-            for r in 0..t {
-                for lvl in 0..burst_len {
-                    let m = 100 + ((prefix_len + lvl * t + r) as u128) * 10;
-                    v.push((m, m));
-                }
-            }
-            v
-        };
+        let gen_burst_sparse = kway_test_burst_sparse;
         // R23-05/06/09: sparse teeth_8_2/16_2/burst_16_400/lateteeth_70_8/blocks_64_100 +
         // earlyteeth_70_16/70_64 complete via k-way merge (hits == 1, aborts == 0).
         {
@@ -17687,6 +17998,9 @@ mod tests {
 
         #[cfg(not(debug_assertions))]
         {
+            let gen_randruns = kway_test_randruns;
+            let gen_teeth = kway_test_teeth;
+            let gen_burst64_f660 = kway_test_burst64_f660;
             let gen_teeth_exact = |t: usize, n: usize, step: u128| -> Vec<(u128, u128)> {
                 let mut v = Vec::with_capacity(n);
                 let base_per = n / t;
@@ -17826,187 +18140,130 @@ mod tests {
                     .collect();
                 check_case(&format!("teeth_16_1_sparse_d{d_sparse}"), &sparse_t16, 0, 1);
             }
+        }
+    }
 
-            let _unit_perf_guard = unit_perf_write_guard();
-            let d_perf = 100_000_usize;
-            let mut scratch = MaterializeSortScratch::default();
-            scratch.ensure_full_reserved();
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn issue193_r21_kway_budget_perf_guards() {
+        let gen_teeth = kway_test_teeth;
+        let gen_teeth_exact = kway_test_teeth_exact;
+        let gen_long16short48 = kway_test_long16short48;
+        let gen_long1_short63x64 = kway_test_long1_short63x64;
+        let gen_burst64_f660 = kway_test_burst64_f660;
+        let gen_randruns = kway_test_randruns;
+        let gen_teethalt_64 = kway_test_teethalt_64;
+        let gen_lateabort = kway_test_lateabort;
+        let gen_burst_sparse = kway_test_burst_sparse;
 
-            let prep_kway = |pairs: &[(u128, u128)]| {
-                let n = pairs.len();
-                let arena: Vec<MarkPairNode> = pairs
-                    .iter()
-                    .map(|&(mark, index)| MarkPairNode {
-                        mark,
-                        index,
-                        count: 1,
-                        line_idx_and_bf: 0,
-                        avl_left: EMPTY_NODE,
-                        avl_right: EMPTY_NODE,
-                        avl_parent: EMPTY_NODE,
-                        bucket_prev: EMPTY_NODE,
-                        bucket_next: EMPTY_NODE,
-                    })
-                    .collect();
-                let buf: Vec<u32> = (0..u32::try_from(n).unwrap()).collect();
-                let mut splits = Vec::new();
-                let mut mm = u128::MAX;
-                let mut xm = 0_u128;
-                let mut mi = u128::MAX;
-                let mut xi = 0_u128;
-                let mut all_eq = true;
-                for i in 0..n {
-                    let (m, idx) = pairs[i];
-                    mm = mm.min(m);
-                    xm = xm.max(m);
-                    mi = mi.min(idx);
-                    xi = xi.max(idx);
-                    all_eq &= m == idx;
-                    if i > 0 && pairs[i - 1] > pairs[i] {
-                        splits.push(i as u32);
-                    }
-                }
-                (arena, buf, splits, mm, xm, mi, xi, all_eq)
-            };
+        let _unit_perf_guard = unit_perf_write_guard();
+        let d_perf = 100_000_usize;
+        let mut scratch = MaterializeSortScratch::default();
+        scratch.ensure_full_reserved();
 
-            let run_budgeted = |arena: &mut Vec<MarkPairNode>,
-                                buf: &mut Vec<u32>,
-                                splits: &[u32],
-                                scratch: &mut MaterializeSortScratch,
-                                mm: u128,
-                                xm: u128,
-                                mi: u128,
-                                xi: u128,
-                                all_eq: bool| {
-                let n = buf.len();
-                let is_sparse = xm.saturating_sub(mm) > (n as u128).saturating_mul(4);
-                match IncrementalAccountCache::try_link_kway_merge_into_avl(
-                    arena,
-                    buf,
-                    splits,
-                    &mut scratch.kway_heap,
-                    &mut scratch.kway_avl,
-                    true,
-                    is_sparse,
-                ) {
-                    KWayMergeOutcome::Completed { root, top } => {
-                        std::hint::black_box((root, top));
-                    }
-                    KWayMergeOutcome::EarlyAbort => {
-                        IncrementalAccountCache::sample_sort_mark_pairs(
-                            arena, buf, scratch, mm, xm, mi, xi, all_eq,
-                        );
-                        let root = IncrementalAccountCache::link_sorted_mark_pair_avl(
-                            arena, buf, 0, n, EMPTY_NODE,
-                        );
-                        std::hint::black_box((root, buf[n - 1]));
-                    }
-                    KWayMergeOutcome::SuffixAbort { rem, sub_min_mark } => {
-                        let (sub_min_i, sub_max_i) =
-                            if all_eq { (sub_min_mark, xm) } else { (mi, xi) };
-                        IncrementalAccountCache::sample_sort_mark_pairs(
-                            arena,
-                            &mut buf[..rem],
-                            scratch,
-                            sub_min_mark,
-                            xm,
-                            sub_min_i,
-                            sub_max_i,
-                            all_eq,
-                        );
-                        for &idx in &buf[..rem] {
-                            scratch.kway_avl.push(arena, idx);
-                        }
-                        let res = scratch.kway_avl.finish(arena);
-                        std::hint::black_box(res);
-                    }
-                }
-            };
-
-            for &d_small in &[2_000_usize, 3_000, 10_000] {
-                let small_cases = [
-                    ("teeth_t65", gen_teeth(65, d_small)),
-                    ("long16short48", gen_long16short48(d_small)),
-                    ("burst64_f660", gen_burst64_f660(d_small)),
-                    ("long1_short63x64", gen_long1_short63x64(d_small)),
-                ];
-                for (label, pairs) in small_cases {
-                    let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(&pairs);
-                    let n = init_buf.len();
-                    let mut buf = init_buf.clone();
-                    let mut ratios = Vec::with_capacity(11);
-                    for _ in 0..11_usize {
-                        buf.copy_from_slice(&init_buf);
-                        let t0 = std::time::Instant::now();
-                        run_budgeted(
-                            &mut arena,
-                            &mut buf,
-                            &splits,
-                            &mut scratch,
-                            mm,
-                            xm,
-                            mi,
-                            xi,
-                            all_eq,
-                        );
-                        let t_b = t0.elapsed().as_nanos();
-
-                        buf.copy_from_slice(&init_buf);
-                        let t1 = std::time::Instant::now();
-                        IncrementalAccountCache::sample_sort_mark_pairs(
-                            &mut arena,
-                            &mut buf,
-                            &mut scratch,
-                            mm,
-                            xm,
-                            mi,
-                            xi,
-                            all_eq,
-                        );
-                        let root = IncrementalAccountCache::link_sorted_mark_pair_avl(
-                            &mut arena, &buf, 0, n, EMPTY_NODE,
-                        );
-                        std::hint::black_box(root);
-                        let t_s = t1.elapsed().as_nanos();
-                        ratios.push((t_b * 1_000) / t_s.max(1));
-                    }
-                    ratios.sort_unstable();
-                    let med_ratio = ratios[5];
-                    eprintln!(
-                        "R22-P01/P02 {label} d={d_small}: paired_med={:.3}x",
-                        med_ratio as f64 / 1_000.0
-                    );
-                    assert!(
-                        med_ratio <= 1_150,
-                        "R22-P01/P02 {label} d={d_small}: paired median ratio ({:.3}x) > 1.150x forced sample sort",
-                        med_ratio as f64 / 1_000.0
-                    );
+        let prep_kway = |pairs: &[(u128, u128)]| {
+            let n = pairs.len();
+            let arena: Vec<MarkPairNode> = pairs
+                .iter()
+                .map(|&(mark, index)| MarkPairNode {
+                    mark,
+                    index,
+                    count: 1,
+                    line_idx_and_bf: 0,
+                    avl_left: EMPTY_NODE,
+                    avl_right: EMPTY_NODE,
+                    avl_parent: EMPTY_NODE,
+                    bucket_prev: EMPTY_NODE,
+                    bucket_next: EMPTY_NODE,
+                })
+                .collect();
+            let buf: Vec<u32> = (0..u32::try_from(n).unwrap()).collect();
+            let mut splits = Vec::new();
+            let mut mm = u128::MAX;
+            let mut xm = 0_u128;
+            let mut mi = u128::MAX;
+            let mut xi = 0_u128;
+            let mut all_eq = true;
+            for i in 0..n {
+                let (m, idx) = pairs[i];
+                mm = mm.min(m);
+                xm = xm.max(m);
+                mi = mi.min(idx);
+                xi = xi.max(idx);
+                all_eq &= m == idx;
+                if i > 0 && pairs[i - 1] > pairs[i] {
+                    splits.push(i as u32);
                 }
             }
+            (arena, buf, splits, mm, xm, mi, xi, all_eq)
+        };
 
-            let cases = [
-                (
-                    "randruns_8",
-                    gen_randruns(8, d_perf, 0x5241_4E44_u64 ^ 8),
-                    false,
-                ),
-                (
-                    "randruns_16",
-                    gen_randruns(16, d_perf, 0x5241_4E44_u64 ^ 16),
-                    false,
-                ),
-                ("teethalt_64", gen_teethalt_64(d_perf), false),
-                ("lateabort_74_16", gen_lateabort(74, 16, d_perf), true),
+        let run_budgeted = |arena: &mut Vec<MarkPairNode>,
+                            buf: &mut Vec<u32>,
+                            splits: &[u32],
+                            scratch: &mut MaterializeSortScratch,
+                            mm: u128,
+                            xm: u128,
+                            mi: u128,
+                            xi: u128,
+                            all_eq: bool| {
+            let n = buf.len();
+            let is_sparse = xm.saturating_sub(mm) > (n as u128).saturating_mul(4);
+            match IncrementalAccountCache::try_link_kway_merge_into_avl(
+                arena,
+                buf,
+                splits,
+                &mut scratch.kway_heap,
+                &mut scratch.kway_avl,
+                true,
+                is_sparse,
+            ) {
+                KWayMergeOutcome::Completed { root, top } => {
+                    std::hint::black_box((root, top));
+                }
+                KWayMergeOutcome::EarlyAbort => {
+                    IncrementalAccountCache::sample_sort_mark_pairs(
+                        arena, buf, scratch, mm, xm, mi, xi, all_eq,
+                    );
+                    let root = IncrementalAccountCache::link_sorted_mark_pair_avl(
+                        arena, buf, 0, n, EMPTY_NODE,
+                    );
+                    std::hint::black_box((root, buf[n - 1]));
+                }
+                KWayMergeOutcome::SuffixAbort { rem, sub_min_mark } => {
+                    let (sub_min_i, sub_max_i) = if all_eq { (sub_min_mark, xm) } else { (mi, xi) };
+                    IncrementalAccountCache::sample_sort_mark_pairs(
+                        arena,
+                        &mut buf[..rem],
+                        scratch,
+                        sub_min_mark,
+                        xm,
+                        sub_min_i,
+                        sub_max_i,
+                        all_eq,
+                    );
+                    for &idx in &buf[..rem] {
+                        scratch.kway_avl.push(arena, idx);
+                    }
+                    let res = scratch.kway_avl.finish(arena);
+                    std::hint::black_box(res);
+                }
+            }
+        };
+
+        for &d_small in &[2_000_usize, 3_000, 10_000] {
+            let small_cases = [
+                ("teeth_t65", gen_teeth(65, d_small)),
+                ("long16short48", gen_long16short48(d_small)),
+                ("burst64_f660", gen_burst64_f660(d_small)),
+                ("long1_short63x64", gen_long1_short63x64(d_small)),
             ];
-            for (label, pairs, check_unbudgeted) in cases {
+            for (label, pairs) in small_cases {
                 let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(&pairs);
                 let n = init_buf.len();
                 let mut buf = init_buf.clone();
-                let mut budgeted_min = u128::MAX;
-                let mut ss_link_min = u128::MAX;
-                let mut unbudgeted_min = u128::MAX;
-
-                for _ in 0..7_usize {
+                let mut ratios = Vec::with_capacity(11);
+                for _ in 0..11_usize {
                     buf.copy_from_slice(&init_buf);
                     let t0 = std::time::Instant::now();
                     run_budgeted(
@@ -18020,7 +18277,7 @@ mod tests {
                         xi,
                         all_eq,
                     );
-                    budgeted_min = budgeted_min.min(t0.elapsed().as_nanos());
+                    let t_b = t0.elapsed().as_nanos();
 
                     buf.copy_from_slice(&init_buf);
                     let t1 = std::time::Instant::now();
@@ -18038,220 +18295,83 @@ mod tests {
                         &mut arena, &buf, 0, n, EMPTY_NODE,
                     );
                     std::hint::black_box(root);
-                    ss_link_min = ss_link_min.min(t1.elapsed().as_nanos());
-
-                    if check_unbudgeted {
-                        buf.copy_from_slice(&init_buf);
-                        let t2 = std::time::Instant::now();
-                        let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                            &mut arena,
-                            &mut buf,
-                            &splits,
-                            &mut scratch.kway_heap,
-                            &mut scratch.kway_avl,
-                            false,
-                            false,
-                        );
-                        if let KWayMergeOutcome::Completed { root, top } = res {
-                            std::hint::black_box((root, top));
-                        }
-                        unbudgeted_min = unbudgeted_min.min(t2.elapsed().as_nanos());
-                    }
-                }
-                eprintln!(
-                    "R22-01/02 {label} d={d_perf}: budgeted={budgeted_min} ns, ss_link={ss_link_min} ns, unbudgeted={unbudgeted_min} ns, ratio={:.3}x",
-                    (budgeted_min as f64) / (ss_link_min.max(1) as f64)
-                );
-                if check_unbudgeted {
-                    let best_ref = ss_link_min.min(unbudgeted_min);
-                    assert!(
-                        budgeted_min.saturating_mul(100) <= best_ref.saturating_mul(110),
-                        "R22-02 {label}: budgeted ({budgeted_min} ns) > 1.10x min(ss_link={ss_link_min}, unbudgeted={unbudgeted_min})"
-                    );
-                } else {
-                    assert!(
-                        budgeted_min.saturating_mul(100) < ss_link_min.saturating_mul(115),
-                        "R22-01 {label}: budgeted ({budgeted_min} ns) >= 1.15x ss_link ({ss_link_min} ns)"
-                    );
-                }
-            }
-
-            // R24-06: completed budgeted k-way merge vs unbudgeted merge on displaced_16 (<= 1.120x).
-            for &(d_kway_perf, iters) in &[(10_000_usize, 15_usize), (1_000_000_usize, 7_usize)] {
-                let mut pairs: Vec<(u128, u128)> = (0..d_kway_perf)
-                    .map(|i| {
-                        let s = 100 + (i as u128) * 10;
-                        (s, s)
-                    })
-                    .collect();
-                for j in 0..15_usize {
-                    let pos = (j + 1) * (d_kway_perf / 16);
-                    let tmp = pairs.remove(pos);
-                    pairs.insert(pos - 4, tmp);
-                }
-                let (mut arena, init_buf, splits, _, _, _, _, _) = prep_kway(&pairs);
-                let mut buf = init_buf.clone();
-                // 1 untimed warmup before alternating (on, off) / (off, on) iterations.
-                buf.copy_from_slice(&init_buf);
-                let res_warm = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                    &mut arena,
-                    &mut buf,
-                    &splits,
-                    &mut scratch.kway_heap,
-                    &mut scratch.kway_avl,
-                    true,
-                    true,
-                );
-                assert!(
-                    matches!(res_warm, KWayMergeOutcome::Completed { .. }),
-                    "R24-06 displaced_16 d={d_kway_perf} must complete budgeted k-way merge"
-                );
-                buf.copy_from_slice(&init_buf);
-                let res_warm_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                    &mut arena,
-                    &mut buf,
-                    &splits,
-                    &mut scratch.kway_heap,
-                    &mut scratch.kway_avl,
-                    false,
-                    false,
-                );
-                if let KWayMergeOutcome::Completed { root, top } = res_warm_off {
-                    std::hint::black_box((root, top));
-                }
-                let mut ratios = Vec::with_capacity(iters);
-                for iter in 0..iters {
-                    let (dt_on, dt_off) = if (iter & 1) == 0 {
-                        buf.copy_from_slice(&init_buf);
-                        let t_on = std::time::Instant::now();
-                        let res_on = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                            &mut arena,
-                            &mut buf,
-                            &splits,
-                            &mut scratch.kway_heap,
-                            &mut scratch.kway_avl,
-                            true,
-                            true,
-                        );
-                        let dt_on = t_on.elapsed().as_nanos();
-                        assert!(
-                            matches!(res_on, KWayMergeOutcome::Completed { .. }),
-                            "R24-06 displaced_16 d={d_kway_perf} must complete budgeted k-way merge"
-                        );
-
-                        buf.copy_from_slice(&init_buf);
-                        let t_off = std::time::Instant::now();
-                        let res_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                            &mut arena,
-                            &mut buf,
-                            &splits,
-                            &mut scratch.kway_heap,
-                            &mut scratch.kway_avl,
-                            false,
-                            false,
-                        );
-                        let dt_off = t_off.elapsed().as_nanos();
-                        if let KWayMergeOutcome::Completed { root, top } = res_off {
-                            std::hint::black_box((root, top));
-                        }
-                        (dt_on, dt_off)
-                    } else {
-                        buf.copy_from_slice(&init_buf);
-                        let t_off = std::time::Instant::now();
-                        let res_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                            &mut arena,
-                            &mut buf,
-                            &splits,
-                            &mut scratch.kway_heap,
-                            &mut scratch.kway_avl,
-                            false,
-                            false,
-                        );
-                        let dt_off = t_off.elapsed().as_nanos();
-                        if let KWayMergeOutcome::Completed { root, top } = res_off {
-                            std::hint::black_box((root, top));
-                        }
-
-                        buf.copy_from_slice(&init_buf);
-                        let t_on = std::time::Instant::now();
-                        let res_on = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                            &mut arena,
-                            &mut buf,
-                            &splits,
-                            &mut scratch.kway_heap,
-                            &mut scratch.kway_avl,
-                            true,
-                            true,
-                        );
-                        let dt_on = t_on.elapsed().as_nanos();
-                        assert!(
-                            matches!(res_on, KWayMergeOutcome::Completed { .. }),
-                            "R24-06 displaced_16 d={d_kway_perf} must complete budgeted k-way merge"
-                        );
-                        (dt_on, dt_off)
-                    };
-                    ratios.push((dt_on * 1_000) / dt_off.max(1));
+                    let t_s = t1.elapsed().as_nanos();
+                    ratios.push((t_b * 1_000) / t_s.max(1));
                 }
                 ratios.sort_unstable();
-                let med_ratio = ratios[iters / 2];
+                let med_ratio = ratios[5];
                 eprintln!(
-                    "R24-06 displaced_16 d={d_kway_perf}: on/off paired_med={:.3}x",
+                    "R22-P01/P02 {label} d={d_small}: paired_med={:.3}x",
                     med_ratio as f64 / 1_000.0
                 );
                 assert!(
-                    med_ratio <= 1_120,
-                    "R24-06 displaced_16 d={d_kway_perf}: completed budgeted k-way on/off paired_med={:.3}x > 1.120x",
+                    med_ratio <= 1_150,
+                    "R22-P01/P02 {label} d={d_small}: paired median ratio ({:.3}x) > 1.150x forced sample sort",
                     med_ratio as f64 / 1_000.0
                 );
             }
+        }
 
-            // R24-02 (#208): disp16, disp64 (shifts 4, 16, half-run), and lateteeth64x74 at d = 3,000 and 8,192
-            // must stay <= 1.150x forced k-way.
-            let gen_disp_sparse = |runs_k: usize, n: usize, shift: usize| -> Vec<(u128, u128)> {
-                let mut pairs: Vec<(u128, u128)> = (0..n)
-                    .map(|i| {
-                        let s = 100 + (i as u128) * 10;
-                        (s, s)
-                    })
-                    .collect();
-                for j in 0..(runs_k - 1) {
-                    let pos = (j + 1) * (n / runs_k);
-                    let tmp = pairs.remove(pos);
-                    pairs.insert(pos.saturating_sub(shift), tmp);
-                }
-                pairs
-            };
-            for &d_pre in &[3_000_usize, 8_192] {
-                let h16 = (d_pre / 16) / 2;
-                let h64 = (d_pre / 64) / 2;
-                let mut r24_02_cases: Vec<(String, Vec<(u128, u128)>)> = Vec::new();
-                for &(runs_k, half) in &[(16_usize, h16), (64_usize, h64)] {
-                    for &shift in &[4_usize, 16, half] {
-                        r24_02_cases.push((
-                            format!("disp{runs_k}_s{shift}"),
-                            gen_disp_sparse(runs_k, d_pre, shift),
-                        ));
-                    }
-                }
-                r24_02_cases.push(("lateteeth64x74".to_string(), gen_lateabort(74, 64, d_pre)));
-                for (label, pairs) in r24_02_cases {
-                    let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(&pairs);
-                    let mut buf = init_buf.clone();
-                    // 1 untimed warmup before alternating iterations.
+        let cases = [
+            (
+                "randruns_8",
+                gen_randruns(8, d_perf, 0x5241_4E44_u64 ^ 8),
+                false,
+            ),
+            (
+                "randruns_16",
+                gen_randruns(16, d_perf, 0x5241_4E44_u64 ^ 16),
+                false,
+            ),
+            ("teethalt_64", gen_teethalt_64(d_perf), false),
+            ("lateabort_74_16", gen_lateabort(74, 16, d_perf), true),
+        ];
+        for (label, pairs, check_unbudgeted) in cases {
+            let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(&pairs);
+            let n = init_buf.len();
+            let mut buf = init_buf.clone();
+            let mut budgeted_min = u128::MAX;
+            let mut ss_link_min = u128::MAX;
+            let mut unbudgeted_min = u128::MAX;
+
+            for _ in 0..7_usize {
+                buf.copy_from_slice(&init_buf);
+                let t0 = std::time::Instant::now();
+                run_budgeted(
+                    &mut arena,
+                    &mut buf,
+                    &splits,
+                    &mut scratch,
+                    mm,
+                    xm,
+                    mi,
+                    xi,
+                    all_eq,
+                );
+                budgeted_min = budgeted_min.min(t0.elapsed().as_nanos());
+
+                buf.copy_from_slice(&init_buf);
+                let t1 = std::time::Instant::now();
+                IncrementalAccountCache::sample_sort_mark_pairs(
+                    &mut arena,
+                    &mut buf,
+                    &mut scratch,
+                    mm,
+                    xm,
+                    mi,
+                    xi,
+                    all_eq,
+                );
+                let root = IncrementalAccountCache::link_sorted_mark_pair_avl(
+                    &mut arena, &buf, 0, n, EMPTY_NODE,
+                );
+                std::hint::black_box(root);
+                ss_link_min = ss_link_min.min(t1.elapsed().as_nanos());
+
+                if check_unbudgeted {
                     buf.copy_from_slice(&init_buf);
-                    run_budgeted(
-                        &mut arena,
-                        &mut buf,
-                        &splits,
-                        &mut scratch,
-                        mm,
-                        xm,
-                        mi,
-                        xi,
-                        all_eq,
-                    );
-                    buf.copy_from_slice(&init_buf);
-                    let res_warm = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                    let t2 = std::time::Instant::now();
+                    let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
                         &mut arena,
                         &mut buf,
                         &splits,
@@ -18260,269 +18380,192 @@ mod tests {
                         false,
                         false,
                     );
-                    if let KWayMergeOutcome::Completed { root, top } = res_warm {
+                    if let KWayMergeOutcome::Completed { root, top } = res {
                         std::hint::black_box((root, top));
                     }
-                    let mut ratios = Vec::with_capacity(11);
-                    for iter in 0..11_usize {
-                        let (dt_on, dt_off) = if (iter & 1) == 0 {
-                            buf.copy_from_slice(&init_buf);
-                            let t0 = std::time::Instant::now();
-                            run_budgeted(
-                                &mut arena,
-                                &mut buf,
-                                &splits,
-                                &mut scratch,
-                                mm,
-                                xm,
-                                mi,
-                                xi,
-                                all_eq,
-                            );
-                            let dt_on = t0.elapsed().as_nanos();
-
-                            buf.copy_from_slice(&init_buf);
-                            let t1 = std::time::Instant::now();
-                            let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                                &mut arena,
-                                &mut buf,
-                                &splits,
-                                &mut scratch.kway_heap,
-                                &mut scratch.kway_avl,
-                                false,
-                                false,
-                            );
-                            if let KWayMergeOutcome::Completed { root, top } = res {
-                                std::hint::black_box((root, top));
-                            }
-                            let dt_off = t1.elapsed().as_nanos();
-                            (dt_on, dt_off)
-                        } else {
-                            buf.copy_from_slice(&init_buf);
-                            let t1 = std::time::Instant::now();
-                            let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                                &mut arena,
-                                &mut buf,
-                                &splits,
-                                &mut scratch.kway_heap,
-                                &mut scratch.kway_avl,
-                                false,
-                                false,
-                            );
-                            if let KWayMergeOutcome::Completed { root, top } = res {
-                                std::hint::black_box((root, top));
-                            }
-                            let dt_off = t1.elapsed().as_nanos();
-
-                            buf.copy_from_slice(&init_buf);
-                            let t0 = std::time::Instant::now();
-                            run_budgeted(
-                                &mut arena,
-                                &mut buf,
-                                &splits,
-                                &mut scratch,
-                                mm,
-                                xm,
-                                mi,
-                                xi,
-                                all_eq,
-                            );
-                            let dt_on = t0.elapsed().as_nanos();
-                            (dt_on, dt_off)
-                        };
-                        ratios.push((dt_on * 1_000) / dt_off.max(1));
-                    }
-                    ratios.sort_unstable();
-                    let med_ratio = ratios[5];
-                    eprintln!(
-                        "R24-02 {label} d={d_pre}: budgeted/kway paired_med={:.3}x",
-                        med_ratio as f64 / 1_000.0
-                    );
-                    assert!(
-                        med_ratio <= 1_150,
-                        "R24-02 {label} d={d_pre}: budgeted/kway paired_med={:.3}x > 1.150x",
-                        med_ratio as f64 / 1_000.0
-                    );
+                    unbudgeted_min = unbudgeted_min.min(t2.elapsed().as_nanos());
                 }
             }
-
-            // R25-13 (#233): try_link_disjoint_runs_into_avl must stay <= 1.050x of k-way merge
-            // on blocks8ov0 / blocks64ov0 at d = 10_000 and 100_000, and have no step across
-            // 32,768 -> 32,769.
-            let gen_disjoint_blocks = |k_blk: usize, d: usize, step: u128| -> Vec<(u128, u128)> {
-                let mut pairs = Vec::with_capacity(d);
-                let base_per = d / k_blk;
-                let extra = d % k_blk;
-                let mut offset = 0_usize;
-                for b in 0..k_blk {
-                    let len = base_per + usize::from(b < extra);
-                    let rev_blk = k_blk - 1 - b;
-                    let base = 100 + (rev_blk as u128) * step * ((base_per + 2) as u128);
-                    for i in 0..len {
-                        let m = base + (i as u128) * step;
-                        pairs.push((m, m));
-                    }
-                    offset += len;
-                }
-                debug_assert_eq!(offset, d);
-                pairs
-            };
-            for &(k_blk, label) in &[(8_usize, "blocks8ov0"), (64_usize, "blocks64ov0")] {
-                for &d_disj in &[10_000_usize, 100_000] {
-                    let pairs = gen_disjoint_blocks(k_blk, d_disj, 1);
-                    let (mut arena, init_buf, splits, _, _, _, _, _) = prep_kway(&pairs);
-                    let mut buf = init_buf.clone();
-                    let mut ratios = Vec::with_capacity(15);
-                    for iter in 0..16_usize {
-                        let (dt_disj, dt_kway) = if (iter & 1) == 0 {
-                            buf.copy_from_slice(&init_buf);
-                            let t0 = std::time::Instant::now();
-                            let r0 = IncrementalAccountCache::try_link_disjoint_runs_into_avl(
-                                &mut arena,
-                                &buf,
-                                &splits,
-                                &mut scratch.kway_avl,
-                            );
-                            let d0 = t0.elapsed().as_nanos().max(1);
-                            assert!(r0.is_some());
-
-                            buf.copy_from_slice(&init_buf);
-                            let t1 = std::time::Instant::now();
-                            let r1 = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                                &mut arena,
-                                &mut buf,
-                                &splits,
-                                &mut scratch.kway_heap,
-                                &mut scratch.kway_avl,
-                                false,
-                                false,
-                            );
-                            let d1 = t1.elapsed().as_nanos().max(1);
-                            assert!(matches!(r1, KWayMergeOutcome::Completed { .. }));
-                            (d0, d1)
-                        } else {
-                            buf.copy_from_slice(&init_buf);
-                            let t1 = std::time::Instant::now();
-                            let r1 = IncrementalAccountCache::try_link_kway_merge_into_avl(
-                                &mut arena,
-                                &mut buf,
-                                &splits,
-                                &mut scratch.kway_heap,
-                                &mut scratch.kway_avl,
-                                false,
-                                false,
-                            );
-                            let d1 = t1.elapsed().as_nanos().max(1);
-                            assert!(matches!(r1, KWayMergeOutcome::Completed { .. }));
-
-                            buf.copy_from_slice(&init_buf);
-                            let t0 = std::time::Instant::now();
-                            let r0 = IncrementalAccountCache::try_link_disjoint_runs_into_avl(
-                                &mut arena,
-                                &buf,
-                                &splits,
-                                &mut scratch.kway_avl,
-                            );
-                            let d0 = t0.elapsed().as_nanos().max(1);
-                            assert!(r0.is_some());
-                            (d0, d1)
-                        };
-                        if iter > 0 {
-                            ratios.push((dt_disj * 1_000) / dt_kway);
-                        }
-                    }
-                    ratios.sort_unstable();
-                    let med = ratios[7];
-                    eprintln!(
-                        "R25-13 (#233) {label} d={d_disj}: disjoint/kway paired_med={:.3}x",
-                        med as f64 / 1_000.0
-                    );
-                    assert!(
-                        med <= 1_050,
-                        "R25-13 (#233) {label} d={d_disj}: disjoint/kway paired_med={:.3}x > 1.050x",
-                        med as f64 / 1_000.0
-                    );
-                }
-            }
-            {
-                let pairs_lo = gen_disjoint_blocks(8, 32_768, 2);
-                let pairs_hi = gen_disjoint_blocks(8, 32_769, 2);
-                let (mut a_lo, b_lo_init, sp_lo, _, _, _, _, _) = prep_kway(&pairs_lo);
-                let (mut a_hi, b_hi_init, sp_hi, _, _, _, _, _) = prep_kway(&pairs_hi);
-                let mut ratios = Vec::with_capacity(15);
-                for iter in 0..16_usize {
-                    let (dt_lo, dt_hi) = if (iter & 1) == 0 {
-                        let t0 = std::time::Instant::now();
-                        assert!(
-                            IncrementalAccountCache::try_link_disjoint_runs_into_avl(
-                                &mut a_lo,
-                                &b_lo_init,
-                                &sp_lo,
-                                &mut scratch.kway_avl,
-                            )
-                            .is_some()
-                        );
-                        let d0 = t0.elapsed().as_nanos().max(1);
-                        let t1 = std::time::Instant::now();
-                        assert!(
-                            IncrementalAccountCache::try_link_disjoint_runs_into_avl(
-                                &mut a_hi,
-                                &b_hi_init,
-                                &sp_hi,
-                                &mut scratch.kway_avl,
-                            )
-                            .is_some()
-                        );
-                        let d1 = t1.elapsed().as_nanos().max(1);
-                        (d0, d1)
-                    } else {
-                        let t1 = std::time::Instant::now();
-                        assert!(
-                            IncrementalAccountCache::try_link_disjoint_runs_into_avl(
-                                &mut a_hi,
-                                &b_hi_init,
-                                &sp_hi,
-                                &mut scratch.kway_avl,
-                            )
-                            .is_some()
-                        );
-                        let d1 = t1.elapsed().as_nanos().max(1);
-                        let t0 = std::time::Instant::now();
-                        assert!(
-                            IncrementalAccountCache::try_link_disjoint_runs_into_avl(
-                                &mut a_lo,
-                                &b_lo_init,
-                                &sp_lo,
-                                &mut scratch.kway_avl,
-                            )
-                            .is_some()
-                        );
-                        let d0 = t0.elapsed().as_nanos().max(1);
-                        (d0, d1)
-                    };
-                    if iter > 0 {
-                        ratios.push((dt_hi * 32_768 * 1_000) / (dt_lo * 32_769));
-                    }
-                }
-                ratios.sort_unstable();
-                let med = ratios[7];
-                eprintln!(
-                    "R25-13 (#233) blocks8 32768->32769 per_key={:.3}x",
-                    med as f64 / 1_000.0
-                );
+            eprintln!(
+                "R22-01/02 {label} d={d_perf}: budgeted={budgeted_min} ns, ss_link={ss_link_min} ns, unbudgeted={unbudgeted_min} ns, ratio={:.3}x",
+                (budgeted_min as f64) / (ss_link_min.max(1) as f64)
+            );
+            if check_unbudgeted {
+                let best_ref = ss_link_min.min(unbudgeted_min);
                 assert!(
-                    med <= 1_150,
-                    "R25-13 (#233) blocks8 32768->32769 per_key={:.3}x > 1.150x",
-                    med as f64 / 1_000.0
+                    budgeted_min.saturating_mul(100) <= best_ref.saturating_mul(110),
+                    "R22-02 {label}: budgeted ({budgeted_min} ns) > 1.10x min(ss_link={ss_link_min}, unbudgeted={unbudgeted_min})"
+                );
+            } else {
+                assert!(
+                    budgeted_min.saturating_mul(100) < ss_link_min.saturating_mul(115),
+                    "R22-01 {label}: budgeted ({budgeted_min} ns) >= 1.15x ss_link ({ss_link_min} ns)"
                 );
             }
+        }
 
-            // #202 (R26-04): release paired-median pins vs forced k-way (<= 1.150x) for:
-            // - sparse teeth_5_1 & teeth_9_1 at d = 131_073 & 200_000,
-            // - burst_16_400 (sparse & dense, fixed 400 & proportional 6.4%) at d = 262_144 & 500_000.
-            let mut pin_vs_forced_kway = |label: &str, pairs: &[(u128, u128)]| {
-                let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(pairs);
+        // R24-06: completed budgeted k-way merge vs unbudgeted merge on displaced_16 (<= 1.120x).
+        for &(d_kway_perf, iters) in &[(10_000_usize, 15_usize), (1_000_000_usize, 7_usize)] {
+            let mut pairs: Vec<(u128, u128)> = (0..d_kway_perf)
+                .map(|i| {
+                    let s = 100 + (i as u128) * 10;
+                    (s, s)
+                })
+                .collect();
+            for j in 0..15_usize {
+                let pos = (j + 1) * (d_kway_perf / 16);
+                let tmp = pairs.remove(pos);
+                pairs.insert(pos - 4, tmp);
+            }
+            let (mut arena, init_buf, splits, _, _, _, _, _) = prep_kway(&pairs);
+            let mut buf = init_buf.clone();
+            // 1 untimed warmup before alternating (on, off) / (off, on) iterations.
+            buf.copy_from_slice(&init_buf);
+            let res_warm = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                &mut arena,
+                &mut buf,
+                &splits,
+                &mut scratch.kway_heap,
+                &mut scratch.kway_avl,
+                true,
+                true,
+            );
+            assert!(
+                matches!(res_warm, KWayMergeOutcome::Completed { .. }),
+                "R24-06 displaced_16 d={d_kway_perf} must complete budgeted k-way merge"
+            );
+            buf.copy_from_slice(&init_buf);
+            let res_warm_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                &mut arena,
+                &mut buf,
+                &splits,
+                &mut scratch.kway_heap,
+                &mut scratch.kway_avl,
+                false,
+                false,
+            );
+            if let KWayMergeOutcome::Completed { root, top } = res_warm_off {
+                std::hint::black_box((root, top));
+            }
+            let mut ratios = Vec::with_capacity(iters);
+            for iter in 0..iters {
+                let (dt_on, dt_off) = if (iter & 1) == 0 {
+                    buf.copy_from_slice(&init_buf);
+                    let t_on = std::time::Instant::now();
+                    let res_on = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                        &mut arena,
+                        &mut buf,
+                        &splits,
+                        &mut scratch.kway_heap,
+                        &mut scratch.kway_avl,
+                        true,
+                        true,
+                    );
+                    let dt_on = t_on.elapsed().as_nanos();
+                    assert!(
+                        matches!(res_on, KWayMergeOutcome::Completed { .. }),
+                        "R24-06 displaced_16 d={d_kway_perf} must complete budgeted k-way merge"
+                    );
+
+                    buf.copy_from_slice(&init_buf);
+                    let t_off = std::time::Instant::now();
+                    let res_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                        &mut arena,
+                        &mut buf,
+                        &splits,
+                        &mut scratch.kway_heap,
+                        &mut scratch.kway_avl,
+                        false,
+                        false,
+                    );
+                    let dt_off = t_off.elapsed().as_nanos();
+                    if let KWayMergeOutcome::Completed { root, top } = res_off {
+                        std::hint::black_box((root, top));
+                    }
+                    (dt_on, dt_off)
+                } else {
+                    buf.copy_from_slice(&init_buf);
+                    let t_off = std::time::Instant::now();
+                    let res_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                        &mut arena,
+                        &mut buf,
+                        &splits,
+                        &mut scratch.kway_heap,
+                        &mut scratch.kway_avl,
+                        false,
+                        false,
+                    );
+                    let dt_off = t_off.elapsed().as_nanos();
+                    if let KWayMergeOutcome::Completed { root, top } = res_off {
+                        std::hint::black_box((root, top));
+                    }
+
+                    buf.copy_from_slice(&init_buf);
+                    let t_on = std::time::Instant::now();
+                    let res_on = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                        &mut arena,
+                        &mut buf,
+                        &splits,
+                        &mut scratch.kway_heap,
+                        &mut scratch.kway_avl,
+                        true,
+                        true,
+                    );
+                    let dt_on = t_on.elapsed().as_nanos();
+                    assert!(
+                        matches!(res_on, KWayMergeOutcome::Completed { .. }),
+                        "R24-06 displaced_16 d={d_kway_perf} must complete budgeted k-way merge"
+                    );
+                    (dt_on, dt_off)
+                };
+                ratios.push((dt_on * 1_000) / dt_off.max(1));
+            }
+            ratios.sort_unstable();
+            let med_ratio = ratios[iters / 2];
+            eprintln!(
+                "R24-06 displaced_16 d={d_kway_perf}: on/off paired_med={:.3}x",
+                med_ratio as f64 / 1_000.0
+            );
+            assert!(
+                med_ratio <= 1_120,
+                "R24-06 displaced_16 d={d_kway_perf}: completed budgeted k-way on/off paired_med={:.3}x > 1.120x",
+                med_ratio as f64 / 1_000.0
+            );
+        }
+
+        // R24-02 (#208): disp16, disp64 (shifts 4, 16, half-run), and lateteeth64x74 at d = 3,000 and 8,192
+        // must stay <= 1.150x forced k-way.
+        let gen_disp_sparse = |runs_k: usize, n: usize, shift: usize| -> Vec<(u128, u128)> {
+            let mut pairs: Vec<(u128, u128)> = (0..n)
+                .map(|i| {
+                    let s = 100 + (i as u128) * 10;
+                    (s, s)
+                })
+                .collect();
+            for j in 0..(runs_k - 1) {
+                let pos = (j + 1) * (n / runs_k);
+                let tmp = pairs.remove(pos);
+                pairs.insert(pos.saturating_sub(shift), tmp);
+            }
+            pairs
+        };
+        for &d_pre in &[3_000_usize, 8_192] {
+            let h16 = (d_pre / 16) / 2;
+            let h64 = (d_pre / 64) / 2;
+            let mut r24_02_cases: Vec<(String, Vec<(u128, u128)>)> = Vec::new();
+            for &(runs_k, half) in &[(16_usize, h16), (64_usize, h64)] {
+                for &shift in &[4_usize, 16, half] {
+                    r24_02_cases.push((
+                        format!("disp{runs_k}_s{shift}"),
+                        gen_disp_sparse(runs_k, d_pre, shift),
+                    ));
+                }
+            }
+            r24_02_cases.push(("lateteeth64x74".to_string(), gen_lateabort(74, 64, d_pre)));
+            for (label, pairs) in r24_02_cases {
+                let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(&pairs);
                 let mut buf = init_buf.clone();
+                // 1 untimed warmup before alternating iterations.
                 buf.copy_from_slice(&init_buf);
                 run_budgeted(
                     &mut arena,
@@ -18536,7 +18579,7 @@ mod tests {
                     all_eq,
                 );
                 buf.copy_from_slice(&init_buf);
-                let warm_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                let res_warm = IncrementalAccountCache::try_link_kway_merge_into_avl(
                     &mut arena,
                     &mut buf,
                     &splits,
@@ -18545,8 +18588,9 @@ mod tests {
                     false,
                     false,
                 );
-                assert!(matches!(warm_off, KWayMergeOutcome::Completed { .. }));
-
+                if let KWayMergeOutcome::Completed { root, top } = res_warm {
+                    std::hint::black_box((root, top));
+                }
                 let mut ratios = Vec::with_capacity(11);
                 for iter in 0..11_usize {
                     let (dt_on, dt_off) = if (iter & 1) == 0 {
@@ -18563,7 +18607,7 @@ mod tests {
                             xi,
                             all_eq,
                         );
-                        let d0 = t0.elapsed().as_nanos();
+                        let dt_on = t0.elapsed().as_nanos();
 
                         buf.copy_from_slice(&init_buf);
                         let t1 = std::time::Instant::now();
@@ -18576,11 +18620,11 @@ mod tests {
                             false,
                             false,
                         );
-                        let d1 = t1.elapsed().as_nanos().max(1);
                         if let KWayMergeOutcome::Completed { root, top } = res {
                             std::hint::black_box((root, top));
                         }
-                        (d0, d1)
+                        let dt_off = t1.elapsed().as_nanos();
+                        (dt_on, dt_off)
                     } else {
                         buf.copy_from_slice(&init_buf);
                         let t1 = std::time::Instant::now();
@@ -18593,10 +18637,10 @@ mod tests {
                             false,
                             false,
                         );
-                        let d1 = t1.elapsed().as_nanos().max(1);
                         if let KWayMergeOutcome::Completed { root, top } = res {
                             std::hint::black_box((root, top));
                         }
+                        let dt_off = t1.elapsed().as_nanos();
 
                         buf.copy_from_slice(&init_buf);
                         let t0 = std::time::Instant::now();
@@ -18611,335 +18655,313 @@ mod tests {
                             xi,
                             all_eq,
                         );
-                        let d0 = t0.elapsed().as_nanos();
-                        (d0, d1)
+                        let dt_on = t0.elapsed().as_nanos();
+                        (dt_on, dt_off)
                     };
-                    ratios.push((dt_on * 1_000) / dt_off);
+                    ratios.push((dt_on * 1_000) / dt_off.max(1));
                 }
                 ratios.sort_unstable();
-                let med = ratios[5];
+                let med_ratio = ratios[5];
                 eprintln!(
-                    "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x",
-                    med as f64 / 1_000.0
+                    "R24-02 {label} d={d_pre}: budgeted/kway paired_med={:.3}x",
+                    med_ratio as f64 / 1_000.0
                 );
                 assert!(
-                    med <= 1_150,
-                    "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x > 1.150x",
-                    med as f64 / 1_000.0
-                );
-            };
-
-            for &d_mid in &[131_073_usize, 200_000] {
-                for &t in &[5_usize, 9] {
-                    let sparse = gen_teeth_exact(t, d_mid, 10);
-                    pin_vs_forced_kway(&format!("teeth_{t}_1_sparse_d{d_mid}"), &sparse);
-                }
-            }
-            for &d_burst in &[262_144_usize, 500_000] {
-                let burst_fix_sparse = gen_burst_sparse(16, 400, d_burst);
-                let burst_fix_dense: Vec<(u128, u128)> = burst_fix_sparse
-                    .iter()
-                    .map(|&(m, _)| {
-                        let v = 100 + (m - 100) / 10;
-                        (v, v)
-                    })
-                    .collect();
-                pin_vs_forced_kway(
-                    &format!("burst_16_400_fix_dense_d{d_burst}"),
-                    &burst_fix_dense,
-                );
-                pin_vs_forced_kway(
-                    &format!("burst_16_400_fix_sparse_d{d_burst}"),
-                    &burst_fix_sparse,
-                );
-
-                let prop_len = (d_burst * 400) / 100_000;
-                let burst_prop_sparse = gen_burst_sparse(16, prop_len, d_burst);
-                let burst_prop_dense: Vec<(u128, u128)> = burst_prop_sparse
-                    .iter()
-                    .map(|&(m, _)| {
-                        let v = 100 + (m - 100) / 10;
-                        (v, v)
-                    })
-                    .collect();
-                pin_vs_forced_kway(
-                    &format!("burst_16_400_prop_dense_d{d_burst}"),
-                    &burst_prop_dense,
-                );
-                pin_vs_forced_kway(
-                    &format!("burst_16_400_prop_sparse_d{d_burst}"),
-                    &burst_prop_sparse,
+                    med_ratio <= 1_150,
+                    "R24-02 {label} d={d_pre}: budgeted/kway paired_med={:.3}x > 1.150x",
+                    med_ratio as f64 / 1_000.0
                 );
             }
         }
-    }
 
-    #[test]
-    fn issue181_r21_bucket_pins_and_sort_guards() {
-        let make_arena_and_buf = |pairs: &[(u128, u128)]| -> (Vec<MarkPairNode>, Vec<u32>) {
-            let arena = pairs
-                .iter()
-                .map(|&(mark, index)| MarkPairNode {
-                    mark,
-                    index,
-                    count: 1,
-                    line_idx_and_bf: 0,
-                    avl_left: EMPTY_NODE,
-                    avl_right: EMPTY_NODE,
-                    avl_parent: EMPTY_NODE,
-                    bucket_prev: EMPTY_NODE,
-                    bucket_next: EMPTY_NODE,
-                })
-                .collect();
-            let buf = (0..u32::try_from(pairs.len()).unwrap()).collect();
-            (arena, buf)
+        // R25-13 / R26-02 (#233): public multi-run dispatch (link_multi_runs_into_avl) vs
+        // forced k-way merge on the exact same input using paired alternating median (>= 9
+        // pairs, 11 pairs after warmup, <= 1.100x).
+        // Measured release distributions (pub/kway):
+        // - arm64: blocks8ov0 dense 0.88x..0.96x, sparse 0.93x..0.99x;
+        //          blocks64ov0 dense 0.88x..0.95x, sparse 0.88x..0.97x;
+        //          blocks8ov2 dense/sparse (d >= 8,192) 0.99x..1.03x.
+        // - x86_64 (R26-02, prior kway_avl.push memory stack): 1.13x..1.53x; switching
+        //   try_link_disjoint_runs_into_avl to init_raw + push_raw local stack with O(k)
+        //   overlap exit keeps public dispatch faster/within <= 1.100x across d = 2,730..100,000.
+        let gen_blocks_ov = |k_blk: usize, ov: usize, d: usize, step: u128| -> Vec<(u128, u128)> {
+            let mut pairs = Vec::with_capacity(d);
+            let base_per = d / k_blk;
+            let extra = d % k_blk;
+            let stride = base_per.saturating_sub(ov).max(1);
+            for b in 0..k_blk {
+                let len = base_per + usize::from(b < extra);
+                let rev_blk = k_blk - 1 - b;
+                for i in 0..len {
+                    let m = if ov > 0 {
+                        100 + (((rev_blk * stride + i) * 2 + (b & 1)) as u128) * step
+                    } else {
+                        100 + ((rev_blk * (base_per + 2) + i) as u128) * step
+                    };
+                    pairs.push((m, m));
+                }
+            }
+            pairs
         };
-        let gen_shape = |shape: &str, n: usize| -> Vec<(u128, u128)> {
-            (0..n)
-                .map(|i| match shape {
-                    "u40" => {
-                        let m = 100
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(i as u64)
-                                    & ((1_u64 << 40) - 1),
-                            );
-                        (m, m)
-                    }
-                    "u44" => {
-                        let m = 100
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(i as u64)
-                                    & ((1_u64 << 44) - 1),
-                            );
-                        (m, m)
-                    }
-                    "u46" => {
-                        let m = 100
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(i as u64)
-                                    & ((1_u64 << 46) - 1),
-                            );
-                        (m, m)
-                    }
-                    "u48" => {
-                        let m = 100
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(i as u64)
-                                    & ((1_u64 << 48) - 1),
-                            );
-                        (m, m)
-                    }
-                    "u128wide" => {
-                        let hi = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x1111_2222)
-                                & ((1_u64 << 36) - 1),
+        let mut pin_disjoint_dispatch_vs_kway =
+            |label: &str, pairs: &[(u128, u128)], max_ratio: u128| {
+                let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(pairs);
+                let d = init_buf.len();
+                let is_sparse = xm.saturating_sub(mm) > (d as u128).saturating_mul(4);
+                let mut buf = init_buf.clone();
+                // 1 untimed warmup of both paths.
+                let _ = IncrementalAccountCache::link_multi_runs_into_avl(
+                    &mut arena,
+                    &mut buf,
+                    &splits,
+                    &mut scratch,
+                    mm,
+                    xm,
+                    mi,
+                    xi,
+                    all_eq,
+                );
+                buf.copy_from_slice(&init_buf);
+                let warm_kw = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                    &mut arena,
+                    &mut buf,
+                    &splits,
+                    &mut scratch.kway_heap,
+                    &mut scratch.kway_avl,
+                    false,
+                    is_sparse,
+                );
+                assert!(matches!(warm_kw, KWayMergeOutcome::Completed { .. }));
+
+                const PAIRS_233: usize = 11;
+                let mut ratios = Vec::with_capacity(PAIRS_233);
+                for iter in 0..PAIRS_233 {
+                    let (dt_pub, dt_kw) = if (iter & 1) == 0 {
+                        buf.copy_from_slice(&init_buf);
+                        let t0 = std::time::Instant::now();
+                        let r0 = IncrementalAccountCache::link_multi_runs_into_avl(
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch,
+                            mm,
+                            xm,
+                            mi,
+                            xi,
+                            all_eq,
                         );
-                        let lo = u128::from(IncrementalAccountCache::sample_sort_mix64(
-                            (i as u64) ^ 0x3333_4444,
-                        ));
-                        let m = 1_000 + ((hi << 64) | lo);
-                        (m, m)
-                    }
-                    "clustered_top40" => {
-                        let cluster = u128::from((i as u64) & 3);
-                        let lo = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x7777_8888)
-                                & ((1_u64 << 40) - 1),
+                        let d0 = t0.elapsed().as_nanos().max(1);
+                        std::hint::black_box(r0);
+
+                        buf.copy_from_slice(&init_buf);
+                        let t1 = std::time::Instant::now();
+                        let r1 = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch.kway_heap,
+                            &mut scratch.kway_avl,
+                            false,
+                            is_sparse,
                         );
-                        let m = 1_000 + (cluster << 80) + lo;
-                        (m, m)
-                    }
-                    "clustered_idx64" => {
-                        let m = 100 + u128::from((i as u64) & 3);
-                        let x = 1_000
-                            + u128::from(IncrementalAccountCache::sample_sort_mix64(
-                                (i as u64) ^ 0x9999_AAAA,
-                            ));
-                        (m, x)
-                    }
-                    "clustered_idx40" => {
-                        let m = 100 + u128::from((i as u64) & 3);
-                        let x = 1_000
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(
-                                    (i as u64) ^ 0x9999_AAAA,
-                                ) & ((1_u64 << 40) - 1),
-                            );
-                        (m, x)
-                    }
-                    "clu48" => {
-                        let cluster = u128::from((i as u64) & 3);
-                        let lo = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_1111)
-                                & ((1_u64 << 40) - 1),
+                        let d1 = t1.elapsed().as_nanos().max(1);
+                        assert!(matches!(r1, KWayMergeOutcome::Completed { .. }));
+                        (d0, d1)
+                    } else {
+                        buf.copy_from_slice(&init_buf);
+                        let t1 = std::time::Instant::now();
+                        let r1 = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch.kway_heap,
+                            &mut scratch.kway_avl,
+                            false,
+                            is_sparse,
                         );
-                        let m = 1_000 + (cluster << 44) + lo;
-                        (m, m)
-                    }
-                    "clu65" => {
-                        let cluster = u128::from((i as u64) & 3);
-                        let lo = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_2222)
-                                & ((1_u64 << 40) - 1),
+                        let d1 = t1.elapsed().as_nanos().max(1);
+                        assert!(matches!(r1, KWayMergeOutcome::Completed { .. }));
+
+                        buf.copy_from_slice(&init_buf);
+                        let t0 = std::time::Instant::now();
+                        let r0 = IncrementalAccountCache::link_multi_runs_into_avl(
+                            &mut arena,
+                            &mut buf,
+                            &splits,
+                            &mut scratch,
+                            mm,
+                            xm,
+                            mi,
+                            xi,
+                            all_eq,
                         );
-                        let m = 1_000 + (cluster << 63) + lo;
-                        (m, m)
-                    }
-                    "pairg65" => {
-                        let cluster = u128::from((i as u64) & 3);
-                        let lo = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_3333)
-                                & ((1_u64 << 40) - 1),
-                        );
-                        let m = 1_000 + (cluster << 63) + lo;
-                        let x = 1_000
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(
-                                    (i as u64) ^ 0xCAFE_4444,
-                                ) & ((1_u64 << 40) - 1),
-                            );
-                        (m, x)
-                    }
-                    "clu48p" => {
-                        let cluster = u128::from((i as u64) / 65);
-                        let lo = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_1111)
-                                & ((1_u64 << 40) - 1),
-                        );
-                        let m = 1_000 + (cluster << 44) + lo;
-                        (m, m)
-                    }
-                    "clu65p" => {
-                        let cluster = u128::from((i as u64) / 65);
-                        let lo = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_2222)
-                                & ((1_u64 << 40) - 1),
-                        );
-                        let m = 1_000 + (cluster << 90) + lo;
-                        (m, m)
-                    }
-                    "pairg65p" => {
-                        let cluster = u128::from((i as u64) / 65);
-                        let lo = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_3333)
-                                & ((1_u64 << 40) - 1),
-                        );
-                        let m = 1_000 + (cluster << 90) + lo;
-                        let x = 1_000
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(
-                                    (i as u64) ^ 0xCAFE_4444,
-                                ) & ((1_u64 << 40) - 1),
-                            );
-                        (m, x)
-                    }
-                    "pair64w" => {
-                        let c = u128::from(
-                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xABCD_1234)
-                                & 63,
-                        );
-                        let m = 100 + (c << 94) + 7 * c;
-                        let x = 100
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(
-                                    (i as u64) ^ 0x5555_AAAA,
-                                ) & ((1_u64 << 40) - 1),
-                            );
-                        (m, x)
-                    }
-                    "outl20" => {
-                        if i + 1 == n {
-                            let m = 100 + (1_u128 << 100);
-                            (m, m)
-                        } else {
-                            let m = 100
-                                + u128::from(
-                                    IncrementalAccountCache::sample_sort_mix64(
-                                        (i as u64) ^ 0xCAFE_2020,
-                                    ) & ((1_u64 << 20) - 1),
-                                );
-                            (m, m)
-                        }
-                    }
-                    "outl30" => {
-                        if i + 1 == n {
-                            let m = 100 + (1_u128 << 100);
-                            (m, m)
-                        } else {
-                            let m = 100
-                                + u128::from(
-                                    IncrementalAccountCache::sample_sort_mix64(
-                                        (i as u64) ^ 0xCAFE_3030,
-                                    ) & ((1_u64 << 30) - 1),
-                                );
-                            (m, m)
-                        }
-                    }
-                    "outlier" => {
-                        if i + 1 == n {
-                            let m = 100 + (1_u128 << 100);
-                            (m, m)
-                        } else {
-                            let m = 100
-                                + u128::from(
-                                    IncrementalAccountCache::sample_sort_mix64(
-                                        (i as u64) ^ 0xCAFE_5555,
-                                    ) & ((1_u64 << 40) - 1),
-                                );
-                            (m, m)
-                        }
-                    }
-                    "outlier60" => {
-                        if i + 1 == n {
-                            let m = 100 + (1_u128 << 60);
-                            (m, m)
-                        } else {
-                            let m = 100
-                                + u128::from(
-                                    IncrementalAccountCache::sample_sort_mix64(
-                                        (i as u64) ^ 0xCAFE_6666,
-                                    ) & ((1_u64 << 40) - 1),
-                                );
-                            (m, m)
-                        }
-                    }
-                    "pair65" => {
-                        let m = 100 + u128::from((i as u64) & 63);
-                        let x = 100
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(
-                                    (i as u64) ^ 0x5555_BBBB,
-                                ) & ((1_u64 << 59) - 1),
-                            );
-                        (m, x)
-                    }
-                    _ => {
-                        // pair64: 64 distinct marks x 40-bit index
-                        let m = 100 + u128::from((i as u64) & 63);
-                        let x = 100
-                            + u128::from(
-                                IncrementalAccountCache::sample_sort_mix64(
-                                    (i as u64) ^ 0x5555_AAAA,
-                                ) & ((1_u64 << 40) - 1),
-                            );
-                        (m, x)
-                    }
-                })
-                .collect()
-        };
-        let run_sample_sort = |pairs: &[(u128, u128)]| -> SampleSortTestStats {
-            let (mut arena, mut buf) = make_arena_and_buf(pairs);
-            let init_buf = buf.clone();
-            let mm = pairs.iter().map(|p| p.0).min().unwrap();
-            let xm = pairs.iter().map(|p| p.0).max().unwrap();
-            let mi = pairs.iter().map(|p| p.1).min().unwrap();
-            let xi = pairs.iter().map(|p| p.1).max().unwrap();
-            let all_eq = pairs.iter().all(|&(m, i)| m == i);
-            let mut scratch = MaterializeSortScratch::default();
-            scratch.ensure_full_reserved();
-            let stats = IncrementalAccountCache::sample_sort_mark_pairs_with_stats(
+                        let d0 = t0.elapsed().as_nanos().max(1);
+                        std::hint::black_box(r0);
+                        (d0, d1)
+                    };
+                    ratios.push((dt_pub * 1_000) / dt_kw);
+                }
+                ratios.sort_unstable();
+                let med = ratios[PAIRS_233 / 2];
+                eprintln!(
+                    "R25-13/R26-02 (#233) {label}: dispatch/kway paired_med={:.3}x",
+                    med as f64 / 1_000.0
+                );
+                assert!(
+                    med <= max_ratio,
+                    "R25-13/R26-02 (#233) {label}: dispatch/kway paired_med={:.3}x > {:.3}x",
+                    med as f64 / 1_000.0,
+                    max_ratio as f64 / 1_000.0
+                );
+            };
+
+        for &(k_blk, ov, shape_name) in &[
+            (8_usize, 0_usize, "blocks8ov0"),
+            (64_usize, 0_usize, "blocks64ov0"),
+            (8_usize, 2_usize, "blocks8ov2"),
+        ] {
+            for &(kind, step) in &[("dense", 1_u128), ("sparse", 10_u128)] {
+                let ds: &[usize] = if ov == 0 {
+                    &[2_730, 5_120, 8_192, 10_000, 32_768, 32_769, 100_000]
+                } else {
+                    &[8_192, 10_000, 32_768, 32_769, 100_000]
+                };
+                for &d_disj in ds {
+                    let pairs = gen_blocks_ov(k_blk, ov, d_disj, step);
+                    pin_disjoint_dispatch_vs_kway(
+                        &format!("{shape_name}_{kind}_d{d_disj}"),
+                        &pairs,
+                        1_100,
+                    );
+                }
+            }
+        }
+        for &(ov, label) in &[(0_usize, "blocks8ov0"), (2_usize, "blocks8ov2")] {
+            let pairs_lo = gen_blocks_ov(8, ov, 32_768, 10);
+            let pairs_hi = gen_blocks_ov(8, ov, 32_769, 10);
+            let (mut a_lo, b_lo_init, sp_lo, mm_lo, xm_lo, mi_lo, xi_lo, eq_lo) =
+                prep_kway(&pairs_lo);
+            let (mut a_hi, b_hi_init, sp_hi, mm_hi, xm_hi, mi_hi, xi_hi, eq_hi) =
+                prep_kway(&pairs_hi);
+            let mut b_lo = b_lo_init.clone();
+            let mut b_hi = b_hi_init.clone();
+            let _ = IncrementalAccountCache::link_multi_runs_into_avl(
+                &mut a_lo,
+                &mut b_lo,
+                &sp_lo,
+                &mut scratch,
+                mm_lo,
+                xm_lo,
+                mi_lo,
+                xi_lo,
+                eq_lo,
+            );
+            let _ = IncrementalAccountCache::link_multi_runs_into_avl(
+                &mut a_hi,
+                &mut b_hi,
+                &sp_hi,
+                &mut scratch,
+                mm_hi,
+                xm_hi,
+                mi_hi,
+                xi_hi,
+                eq_hi,
+            );
+            let mut ratios = Vec::with_capacity(11);
+            for iter in 0..11_usize {
+                let (dt_lo, dt_hi) = if (iter & 1) == 0 {
+                    b_lo.copy_from_slice(&b_lo_init);
+                    let t0 = std::time::Instant::now();
+                    let r0 = IncrementalAccountCache::link_multi_runs_into_avl(
+                        &mut a_lo,
+                        &mut b_lo,
+                        &sp_lo,
+                        &mut scratch,
+                        mm_lo,
+                        xm_lo,
+                        mi_lo,
+                        xi_lo,
+                        eq_lo,
+                    );
+                    let d0 = t0.elapsed().as_nanos().max(1);
+                    std::hint::black_box(r0);
+
+                    b_hi.copy_from_slice(&b_hi_init);
+                    let t1 = std::time::Instant::now();
+                    let r1 = IncrementalAccountCache::link_multi_runs_into_avl(
+                        &mut a_hi,
+                        &mut b_hi,
+                        &sp_hi,
+                        &mut scratch,
+                        mm_hi,
+                        xm_hi,
+                        mi_hi,
+                        xi_hi,
+                        eq_hi,
+                    );
+                    let d1 = t1.elapsed().as_nanos().max(1);
+                    std::hint::black_box(r1);
+                    (d0, d1)
+                } else {
+                    b_hi.copy_from_slice(&b_hi_init);
+                    let t1 = std::time::Instant::now();
+                    let r1 = IncrementalAccountCache::link_multi_runs_into_avl(
+                        &mut a_hi,
+                        &mut b_hi,
+                        &sp_hi,
+                        &mut scratch,
+                        mm_hi,
+                        xm_hi,
+                        mi_hi,
+                        xi_hi,
+                        eq_hi,
+                    );
+                    let d1 = t1.elapsed().as_nanos().max(1);
+                    std::hint::black_box(r1);
+
+                    b_lo.copy_from_slice(&b_lo_init);
+                    let t0 = std::time::Instant::now();
+                    let r0 = IncrementalAccountCache::link_multi_runs_into_avl(
+                        &mut a_lo,
+                        &mut b_lo,
+                        &sp_lo,
+                        &mut scratch,
+                        mm_lo,
+                        xm_lo,
+                        mi_lo,
+                        xi_lo,
+                        eq_lo,
+                    );
+                    let d0 = t0.elapsed().as_nanos().max(1);
+                    std::hint::black_box(r0);
+                    (d0, d1)
+                };
+                ratios.push((dt_hi * 32_768 * 1_000) / (dt_lo * 32_769));
+            }
+            ratios.sort_unstable();
+            let med = ratios[5];
+            eprintln!(
+                "R25-13 (#233) {label} 32768->32769 per_key={:.3}x",
+                med as f64 / 1_000.0
+            );
+            assert!(
+                med <= 1_150,
+                "R25-13 (#233) {label} 32768->32769 per_key={:.3}x > 1.150x",
+                med as f64 / 1_000.0
+            );
+        }
+
+        // #202 (R26-04): release paired-median pins vs forced k-way (<= 1.150x) for:
+        // - sparse teeth_5_1 & teeth_9_1 at d = 131_073 & 200_000,
+        // - burst_16_400 (sparse & dense, fixed 400 & proportional 6.4%) at d = 262_144 & 500_000.
+        let mut pin_vs_forced_kway = |label: &str, pairs: &[(u128, u128)]| {
+            let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(pairs);
+            let mut buf = init_buf.clone();
+            buf.copy_from_slice(&init_buf);
+            run_budgeted(
                 &mut arena,
                 &mut buf,
+                &splits,
                 &mut scratch,
                 mm,
                 xm,
@@ -18947,28 +18969,506 @@ mod tests {
                 xi,
                 all_eq,
             );
-            let mut expected = init_buf;
-            IncrementalAccountCache::sort_small_mark_pairs_slice(&arena, &mut expected);
-            let actual_keys: Vec<(u128, u128)> = buf
-                .iter()
-                .map(|&idx| {
-                    let node = &arena[idx as usize];
-                    (node.mark, node.index)
-                })
-                .collect();
-            let expected_keys: Vec<(u128, u128)> = expected
-                .iter()
-                .map(|&idx| {
-                    let node = &arena[idx as usize];
-                    (node.mark, node.index)
-                })
-                .collect();
-            assert_eq!(actual_keys, expected_keys, "sample_sort parity mismatch");
-            buf.sort_unstable();
-            expected.sort_unstable();
-            assert_eq!(buf, expected, "sample_sort permutation mismatch");
-            stats
+            buf.copy_from_slice(&init_buf);
+            let warm_off = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                &mut arena,
+                &mut buf,
+                &splits,
+                &mut scratch.kway_heap,
+                &mut scratch.kway_avl,
+                false,
+                false,
+            );
+            assert!(matches!(warm_off, KWayMergeOutcome::Completed { .. }));
+
+            let mut ratios = Vec::with_capacity(11);
+            for iter in 0..11_usize {
+                let (dt_on, dt_off) = if (iter & 1) == 0 {
+                    buf.copy_from_slice(&init_buf);
+                    let t0 = std::time::Instant::now();
+                    run_budgeted(
+                        &mut arena,
+                        &mut buf,
+                        &splits,
+                        &mut scratch,
+                        mm,
+                        xm,
+                        mi,
+                        xi,
+                        all_eq,
+                    );
+                    let d0 = t0.elapsed().as_nanos();
+
+                    buf.copy_from_slice(&init_buf);
+                    let t1 = std::time::Instant::now();
+                    let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                        &mut arena,
+                        &mut buf,
+                        &splits,
+                        &mut scratch.kway_heap,
+                        &mut scratch.kway_avl,
+                        false,
+                        false,
+                    );
+                    let d1 = t1.elapsed().as_nanos().max(1);
+                    if let KWayMergeOutcome::Completed { root, top } = res {
+                        std::hint::black_box((root, top));
+                    }
+                    (d0, d1)
+                } else {
+                    buf.copy_from_slice(&init_buf);
+                    let t1 = std::time::Instant::now();
+                    let res = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                        &mut arena,
+                        &mut buf,
+                        &splits,
+                        &mut scratch.kway_heap,
+                        &mut scratch.kway_avl,
+                        false,
+                        false,
+                    );
+                    let d1 = t1.elapsed().as_nanos().max(1);
+                    if let KWayMergeOutcome::Completed { root, top } = res {
+                        std::hint::black_box((root, top));
+                    }
+
+                    buf.copy_from_slice(&init_buf);
+                    let t0 = std::time::Instant::now();
+                    run_budgeted(
+                        &mut arena,
+                        &mut buf,
+                        &splits,
+                        &mut scratch,
+                        mm,
+                        xm,
+                        mi,
+                        xi,
+                        all_eq,
+                    );
+                    let d0 = t0.elapsed().as_nanos();
+                    (d0, d1)
+                };
+                ratios.push((dt_on * 1_000) / dt_off);
+            }
+            ratios.sort_unstable();
+            let med = ratios[5];
+            eprintln!(
+                "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x",
+                med as f64 / 1_000.0
+            );
+            assert!(
+                med <= 1_150,
+                "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x > 1.150x",
+                med as f64 / 1_000.0
+            );
         };
+
+        for &d_mid in &[131_073_usize, 200_000] {
+            for &t in &[5_usize, 9] {
+                let sparse = gen_teeth_exact(t, d_mid, 10);
+                pin_vs_forced_kway(&format!("teeth_{t}_1_sparse_d{d_mid}"), &sparse);
+            }
+        }
+        for &d_burst in &[262_144_usize, 500_000] {
+            let burst_fix_sparse = gen_burst_sparse(16, 400, d_burst);
+            let burst_fix_dense: Vec<(u128, u128)> = burst_fix_sparse
+                .iter()
+                .map(|&(m, _)| {
+                    let v = 100 + (m - 100) / 10;
+                    (v, v)
+                })
+                .collect();
+            pin_vs_forced_kway(
+                &format!("burst_16_400_fix_dense_d{d_burst}"),
+                &burst_fix_dense,
+            );
+            pin_vs_forced_kway(
+                &format!("burst_16_400_fix_sparse_d{d_burst}"),
+                &burst_fix_sparse,
+            );
+
+            let prop_len = (d_burst * 400) / 100_000;
+            let burst_prop_sparse = gen_burst_sparse(16, prop_len, d_burst);
+            let burst_prop_dense: Vec<(u128, u128)> = burst_prop_sparse
+                .iter()
+                .map(|&(m, _)| {
+                    let v = 100 + (m - 100) / 10;
+                    (v, v)
+                })
+                .collect();
+            pin_vs_forced_kway(
+                &format!("burst_16_400_prop_dense_d{d_burst}"),
+                &burst_prop_dense,
+            );
+            pin_vs_forced_kway(
+                &format!("burst_16_400_prop_sparse_d{d_burst}"),
+                &burst_prop_sparse,
+            );
+        }
+    }
+
+    fn sort_test_make_arena_and_buf(pairs: &[(u128, u128)]) -> (Vec<MarkPairNode>, Vec<u32>) {
+        let arena = pairs
+            .iter()
+            .map(|&(mark, index)| MarkPairNode {
+                mark,
+                index,
+                count: 1,
+                line_idx_and_bf: 0,
+                avl_left: EMPTY_NODE,
+                avl_right: EMPTY_NODE,
+                avl_parent: EMPTY_NODE,
+                bucket_prev: EMPTY_NODE,
+                bucket_next: EMPTY_NODE,
+            })
+            .collect();
+        let buf = (0..u32::try_from(pairs.len()).unwrap()).collect();
+        (arena, buf)
+    }
+
+    fn sort_test_gen_shape(shape: &str, n: usize) -> Vec<(u128, u128)> {
+        (0..n)
+            .map(|i| match shape {
+                "u40" => {
+                    let m = 100
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64(i as u64)
+                                & ((1_u64 << 40) - 1),
+                        );
+                    (m, m)
+                }
+                "u44" => {
+                    let m = 100
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64(i as u64)
+                                & ((1_u64 << 44) - 1),
+                        );
+                    (m, m)
+                }
+                "u46" => {
+                    let m = 100
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64(i as u64)
+                                & ((1_u64 << 46) - 1),
+                        );
+                    (m, m)
+                }
+                "u48" => {
+                    let m = 100
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64(i as u64)
+                                & ((1_u64 << 48) - 1),
+                        );
+                    (m, m)
+                }
+                "u128wide" => {
+                    let hi = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x1111_2222)
+                            & ((1_u64 << 36) - 1),
+                    );
+                    let lo = u128::from(IncrementalAccountCache::sample_sort_mix64(
+                        (i as u64) ^ 0x3333_4444,
+                    ));
+                    let m = 1_000 + ((hi << 64) | lo);
+                    (m, m)
+                }
+                "clustered_top40" => {
+                    let cluster = u128::from((i as u64) & 3);
+                    let lo = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x7777_8888)
+                            & ((1_u64 << 40) - 1),
+                    );
+                    let m = 1_000 + (cluster << 80) + lo;
+                    (m, m)
+                }
+                "clustered_idx64" => {
+                    let m = 100 + u128::from((i as u64) & 3);
+                    let x = 1_000
+                        + u128::from(IncrementalAccountCache::sample_sort_mix64(
+                            (i as u64) ^ 0x9999_AAAA,
+                        ));
+                    (m, x)
+                }
+                "clustered_idx40" => {
+                    let m = 100 + u128::from((i as u64) & 3);
+                    let x = 1_000
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x9999_AAAA)
+                                & ((1_u64 << 40) - 1),
+                        );
+                    (m, x)
+                }
+                "clu48" => {
+                    let cluster = u128::from((i as u64) & 3);
+                    let lo = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_1111)
+                            & ((1_u64 << 40) - 1),
+                    );
+                    let m = 1_000 + (cluster << 44) + lo;
+                    (m, m)
+                }
+                "clu48_shl8" => {
+                    let cluster = u128::from((i as u64) & 3);
+                    let lo = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_1111)
+                            & ((1_u64 << 32) - 1),
+                    );
+                    let m = 1_000 + (cluster << 44) + (lo << 8);
+                    (m, m)
+                }
+                "clu65" => {
+                    let cluster = u128::from((i as u64) & 3);
+                    let lo = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_2222)
+                            & ((1_u64 << 40) - 1),
+                    );
+                    let m = 1_000 + (cluster << 63) + lo;
+                    (m, m)
+                }
+                "pairg65" => {
+                    let cluster = u128::from((i as u64) & 3);
+                    let lo = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_3333)
+                            & ((1_u64 << 40) - 1),
+                    );
+                    let m = 1_000 + (cluster << 63) + lo;
+                    let x = 1_000
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_4444)
+                                & ((1_u64 << 40) - 1),
+                        );
+                    (m, x)
+                }
+                "clu48p" => {
+                    let cluster = u128::from((i as u64) / 65);
+                    let lo = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_1111)
+                            & ((1_u64 << 40) - 1),
+                    );
+                    let m = 1_000 + (cluster << 44) + lo;
+                    (m, m)
+                }
+                "clu65p" => {
+                    let cluster = u128::from((i as u64) / 65);
+                    let lo = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_2222)
+                            & ((1_u64 << 40) - 1),
+                    );
+                    let m = 1_000 + (cluster << 90) + lo;
+                    (m, m)
+                }
+                "pairg65p" => {
+                    let cluster = u128::from((i as u64) / 65);
+                    let lo = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_3333)
+                            & ((1_u64 << 40) - 1),
+                    );
+                    let m = 1_000 + (cluster << 90) + lo;
+                    let x = 1_000
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCAFE_4444)
+                                & ((1_u64 << 40) - 1),
+                        );
+                    (m, x)
+                }
+                "pair64w" => {
+                    let c = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xABCD_1234) & 63,
+                    );
+                    let m = 100 + (c << 94) + 7 * c;
+                    let x = 100
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x5555_AAAA)
+                                & ((1_u64 << 40) - 1),
+                        );
+                    (m, x)
+                }
+                "outl20" => {
+                    if i + 1 == n {
+                        let m = 100 + (1_u128 << 100);
+                        (m, m)
+                    } else {
+                        let m = 100
+                            + u128::from(
+                                IncrementalAccountCache::sample_sort_mix64(
+                                    (i as u64) ^ 0xCAFE_2020,
+                                ) & ((1_u64 << 20) - 1),
+                            );
+                        (m, m)
+                    }
+                }
+                "outl30" => {
+                    if i + 1 == n {
+                        let m = 100 + (1_u128 << 100);
+                        (m, m)
+                    } else {
+                        let m = 100
+                            + u128::from(
+                                IncrementalAccountCache::sample_sort_mix64(
+                                    (i as u64) ^ 0xCAFE_3030,
+                                ) & ((1_u64 << 30) - 1),
+                            );
+                        (m, m)
+                    }
+                }
+                "outlier" => {
+                    if i + 1 == n {
+                        let m = 100 + (1_u128 << 100);
+                        (m, m)
+                    } else {
+                        let m = 100
+                            + u128::from(
+                                IncrementalAccountCache::sample_sort_mix64(
+                                    (i as u64) ^ 0xCAFE_5555,
+                                ) & ((1_u64 << 40) - 1),
+                            );
+                        (m, m)
+                    }
+                }
+                "outlier60" => {
+                    if i + 1 == n {
+                        let m = 100 + (1_u128 << 60);
+                        (m, m)
+                    } else {
+                        let m = 100
+                            + u128::from(
+                                IncrementalAccountCache::sample_sort_mix64(
+                                    (i as u64) ^ 0xCAFE_6666,
+                                ) & ((1_u64 << 40) - 1),
+                            );
+                        (m, m)
+                    }
+                }
+                "pair65" => {
+                    let m = 100 + u128::from((i as u64) & 63);
+                    let x = 100
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x5555_BBBB)
+                                & ((1_u64 << 59) - 1),
+                        );
+                    (m, x)
+                }
+                "m1e6_u24" => {
+                    let q = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x1E60_0024)
+                            & ((1_u64 << 24) - 1),
+                    );
+                    let m = 100 + q * 1_000_000;
+                    (m, m)
+                }
+                "m1e6_u22" => {
+                    let q = u128::from(
+                        IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x1E60_0022)
+                            & ((1_u64 << 22) - 1),
+                    );
+                    let m = 100 + q * 1_000_000;
+                    (m, m)
+                }
+                "rf_5pass" => {
+                    let h = IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xAF00_0005);
+                    let m = 100 + u128::from((h & 31).wrapping_mul(0x0001_0101_0101_u64));
+                    (m, m)
+                }
+                "rf_hit" => {
+                    let h = IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xAF00_0001);
+                    let lo = u128::from(h & 31);
+                    let hi = u128::from((h >> 8) & ((1_u64 << 24) - 1));
+                    let m = 1_000 + (hi << 8) + lo;
+                    (m, m)
+                }
+                "scl_hit" => {
+                    let h = IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x5C10_0001);
+                    let lo = u128::from(h % 80);
+                    let clu = u128::from((h >> 8) & 3);
+                    let m = 1_000 + (clu << 16) + lo;
+                    (m, m)
+                }
+                "cc_reject" => {
+                    let h = IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0xCC00_0001);
+                    let lo = u128::from(h % 160);
+                    let clu = u128::from((h >> 8) & 3);
+                    let m = 1_000 + (clu << 16) + lo;
+                    (m, m)
+                }
+                "pair_skew30" => {
+                    let m = if (i & 1) == 0 {
+                        100_u128
+                    } else {
+                        100 + u128::from(
+                            1 + (IncrementalAccountCache::sample_sort_mix64(
+                                (i as u64) ^ 0x5555_1111,
+                            ) % 29),
+                        ) * 1_000_000
+                    };
+                    let x = 100
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x5555_AAAA)
+                                & ((1_u64 << 40) - 1),
+                        );
+                    (m, x)
+                }
+                _ => {
+                    // pair64: 64 distinct marks x 40-bit index
+                    let m = 100 + u128::from((i as u64) & 63);
+                    let x = 100
+                        + u128::from(
+                            IncrementalAccountCache::sample_sort_mix64((i as u64) ^ 0x5555_AAAA)
+                                & ((1_u64 << 40) - 1),
+                        );
+                    (m, x)
+                }
+            })
+            .collect()
+    }
+
+    fn sort_test_run_sample_sort(pairs: &[(u128, u128)]) -> SampleSortTestStats {
+        let (mut arena, mut buf) = sort_test_make_arena_and_buf(pairs);
+        let init_buf = buf.clone();
+        let mm = pairs.iter().map(|p| p.0).min().unwrap();
+        let xm = pairs.iter().map(|p| p.0).max().unwrap();
+        let mi = pairs.iter().map(|p| p.1).min().unwrap();
+        let xi = pairs.iter().map(|p| p.1).max().unwrap();
+        let all_eq = pairs.iter().all(|&(m, i)| m == i);
+        let mut scratch = MaterializeSortScratch::default();
+        scratch.ensure_full_reserved();
+        let stats = IncrementalAccountCache::sample_sort_mark_pairs_with_stats(
+            &mut arena,
+            &mut buf,
+            &mut scratch,
+            mm,
+            xm,
+            mi,
+            xi,
+            all_eq,
+        );
+        let mut expected = init_buf;
+        IncrementalAccountCache::sort_small_mark_pairs_slice(&arena, &mut expected);
+        let actual_keys: Vec<(u128, u128)> = buf
+            .iter()
+            .map(|&idx| {
+                let node = &arena[idx as usize];
+                (node.mark, node.index)
+            })
+            .collect();
+        let expected_keys: Vec<(u128, u128)> = expected
+            .iter()
+            .map(|&idx| {
+                let node = &arena[idx as usize];
+                (node.mark, node.index)
+            })
+            .collect();
+        assert_eq!(actual_keys, expected_keys, "sample_sort parity mismatch");
+        buf.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(buf, expected, "sample_sort permutation mismatch");
+        stats
+    }
+
+    #[test]
+    fn issue181_r21_structural_pins_and_feature_counters() {
+        let _read_guard = unit_perf_read_guard();
+        let gen_shape = sort_test_gen_shape;
+        let run_sample_sort = sort_test_run_sample_sort;
 
         // 1. Pin medium 3-way leaf on 8,193..=12,288 and first_pass_buckets at n = 8,193 / 12,289 / 100,000.
         for &(shape, n) in &[
@@ -19259,8 +19759,81 @@ mod tests {
             }
         }
 
-        // 2. Release-mode sort-level guards using paired median-of-15 ratios (R22-T01, R22-P03, R23-01).
-        #[cfg(not(debug_assertions))]
+        // #232: Structural feature-counter pins (strictly isolated from timing assertions so
+        // timing flakes can never mask mutant detection).
+        // 1) mutLB (low_bits_zero fast return)
+        for &(shape, n) in &[
+            ("m1e6_u24", 8_000_usize),
+            ("m1e6_u22", 24_000),
+            ("clu48_shl8", 40_804),
+        ] {
+            let stats = run_sample_sort(&gen_shape(shape, n));
+            assert!(
+                stats.low_bits_zero_hits > 0,
+                "#232 mutLB: {shape} n={n} must hit low_bits_zero"
+            );
+        }
+        // 2) mutRF (sparse_first fallback)
+        for &(shape, n) in &[("rf_5pass", 5_202_usize), ("rf_hit", 5_000)] {
+            let stats = run_sample_sort(&gen_shape(shape, n));
+            assert!(
+                stats.sparse_first_hits > 0,
+                "#232 mutRF: {shape} n={n} must hit sparse_first"
+            );
+        }
+        // 3) mutSCL / mutCC removal verification: clustered shapes must stay on radix (no fallback)
+        for &(shape, n) in &[("scl_hit", 2_000_usize), ("cc_reject", 4_000)] {
+            let stats = run_sample_sort(&gen_shape(shape, n));
+            assert_eq!(
+                stats.sparse_first_hits, 0,
+                "#232 mutSCL/CC: {shape} n={n} must stay on radix sort"
+            );
+        }
+        // 4) mutEY (eytzinger_u64, eytzinger_u128, eytzinger_u128_pair)
+        for &(shape, n) in &[("u40", 100_000_usize), ("m1e6_u24", 50_000)] {
+            let stats = run_sample_sort(&gen_shape(shape, n));
+            assert!(
+                stats.eytzinger_u64_hits > 0,
+                "#232 mutEY: {shape} n={n} must hit eytzinger_u64"
+            );
+        }
+        for &(shape, n) in &[
+            ("clu65", 41_212_usize),
+            ("clu65", 100_000),
+            ("outlier", 41_212),
+            ("pairg65", 41_212),
+        ] {
+            let stats = run_sample_sort(&gen_shape(shape, n));
+            assert!(
+                stats.eytzinger_u128_hits > 0,
+                "#232 mutEY: {shape} n={n} must hit eytzinger_u128"
+            );
+        }
+        {
+            let stats = run_sample_sort(&gen_shape("pair64w", 100_000));
+            assert!(
+                stats.eytzinger_u128_pair_hits > 0,
+                "#232 mutEY: pair64w n=100000 must hit eytzinger_u128_pair"
+            );
+        }
+        // 5) mutNG (splitter mark-tie nudge)
+        {
+            let stats = run_sample_sort(&gen_shape("pair_skew30", 24_000));
+            assert!(
+                stats.mark_tie_nudge_hits > 0,
+                "#232 mutNG: pair_skew30 n=24000 must hit mark_tie_nudge"
+            );
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn issue181_r21_bucket_pins_and_sort_guards() {
+        let make_arena_and_buf = sort_test_make_arena_and_buf;
+        let gen_shape = sort_test_gen_shape;
+        let run_sample_sort = sort_test_run_sample_sort;
+
+        // Release-mode sort-level guards using paired alternating medians (R22-T01, R22-P03, R23-01, #232).
         {
             const ITERS: usize = 15;
             const MED: usize = ITERS / 2;
@@ -19724,9 +20297,10 @@ mod tests {
                 }
 
                 // #226: outl20, outl30, outlier at n = 8,193, 10,000, 12,288 vs n = 8,192 and 12,289
-                // (<= 1.350x per key; measured release medians vs_8192 / vs_12289:
-                // outl20 0.982x..1.232x / 0.830x..1.047x, outl30 1.035x..1.245x / 0.845x..1.013x,
-                // outlier 0.773x..0.950x / 0.860x..1.136x).
+                // (<= 1.350x per key; measured release distributions vs_8192 / vs_12289:
+                // - arm64: outl20 0.982x..1.232x / 0.810x..1.047x, outl30 1.035x..1.245x / 0.842x..1.013x,
+                //   outlier 0.751x..0.950x / 0.860x..1.136x;
+                // - x86_64: PR #245 outlier split fixes old 1.62x..1.85x R26-01 regression).
                 for shape in ["outl20", "outl30", "outlier"] {
                     let mut base_lo = prep_shape(shape, 8_192);
                     let mut base_hi = prep_shape(shape, 12_289);
@@ -20265,10 +20839,13 @@ mod tests {
                 }
             }
 
-            // R22-P03/R23-03/R23-01: comparison-leaf guards (<= 1.25x at 4,097; <= 1.20x at 8,192 and 100,000)
-            // for clu48, clu65, pairg65, clu48p, clu65p, pairg65p, outlier, outlier60.
+            // R22-P03/R23-03/R23-01: comparison-leaf guards (<= 1.400x at 4,097; <= 1.200x at 8,192 and 100,000)
+            // using warmup + alternating paired medians.
+            // Measured release distributions vs comparison leaf:
+            // - arm64: n=4,097 0.819x..1.001x, n=8,192 0.813x..1.030x, n=100,000 0.715x..0.911x
+            // - x86_64 (R26-03): clu48p n=4,097 reached 1.255x under parallel load against old 1.250x.
             for &n in &[4_097_usize, 8_192, 100_000] {
-                let max_ratio = if n == 4_097 { 1_250 } else { 1_200 };
+                let max_ratio = if n == 4_097 { 1_400 } else { 1_200 };
                 let mut leaf_buf = vec![(0_u64, 0_u32); n];
                 for shape in [
                     "clu48",
@@ -20282,37 +20859,92 @@ mod tests {
                 ] {
                     let (mut arena, init_buf, mm, xm, mi, xi, all_eq) = prep_shape(shape, n);
                     let mut buf = init_buf.clone();
+                    // 1 untimed warmup of both paths.
+                    buf.copy_from_slice(&init_buf);
+                    IncrementalAccountCache::sample_sort_mark_pairs(
+                        &mut arena,
+                        &mut buf,
+                        &mut scratch,
+                        mm,
+                        xm,
+                        mi,
+                        xi,
+                        all_eq,
+                    );
+                    buf.copy_from_slice(&init_buf);
+                    IncrementalAccountCache::sort_leaf_u64(
+                        &arena,
+                        &mut buf,
+                        &mut leaf_buf,
+                        mm,
+                        xm,
+                        mi,
+                        xi,
+                        all_eq,
+                    );
                     let mut r_leaf = Vec::with_capacity(ITERS);
-                    for _ in 0..ITERS {
-                        buf.copy_from_slice(&init_buf);
-                        let t0 = std::time::Instant::now();
-                        IncrementalAccountCache::sample_sort_mark_pairs(
-                            &mut arena,
-                            &mut buf,
-                            &mut scratch,
-                            mm,
-                            xm,
-                            mi,
-                            xi,
-                            all_eq,
-                        );
-                        let t_ss = t0.elapsed().as_nanos();
+                    for iter in 0..ITERS {
+                        let (t_ss, t_leaf) = if (iter & 1) == 0 {
+                            buf.copy_from_slice(&init_buf);
+                            let t0 = std::time::Instant::now();
+                            IncrementalAccountCache::sample_sort_mark_pairs(
+                                &mut arena,
+                                &mut buf,
+                                &mut scratch,
+                                mm,
+                                xm,
+                                mi,
+                                xi,
+                                all_eq,
+                            );
+                            let dt_ss = t0.elapsed().as_nanos();
 
-                        buf.copy_from_slice(&init_buf);
-                        let t1 = std::time::Instant::now();
-                        IncrementalAccountCache::sort_leaf_u64(
-                            &arena,
-                            &mut buf,
-                            &mut leaf_buf,
-                            mm,
-                            xm,
-                            mi,
-                            xi,
-                            all_eq,
-                        );
-                        let t_leaf = t1.elapsed().as_nanos();
+                            buf.copy_from_slice(&init_buf);
+                            let t1 = std::time::Instant::now();
+                            IncrementalAccountCache::sort_leaf_u64(
+                                &arena,
+                                &mut buf,
+                                &mut leaf_buf,
+                                mm,
+                                xm,
+                                mi,
+                                xi,
+                                all_eq,
+                            );
+                            let dt_leaf = t1.elapsed().as_nanos().max(1);
+                            (dt_ss, dt_leaf)
+                        } else {
+                            buf.copy_from_slice(&init_buf);
+                            let t1 = std::time::Instant::now();
+                            IncrementalAccountCache::sort_leaf_u64(
+                                &arena,
+                                &mut buf,
+                                &mut leaf_buf,
+                                mm,
+                                xm,
+                                mi,
+                                xi,
+                                all_eq,
+                            );
+                            let dt_leaf = t1.elapsed().as_nanos().max(1);
 
-                        r_leaf.push((t_ss * 1_000) / t_leaf.max(1));
+                            buf.copy_from_slice(&init_buf);
+                            let t0 = std::time::Instant::now();
+                            IncrementalAccountCache::sample_sort_mark_pairs(
+                                &mut arena,
+                                &mut buf,
+                                &mut scratch,
+                                mm,
+                                xm,
+                                mi,
+                                xi,
+                                all_eq,
+                            );
+                            let dt_ss = t0.elapsed().as_nanos();
+                            (dt_ss, dt_leaf)
+                        };
+
+                        r_leaf.push((t_ss * 1_000) / t_leaf);
                     }
                     r_leaf.sort_unstable();
                     let med_leaf = r_leaf[MED];
@@ -20545,7 +21177,11 @@ mod tests {
             };
 
             // R25-06 / R25-11 (#230): random multiples of 1e6 below 2^44 and outl30 must not
-            // misfire into sparse_cluster_last pdqsort (pin vs u40 at n = 41_212, 50_000, 88_000).
+            // misfire into pdqsort (pin vs u40 at n = 41_212, 50_000, 88_000).
+            // Measured release distributions vs u40 for m1e6_u24:
+            // - arm64: 0.988x..1.012x
+            // - x86_64 (R26-03): 1.153x..1.184x (5 radix passes with tz=6 vs 4-5 on u40).
+            // Bound <= 1.250x passes reliably on x86_64 while catching regressions.
             for &n in &[50_000_usize, 88_000] {
                 let u40 = gen_shape("u40", n);
                 let m1e6_u24 = make_m1e6_u24(n);
@@ -20556,8 +21192,8 @@ mod tests {
                     med as f64 / 1_000.0
                 );
                 assert!(
-                    med <= 1_150,
-                    "R25-06/11 (#230) m1e6_u24 n={n}: vs_u40={:.3}x > 1.150x",
+                    med <= 1_250,
+                    "R25-06/11 (#230) m1e6_u24 n={n}: vs_u40={:.3}x > 1.250x",
                     med as f64 / 1_000.0
                 );
             }
@@ -20697,17 +21333,20 @@ mod tests {
                 );
             }
 
-            // R25-12 (#232): mutation coverage guards for nudge (mutNG: clu65, outlier, pair64),
-            // low-bits (mutLB: m1e6_u24, clu48), and sparse_first (mutRF: clu48, pairg65).
+            // R25-12 (#232): calibrated release timing guards for nudge (mutNG), low-bits (mutLB),
+            // sparse_first (mutRF), sparse_cluster_last/cluster_cap removal (mutSCL/mutCC), and Eytzinger (mutEY).
             // Measured release distributions vs u40:
-            // n=8,000: clu65 1.600x (<=1.95x), outlier 1.735x (<=2.05x), pair64 1.229x (<=1.45x), clu48 1.192x (<=1.45x);
-            // n=24,000: clu65 1.383x (<=1.50x), outlier 1.114x (<=1.35x), pair64 0.979x (<=1.20x), clu48 1.051x (<=1.30x);
-            // n=60,000: clu65 1.257x (<=1.40x), outlier 1.129x (<=1.35x), pair64 0.857x (<=1.15x), clu48 1.045x (<=1.25x);
-            // n=5,000: clu48 1.208x (<=1.45x), pairg65 1.547x (<=1.95x).
+            // - arm64:
+            //   n=8,000:  m1e6_u24 1.012x, clu65 1.577x..1.600x, outlier 1.718x..1.735x, pair64 1.229x..1.235x, clu48 1.192x..1.225x
+            //   n=24,000: m1e6_u24 0.998x, clu65 1.381x..1.383x, outlier 1.114x..1.122x, pair64 0.946x..0.979x, clu48 1.029x..1.051x
+            //   n=60,000: m1e6_u24 0.991x, clu65 1.257x..1.272x, outlier 1.127x..1.129x, pair64 0.857x..0.877x, clu48 1.045x..1.050x
+            //   n=5,000:  clu48 1.208x..1.231x, pairg65 1.547x..1.559x
+            // - x86_64 (R26-03): m1e6_u24 1.153x..1.184x; pair64 n=8,000 1.20x..1.30x, n=24,000 1.201x..1.461x
+            //   (while mutNG causes 2.80x on pair64).
             for &(n, clu65_lim, outl_lim, p64_lim, clu48_lim) in &[
-                (8_000_usize, 1_950_u128, 2_050_u128, 1_450_u128, 1_450_u128),
-                (24_000_usize, 1_500_u128, 1_350_u128, 1_200_u128, 1_300_u128),
-                (60_000_usize, 1_400_u128, 1_350_u128, 1_150_u128, 1_250_u128),
+                (8_000_usize, 1_950_u128, 2_050_u128, 1_550_u128, 1_450_u128),
+                (24_000_usize, 1_500_u128, 1_350_u128, 1_650_u128, 1_300_u128),
+                (60_000_usize, 1_400_u128, 1_350_u128, 1_450_u128, 1_250_u128),
             ] {
                 let u40 = gen_shape("u40", n);
                 let m1e6_u24 = make_m1e6_u24(n);
@@ -20717,8 +21356,8 @@ mod tests {
                     med_m1e6 as f64 / 1_000.0
                 );
                 assert!(
-                    med_m1e6 <= 1_150,
-                    "R25-12 (#232) m1e6_u24 n={n}: vs_u40={:.3}x > 1.150x",
+                    med_m1e6 <= 1_250,
+                    "R25-12 (#232) m1e6_u24 n={n}: vs_u40={:.3}x > 1.250x",
                     med_m1e6 as f64 / 1_000.0
                 );
                 for &(shape, limit) in &[
@@ -20758,6 +21397,131 @@ mod tests {
                     );
                 }
             }
+
+            // #232 feature-specific paired alternating-median timing guards:
+            let run_paired_vs_ind =
+                |label: &str,
+                 pairs: &[(u128, u128)],
+                 max_ratio: u128,
+                 sc: &mut MaterializeSortScratch| {
+                    let (mut arena, init_buf) = make_arena_and_buf(pairs);
+                    let mut buf = init_buf.clone();
+                    let mm = pairs.iter().map(|p| p.0).min().unwrap();
+                    let xm = pairs.iter().map(|p| p.0).max().unwrap();
+                    let mi = pairs.iter().map(|p| p.1).min().unwrap();
+                    let xi = pairs.iter().map(|p| p.1).max().unwrap();
+                    let all_eq = pairs.iter().all(|&(m, i)| m == i);
+                    // Warmup
+                    buf.copy_from_slice(&init_buf);
+                    IncrementalAccountCache::sample_sort_mark_pairs(
+                        &mut arena, &mut buf, sc, mm, xm, mi, xi, all_eq,
+                    );
+                    buf.copy_from_slice(&init_buf);
+                    IncrementalAccountCache::sort_small_mark_pairs_slice(&arena, &mut buf);
+                    let mut ratios = Vec::with_capacity(ITERS);
+                    for iter in 0..ITERS {
+                        let (dt_ss, dt_ind) = if (iter & 1) == 0 {
+                            buf.copy_from_slice(&init_buf);
+                            let t0 = std::time::Instant::now();
+                            IncrementalAccountCache::sample_sort_mark_pairs(
+                                &mut arena, &mut buf, sc, mm, xm, mi, xi, all_eq,
+                            );
+                            let d0 = t0.elapsed().as_nanos().max(1);
+                            buf.copy_from_slice(&init_buf);
+                            let t1 = std::time::Instant::now();
+                            IncrementalAccountCache::sort_small_mark_pairs_slice(&arena, &mut buf);
+                            let d1 = t1.elapsed().as_nanos().max(1);
+                            (d0, d1)
+                        } else {
+                            buf.copy_from_slice(&init_buf);
+                            let t1 = std::time::Instant::now();
+                            IncrementalAccountCache::sort_small_mark_pairs_slice(&arena, &mut buf);
+                            let d1 = t1.elapsed().as_nanos().max(1);
+                            buf.copy_from_slice(&init_buf);
+                            let t0 = std::time::Instant::now();
+                            IncrementalAccountCache::sample_sort_mark_pairs(
+                                &mut arena, &mut buf, sc, mm, xm, mi, xi, all_eq,
+                            );
+                            let d0 = t0.elapsed().as_nanos().max(1);
+                            (d0, d1)
+                        };
+                        ratios.push((dt_ss * 1_000) / dt_ind);
+                    }
+                    ratios.sort_unstable();
+                    let med = ratios[MED];
+                    eprintln!(
+                        "#232 {label} n={}: ss/indirect paired_med={:.3}x",
+                        pairs.len(),
+                        med as f64 / 1_000.0
+                    );
+                    assert!(
+                        med <= max_ratio,
+                        "#232 {label} n={}: ss/indirect paired_med={:.3}x > {:.3}x",
+                        pairs.len(),
+                        med as f64 / 1_000.0,
+                        max_ratio as f64 / 1_000.0
+                    );
+                };
+            // mutLB: m1e6_u22 n=24,000 & clu48_shl8 n=40,804 vs u40 (<= 1.250x; mutLB costs 1.89x..3.14x).
+            for &(shape, n) in &[("m1e6_u22", 24_000_usize), ("clu48_shl8", 40_804)] {
+                let u40 = gen_shape("u40", n);
+                let pairs = gen_shape(shape, n);
+                let med = run_paired_vs_u40(&pairs, &u40, &mut scratch);
+                eprintln!(
+                    "#232 mutLB {shape} n={n}: vs_u40={:.3}x",
+                    med as f64 / 1_000.0
+                );
+                assert!(
+                    med <= 1_250,
+                    "#232 mutLB {shape} n={n}: vs_u40={:.3}x > 1.250x",
+                    med as f64 / 1_000.0
+                );
+            }
+            // mutNG: pair_skew30 n=24,000 vs u40 (<= 2.000x; arm64 ~1.63x) and vs indirect (<= 0.900x).
+            {
+                let u40 = gen_shape("u40", 24_000);
+                let pairs = gen_shape("pair_skew30", 24_000);
+                let med = run_paired_vs_u40(&pairs, &u40, &mut scratch);
+                eprintln!(
+                    "#232 mutNG pair_skew30 n=24000: vs_u40={:.3}x",
+                    med as f64 / 1_000.0
+                );
+                assert!(
+                    med <= 2_000,
+                    "#232 mutNG pair_skew30 n=24000: vs_u40={:.3}x > 2.000x",
+                    med as f64 / 1_000.0
+                );
+                run_paired_vs_ind("mutNG pair_skew30", &pairs, 900, &mut scratch);
+            }
+            // mutRF: rf_5pass n=5,202 vs indirect (arm64 0.887x; without sparse_first it runs 5 radix passes ~2.24x slower).
+            run_paired_vs_ind(
+                "mutRF rf_5pass",
+                &gen_shape("rf_5pass", 5_202),
+                1_300,
+                &mut scratch,
+            );
+            // mutSCL / mutCC removal guard: scl_hit n=2,000 & cc_reject n=4,000 stay fast on radix
+            // (arm64 ss/indirect: scl_hit 0.418x, cc_reject 0.368x; sparse_cluster_last pdq misfire costs > 2x).
+            run_paired_vs_ind(
+                "mutSCL scl_hit",
+                &gen_shape("scl_hit", 2_000),
+                750,
+                &mut scratch,
+            );
+            run_paired_vs_ind(
+                "mutCC cc_reject",
+                &gen_shape("cc_reject", 4_000),
+                750,
+                &mut scratch,
+            );
+            // mutEY: Eytzinger u64 (u40 n=100,000) & u128 (clu65 n=100,000) vs indirect (arm64 0.474x, 0.490x).
+            run_paired_vs_ind("mutEY u40", &gen_shape("u40", 100_000), 800, &mut scratch);
+            run_paired_vs_ind(
+                "mutEY clu65",
+                &gen_shape("clu65", 100_000),
+                800,
+                &mut scratch,
+            );
         }
     }
 }
