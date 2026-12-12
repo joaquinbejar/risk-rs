@@ -1847,3 +1847,204 @@ fn issue218_risk_parity_large_well_conditioned_ccd_fast_path() {
         println!("[issue218 ccd fast path n={n}] elapsed={elapsed:?}");
     }
 }
+
+/// Issue #222: `risk_parity_weights` must not falsely report `"risk parity solver stalled"` on
+/// well-conditioned positive definite inputs at tight tolerances (`tol = 1e-10 / 1e-12`).
+#[test]
+fn issue222_risk_parity_no_false_stall_on_well_conditioned_pd() {
+    let assert_converged = |cov: &CovarianceMatrix, max_iters: usize, tol: f64, label: &str| {
+        let w = risk_parity_weights(cov, max_iters, tol)
+            .unwrap_or_else(|e| panic!("{label}: unexpected failure at tol={tol:e}: {e:?}"));
+        let n = cov.dim;
+        let target = 1.0 / (n as f64);
+        assert_eq!(w.len(), n, "{label}: weight length mismatch");
+        assert!(
+            w.iter().all(|&wi| wi.is_finite() && wi > 0.0),
+            "{label}: weights must be strictly positive finite: {w:?}"
+        );
+        assert!(
+            (w.iter().sum::<f64>() - 1.0).abs() <= 1.0e-12,
+            "{label}: weights must sum to 1"
+        );
+        let sw = cov.mat_vec_mul(&w).unwrap();
+        let pvar = cov.portfolio_variance(&w).unwrap();
+        assert!(
+            pvar.is_finite() && pvar > 0.0,
+            "{label}: invalid pvar={pvar}"
+        );
+        for i in 0..n {
+            let rc_frac = (w[i] * sw[i]) / pvar;
+            let rel_err = (rc_frac - target).abs();
+            assert!(
+                rel_err <= tol,
+                "{label}: asset {i} rc_frac={rc_frac} target={target} rel_err={rel_err:e} > tol={tol:e}"
+            );
+        }
+    };
+
+    // 1. Exact n = 3 reproducer from issue #222.
+    let repro = CovarianceMatrix::from_flat(
+        3,
+        vec![
+            0.44051710610947964,
+            0.5934469479102197,
+            -0.05490451861445317,
+            0.5934469479102197,
+            0.8207866383239397,
+            -0.07326097547143728,
+            -0.05490451861445317,
+            -0.07326097547143728,
+            0.006884669623729026,
+        ],
+    )
+    .unwrap();
+    for (max_iters, tol) in [
+        (100_usize, 1.0e-6_f64),
+        (100, 1.0e-8),
+        (10_000, 1.0e-9),
+        (10_000, 1.0e-10),
+        (10_000, 1.0e-12),
+    ] {
+        assert_converged(
+            &repro,
+            max_iters,
+            tol,
+            &format!("issue222 repro max_iters={max_iters} tol={tol:e}"),
+        );
+    }
+
+    // 2. Deterministic 600-matrix PD sweep (n = 3..=12, condition numbers 1e2..1e4) at tol = 1e-10 and 1e-12.
+    let mut seed = 0x2220_4242_cafe_babe_u64;
+    for case_idx in 0..600_usize {
+        let n = 3 + (case_idx % 10);
+        let mut q = vec![0.0_f64; n * n];
+        for i in 0..n {
+            q[i * n + i] = 1.0;
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let angle = lcg_f64(&mut seed) * std::f64::consts::PI;
+                let c = angle.cos();
+                let s = angle.sin();
+                for k in 0..n {
+                    let q_ki = q[k * n + i];
+                    let q_kj = q[k * n + j];
+                    q[k * n + i] = c * q_ki - s * q_kj;
+                    q[k * n + j] = s * q_ki + c * q_kj;
+                }
+            }
+        }
+
+        let u_cond = lcg_f64(&mut seed) + 0.5;
+        let cond = 10.0_f64.powf(2.0 + 2.0 * u_cond);
+        let mut eigs = vec![0.0_f64; n];
+        eigs[0] = 1.0 / cond;
+        eigs[n - 1] = 1.0;
+        for e in eigs.iter_mut().take(n - 1).skip(1) {
+            let u_e = lcg_f64(&mut seed) + 0.5;
+            *e = 10.0_f64.powf(-(2.0 + 2.0 * u_cond) * u_e);
+        }
+
+        let vols: Vec<f64> = (0..n)
+            .map(|_| {
+                let u_v = lcg_f64(&mut seed) + 0.5;
+                10.0_f64.powf(-1.0 + 2.0 * u_v)
+            })
+            .collect();
+
+        let mut data = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in i..n {
+                let mut dot = 0.0_f64;
+                for k in 0..n {
+                    dot += q[i * n + k] * eigs[k] * q[j * n + k];
+                }
+                let val = vols[i] * vols[j] * dot;
+                data[i * n + j] = val;
+                data[j * n + i] = val;
+            }
+        }
+        let cov = CovarianceMatrix::from_flat(n, data).unwrap();
+        for tol in [1.0e-10_f64, 1.0e-12] {
+            assert_converged(
+                &cov,
+                10_000,
+                tol,
+                &format!("sweep case={case_idx} n={n} cond={cond:.1}"),
+            );
+        }
+    }
+}
+
+/// Issue #218: 3-factor PD covariances (`Sigma = B B^T + D`) at `n = 100, 200, 400, 800`
+/// converge accurately at `tol = 1e-9` via vectorized Cholesky and CCD headroom, while
+/// ill-conditioned / near-singular / degenerate PSD cases still exit fast.
+#[test]
+fn issue218_risk_parity_factor3_large_n_and_ill_conditioned_fast_exit() {
+    let mut seed = 0x517c_c1b7_2722_0a95_u64;
+    let dims: &[usize] = if cfg!(debug_assertions) {
+        &[100, 200, 400]
+    } else {
+        &[100, 200, 400, 800]
+    };
+
+    for &n in dims {
+        let k = 3_usize;
+        let mut b = vec![0.0_f64; n * k];
+        for v in &mut b {
+            *v = lcg_f64(&mut seed) * 0.4;
+        }
+        let mut data = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in i..n {
+                let mut dot = 0.0_f64;
+                for f in 0..k {
+                    dot += b[i * k + f] * b[j * k + f];
+                }
+                if i == j {
+                    dot += 0.04 + 0.02 * ((i % 7) as f64);
+                }
+                data[i * n + j] = dot;
+                data[j * n + i] = dot;
+            }
+        }
+        let cov = CovarianceMatrix::from_flat(n, data).unwrap();
+        let t0 = std::time::Instant::now();
+        let w = risk_parity_weights(&cov, 200, 1.0e-9).unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(w.len(), n);
+        assert!(w.iter().all(|&wi| wi.is_finite() && wi > 0.0));
+        assert!((w.iter().sum::<f64>() - 1.0).abs() <= 1.0e-12);
+
+        let sw = cov.mat_vec_mul(&w).unwrap();
+        let pvar = cov.portfolio_variance(&w).unwrap();
+        let target = 1.0 / (n as f64);
+        for (i, (&wi, &swi)) in w.iter().zip(sw.iter()).enumerate() {
+            let rc_frac = (wi * swi) / pvar;
+            assert!(
+                (rc_frac - target).abs() <= 1.0e-9,
+                "factor3 n={n} asset {i}: rc_frac={rc_frac} != {target}"
+            );
+        }
+        println!("[issue218 factor3 n={n}] elapsed={elapsed:?}");
+    }
+
+    // Confirm ill-conditioned 2x2 and degenerate PSD early exit remain fast even with huge max_iters.
+    let t_fast = std::time::Instant::now();
+    let deg_2x2 = CovarianceMatrix::from_flat(2, vec![1.0, -1.0, -1.0, 1.0]).unwrap();
+    assert!(matches!(
+        risk_parity_weights(&deg_2x2, 1_000_000, 1.0e-10),
+        Err(AnalyticsError::ConvergenceFailed(_))
+    ));
+    let near_sing =
+        CovarianceMatrix::from_flat(2, vec![1.0, -(1.0 - 1.0e-13), -(1.0 - 1.0e-13), 1.0]).unwrap();
+    match risk_parity_weights(&near_sing, 1_000_000, 1.0e-9) {
+        Ok(w) => {
+            assert!((w[0] - 0.5).abs() <= 1.0e-6 && (w[1] - 0.5).abs() <= 1.0e-6);
+        }
+        Err(AnalyticsError::ConvergenceFailed(_)) => {}
+        Err(other) => panic!("unexpected error on near-singular 2x2: {other:?}"),
+    }
+    assert!(t_fast.elapsed().as_secs_f64() < 0.5);
+}

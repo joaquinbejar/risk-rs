@@ -209,14 +209,14 @@ pub fn risk_parity_weights(
     let mut l = if n >= 3 {
         let mut l_buf = vec![0.0_f64; n * n];
         for i in 0..n {
+            let (prev_rows, tail_rows) = l_buf.split_at_mut(i * n);
+            let row_i = &mut tail_rows[..n];
+            let corr_row = &corr[i * n..(i + 1) * n];
             let mut row_norm_sq = 0.0_f64;
             for j in 0..i {
-                let mut sum = 0.0_f64;
-                for k in 0..j {
-                    sum += l_buf[i * n + k] * l_buf[j * n + k];
-                }
-                let l_ij = (corr[i * n + j] - sum) / l_buf[j * n + j];
-                l_buf[i * n + j] = l_ij;
+                let sum = dot_slice(&row_i[..j], &prev_rows[j * n..j * n + j]);
+                let l_ij = (corr_row[j] - sum) / prev_rows[j * n + j];
+                row_i[j] = l_ij;
                 row_norm_sq += l_ij * l_ij;
             }
             let diag = (1.0 + PSD_JITTER) - row_norm_sq;
@@ -225,7 +225,7 @@ pub fn risk_parity_weights(
                     "covariance matrix is not positive semidefinite",
                 ));
             }
-            l_buf[i * n + i] = libm::sqrt(diag);
+            row_i[i] = libm::sqrt(diag);
         }
         l_buf
     } else {
@@ -242,7 +242,10 @@ pub fn risk_parity_weights(
     let ccd_cap = if max_iters <= 4 {
         max_iters
     } else {
-        (max_iters / 2).min(60)
+        let cap = 120_usize.max(n.min(500));
+        (max_iters.saturating_mul(3) / 4)
+            .min(cap)
+            .max(max_iters / 2)
     };
     let mut iters_used = 0_usize;
     let mut prev_err = f64::INFINITY;
@@ -279,6 +282,9 @@ pub fn risk_parity_weights(
         }
         if !ccd_valid {
             break;
+        }
+        if (sweep + 1) % 32 == 0 {
+            mat_vec_corr(n, &corr, &z, &mut rz);
         }
 
         let mut total_rc = 0.0_f64;
@@ -332,9 +338,9 @@ pub fn risk_parity_weights(
             if max_rel_err > 1.05 * prev_err {
                 break;
             }
-            if max_rel_err > 0.80 * prev_err {
+            if max_rel_err > 0.96 * prev_err {
                 slow_sweeps += 1;
-                if slow_sweeps >= 2 {
+                if slow_sweeps >= 3 {
                     break;
                 }
             } else {
@@ -352,23 +358,24 @@ pub fn risk_parity_weights(
         let mut rc_0 = vec![0.0_f64; n];
         let (f_0, err_0) = eval_barrier_state(n, &corr, &z_0, target, &mut rz_0, &mut rc_0)?;
 
-        let mut f_curr = match eval_barrier_state(n, &corr, &z, target, &mut rz, &mut rc) {
-            Ok((f_ccd, err_ccd)) if f_ccd < f_0 => {
-                if err_ccd <= tol {
-                    converged = true;
+        let (mut f_curr, mut rel_rc_err_curr) =
+            match eval_barrier_state(n, &corr, &z, target, &mut rz, &mut rc) {
+                Ok((f_ccd, err_ccd)) if f_ccd < f_0 => {
+                    if err_ccd <= tol {
+                        converged = true;
+                    }
+                    (f_ccd, err_ccd)
                 }
-                f_ccd
-            }
-            _ => {
-                core::mem::swap(&mut z, &mut z_0);
-                core::mem::swap(&mut rz, &mut rz_0);
-                core::mem::swap(&mut rc, &mut rc_0);
-                if err_0 <= tol {
-                    converged = true;
+                _ => {
+                    core::mem::swap(&mut z, &mut z_0);
+                    core::mem::swap(&mut rz, &mut rz_0);
+                    core::mem::swap(&mut rc, &mut rc_0);
+                    if err_0 <= tol {
+                        converged = true;
+                    }
+                    (f_0, err_0)
                 }
-                f_0
-            }
-        };
+            };
 
         if !converged {
             if l.len() != n * n {
@@ -472,6 +479,7 @@ pub fn risk_parity_weights(
                     &u,
                     u_abs_max,
                     f_curr,
+                    rel_rc_err_curr,
                     grad_dot_u,
                     &mut z_cand,
                     &mut rz_cand,
@@ -492,7 +500,10 @@ pub fn risk_parity_weights(
                 }
 
                 let f_scale = f_curr.abs().max(1.0);
-                if (f_curr - f_next) < 1.0e-15 * f_scale || (alpha_used * u_abs_max) < 1.0e-14 {
+                let err_improved = rel_rc_err_next <= 0.95 * rel_rc_err_curr;
+                if !err_improved
+                    && ((f_curr - f_next) < 1.0e-15 * f_scale || (alpha_used * u_abs_max) < 1.0e-14)
+                {
                     stall_count += 1;
                     if stall_count >= 3 {
                         return Err(AnalyticsError::ConvergenceFailed(
@@ -503,6 +514,7 @@ pub fn risk_parity_weights(
                     stall_count = 0;
                 }
                 f_curr = f_next;
+                rel_rc_err_curr = rel_rc_err_next;
             }
         }
     }
@@ -613,24 +625,24 @@ fn eval_barrier_state(
 
 fn cholesky_solve_spd(n: usize, mat: &[f64], rhs: &[f64], l: &mut [f64], sol: &mut [f64]) -> bool {
     for i in 0..n {
+        let (prev_rows, tail_rows) = l.split_at_mut(i * n);
+        let row_i = &mut tail_rows[..n];
+        let mat_row = &mat[i * n..(i + 1) * n];
         let mut row_norm_sq = 0.0_f64;
         for j in 0..i {
-            let mut sum = 0.0_f64;
-            for k in 0..j {
-                sum += l[i * n + k] * l[j * n + k];
-            }
-            let l_ij = (mat[i * n + j] - sum) / l[j * n + j];
+            let sum = dot_slice(&row_i[..j], &prev_rows[j * n..j * n + j]);
+            let l_ij = (mat_row[j] - sum) / prev_rows[j * n + j];
             if !l_ij.is_finite() {
                 return false;
             }
-            l[i * n + j] = l_ij;
+            row_i[j] = l_ij;
             row_norm_sq += l_ij * l_ij;
         }
-        let diag = mat[i * n + i] - row_norm_sq;
+        let diag = mat_row[i] - row_norm_sq;
         if !diag.is_finite() || diag <= 0.0 {
             return false;
         }
-        l[i * n + i] = libm::sqrt(diag);
+        row_i[i] = libm::sqrt(diag);
     }
 
     for i in 0..n {
@@ -726,6 +738,7 @@ fn backtrack_line_search(
     u: &[f64],
     u_abs_max: f64,
     f_curr: f64,
+    rel_rc_err_curr: f64,
     grad_dot_u: f64,
     z_cand: &mut [f64],
     rz_cand: &mut [f64],
@@ -740,6 +753,7 @@ fn backtrack_line_search(
             }
         }
     }
+    let f_scale = f_curr.abs().max(1.0);
 
     for _ in 0..80 {
         let mut valid_pos = true;
@@ -754,7 +768,8 @@ fn backtrack_line_search(
         if valid_pos
             && let Ok((f_cand, rel_rc_err)) =
                 eval_barrier_state(n, corr, z_cand, target, rz_cand, rc_cand)
-            && f_cand <= f_curr + 1.0e-4 * alpha * grad_dot_u
+            && (f_cand <= f_curr + 1.0e-4 * alpha * grad_dot_u
+                || (f_cand <= f_curr + 1.0e-13 * f_scale && rel_rc_err < 0.9 * rel_rc_err_curr))
         {
             return Some((f_cand, rel_rc_err, alpha));
         }
