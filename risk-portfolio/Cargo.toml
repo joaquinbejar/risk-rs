@@ -1,0 +1,32 @@
+[package]
+name = "risk-portfolio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/risk-portfolio"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic Decimal portfolio Greeks, stress testing, and margin-rs oracle adapter"
+
+[features]
+default = []
+serde = ["risk-core/serde", "rust_decimal/serde", "dep:serde"]
+margin = ["dep:margin-rs"]
+
+[dependencies]
+risk-core.workspace = true
+rust_decimal.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+margin-rs = { workspace = true, optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"

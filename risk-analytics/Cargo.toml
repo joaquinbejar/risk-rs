@@ -1,0 +1,26 @@
+[package]
+name = "risk-analytics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/risk-analytics"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic, pinned-libm quantitative covariance, VaR/ES, EVT, and sizing analytics"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+libm.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"

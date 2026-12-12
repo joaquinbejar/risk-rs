@@ -1,34 +1,61 @@
-.PHONY: fmt clippy test doc bench throughput alloc-test msrv pre-push
+MSRV ?= 1.90.0
 
-MSRV ?= 1.88.0
+.PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene bench throughput bench-check pre-push
 
 fmt:
-	cargo fmt --check
+	cargo fmt --all -- --check
 
 clippy:
-	cargo clippy --all-targets -- -D warnings
-	cargo clippy --all-targets --all-features -- -D warnings
-
-test:
-	cargo test
-	cargo test --all-features
-
-doc:
-	RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
-
-bench:
-	cargo bench --bench core_bench
-
-throughput:
-	cargo bench --bench throughput_bench
-
-alloc-test:
-	cargo test --manifest-path alloc-tests/Cargo.toml --release
+	cargo clippy --all-targets --workspace -- -D warnings
+	cargo clippy --all-targets --all-features --workspace -- -D warnings
 
 msrv:
-	cargo +$(MSRV) check --lib --locked
-	cargo +$(MSRV) check --lib --all-features --locked
+	@if ! rustup toolchain list | grep -q "^$(MSRV)"; then \
+		echo "Rust $(MSRV) toolchain not installed; install with: rustup toolchain install $(MSRV)" >&2; \
+		exit 1; \
+	fi
+	cargo +$(MSRV) check --workspace --locked
+	cargo +$(MSRV) check --workspace --all-features --locked
 
-pre-push: fmt clippy msrv test doc alloc-test
-	cargo bench --no-run
-	cargo bench --all-features --no-run
+feature-matrix:
+	cargo check -p risk-core --no-default-features --locked
+	cargo check -p risk-core --features serde --locked
+	cargo check -p risk-portfolio --no-default-features --locked
+	cargo check -p risk-portfolio --features serde --locked
+	cargo check -p risk-portfolio --features margin --locked
+	cargo check -p risk-portfolio --all-features --locked
+	cargo check -p risk-analytics --no-default-features --locked
+	cargo check -p risk-analytics --features serde --locked
+	cargo check -p risk-rs --no-default-features --locked
+	cargo check -p risk-rs --features serde --locked
+	cargo check -p risk-rs --features decimal --locked
+	cargo check -p risk-rs --features margin --locked
+	cargo check -p risk-rs --features analytics --locked
+	cargo check -p risk-rs --all-features --locked
+
+test:
+	cargo test --workspace --locked
+	cargo test --all-features --workspace --locked
+
+release:
+	cargo test --release --all-features --workspace --no-fail-fast --locked
+
+doc:
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+
+alloc-test:
+	cd alloc-tests && cargo test --release --locked
+
+hygiene:
+	./scripts/check_public_hygiene.sh
+
+bench:
+	cargo bench -p risk-rs --all-features --bench core_bench
+
+throughput:
+	cargo bench -p risk-rs --all-features --bench throughput_bench
+
+bench-check:
+	cargo bench -p risk-rs --all-features --no-run --locked
+
+pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene bench-check

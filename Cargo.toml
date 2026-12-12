@@ -1,50 +1,37 @@
-[package]
-name = "risk-rs"
-version = "0.4.2"
-edition = "2024"
-rust-version = "1.88"
-license = "MIT"
-authors = ["Joaquin Bejar <jb@taunais.com>"]
-description = "Deterministic, sans-I/O pre-trade and portfolio risk engine for exchanges and trading systems"
-repository = "https://github.com/joaquinbejar/risk-rs"
-readme = "README.md"
-keywords = ["finance", "risk", "trading", "exchange", "pre-trade"]
-categories = ["finance"]
+[workspace]
+resolver = "3"
+members = [
+    "risk-core",
+    "risk-portfolio",
+    "risk-analytics",
+    "risk-rs",
+    "examples",
+]
 exclude = ["alloc-tests"]
 
-[features]
-default = []
-serde = ["dep:serde", "rust_decimal?/serde"]
-decimal = ["dep:rust_decimal"]
-margin = ["decimal", "dep:margin-rs"]
-analytics = ["dep:libm"]
+[workspace.package]
+version = "0.4.2"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+authors = ["Joaquin Bejar <jb@taunais.com>"]
+repository = "https://github.com/joaquinbejar/risk-rs"
+keywords = ["finance", "risk", "trading", "exchange", "pre-trade"]
+categories = ["finance"]
 
-[dependencies]
-libm = { version = "0.2", optional = true }
-margin-rs = { version = "0.3", optional = true }
-rust_decimal = { version = "1", default-features = false, features = ["std", "maths"], optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-thiserror = "2"
-
-[dev-dependencies]
-criterion = { version = "0.5", default-features = false }
-proptest = "1"
-
-[[bench]]
-name = "core_bench"
-harness = false
-
-[[bench]]
-name = "throughput_bench"
-harness = false
+[workspace.dependencies]
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+rust_decimal = { version = "1.43", default-features = false, features = ["std", "maths"] }
+margin-rs = "0.3"
+libm = "0.2"
+criterion = { version = "0.8", default-features = false }
+proptest = "1.12"
+risk-core = { path = "risk-core", version = "0.4" }
+risk-portfolio = { path = "risk-portfolio", version = "0.4" }
+risk-analytics = { path = "risk-analytics", version = "0.4" }
+risk-rs = { path = "risk-rs", version = "0.4" }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-[lints.rust]
-unsafe_code = "forbid"
-missing_docs = "deny"
-
-[lints.clippy]
-float_arithmetic = "deny"

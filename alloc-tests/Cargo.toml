@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
-risk-rs = { path = ".." }
+risk-rs = { path = "../risk-rs" }

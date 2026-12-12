@@ -1,0 +1,28 @@
+[package]
+name = "risk-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/risk-core"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic, sans-I/O integer pre-trade and transactional admission risk core"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+thiserror.workspace = true
+serde = { workspace = true, optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"

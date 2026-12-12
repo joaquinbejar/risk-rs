@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to `risk-rs` and its workspace crates (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Changed
+- Refactored the single-crate layout into a clean multi-crate Cargo workspace (`resolver = "3"`, `edition = "2024"`, MSRV `1.90`):
+  - `risk-core`: deterministic integer pre-trade gates, rate limiters, kill-switch monitor, `IncrementalAccountCache`, `DenseScenarioCache`, and transactional `AdmissionGate`.
+  - `risk-portfolio`: unit-typed `Decimal` `PortfolioGreeks`, OI/DTL/venue concentration checks, `StressEngine`, and optional `MarginRsOracle` (`feature = "margin"`).
+  - `risk-analytics`: standalone `libm`-pinned quantitative and tail-risk estimators (covariance shrinkage, Cholesky, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity).
+  - `risk-rs`: facade crate preserving the unified public API, feature gates (`serde`, `decimal`, `margin`, `analytics`), integration test suites, and benchmarks.
+  - `examples` (`risk-examples`, `publish = false`): end-to-end runnable integration examples covered by `tests/run_all_examples.rs`.
+- Split monolithic `incremental.rs` and `admission.rs` modules into focused, cohesive submodules under `risk-core/src/incremental/` and `risk-core/src/admission/`.
+- Promoted `IncrementalAccountCache::order_cash_signed_cq` and `IncrementalAccountCache::signed_value_cq` to public helpers so `risk-portfolio` calls `risk-core` directly without duplicating cash/value math.
+- Added unified `prelude` modules across `risk-core`, `risk-portfolio`, `risk-analytics`, and `risk-rs` (`risk_rs::prelude::*`).
+- Standardized workspace dependency specifications to clean `X.X` constraints (including `criterion = "0.8"`, `proptest = "1.12"`, `rust_decimal = "1.43"`, `margin-rs = "0.3"`, `thiserror = "2.0"`, `serde = "1.0"`, `libm = "0.2"`).
+- Added workspace engineering governance and release automation: `rules/global_rules.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `scripts/check_public_hygiene.sh`, and expanded `Makefile` (`msrv`, `feature-matrix`, `hygiene`, `pre-push`).
+
+## [0.4.2] - 2026-12-12
+
+### Fixed
+- Calibrated x86_64 step bounds and clarified perf/complexity guards (`#226`, `#250`, `#253`) while preserving k-way merge hot-loop inlining and multibucket routing for wide-mark inputs.
+
+## [0.4.1] - 2026-12-12
+
+### Fixed
+- Resolved `parametric_var_es`, `incremental` `pair64w` / `burst64` / `Z4` release performance guards (`#250`, `#251`), debug stack-frame bounds under small thread stacks (`#207`, `#233`), `risk_parity_weights` CCD and Spinu Newton stability (`#218`, `#222`, `#242`), and fast symmetry / overflow guards in covariance and portfolio variance (`#238`, `#243`).
+
+## [0.4.0] - 2026-12-11
+
+### Added
+- 6-level `HierarchicalGate`, transactional `AdmissionGate` / `AdmissionEngine` with move-only `AdmissionHold`, `HoldToken`, `ReplayToken`, and `PrivilegedCap`.
+- `IncrementalAccountCache` (intrusive 2-pass MSD radix / k-way / sample-sort / AVL mark-pair materialization) and `DenseScenarioCache`.
+- Optional `decimal` (`PortfolioGreeks`, `StressEngine`), `margin` (`MarginRsOracle` + `U768`), and deterministic `analytics` (`libm`-pinned covariance, VaR/ES/Monte Carlo, EVT, drawdown, Kelly/risk parity) subsystems.
+- Isolated `alloc-tests` crate proving zero hot-path heap allocations.
+
+## [0.1.0] - 2026-12-10
+
+### Added
+- Initial public release of deterministic pre-trade risk primitives, sliding-window rate limiters, scaled token bucket, and kill-switch monitoring.

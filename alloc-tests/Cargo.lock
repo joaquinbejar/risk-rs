@@ -28,10 +28,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "risk-rs"
+name = "risk-core"
 version = "0.4.2"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "risk-rs"
+version = "0.4.2"
+dependencies = [
+ "risk-core",
 ]
 
 [[package]]
