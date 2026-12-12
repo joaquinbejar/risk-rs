@@ -4343,4 +4343,107 @@ fn bench_incremental_resting_index(
         );
         group_m2_100k.finish();
     }
+
+    // 15) Issue #174 (R17-P01 M2X): sparse multi-line `on_mark_with_losses` on `reserve(1_000_000)`:
+    //     positioned line 0 with D0 = 140_000 distinct quotes + positioned line 1 with N1 = 500_000
+    //     distinct quotes, verifying Tier 3 `O(D0)` preorder unlink without bucket-sweep overhead.
+    {
+        let mut evict_buf = vec![0_u64; 8 * 1024 * 1024]; // 64 MiB L1/L2/SLC eviction buffer
+        let mut evict_caches = || {
+            let mut acc = 0_u64;
+            for i in (0..evict_buf.len()).step_by(8) {
+                evict_buf[i] = evict_buf[i].wrapping_add(1);
+                acc ^= evict_buf[i];
+            }
+            black_box(acc);
+        };
+
+        let d0_sparse = 140_000_usize;
+        let n1_sparse = 500_000_usize;
+        let pos_sparse = [single_pos[0], perp_pos(1, 10, 200)];
+        let init_sparse = [
+            resting_order_with_fee(
+                0,
+                Side::Buy,
+                1,
+                90,
+                100,
+                FeeTreatment::RestingFeesIncluded,
+                prop_fee,
+            ),
+            resting_order_with_fee(
+                1,
+                Side::Buy,
+                1,
+                90,
+                200,
+                FeeTreatment::RestingFeesIncluded,
+                prop_fee,
+            ),
+        ];
+        let mut template_sparse = IncrementalAccountCache::new(
+            AccountId(4),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::RestingFeesIncluded,
+            tiers.clone(),
+        )
+        .unwrap();
+        template_sparse.reserve_resting_capacity(1_000_000);
+        template_sparse.rebuild(&pos_sparse, &init_sparse, 1);
+        for i in 1..d0_sparse {
+            let ord = resting_order_with_fee(
+                0,
+                Side::Buy,
+                1,
+                90,
+                100 + (i as u128),
+                FeeTreatment::RestingFeesIncluded,
+                prop_fee,
+            );
+            template_sparse.apply_order(&ord).unwrap();
+        }
+        for i in 1..n1_sparse {
+            let ord = resting_order_with_fee(
+                1,
+                Side::Buy,
+                1,
+                90,
+                200 + (i as u128),
+                FeeTreatment::RestingFeesIncluded,
+                prop_fee,
+            );
+            template_sparse.apply_order(&ord).unwrap();
+        }
+        const POOL_SPARSE: usize = 2;
+        let mut pool_sparse: Vec<IncrementalAccountCache> =
+            (0..POOL_SPARSE).map(|_| template_sparse.clone()).collect();
+        let mut pool_sparse_idx = 0_usize;
+
+        let mut group_m2_sparse =
+            c.benchmark_group("incremental_cache_on_mark_with_losses_sparse_multiline");
+        group_m2_sparse.sample_size(10);
+        group_m2_sparse.warm_up_time(std::time::Duration::from_millis(1));
+        group_m2_sparse.measurement_time(std::time::Duration::from_millis(1));
+        group_m2_sparse.bench_function(
+            "incremental_cache_on_mark_with_losses_positioned_140kd_500kn1_sparse_multiline",
+            |b| {
+                b.iter_custom(|iters| {
+                    let mut total = std::time::Duration::ZERO;
+                    for _ in 0..iters {
+                        let slot = &mut pool_sparse[pool_sparse_idx];
+                        pool_sparse_idx = (pool_sparse_idx + 1) % POOL_SPARSE;
+                        slot.clone_from(&template_sparse);
+                        evict_caches();
+                        let t0 = std::time::Instant::now();
+                        slot.on_mark_with_losses(black_box(InstrumentId(0)), 100, 100, 0, 0)
+                            .unwrap();
+                        total += t0.elapsed();
+                        black_box(slot);
+                    }
+                    total
+                });
+            },
+        );
+        group_m2_sparse.finish();
+    }
 }
