@@ -1735,7 +1735,16 @@ fn issue219_fused_portfolio_variance_and_parametric_var_release_perf() {
                 data[j * n + i] = v;
             }
         }
-        let cov = CovarianceMatrix::from_flat(n, data).unwrap();
+        let cov = CovarianceMatrix::from_flat(n, data.clone()).unwrap();
+        // Issue #243: 100% 1-ulp perturbed (rounded) covariance storage accepted within 1e-10 tol.
+        let mut data_ulp = data;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let v = data_ulp[j * n + i];
+                data_ulp[j * n + i] = f64::from_bits(v.to_bits() + 1);
+            }
+        }
+        let cov_ulp = CovarianceMatrix::from_flat(n, data_ulp).unwrap();
         let w: Vec<f64> = (0..n)
             .map(|i| 1.0 / (n as f64) + 1e-4 * (i as f64))
             .collect();
@@ -1744,11 +1753,15 @@ fn issue219_fused_portfolio_variance_and_parametric_var_release_perf() {
         // Warmup.
         std::hint::black_box(naive_unvalidated_quad(&cov.data, &w, n));
         std::hint::black_box(cov.portfolio_variance(&w).unwrap());
+        std::hint::black_box(cov_ulp.portfolio_variance(&w).unwrap());
         std::hint::black_box(parametric_var_es(&mu, &cov, &w, 0.99).unwrap());
+        std::hint::black_box(parametric_var_es(&mu, &cov_ulp, &w, 0.99).unwrap());
 
         let mut best_base_ns = f64::INFINITY;
         let mut best_pv_ns = f64::INFINITY;
+        let mut best_pv_ulp_ns = f64::INFINITY;
         let mut best_pvar_ns = f64::INFINITY;
+        let mut best_pvar_ulp_ns = f64::INFINITY;
 
         for _ in 0..rounds {
             let t_base = std::time::Instant::now();
@@ -1772,6 +1785,16 @@ fn issue219_fused_portfolio_variance_and_parametric_var_release_perf() {
             }
             best_pv_ns = best_pv_ns.min(t_pv.elapsed().as_nanos() as f64 / effective_iters as f64);
 
+            let t_pv_ulp = std::time::Instant::now();
+            for _ in 0..effective_iters {
+                let q = std::hint::black_box(&cov_ulp)
+                    .portfolio_variance(std::hint::black_box(&w))
+                    .unwrap();
+                std::hint::black_box(q);
+            }
+            best_pv_ulp_ns =
+                best_pv_ulp_ns.min(t_pv_ulp.elapsed().as_nanos() as f64 / effective_iters as f64);
+
             let t_pvar = std::time::Instant::now();
             for _ in 0..effective_iters {
                 let rep = parametric_var_es(
@@ -1785,18 +1808,42 @@ fn issue219_fused_portfolio_variance_and_parametric_var_release_perf() {
             }
             best_pvar_ns =
                 best_pvar_ns.min(t_pvar.elapsed().as_nanos() as f64 / effective_iters as f64);
+
+            let t_pvar_ulp = std::time::Instant::now();
+            for _ in 0..effective_iters {
+                let rep = parametric_var_es(
+                    std::hint::black_box(&mu),
+                    std::hint::black_box(&cov_ulp),
+                    std::hint::black_box(&w),
+                    0.99,
+                )
+                .unwrap();
+                std::hint::black_box(rep);
+            }
+            best_pvar_ulp_ns = best_pvar_ulp_ns
+                .min(t_pvar_ulp.elapsed().as_nanos() as f64 / effective_iters as f64);
         }
 
         let pv_ratio = best_pv_ns / best_base_ns;
+        let pv_ulp_ratio = best_pv_ulp_ns / best_pv_ns;
         let pvar_ratio = best_pvar_ns / best_base_ns;
+        let pvar_ulp_ratio = best_pvar_ulp_ns / best_pvar_ns;
         println!(
-            "[issue219 perf n={n:3} iters={effective_iters}] naive_quad={best_base_ns:.1} ns, portfolio_variance={best_pv_ns:.1} ns ({pv_ratio:.2}x), parametric_var_es={best_pvar_ns:.1} ns ({pvar_ratio:.2}x)"
+            "[issue219 perf n={n:3} iters={effective_iters}] naive_quad={best_base_ns:.1} ns, portfolio_variance={best_pv_ns:.1} ns ({pv_ratio:.2}x), pv_ulp100={best_pv_ulp_ns:.1} ns ({pv_ulp_ratio:.2}x sym), parametric_var_es={best_pvar_ns:.1} ns ({pvar_ratio:.2}x), pvar_ulp100={best_pvar_ulp_ns:.1} ns ({pvar_ulp_ratio:.2}x sym)"
         );
 
         if !cfg!(debug_assertions) {
             assert!(
                 pv_ratio <= 1.25,
                 "n={n}: portfolio_variance ({best_pv_ns:.1} ns) exceeded 1.25x naive baseline ({best_base_ns:.1} ns): {pv_ratio:.2}x"
+            );
+            assert!(
+                pv_ulp_ratio <= 1.30,
+                "n={n}: portfolio_variance ulp100% ({best_pv_ulp_ns:.1} ns) exceeded 1.30x symmetric ({best_pv_ns:.1} ns): {pv_ulp_ratio:.2}x"
+            );
+            assert!(
+                pvar_ulp_ratio <= 1.30,
+                "n={n}: parametric_var_es ulp100% ({best_pvar_ulp_ns:.1} ns) exceeded 1.30x symmetric ({best_pvar_ns:.1} ns): {pvar_ulp_ratio:.2}x"
             );
         }
     }
