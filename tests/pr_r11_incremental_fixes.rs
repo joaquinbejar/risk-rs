@@ -643,81 +643,204 @@ fn issue45_r7p02_flow_e_stays_o1_line_after_on_mark_with_losses_and_version_patc
                 )
                 .unwrap();
 
-            let mut sink = 0_i128;
-            #[cfg(not(debug_assertions))]
-            let _perf_guard = perf_write_guard();
-            let tb = Instant::now();
-            for step in 0..iters {
-                let c = if step % 2 == 0 { &base_c1 } else { &base_c2 };
-                let res = base_cache
-                    .evaluate_candidate_versioned(
-                        10_000_000,
-                        &base_pos,
-                        &base_rest,
-                        1,
-                        std::hint::black_box(c),
-                        &prop,
-                        None,
-                    )
+            let (
+                base_p100_mark_ns,
+                base_p100_patch_ns,
+                flow_e_base_ns,
+                flow_e_mark_ns,
+                flow_e_patch_ns,
+            ) = {
+                let p_sm = 100_usize;
+                let r_sm = p_sm * r_line;
+                let mut pos_sm: Vec<PositionEntry> =
+                    (0..p_sm as u64).map(|i| perp_pos(i, 10, 100)).collect();
+                let mut rest_sm: Vec<RestingOrderExposure> = (0..r_sm)
+                    .map(|k| {
+                        let inst = (k % p_sm) as u64;
+                        let rank = (k / p_sm) as u128;
+                        make_resting(inst, Side::Buy, 1, 101 + rank, 100, ft, &prop)
+                    })
+                    .collect();
+                let mut cache_sm =
+                    IncrementalAccountCache::new(AccountId(3), sem, ft, tiers.clone()).unwrap();
+                cache_sm.rebuild(&pos_sm, &rest_sm, 1);
+                let (mut sum_f, mut sum_r) = (0_i128, 0_i128);
+                for ord in &mut rest_sm {
+                    if ord.instrument_id == InstrumentId(0) {
+                        *ord = make_resting(0, Side::Buy, 1, ord.limit_price_ticks, 103, ft, &prop);
+                        sum_f += ord.frag_loss_quanta;
+                        sum_r += ord.raw_loss_quanta.max(0);
+                    }
+                }
+                pos_sm[0].mark_price_ticks = 103;
+                pos_sm[0].index_price_ticks = 103;
+                cache_sm
+                    .on_mark_with_losses(InstrumentId(0), 103, 103, sum_f, sum_r)
                     .unwrap();
-                sink ^= res.2;
-            }
-            let flow_e_base_ns = tb.elapsed().as_nanos() as f64 / f64::from(iters);
+                cache_sm.ack_state_version(2);
 
-            let t0 = Instant::now();
-            for step in 0..iters {
-                let c = if step % 2 == 0 { &cand_101 } else { &cand_102 };
-                let res = cache
+                let mut cache_sm_v =
+                    IncrementalAccountCache::new(AccountId(4), sem, ft, tiers.clone()).unwrap();
+                let pos_sm_v1: Vec<PositionEntry> =
+                    (0..p_sm as u64).map(|i| perp_pos(i, 10, 100)).collect();
+                let rest_sm_v1: Vec<RestingOrderExposure> = (0..r_sm)
+                    .map(|k| {
+                        let inst = (k % p_sm) as u64;
+                        let rank = (k / p_sm) as u128;
+                        make_resting(inst, Side::Buy, 1, 101 + rank, 100, ft, &prop)
+                    })
+                    .collect();
+                cache_sm_v.rebuild(&pos_sm_v1, &rest_sm_v1, 1);
+                let mut pos_sm_v2 = pos_sm_v1;
+                let mut rest_sm_v2 = rest_sm_v1;
+                pos_sm_v2[0].mark_price_ticks = 104;
+                pos_sm_v2[0].index_price_ticks = 104;
+                for ord in &mut rest_sm_v2 {
+                    if ord.instrument_id == InstrumentId(0) {
+                        *ord = make_resting(0, Side::Buy, 1, ord.limit_price_ticks, 104, ft, &prop);
+                    }
+                }
+                let _ = cache_sm_v
                     .evaluate_candidate_versioned(
                         10_000_000,
-                        &positions,
-                        &resting,
+                        &pos_sm_v2,
+                        &rest_sm_v2,
                         2,
-                        std::hint::black_box(c),
+                        &perp_cand(0, Side::Buy, 1, 104, 104),
                         &prop,
                         None,
                     )
                     .unwrap();
-                sink ^= res.2;
-            }
-            let flow_e_mark_ns = t0.elapsed().as_nanos() as f64 / f64::from(iters);
 
-            let t1 = Instant::now();
-            for step in 0..iters {
-                let c = if step % 2 == 0 { &cand_101 } else { &cand_102 };
-                let res = cache_v
-                    .evaluate_candidate_versioned(
-                        10_000_000,
-                        &positions_v2,
-                        &resting_v2,
-                        2,
-                        std::hint::black_box(c),
-                        &prop,
-                        None,
-                    )
-                    .unwrap();
-                sink ^= res.2;
-            }
-            let flow_e_patch_ns = t1.elapsed().as_nanos() as f64 / f64::from(iters);
-            #[cfg(not(debug_assertions))]
-            drop(_perf_guard);
-            std::hint::black_box(sink);
+                let mut sink = 0_i128;
+                #[cfg(not(debug_assertions))]
+                let _perf_guard = perf_write_guard();
+                let tm = Instant::now();
+                for step in 0..iters {
+                    let c = if step % 2 == 0 { &cand_101 } else { &cand_102 };
+                    let res = cache_sm
+                        .evaluate_candidate_versioned(
+                            10_000_000,
+                            &pos_sm,
+                            &rest_sm,
+                            2,
+                            std::hint::black_box(c),
+                            &prop,
+                            None,
+                        )
+                        .unwrap();
+                    sink ^= res.2;
+                }
+                let base_p100_mark_ns = tm.elapsed().as_nanos() as f64 / f64::from(iters);
+
+                let tp = Instant::now();
+                for step in 0..iters {
+                    let c = if step % 2 == 0 { &cand_101 } else { &cand_102 };
+                    let res = cache_sm_v
+                        .evaluate_candidate_versioned(
+                            10_000_000,
+                            &pos_sm_v2,
+                            &rest_sm_v2,
+                            2,
+                            std::hint::black_box(c),
+                            &prop,
+                            None,
+                        )
+                        .unwrap();
+                    sink ^= res.2;
+                }
+                let base_p100_patch_ns = tp.elapsed().as_nanos() as f64 / f64::from(iters);
+
+                let tb = Instant::now();
+                for step in 0..iters {
+                    let c = if step % 2 == 0 { &base_c1 } else { &base_c2 };
+                    let res = base_cache
+                        .evaluate_candidate_versioned(
+                            10_000_000,
+                            &base_pos,
+                            &base_rest,
+                            1,
+                            std::hint::black_box(c),
+                            &prop,
+                            None,
+                        )
+                        .unwrap();
+                    sink ^= res.2;
+                }
+                let flow_e_base_ns = tb.elapsed().as_nanos() as f64 / f64::from(iters);
+
+                let t0 = Instant::now();
+                for step in 0..iters {
+                    let c = if step % 2 == 0 { &cand_101 } else { &cand_102 };
+                    let res = cache
+                        .evaluate_candidate_versioned(
+                            10_000_000,
+                            &positions,
+                            &resting,
+                            2,
+                            std::hint::black_box(c),
+                            &prop,
+                            None,
+                        )
+                        .unwrap();
+                    sink ^= res.2;
+                }
+                let flow_e_mark_ns = t0.elapsed().as_nanos() as f64 / f64::from(iters);
+
+                let t1 = Instant::now();
+                for step in 0..iters {
+                    let c = if step % 2 == 0 { &cand_101 } else { &cand_102 };
+                    let res = cache_v
+                        .evaluate_candidate_versioned(
+                            10_000_000,
+                            &positions_v2,
+                            &resting_v2,
+                            2,
+                            std::hint::black_box(c),
+                            &prop,
+                            None,
+                        )
+                        .unwrap();
+                    sink ^= res.2;
+                }
+                let flow_e_patch_ns = t1.elapsed().as_nanos() as f64 / f64::from(iters);
+                #[cfg(not(debug_assertions))]
+                drop(_perf_guard);
+                std::hint::black_box(sink);
+                (
+                    base_p100_mark_ns,
+                    base_p100_patch_ns,
+                    flow_e_base_ns,
+                    flow_e_mark_ns,
+                    flow_e_patch_ns,
+                )
+            };
             eprintln!(
                 "R7P-02 Flow E (P={p}, R={r}, R_line={r_line}): base={flow_e_base_ns:.2} ns/call, \
+                 p100_mark={base_p100_mark_ns:.2} ns/call, p100_patch={base_p100_patch_ns:.2} ns/call, \
                  after_on_mark_with_losses={flow_e_mark_ns:.2} ns/call, \
                  after_version_patch={flow_e_patch_ns:.2} ns/call"
             );
             #[cfg(not(debug_assertions))]
             {
                 assert!(
-                    flow_e_mark_ns < 50_000.0 && flow_e_mark_ns < flow_e_base_ns.max(1.0) * 60.0,
-                    "Flow E after on_mark_with_losses took {flow_e_mark_ns:.2} ns (baseline {flow_e_base_ns:.2} ns, expected < 60x and < 50000 ns)"
+                    flow_e_mark_ns < 50_000.0 && flow_e_mark_ns < flow_e_base_ns.max(1.0) * 30.0,
+                    "Flow E after on_mark_with_losses took {flow_e_mark_ns:.2} ns (baseline {flow_e_base_ns:.2} ns, expected < 30x and < 50000 ns)"
                 );
                 assert!(
-                    flow_e_patch_ns < 50_000.0 && flow_e_patch_ns < flow_e_base_ns.max(1.0) * 60.0,
-                    "Flow E after version patch took {flow_e_patch_ns:.2} ns (baseline {flow_e_base_ns:.2} ns, expected < 60x and < 50000 ns)"
+                    flow_e_patch_ns < 50_000.0 && flow_e_patch_ns < flow_e_base_ns.max(1.0) * 30.0,
+                    "Flow E after version patch took {flow_e_patch_ns:.2} ns (baseline {flow_e_base_ns:.2} ns, expected < 30x and < 50000 ns)"
+                );
+                assert!(
+                    flow_e_mark_ns <= base_p100_mark_ns.max(1.0) * 1.75,
+                    "Flow E P=1000 vs P=100 after on_mark_with_losses: {flow_e_mark_ns:.2} ns > 1.75x {base_p100_mark_ns:.2} ns"
+                );
+                assert!(
+                    flow_e_patch_ns <= base_p100_patch_ns.max(1.0) * 1.75,
+                    "Flow E P=1000 vs P=100 after version patch: {flow_e_patch_ns:.2} ns > 1.75x {base_p100_patch_ns:.2} ns"
                 );
             }
+            let _ = (base_p100_mark_ns, base_p100_patch_ns);
         }
     }
 }
@@ -3201,13 +3324,13 @@ fn issue138_n10_01_identical_records_single_node_across_2n_sync_epochs() {
         #[cfg(not(debug_assertions))]
         {
             assert!(
-                per_tick_ns < 50_000.0 && (n < 10_000 || per_tick_ns < base_tick_ns.max(1.0) * 6.0),
-                "N10-01 tick at N={n} took {per_tick_ns:.1} ns (N=100 base={base_tick_ns:.1} ns, expected < 6x and < 50000 ns)"
+                per_tick_ns < 25_000.0 && (n < 1_000 || per_tick_ns < base_tick_ns.max(1.0) * 6.0),
+                "N10-01 tick at N={n} took {per_tick_ns:.1} ns (N=100 base={base_tick_ns:.1} ns, expected < 6x and < 25000 ns)"
             );
             assert!(
-                overlay_ns < 50_000
-                    && (n < 10_000 || overlay_ns < base_overlay_ns.max(1).saturating_mul(6)),
-                "N10-01 overlay miss at N={n} took {overlay_ns} ns (N=100 base={base_overlay_ns} ns, expected < 6x and < 50000 ns)"
+                overlay_ns < 25_000
+                    && (n < 1_000 || overlay_ns < base_overlay_ns.max(1).saturating_mul(6)),
+                "N10-01 overlay miss at N={n} took {overlay_ns} ns (N=100 base={base_overlay_ns} ns, expected < 6x and < 25000 ns)"
             );
         }
         let _ = (base_tick_ns, base_overlay_ns);
@@ -3330,16 +3453,16 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
         #[cfg(not(debug_assertions))]
         {
             assert!(
-                n1_ns < 50_000.0 && (k < 1_000 || n1_ns < base_n1_ns.max(1.0) * 5.0),
-                "N10-02 N1 at K={k} took {n1_ns:.1} ns (K=100 base={base_n1_ns:.1} ns, expected < 5x and < 50000 ns)"
+                n1_ns < 25_000.0 && (k < 1_000 || n1_ns < base_n1_ns.max(1.0) * 5.0),
+                "N10-02 N1 at K={k} took {n1_ns:.1} ns (K=100 base={base_n1_ns:.1} ns, expected < 5x and < 25000 ns)"
             );
             assert!(
-                n1b_ns < 50_000.0 && (k < 1_000 || n1b_ns < base_n1b_ns.max(1.0) * 5.0),
-                "N10-02 N1b at K={k} took {n1b_ns:.1} ns (K=100 base={base_n1b_ns:.1} ns, expected < 5x and < 50000 ns)"
+                n1b_ns < 25_000.0 && (k < 1_000 || n1b_ns < base_n1b_ns.max(1.0) * 5.0),
+                "N10-02 N1b at K={k} took {n1b_ns:.1} ns (K=100 base={base_n1b_ns:.1} ns, expected < 5x and < 25000 ns)"
             );
             assert!(
-                n2_ns < 50_000.0 && (k < 1_000 || n2_ns < base_n2_ns.max(1.0) * 5.0),
-                "N10-02 N2 at K={k} took {n2_ns:.1} ns (K=100 base={base_n2_ns:.1} ns, expected < 5x and < 50000 ns)"
+                n2_ns < 25_000.0 && (k < 1_000 || n2_ns < base_n2_ns.max(1.0) * 5.0),
+                "N10-02 N2 at K={k} took {n2_ns:.1} ns (K=100 base={base_n2_ns:.1} ns, expected < 5x and < 25000 ns)"
             );
         }
         let _ = (base_n1_ns, base_n1b_ns, base_n2_ns);
@@ -5969,11 +6092,11 @@ fn issue168_r16_02_small_thread_stack_materialize_no_overflow() {
     #[cfg(debug_assertions)]
     let cases: &[(usize, &[usize])] = &[
         (1_000, &[32 * 1024, 64 * 1024, 96 * 1024]),
-        (10_000, &[48 * 1024, 64 * 1024, 96 * 1024]),
+        (10_000, &[32 * 1024, 48 * 1024, 64 * 1024, 96 * 1024]),
     ];
 
     for &(d, stack_sizes) in cases {
-        for pattern in 0..3_u8 {
+        for pattern in 0..5_u8 {
             let mut orders: Vec<RestingOrderExposure> = (0..d)
                 .map(|i| {
                     let mark = match pattern {
@@ -5985,17 +6108,47 @@ fn issue168_r16_02_small_thread_stack_materialize_no_overflow() {
                                 (1_u128 << 43) + (((i.wrapping_mul(7_919)) % d) as u128)
                             }
                         }
-                        _ => {
+                        2 => {
                             let hi = u128::from(splitmix((i * 2) as u64) & ((1_u64 << 32) - 1));
                             let lo = u128::from(splitmix((i * 2 + 1) as u64));
                             100 + ((hi << 64) | lo)
+                        }
+                        3 => {
+                            // 16-way k-way merge (triggers precheck/early abort).
+                            let t = 16_usize;
+                            let per = (d / t).max(1);
+                            let r = (i / per).min(t - 1);
+                            let lvl = i - r * per;
+                            100 + (lvl * t + r) as u128
+                        }
+                        _ => {
+                            // Suffix-abort k-way merge (60% ascending prefix + 40% 16-way teeth).
+                            let prefix = (d * 60) / 100;
+                            if i < prefix {
+                                100 + (i as u128)
+                            } else {
+                                let rem_i = i - prefix;
+                                let t = 16_usize;
+                                let per = ((d - prefix) / t).max(1);
+                                let r = (rem_i / per).min(t - 1);
+                                let lvl = rem_i - r * per;
+                                100 + (prefix + lvl * t + r) as u128
+                            }
                         }
                     };
                     make_resting(0, Side::Buy, 1, 80, mark, ft, &ZeroFeeModel)
                 })
                 .collect();
             let unique_top = match pattern {
-                0 => make_resting(0, Side::Buy, 1, 80, 100 + (d as u128), ft, &ZeroFeeModel),
+                0 | 3 | 4 => make_resting(
+                    0,
+                    Side::Buy,
+                    1,
+                    80,
+                    100 + (d as u128) * 16,
+                    ft,
+                    &ZeroFeeModel,
+                ),
                 1 => make_resting(
                     0,
                     Side::Buy,
@@ -6320,7 +6473,7 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
 
         let mut w_orders: Vec<RestingOrderExposure> = (0..d)
             .map(|i| {
-                let c = (i as u128) & 63;
+                let c = u128::from(splitmix((i as u64) ^ 0xABCD_1234) & 63);
                 let m = 100 + (c << 94) + 7 * c;
                 let idx =
                     100 + u128::from(splitmix((i as u64) ^ 0x5555_AAAA) & ((1_u64 << 40) - 1));
