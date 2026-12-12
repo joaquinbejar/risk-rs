@@ -547,6 +547,36 @@ mod tests {
         let m2_quotes_1b: Vec<RestingOrderExposure> =
             (165..229_u128).map(|m| mk_m2_ord(1, m)).collect();
 
+        // Issue #166 (R16-P02): 0 allocations for Tier 2.5b (multi-line sequential bucket sweep)
+        // and Tier 3 (sparse multi-line preorder unlink).
+        let mut cache_m2_bucket_sweep = IncrementalAccountCache::new(
+            AccountId(86),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_m2_bucket_sweep.reserve_resting_capacity_with_mark_pairs(512, 256);
+        cache_m2_bucket_sweep.rebuild(&[host.pos[0], pos_m2_2], &m2_base_2, 1);
+        let m2_sweep_1: Vec<RestingOrderExposure> =
+            (101..301_u128).map(|m| mk_m2_ord(1, m)).collect();
+        let m2_sweep_2: Vec<RestingOrderExposure> =
+            (201..221_u128).map(|m| mk_m2_ord(2, m)).collect();
+
+        let mut cache_m2_sparse_preorder = IncrementalAccountCache::new(
+            AccountId(87),
+            FillSubsetSemantics::WorstCaseFillSubset,
+            FeeTreatment::Adr0014,
+            LinearTierTable::flat(1_000, 500, 1).unwrap(),
+        )
+        .unwrap();
+        cache_m2_sparse_preorder.reserve_resting_capacity_with_mark_pairs(512, 4_096);
+        cache_m2_sparse_preorder.rebuild(&[host.pos[0], pos_m2_2], &m2_base_2, 1);
+        let m2_sparse_1: Vec<RestingOrderExposure> =
+            (101..111_u128).map(|m| mk_m2_ord(1, m)).collect();
+        let m2_sparse_2: Vec<RestingOrderExposure> =
+            (201..251_u128).map(|m| mk_m2_ord(2, m)).collect();
+
         let _ = BTreeMap::<u64, u64>::new();
 
         let start = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -941,6 +971,29 @@ mod tests {
         cache_m2_multiline.apply_order(&m2_quotes_1b[1]).unwrap();
         cache_m2_multiline
             .on_mark_with_losses(InstrumentId(2), 200, 200, 0, 0)
+            .unwrap();
+
+        for ord in &m2_sweep_1 {
+            cache_m2_bucket_sweep.apply_order(ord).unwrap();
+        }
+        for ord in &m2_sweep_2 {
+            cache_m2_bucket_sweep.apply_order(ord).unwrap();
+        }
+        for ord in &m2_sweep_1[35..] {
+            cache_m2_bucket_sweep.remove_order(ord).unwrap();
+        }
+        cache_m2_bucket_sweep
+            .on_mark_with_losses(InstrumentId(1), 100, 100, 0, 0)
+            .unwrap();
+
+        for ord in &m2_sparse_1 {
+            cache_m2_sparse_preorder.apply_order(ord).unwrap();
+        }
+        for ord in &m2_sparse_2 {
+            cache_m2_sparse_preorder.apply_order(ord).unwrap();
+        }
+        cache_m2_sparse_preorder
+            .on_mark_with_losses(InstrumentId(1), 100, 100, 0, 0)
             .unwrap();
 
         let end = ALLOC_COUNT.load(Ordering::SeqCst);
