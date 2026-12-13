@@ -5,6 +5,23 @@ use std::collections::VecDeque;
 use super::config::{RiskAction, RiskMonitorConfig};
 use crate::types::{KillSwitchActionFilter, KillSwitchMode, TimestampNs};
 
+/// Maximum number of [`RiskAction`]s a single [`RiskMonitor`] trigger can emit
+/// (`[SetKillSwitch, CancelAllResting?, EmitAlert]`).
+pub const RISK_MONITOR_MAX_ACTIONS: usize = 3;
+
+fn collect_actions(
+    out: &[Option<RiskAction>; RISK_MONITOR_MAX_ACTIONS],
+    count: usize,
+) -> Vec<RiskAction> {
+    let mut actions = Vec::with_capacity(count);
+    for item in out.iter().take(count) {
+        if let Some(action) = *item {
+            actions.push(action);
+        }
+    }
+    actions
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct RejectRun {
@@ -144,9 +161,15 @@ impl RiskMonitor {
         self.current_mode
     }
 
-    /// Updates equity snapshot, checks drawdown & daily loss triggers, and emits actions.
-    pub fn on_equity_update(&mut self, equity: i128) -> Vec<RiskAction> {
-        let mut actions = Vec::new();
+    /// Updates equity snapshot, checks drawdown & daily loss triggers, and writes any
+    /// emitted actions into `out` without heap allocation, returning the number of
+    /// actions written (`0..=RISK_MONITOR_MAX_ACTIONS`).
+    pub fn on_equity_update_into(
+        &mut self,
+        equity: i128,
+        out: &mut [Option<RiskAction>; RISK_MONITOR_MAX_ACTIONS],
+    ) -> usize {
+        *out = [None; RISK_MONITOR_MAX_ACTIONS];
         self.current_equity = equity;
         if equity > self.peak_equity {
             self.peak_equity = equity;
@@ -170,22 +193,35 @@ impl RiskMonitor {
             } else {
                 self.config.loss_trip_mode
             };
-            self.trip_mode(
+            return self.trip_mode_into(
                 target_mode,
                 if dd_tripped {
                     "INTRADAY_DRAWDOWN_BREACH"
                 } else {
                     "DAILY_LOSS_BREACH"
                 },
-                &mut actions,
+                out,
             );
         }
-        actions
+        0
     }
 
-    /// Records a closed trade's realized PnL (`< 0` counts toward consecutive losses).
-    pub fn on_trade_pnl(&mut self, realized_pnl: i128) -> Vec<RiskAction> {
-        let mut actions = Vec::new();
+    /// Updates equity snapshot, checks drawdown & daily loss triggers, and emits actions.
+    pub fn on_equity_update(&mut self, equity: i128) -> Vec<RiskAction> {
+        let mut out = [None; RISK_MONITOR_MAX_ACTIONS];
+        let count = self.on_equity_update_into(equity, &mut out);
+        collect_actions(&out, count)
+    }
+
+    /// Records a closed trade's realized PnL (`< 0` counts toward consecutive losses) and
+    /// writes any emitted actions into `out` without heap allocation, returning the
+    /// number of actions written (`0..=RISK_MONITOR_MAX_ACTIONS`).
+    pub fn on_trade_pnl_into(
+        &mut self,
+        realized_pnl: i128,
+        out: &mut [Option<RiskAction>; RISK_MONITOR_MAX_ACTIONS],
+    ) -> usize {
+        *out = [None; RISK_MONITOR_MAX_ACTIONS];
         if realized_pnl < 0 {
             self.consecutive_losses = self.consecutive_losses.saturating_add(1);
         } else if realized_pnl > 0 {
@@ -196,51 +232,47 @@ impl RiskMonitor {
             .max_consecutive_losses
             .is_some_and(|max| self.consecutive_losses >= max)
         {
-            self.trip_mode(
+            return self.trip_mode_into(
                 self.config
                     .loss_trip_mode
                     .stricter(KillSwitchMode::ReduceOnly),
                 "CONSECUTIVE_LOSSES",
-                &mut actions,
+                out,
             );
         }
-        actions
+        0
     }
 
-    /// Records an upstream/ordstate order rejection and checks reject-burst limits
-    /// using an exact half-open sliding window `(effective_now - window_ns, effective_now]`.
+    /// Records a closed trade's realized PnL (`< 0` counts toward consecutive losses).
+    pub fn on_trade_pnl(&mut self, realized_pnl: i128) -> Vec<RiskAction> {
+        let mut out = [None; RISK_MONITOR_MAX_ACTIONS];
+        let count = self.on_trade_pnl_into(realized_pnl, &mut out);
+        collect_actions(&out, count)
+    }
+
+    /// Records an upstream/ordstate order rejection, checks reject-burst limits using an
+    /// exact half-open sliding window `(effective_now - window_ns, effective_now]`, and
+    /// writes any emitted actions into `out` without allocating for the output slice,
+    /// returning the number of actions written (`0..=RISK_MONITOR_MAX_ACTIONS`).
     ///
-    /// Timestamps are clamped monotonically (`effective_now = now.max(last_ts)`). Any
-    /// previously recorded reject whose timestamp satisfies
-    /// `oldest + window_ns <= effective_now` has expired and is evicted before counting
-    /// the current reject. When `reject_burst_window_ns == 0`, only rejects at the same
-    /// effective timestamp are counted together. When `reject_burst_limit <= Some(1)`,
-    /// the first reject immediately trips [`KillSwitchMode::Halted`].
-    ///
-    /// # Complexity & Allocation
-    ///
-    /// When `reject_burst_limit >= Some(2)` and `reject_burst_window_ns > 0`, the window
-    /// stores one 16-byte run per distinct active timestamp, using
-    /// `O(min(distinct_timestamps, limit))` memory. On the first lazy allocation (when the
-    /// window capacity is still `0`), it reserves `min(limit, 1_024)` run slots upfront in one
-    /// allocation instead of incremental doubling; pre-size via
-    /// [`RiskMonitor::with_preallocated_reject_window`] or [`RiskMonitor::reserve_reject_window`]
-    /// to eliminate even that initial allocation on the hot path.
-    ///
-    /// Amortized runtime is `O(1)` per call, with a one-off `O(limit)` expiry pass
-    /// (`O(min(distinct_timestamps, limit))` pops) on the first call after a quiet period
-    /// exceeding `reject_burst_window_ns`.
-    pub fn on_reject(&mut self, now: TimestampNs) -> Vec<RiskAction> {
-        let mut actions = Vec::new();
+    /// Performs zero heap allocations when `reject_burst_limit` is `None` or `<= Some(1)`,
+    /// when `reject_burst_window_ns == 0`, or when the sliding reject window has been
+    /// pre-sized via [`RiskMonitor::with_preallocated_reject_window`] or
+    /// [`RiskMonitor::reserve_reject_window`].
+    pub fn on_reject_into(
+        &mut self,
+        now: TimestampNs,
+        out: &mut [Option<RiskAction>; RISK_MONITOR_MAX_ACTIONS],
+    ) -> usize {
+        *out = [None; RISK_MONITOR_MAX_ACTIONS];
         let Some(limit) = self.config.reject_burst_limit else {
-            return actions;
+            return 0;
         };
 
         let effective_now = TimestampNs(now.0.max(self.reject_last_ts.0));
         if limit <= 1 {
             self.reject_last_ts = effective_now;
-            self.trip_mode(KillSwitchMode::Halted, "REJECT_BURST", &mut actions);
-            return actions;
+            return self.trip_mode_into(KillSwitchMode::Halted, "REJECT_BURST", out);
         }
 
         let window_ns = self.config.reject_burst_window_ns;
@@ -252,9 +284,9 @@ impl RiskMonitor {
                 self.reject_count = self.reject_count.saturating_add(1);
             }
             if self.reject_count >= limit {
-                self.trip_mode(KillSwitchMode::Halted, "REJECT_BURST", &mut actions);
+                return self.trip_mode_into(KillSwitchMode::Halted, "REJECT_BURST", out);
             }
-            return actions;
+            return 0;
         }
 
         self.reject_last_ts = effective_now;
@@ -304,9 +336,38 @@ impl RiskMonitor {
         self.reject_window.trim_to(limit_u64);
 
         if self.reject_window.total >= limit_u64 {
-            self.trip_mode(KillSwitchMode::Halted, "REJECT_BURST", &mut actions);
+            return self.trip_mode_into(KillSwitchMode::Halted, "REJECT_BURST", out);
         }
-        actions
+        0
+    }
+
+    /// Records an upstream/ordstate order rejection and checks reject-burst limits
+    /// using an exact half-open sliding window `(effective_now - window_ns, effective_now]`.
+    ///
+    /// Timestamps are clamped monotonically (`effective_now = now.max(last_ts)`). Any
+    /// previously recorded reject whose timestamp satisfies
+    /// `oldest + window_ns <= effective_now` has expired and is evicted before counting
+    /// the current reject. When `reject_burst_window_ns == 0`, only rejects at the same
+    /// effective timestamp are counted together. When `reject_burst_limit <= Some(1)`,
+    /// the first reject immediately trips [`KillSwitchMode::Halted`].
+    ///
+    /// # Complexity & Allocation
+    ///
+    /// When `reject_burst_limit >= Some(2)` and `reject_burst_window_ns > 0`, the window
+    /// stores one 16-byte run per distinct active timestamp, using
+    /// `O(min(distinct_timestamps, limit))` memory. On the first lazy allocation (when the
+    /// window capacity is still `0`), it reserves `min(limit, 1_024)` run slots upfront in one
+    /// allocation instead of incremental doubling; pre-size via
+    /// [`RiskMonitor::with_preallocated_reject_window`] or [`RiskMonitor::reserve_reject_window`]
+    /// to eliminate even that initial allocation on the hot path.
+    ///
+    /// Amortized runtime is `O(1)` per call, with a one-off `O(limit)` expiry pass
+    /// (`O(min(distinct_timestamps, limit))` pops) on the first call after a quiet period
+    /// exceeding `reject_burst_window_ns`.
+    pub fn on_reject(&mut self, now: TimestampNs) -> Vec<RiskAction> {
+        let mut out = [None; RISK_MONITOR_MAX_ACTIONS];
+        let count = self.on_reject_into(now, &mut out);
+        collect_actions(&out, count)
     }
 
     /// Updates heartbeat timestamp (forward-only) and emits no actions.
@@ -316,46 +377,258 @@ impl RiskMonitor {
         }
     }
 
-    /// Checks heartbeat deadman switch at `now`.
-    pub fn check_deadman(&mut self, now: TimestampNs) -> Vec<RiskAction> {
-        let mut actions = Vec::new();
+    /// Checks heartbeat deadman switch at `now` and writes any emitted actions into `out`
+    /// without heap allocation, returning the number of actions written
+    /// (`0..=RISK_MONITOR_MAX_ACTIONS`).
+    pub fn check_deadman_into(
+        &mut self,
+        now: TimestampNs,
+        out: &mut [Option<RiskAction>; RISK_MONITOR_MAX_ACTIONS],
+    ) -> usize {
+        *out = [None; RISK_MONITOR_MAX_ACTIONS];
         if let Some(timeout) = self.config.deadman_timeout_ns
             && now.0.saturating_sub(self.last_heartbeat.0) > timeout
         {
-            self.trip_mode(KillSwitchMode::Halted, "DEADMAN_TIMEOUT", &mut actions);
+            return self.trip_mode_into(KillSwitchMode::Halted, "DEADMAN_TIMEOUT", out);
         }
-        actions
+        0
     }
 
-    fn trip_mode(
+    /// Checks heartbeat deadman switch at `now`.
+    pub fn check_deadman(&mut self, now: TimestampNs) -> Vec<RiskAction> {
+        let mut out = [None; RISK_MONITOR_MAX_ACTIONS];
+        let count = self.check_deadman_into(now, &mut out);
+        collect_actions(&out, count)
+    }
+
+    fn trip_mode_into(
         &mut self,
         target_mode: KillSwitchMode,
         code: &'static str,
-        actions: &mut Vec<RiskAction>,
-    ) {
+        out: &mut [Option<RiskAction>; RISK_MONITOR_MAX_ACTIONS],
+    ) -> usize {
         let next = self.current_mode.stricter(target_mode);
         if next == self.current_mode {
-            return;
+            return 0;
         }
         self.current_mode = next;
-        actions.push(RiskAction::SetKillSwitch {
+        let mut idx = 0;
+        out[idx] = Some(RiskAction::SetKillSwitch {
             scope: self.config.scope,
             mode: next,
         });
+        idx += 1;
         if self.config.cancel_increasing_on_loss_trip {
             let filter = if next == KillSwitchMode::Halted {
                 KillSwitchActionFilter::All
             } else {
                 KillSwitchActionFilter::RiskIncreasingOnly
             };
-            actions.push(RiskAction::CancelAllResting {
+            out[idx] = Some(RiskAction::CancelAllResting {
                 scope: self.config.scope,
                 filter,
             });
+            idx += 1;
         }
-        actions.push(RiskAction::EmitAlert {
+        out[idx] = Some(RiskAction::EmitAlert {
             scope: self.config.scope,
             code,
         });
+        idx + 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ScopeKey;
+
+    fn base_cfg() -> RiskMonitorConfig {
+        RiskMonitorConfig {
+            scope: ScopeKey::Global,
+            ..RiskMonitorConfig::default()
+        }
+    }
+
+    #[test]
+    fn on_reject_into_limit_1_cancel_true_and_second_call_zero() {
+        let cfg = RiskMonitorConfig {
+            reject_burst_limit: Some(1),
+            cancel_increasing_on_loss_trip: true,
+            ..base_cfg()
+        };
+        let mut monitor = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+        let mut out = [None; RISK_MONITOR_MAX_ACTIONS];
+
+        let count = monitor.on_reject_into(TimestampNs(10), &mut out);
+        assert_eq!(count, 3);
+        assert_eq!(
+            out,
+            [
+                Some(RiskAction::SetKillSwitch {
+                    scope: ScopeKey::Global,
+                    mode: KillSwitchMode::Halted,
+                }),
+                Some(RiskAction::CancelAllResting {
+                    scope: ScopeKey::Global,
+                    filter: KillSwitchActionFilter::All,
+                }),
+                Some(RiskAction::EmitAlert {
+                    scope: ScopeKey::Global,
+                    code: "REJECT_BURST",
+                }),
+            ]
+        );
+        assert_eq!(monitor.current_mode(), KillSwitchMode::Halted);
+
+        // Second call when already Halted writes 0 actions and clears reused `out`.
+        let count2 = monitor.on_reject_into(TimestampNs(20), &mut out);
+        assert_eq!(count2, 0);
+        assert_eq!(out, [None; RISK_MONITOR_MAX_ACTIONS]);
+    }
+
+    #[test]
+    fn on_reject_into_cancel_false_emits_two_actions() {
+        let cfg = RiskMonitorConfig {
+            reject_burst_limit: Some(1),
+            cancel_increasing_on_loss_trip: false,
+            ..base_cfg()
+        };
+        let mut monitor = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+        let mut out = [None; RISK_MONITOR_MAX_ACTIONS];
+
+        let count = monitor.on_reject_into(TimestampNs(10), &mut out);
+        assert_eq!(count, 2);
+        assert_eq!(
+            out,
+            [
+                Some(RiskAction::SetKillSwitch {
+                    scope: ScopeKey::Global,
+                    mode: KillSwitchMode::Halted,
+                }),
+                Some(RiskAction::EmitAlert {
+                    scope: ScopeKey::Global,
+                    code: "REJECT_BURST",
+                }),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn reduce_only_trip_with_cancel_true_emits_risk_increasing_only() {
+        let cfg = RiskMonitorConfig {
+            max_intraday_drawdown_quanta: Some(500),
+            loss_trip_mode: KillSwitchMode::ReduceOnly,
+            cancel_increasing_on_loss_trip: true,
+            ..base_cfg()
+        };
+        let mut monitor = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+        let mut out = [None; RISK_MONITOR_MAX_ACTIONS];
+
+        assert_eq!(monitor.on_equity_update_into(9_600, &mut out), 0);
+        assert_eq!(out, [None; RISK_MONITOR_MAX_ACTIONS]);
+
+        let count = monitor.on_equity_update_into(9_499, &mut out);
+        assert_eq!(count, 3);
+        assert_eq!(
+            out,
+            [
+                Some(RiskAction::SetKillSwitch {
+                    scope: ScopeKey::Global,
+                    mode: KillSwitchMode::ReduceOnly,
+                }),
+                Some(RiskAction::CancelAllResting {
+                    scope: ScopeKey::Global,
+                    filter: KillSwitchActionFilter::RiskIncreasingOnly,
+                }),
+                Some(RiskAction::EmitAlert {
+                    scope: ScopeKey::Global,
+                    code: "INTRADAY_DRAWDOWN_BREACH",
+                }),
+            ]
+        );
+        assert_eq!(monitor.current_mode(), KillSwitchMode::ReduceOnly);
+    }
+
+    #[test]
+    fn into_methods_match_vec_methods_with_exact_parity() {
+        let configs = [
+            RiskMonitorConfig {
+                max_intraday_drawdown_quanta: Some(500),
+                max_daily_loss_quanta: Some(800),
+                max_consecutive_losses: Some(2),
+                reject_burst_limit: Some(3),
+                reject_burst_window_ns: 100,
+                deadman_timeout_ns: Some(50),
+                loss_trip_mode: KillSwitchMode::ReduceOnly,
+                cancel_increasing_on_loss_trip: true,
+                ..base_cfg()
+            },
+            RiskMonitorConfig {
+                max_intraday_drawdown_quanta: Some(500),
+                max_daily_loss_quanta: Some(800),
+                max_consecutive_losses: Some(2),
+                reject_burst_limit: Some(3),
+                reject_burst_window_ns: 100,
+                deadman_timeout_ns: Some(50),
+                loss_trip_mode: KillSwitchMode::Halted,
+                cancel_increasing_on_loss_trip: false,
+                ..base_cfg()
+            },
+        ];
+
+        for cfg in configs {
+            // 1. Equity update parity
+            let mut m_vec = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+            let mut m_into = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+            let mut out = [None; RISK_MONITOR_MAX_ACTIONS];
+            for eq in [10_500, 10_100, 9_900, 9_500] {
+                let expected = m_vec.on_equity_update(eq);
+                let n = m_into.on_equity_update_into(eq, &mut out);
+                let actual: Vec<RiskAction> = out[..n].iter().flatten().copied().collect();
+                assert_eq!(actual, expected);
+                assert!(out[n..].iter().all(Option::is_none));
+                assert_eq!(m_into, m_vec);
+            }
+
+            // 2. Trade PnL parity
+            let mut m_vec = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+            let mut m_into = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+            for pnl in [-10, 5, -1, 0, -2, -3] {
+                let expected = m_vec.on_trade_pnl(pnl);
+                let n = m_into.on_trade_pnl_into(pnl, &mut out);
+                let actual: Vec<RiskAction> = out[..n].iter().flatten().copied().collect();
+                assert_eq!(actual, expected);
+                assert!(out[n..].iter().all(Option::is_none));
+                assert_eq!(m_into, m_vec);
+            }
+
+            // 3. Reject burst parity (sliding window + trip + post-trip)
+            let mut m_vec = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+            let mut m_into = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+            for ts in [10, 20, 200, 210, 220, 230] {
+                let expected = m_vec.on_reject(TimestampNs(ts));
+                let n = m_into.on_reject_into(TimestampNs(ts), &mut out);
+                let actual: Vec<RiskAction> = out[..n].iter().flatten().copied().collect();
+                assert_eq!(actual, expected);
+                assert!(out[n..].iter().all(Option::is_none));
+                assert_eq!(m_into, m_vec);
+            }
+
+            // 4. Deadman parity
+            let mut m_vec = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+            let mut m_into = RiskMonitor::new(cfg, 10_000, TimestampNs(0));
+            m_vec.on_heartbeat(TimestampNs(10));
+            m_into.on_heartbeat(TimestampNs(10));
+            for ts in [40, 60, 61, 100] {
+                let expected = m_vec.check_deadman(TimestampNs(ts));
+                let n = m_into.check_deadman_into(TimestampNs(ts), &mut out);
+                let actual: Vec<RiskAction> = out[..n].iter().flatten().copied().collect();
+                assert_eq!(actual, expected);
+                assert!(out[n..].iter().all(Option::is_none));
+                assert_eq!(m_into, m_vec);
+            }
+        }
     }
 }

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `CommitOutcome` (`Committed`, `StaleEpoch`, `ResizeTargetMissing`, `DuplicateOrderId`) and `AdmissionGate::commit_with_outcome` to distinguish commit failure causes without changing `try_commit` semantics (`#256`).
+- `RISK_MONITOR_MAX_ACTIONS` and non-allocating `RiskMonitor::{on_equity_update_into, on_trade_pnl_into, on_reject_into, check_deadman_into}` buffer-filling methods with zero-allocation parity coverage (`#257`).
 
 ## [0.5.0] - 2026-12-12
 
