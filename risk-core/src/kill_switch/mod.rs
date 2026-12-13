@@ -4,4 +4,4 @@ mod config;
 mod monitor;
 
 pub use config::{RiskAction, RiskMonitorConfig};
-pub use monitor::RiskMonitor;
+pub use monitor::{RISK_MONITOR_MAX_ACTIONS, RiskMonitor};

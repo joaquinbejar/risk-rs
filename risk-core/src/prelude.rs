@@ -11,7 +11,9 @@ pub use crate::incremental::{
     CacheStats, DenseScenarioCache, DenseScenarioConfig, IncrementalAccountCache, LinearMarginTier,
     LinearTierTable, compute_order_risk_terms, per_lot_mark_delta_and_principal,
 };
-pub use crate::kill_switch::{RiskAction, RiskMonitor, RiskMonitorConfig};
+pub use crate::kill_switch::{
+    RISK_MONITOR_MAX_ACTIONS, RiskAction, RiskMonitor, RiskMonitorConfig,
+};
 pub use crate::limits::{
     BorrowTracker, CompiledScopeRule, EffectiveOrderRule, LuldBreaker, ScopeAggregateThresholds,
     ScopeLimits, ScopeOrderLedger, ScopeThresholdList, check_account_position_limit,
