@@ -17,8 +17,8 @@ pub mod traits;
 pub mod types;
 
 pub use admission::{
-    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, HoldToken, PrivilegedCap,
-    ReplayToken,
+    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, CommitOutcome, HoldToken,
+    PrivilegedCap, ReplayToken,
 };
 pub use gate::{
     HierarchicalGate, PreTradeGate, is_per_instrument_reducing, is_risk_reducing_input,

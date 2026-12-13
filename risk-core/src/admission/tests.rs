@@ -273,3 +273,527 @@ fn mint_token_wraps_generation_without_zero_and_encodes_slot() {
     assert_eq!(t_nonzero, 1_u64 << 24);
     assert_eq!(ng_nonzero, (1_u64 << 40) + 2);
 }
+
+mod commit_with_outcome_tests {
+    use super::super::engine::AdmissionEngine;
+    use super::super::gate_lifecycle::CommitOutcome;
+    use super::*;
+    use crate::traits::{AccountExposureView, ScopeExposureView, ZeroFeeModel};
+    use crate::types::{NewOrderInput, OrderId, OrderShape, PositionEntry, RiskError, TimestampNs};
+
+    struct SimpleHost {
+        collateral: i128,
+        cash: i128,
+    }
+
+    impl SimpleHost {
+        fn new(collateral: i128, cash: i128) -> Self {
+            Self { collateral, cash }
+        }
+    }
+
+    impl AccountExposureView for SimpleHost {
+        fn cash_quanta(&self, _account: AccountId) -> Result<i128, RiskError> {
+            Ok(self.cash)
+        }
+
+        fn collateral_quanta(&self, _account: AccountId) -> Result<i128, RiskError> {
+            Ok(self.collateral)
+        }
+
+        fn base_quanta(&self, _account: AccountId, _asset: u64) -> Result<i128, RiskError> {
+            Ok(0)
+        }
+
+        fn position_lots(
+            &self,
+            _account: AccountId,
+            _inst: InstrumentId,
+        ) -> Result<i64, RiskError> {
+            Ok(0)
+        }
+
+        fn basis_quanta(
+            &self,
+            _account: AccountId,
+            _inst: InstrumentId,
+        ) -> Result<i128, RiskError> {
+            Ok(0)
+        }
+
+        fn open_positions(&self, _account: AccountId) -> Result<&[PositionEntry], RiskError> {
+            Ok(&[])
+        }
+    }
+
+    impl ScopeExposureView for SimpleHost {
+        fn scope_position_lots(
+            &self,
+            _scope: ScopeKey,
+            _inst: InstrumentId,
+        ) -> Result<i64, RiskError> {
+            Ok(0)
+        }
+
+        fn scope_gross_notional(&self, _scope: ScopeKey) -> Result<i128, RiskError> {
+            Ok(0)
+        }
+
+        fn scope_net_notional(&self, _scope: ScopeKey) -> Result<i128, RiskError> {
+            Ok(0)
+        }
+
+        fn scope_equity_quanta(&self, _scope: ScopeKey) -> Result<Option<i128>, RiskError> {
+            Ok(Some(1_000_000))
+        }
+    }
+
+    fn test_ctx() -> RiskContext {
+        RiskContext {
+            venue: VenueId(1),
+            account: AccountId(1),
+            strategy: StrategyId(1),
+            underlying: UnderlyingId(1),
+            instrument: InstrumentId(1),
+        }
+    }
+
+    fn perp_order(side: Side, qty_lots: u64, limit: u128, mark: u128) -> NewOrderInput {
+        NewOrderInput {
+            instrument_id: InstrumentId(1),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side,
+            qty_lots,
+            limit_price_ticks: limit,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            mark_price_ticks: mark,
+            index_price_ticks: mark,
+            tick_size: 1,
+            is_cancel: false,
+        }
+    }
+
+    fn make_gate() -> AdmissionGate {
+        let tiers = LinearTierTable::flat(1_000, 500, 1).unwrap();
+        AdmissionGate::new(AdmissionGateConfig::default(), tiers)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn commit_with_outcome_committed_reserve_and_resize() {
+        let mut gate = make_gate();
+        let host = SimpleHost::new(10_000, 10_000);
+        let c = test_ctx();
+        let order = perp_order(Side::Buy, 10, 105, 100);
+
+        let hold = gate
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(hold, OrderId(1)).unwrap(),
+            CommitOutcome::Committed
+        );
+        assert_eq!(gate.order_booking_stats(OrderId(1)).map(|s| s.0), Some(10));
+        assert_eq!(gate.account_reserved(AccountId(1)), (50, 0));
+
+        // In-place resize under the same OrderId commits cleanly.
+        let old_shape = OrderShape {
+            side: Side::Buy,
+            qty_lots: 10,
+            limit_price_ticks: 105,
+        };
+        let new_shape = OrderShape {
+            side: Side::Buy,
+            qty_lots: 12,
+            limit_price_ticks: 105,
+        };
+        let resize_hold = gate
+            .resize(
+                &c,
+                OrderId(1),
+                &old_shape,
+                &new_shape,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(2),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(resize_hold, OrderId(1)).unwrap(),
+            CommitOutcome::Committed
+        );
+        assert_eq!(gate.order_booking_stats(OrderId(1)).map(|s| s.0), Some(12));
+        assert_eq!(gate.account_reserved(AccountId(1)), (60, 0));
+
+        // Resize committing under a new OrderId releases the old order and commits the new one.
+        let new_shape2 = OrderShape {
+            side: Side::Buy,
+            qty_lots: 8,
+            limit_price_ticks: 105,
+        };
+        let resize_hold2 = gate
+            .resize(
+                &c,
+                OrderId(1),
+                &new_shape,
+                &new_shape2,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(3),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(resize_hold2, OrderId(2)).unwrap(),
+            CommitOutcome::Committed
+        );
+        assert!(gate.order_booking_stats(OrderId(1)).is_none());
+        assert_eq!(gate.order_booking_stats(OrderId(2)).map(|s| s.0), Some(8));
+        assert_eq!(gate.account_reserved(AccountId(1)), (40, 0));
+        gate.release(OrderId(2));
+        assert!(gate.order_booking_stats(OrderId(2)).is_none());
+        assert_eq!(gate.account_reserved(AccountId(1)), (0, 0));
+    }
+
+    #[test]
+    fn commit_with_outcome_rolled_back_stale() {
+        let mut gate = make_gate();
+        let host = SimpleHost::new(10_000, 10_000);
+        let c = test_ctx();
+        let order = perp_order(Side::Buy, 10, 105, 100);
+
+        // Case 1: Hold's pending slot settled via rollback_token before commit_with_outcome.
+        let hold1 = gate
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        let tok1 = hold1.token();
+        assert!(gate.rollback_token(tok1));
+        assert_eq!(
+            gate.commit_with_outcome(hold1, OrderId(1)).unwrap(),
+            CommitOutcome::RolledBackStale
+        );
+        assert!(gate.order_booking_stats(OrderId(1)).is_none());
+        assert_eq!(gate.account_reserved(AccountId(1)), (0, 0));
+
+        // Case 2: Pending slot reused by a new reserve (different generation/token).
+        let hold2 = gate
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(2),
+            )
+            .unwrap();
+        let tok2 = hold2.token();
+        assert!(gate.rollback_token(tok2));
+
+        let hold3 = gate
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(3),
+            )
+            .unwrap();
+        assert_ne!(hold2.raw_token(), hold3.raw_token());
+        assert_eq!(
+            gate.commit_with_outcome(hold2, OrderId(2)).unwrap(),
+            CommitOutcome::RolledBackStale
+        );
+        assert!(gate.order_booking_stats(OrderId(2)).is_none());
+        // Active hold3 must remain undisturbed and committable.
+        assert_eq!(
+            gate.commit_with_outcome(hold3, OrderId(3)).unwrap(),
+            CommitOutcome::Committed
+        );
+        assert_eq!(gate.order_booking_stats(OrderId(3)).map(|s| s.0), Some(10));
+    }
+
+    #[test]
+    fn commit_with_outcome_rolled_back_resize_target_missing() {
+        let mut gate = make_gate();
+        let host = SimpleHost::new(10_000, 10_000);
+        let c = test_ctx();
+        let order = perp_order(Side::Buy, 10, 105, 100);
+
+        // reserve -> commit orig -> resize -> release orig -> late commit_with_outcome
+        let hold = gate
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(hold, OrderId(1)).unwrap(),
+            CommitOutcome::Committed
+        );
+
+        let old_shape = OrderShape {
+            side: Side::Buy,
+            qty_lots: 10,
+            limit_price_ticks: 105,
+        };
+        let new_shape = OrderShape {
+            side: Side::Buy,
+            qty_lots: 20,
+            limit_price_ticks: 105,
+        };
+        let resize_hold = gate
+            .resize(
+                &c,
+                OrderId(1),
+                &old_shape,
+                &new_shape,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(2),
+            )
+            .unwrap();
+        assert_eq!(gate.account_reserved(AccountId(1)), (100, 0));
+
+        // Release original order before the resize hold is committed.
+        gate.release(OrderId(1));
+        assert!(gate.order_booking_stats(OrderId(1)).is_none());
+        assert_eq!(gate.account_reserved(AccountId(1)), (50, 0));
+
+        assert_eq!(
+            gate.commit_with_outcome(resize_hold, OrderId(1)).unwrap(),
+            CommitOutcome::RolledBackResizeTargetMissing
+        );
+        assert!(gate.order_booking_stats(OrderId(1)).is_none());
+        assert_eq!(gate.account_reserved(AccountId(1)), (0, 0));
+        assert_eq!(gate.active_pending_count, 0);
+
+        // ABA reuse: reserve & commit OrderId(10), start resize, release OrderId(10),
+        // commit a new OrderId(10), then late commit_with_outcome of the old resize hold.
+        let h_aba1 = gate
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(3),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(h_aba1, OrderId(10)).unwrap(),
+            CommitOutcome::Committed
+        );
+        let resize_aba = gate
+            .resize(
+                &c,
+                OrderId(10),
+                &old_shape,
+                &new_shape,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(4),
+            )
+            .unwrap();
+        gate.release(OrderId(10));
+        let h_aba2 = gate
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(5),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(h_aba2, OrderId(10)).unwrap(),
+            CommitOutcome::Committed
+        );
+        assert_eq!(
+            gate.commit_with_outcome(resize_aba, OrderId(10)).unwrap(),
+            CommitOutcome::RolledBackResizeTargetMissing
+        );
+        assert_eq!(gate.order_booking_stats(OrderId(10)).map(|s| s.0), Some(10));
+        assert_eq!(gate.account_reserved(AccountId(1)), (50, 0));
+    }
+
+    #[test]
+    fn commit_with_outcome_rolled_back_duplicate_order_id() {
+        let mut gate = make_gate();
+        let host = SimpleHost::new(10_000, 10_000);
+        let c = test_ctx();
+        let order = perp_order(Side::Buy, 10, 105, 100);
+
+        let h1 = gate
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(h1, OrderId(7)).unwrap(),
+            CommitOutcome::Committed
+        );
+
+        let h2 = gate
+            .reserve(
+                &c,
+                &perp_order(Side::Buy, 6, 105, 100),
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(2),
+            )
+            .unwrap();
+        assert_eq!(gate.account_reserved(AccountId(1)), (80, 0));
+        assert_eq!(
+            gate.commit_with_outcome(h2, OrderId(7)).unwrap(),
+            CommitOutcome::RolledBackDuplicateOrderId
+        );
+        assert_eq!(gate.order_booking_stats(OrderId(7)).map(|s| s.0), Some(10));
+        assert_eq!(gate.account_reserved(AccountId(1)), (50, 0));
+        assert_eq!(gate.active_pending_count, 0);
+
+        // Resize committing under a *different* OrderId that is already live also rolls back.
+        let h3 = gate
+            .reserve(
+                &c,
+                &perp_order(Side::Buy, 4, 105, 100),
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(3),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(h3, OrderId(8)).unwrap(),
+            CommitOutcome::Committed
+        );
+        let resize_dup = gate
+            .resize(
+                &c,
+                OrderId(7),
+                &OrderShape {
+                    side: Side::Buy,
+                    qty_lots: 10,
+                    limit_price_ticks: 105,
+                },
+                &OrderShape {
+                    side: Side::Buy,
+                    qty_lots: 12,
+                    limit_price_ticks: 105,
+                },
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(4),
+            )
+            .unwrap();
+        assert_eq!(
+            gate.commit_with_outcome(resize_dup, OrderId(8)).unwrap(),
+            CommitOutcome::RolledBackDuplicateOrderId
+        );
+        assert_eq!(gate.order_booking_stats(OrderId(7)).map(|s| s.0), Some(10));
+        assert_eq!(gate.order_booking_stats(OrderId(8)).map(|s| s.0), Some(4));
+        assert_eq!(gate.account_reserved(AccountId(1)), (70, 0));
+    }
+
+    #[test]
+    fn commit_with_outcome_foreign_gate_returns_hold_intact() {
+        let mut gate_a = make_gate();
+        let mut gate_b = make_gate();
+        assert_ne!(gate_a.gate_id(), gate_b.gate_id());
+
+        let host = SimpleHost::new(10_000, 10_000);
+        let c = test_ctx();
+        let order = perp_order(Side::Buy, 10, 105, 100);
+
+        let hold_a = gate_a
+            .reserve(
+                &c,
+                &order,
+                &host,
+                &host,
+                &ZeroFeeModel,
+                None,
+                None,
+                TimestampNs(1),
+            )
+            .unwrap();
+        assert_eq!(gate_a.account_reserved(AccountId(1)), (50, 0));
+        assert_eq!(gate_a.active_pending_count, 1);
+
+        let returned_hold = gate_b
+            .commit_with_outcome(hold_a, OrderId(1))
+            .expect_err("foreign gate must return Err(hold) intact");
+        assert_eq!(returned_hold.gate_id(), gate_a.gate_id());
+        assert!(gate_b.order_booking_stats(OrderId(1)).is_none());
+        assert_eq!(gate_a.account_reserved(AccountId(1)), (50, 0));
+        assert_eq!(gate_a.active_pending_count, 1);
+
+        // Owning gate A can still roll back cleanly without debug Drop panic.
+        gate_a.rollback(returned_hold);
+        assert_eq!(gate_a.account_reserved(AccountId(1)), (0, 0));
+        assert_eq!(gate_a.active_pending_count, 0);
+        assert!(gate_a.order_booking_stats(OrderId(1)).is_none());
+    }
+}

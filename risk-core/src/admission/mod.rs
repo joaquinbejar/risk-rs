@@ -22,4 +22,5 @@ mod tests;
 pub use config::AdmissionGateConfig;
 pub use engine::AdmissionEngine;
 pub use gate::AdmissionGate;
+pub use gate_lifecycle::CommitOutcome;
 pub use tokens::{AdmissionHold, HoldToken, PrivilegedCap, ReplayToken};
