@@ -1,0 +1,1235 @@
+#ifndef RISK_HPP
+#define RISK_HPP
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+#include "risk.h"
+
+namespace risk {
+
+// ---- ABI layout assertions matching risk.h ----
+static_assert(sizeof(::risk_u128_t) == 16 && alignof(::risk_u128_t) == 8, "risk_u128_t layout");
+static_assert(sizeof(::risk_i128_t) == 16 && alignof(::risk_i128_t) == 8, "risk_i128_t layout");
+static_assert(sizeof(::risk_hold_token_t) == 16 && alignof(::risk_hold_token_t) == 8,
+              "risk_hold_token_t layout");
+static_assert(sizeof(::risk_replay_token_t) == 24 && alignof(::risk_replay_token_t) == 8,
+              "risk_replay_token_t layout");
+static_assert(sizeof(::risk_monitor_actions_t) == 104 && alignof(::risk_monitor_actions_t) == 8,
+              "risk_monitor_actions_t layout");
+static_assert(sizeof(::risk_error_detail_t) == 304 && alignof(::risk_error_detail_t) == 8,
+              "risk_error_detail_t layout");
+
+/// Returns the linked C ABI version descriptor.
+[[nodiscard]] inline ::risk_abi_version_t abi_version() noexcept {
+    return ::risk_abi_version();
+}
+
+/// Returns the static NUL-terminated crate version string.
+[[nodiscard]] inline const char *crate_version() noexcept {
+    return ::risk_crate_version();
+}
+
+/// Portable unsigned 128-bit integer (`lo + hi * 2^64`).
+struct U128 final {
+    uint64_t lo{0};
+    uint64_t hi{0};
+
+    constexpr U128() noexcept = default;
+    constexpr U128(uint64_t lo_val, uint64_t hi_val) noexcept : lo(lo_val), hi(hi_val) {}
+
+    [[nodiscard]] static constexpr U128 from_u64(uint64_t v) noexcept { return U128{v, 0u}; }
+
+    [[nodiscard]] static constexpr U128 from_raw(::risk_u128_t raw) noexcept {
+        return U128{raw.lo, raw.hi};
+    }
+
+    [[nodiscard]] constexpr ::risk_u128_t raw() const noexcept { return ::risk_u128_t{lo, hi}; }
+
+    [[nodiscard]] constexpr bool operator==(const U128 &other) const noexcept {
+        return lo == other.lo && hi == other.hi;
+    }
+
+    [[nodiscard]] constexpr bool operator!=(const U128 &other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+/// Portable two's-complement signed 128-bit integer (`lo + hi * 2^64`).
+struct I128 final {
+    uint64_t lo{0};
+    int64_t hi{0};
+
+    constexpr I128() noexcept = default;
+    constexpr I128(uint64_t lo_val, int64_t hi_val) noexcept : lo(lo_val), hi(hi_val) {}
+
+    [[nodiscard]] static constexpr I128 from_i64(int64_t v) noexcept {
+        return I128{static_cast<uint64_t>(v), v < 0 ? int64_t{-1} : int64_t{0}};
+    }
+
+    [[nodiscard]] static constexpr I128 from_u64(uint64_t v) noexcept {
+        return I128{v, int64_t{0}};
+    }
+
+    [[nodiscard]] static constexpr I128 from_raw(::risk_i128_t raw) noexcept {
+        return I128{raw.lo, raw.hi};
+    }
+
+    /// Safe unsigned-limb addition (wrapping on 128-bit overflow; no signed shift UB).
+    [[nodiscard]] constexpr I128 wrapping_add(const I128 &rhs) const noexcept {
+        const uint64_t sum_lo = lo + rhs.lo;
+        const uint64_t carry = (sum_lo < lo) ? 1ULL : 0ULL;
+        const uint64_t hi_u =
+            static_cast<uint64_t>(hi) + static_cast<uint64_t>(rhs.hi) + carry;
+        return I128{sum_lo, static_cast<int64_t>(hi_u)};
+    }
+
+    /// Safe two's-complement negation via unsigned bitwise inversion + 1.
+    [[nodiscard]] constexpr I128 wrapping_neg() const noexcept {
+        const uint64_t inv_lo = ~lo;
+        const uint64_t inv_hi = ~static_cast<uint64_t>(hi);
+        const uint64_t neg_lo = inv_lo + 1ULL;
+        const uint64_t carry = (neg_lo == 0ULL) ? 1ULL : 0ULL;
+        const uint64_t neg_hi = inv_hi + carry;
+        return I128{neg_lo, static_cast<int64_t>(neg_hi)};
+    }
+
+    [[nodiscard]] constexpr ::risk_i128_t raw() const noexcept { return ::risk_i128_t{lo, hi}; }
+
+    [[nodiscard]] constexpr bool is_negative() const noexcept { return hi < 0; }
+
+    [[nodiscard]] constexpr bool operator==(const I128 &other) const noexcept {
+        return lo == other.lo && hi == other.hi;
+    }
+
+    [[nodiscard]] constexpr bool operator!=(const I128 &other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+/// Lightweight status wrapper around `risk_status_t` (no exceptions, no heap allocation).
+class Status final {
+public:
+    constexpr Status() noexcept = default;
+    constexpr explicit Status(::risk_status_t code) noexcept : code_(code) {}
+
+    [[nodiscard]] static constexpr Status ok() noexcept { return Status{RISK_STATUS_OK}; }
+
+    [[nodiscard]] constexpr bool is_ok() const noexcept { return code_ == RISK_STATUS_OK; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return is_ok(); }
+    [[nodiscard]] constexpr ::risk_status_t code() const noexcept { return code_; }
+
+    [[nodiscard]] const char *name() const noexcept { return ::risk_status_str(code_); }
+
+    [[nodiscard]] constexpr bool operator==(const Status &other) const noexcept {
+        return code_ == other.code_;
+    }
+
+    [[nodiscard]] constexpr bool operator!=(const Status &other) const noexcept {
+        return code_ != other.code_;
+    }
+
+private:
+    ::risk_status_t code_{RISK_STATUS_OK};
+};
+
+/// Captures the calling thread's last typed error detail.
+[[nodiscard]] inline Status last_error_detail(::risk_error_detail_t &out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    out.struct_size = static_cast<uint32_t>(sizeof(out));
+    return Status{::risk_last_error_detail(&out)};
+}
+
+/// Returns the calling thread's last error message (valid until next `risk_*` call on thread).
+[[nodiscard]] inline const char *last_error_message() noexcept {
+    return ::risk_last_error_message();
+}
+
+/// C++20 `-fno-exceptions -fno-rtti` Result type holding either `T` or an error `Status`.
+template <typename T>
+class Result final {
+public:
+    Result(T value) noexcept(std::is_nothrow_move_constructible_v<T>)
+        : status_(Status::ok()), has_val_(true) {
+        new (&storage_) T(std::move(value));
+    }
+
+    Result(Status err) noexcept : status_(err), has_val_(false) {}
+
+    Result(const Result &) = delete;
+    Result &operator=(const Result &) = delete;
+
+    Result(Result &&other) noexcept(std::is_nothrow_move_constructible_v<T>)
+        : status_(other.status_), has_val_(other.has_val_) {
+        if (has_val_) {
+            new (&storage_) T(std::move(*other.ptr()));
+        }
+    }
+
+    Result &operator=(Result &&other) noexcept(std::is_nothrow_move_constructible_v<T>) {
+        if (this != &other) {
+            destroy();
+            status_ = other.status_;
+            has_val_ = other.has_val_;
+            if (has_val_) {
+                new (&storage_) T(std::move(*other.ptr()));
+            }
+        }
+        return *this;
+    }
+
+    ~Result() noexcept { destroy(); }
+
+    [[nodiscard]] bool has_value() const noexcept { return has_val_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return has_val_; }
+    [[nodiscard]] Status status() const noexcept { return status_; }
+
+    [[nodiscard]] T &value() & noexcept {
+        assert(has_val_);
+        return *ptr();
+    }
+    [[nodiscard]] const T &value() const & noexcept {
+        assert(has_val_);
+        return *ptr();
+    }
+    [[nodiscard]] T &&value() && noexcept {
+        assert(has_val_);
+        return std::move(*ptr());
+    }
+
+private:
+    T *ptr() noexcept {
+        assert(has_val_);
+        return std::launder(reinterpret_cast<T *>(&storage_));
+    }
+    const T *ptr() const noexcept {
+        assert(has_val_);
+        return std::launder(reinterpret_cast<const T *>(&storage_));
+    }
+
+    void destroy() noexcept {
+        if (has_val_) {
+            ptr()->~T();
+            has_val_ = false;
+        }
+    }
+
+    alignas(T) unsigned char storage_[sizeof(T)]{};
+    Status status_;
+    bool has_val_;
+};
+
+/// Returns a zero-initialized struct `S` with `struct_size` set to `sizeof(S)`.
+template <typename S>
+[[nodiscard]] inline S make_sized() noexcept {
+    S s{};
+    s.struct_size = static_cast<uint32_t>(sizeof(S));
+    return s;
+}
+
+/// Move-only RAII wrapper over `risk_pre_trade_gate_t*`.
+class PreTradeGate final {
+public:
+    PreTradeGate() noexcept = default;
+    explicit PreTradeGate(::risk_pre_trade_gate_t *ptr) noexcept : ptr_(ptr) {}
+    ~PreTradeGate() noexcept { reset(); }
+
+    PreTradeGate(const PreTradeGate &) = delete;
+    PreTradeGate &operator=(const PreTradeGate &) = delete;
+
+    PreTradeGate(PreTradeGate &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    PreTradeGate &operator=(PreTradeGate &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<PreTradeGate> create() noexcept {
+        ::risk_pre_trade_gate_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_pre_trade_gate_create(&raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return PreTradeGate{raw};
+    }
+
+    void reset(::risk_pre_trade_gate_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_pre_trade_gate_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Status set_global_mode(::risk_kill_switch_mode_t mode) noexcept {
+        return Status{::risk_pre_trade_gate_set_global_mode(ptr_, mode)};
+    }
+
+    [[nodiscard]] Result<::risk_kill_switch_mode_t> global_mode() const noexcept {
+        ::risk_kill_switch_mode_t out{};
+        const ::risk_status_t st = ::risk_pre_trade_gate_global_mode(ptr_, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return out;
+    }
+
+    [[nodiscard]] Status set_instrument_mode(uint64_t instrument_id,
+                                             ::risk_kill_switch_mode_t mode) noexcept {
+        return Status{::risk_pre_trade_gate_set_instrument_mode(ptr_, instrument_id, mode)};
+    }
+
+    [[nodiscard]] Status set_limits(uint64_t instrument_id,
+                                    const ::risk_order_limits_t &limits) noexcept {
+        return Status{::risk_pre_trade_gate_set_limits(ptr_, instrument_id, &limits)};
+    }
+
+    [[nodiscard]] Result<::risk_verdict_t> evaluate(
+        const ::risk_order_check_input_t &input) const noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st = ::risk_pre_trade_gate_evaluate(ptr_, &input, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    [[nodiscard]] ::risk_pre_trade_gate_t *get() noexcept { return ptr_; }
+    [[nodiscard]] const ::risk_pre_trade_gate_t *get() const noexcept { return ptr_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_pre_trade_gate_t *ptr_{nullptr};
+};
+
+/// Move-only RAII wrapper over `risk_hierarchical_gate_t*`.
+class HierarchicalGate final {
+public:
+    HierarchicalGate() noexcept = default;
+    explicit HierarchicalGate(::risk_hierarchical_gate_t *ptr) noexcept : ptr_(ptr) {}
+    ~HierarchicalGate() noexcept { reset(); }
+
+    HierarchicalGate(const HierarchicalGate &) = delete;
+    HierarchicalGate &operator=(const HierarchicalGate &) = delete;
+
+    HierarchicalGate(HierarchicalGate &&other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    HierarchicalGate &operator=(HierarchicalGate &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<HierarchicalGate> create() noexcept {
+        ::risk_hierarchical_gate_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_hierarchical_gate_create(&raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return HierarchicalGate{raw};
+    }
+
+    void reset(::risk_hierarchical_gate_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_hierarchical_gate_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Status set_mode(::risk_scope_key_t scope,
+                                  ::risk_kill_switch_mode_t mode) noexcept {
+        return Status{::risk_hierarchical_gate_set_mode(ptr_, scope, mode)};
+    }
+
+    [[nodiscard]] Status set_limits(::risk_scope_key_t scope,
+                                    const ::risk_scope_limits_t &limits) noexcept {
+        return Status{::risk_hierarchical_gate_set_limits(ptr_, scope, &limits)};
+    }
+
+    [[nodiscard]] Result<::risk_verdict_t> evaluate(
+        const ::risk_context_t &ctx,
+        const ::risk_new_order_input_t &order,
+        I128 current_instrument_position,
+        uint64_t resting_reducing,
+        const ::risk_scope_exposure_t *scope_exposures,
+        size_t scope_exposures_len,
+        const ::risk_reference_quote_t *quote_opt,
+        uint64_t now_ns) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st = ::risk_hierarchical_gate_evaluate(
+            ptr_, &ctx, &order, current_instrument_position.raw(), resting_reducing,
+            scope_exposures, scope_exposures_len, quote_opt, now_ns, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    [[nodiscard]] Result<uint64_t> config_epoch() const noexcept {
+        uint64_t epoch = 0;
+        const ::risk_status_t st = ::risk_hierarchical_gate_config_epoch(ptr_, &epoch);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return epoch;
+    }
+
+    [[nodiscard]] ::risk_hierarchical_gate_t *get() noexcept { return ptr_; }
+    [[nodiscard]] const ::risk_hierarchical_gate_t *get() const noexcept { return ptr_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_hierarchical_gate_t *ptr_{nullptr};
+};
+
+/// Move-only RAII wrapper over `risk_privileged_cap_t*`.
+class PrivilegedCap final {
+public:
+    PrivilegedCap() noexcept = default;
+    explicit PrivilegedCap(::risk_privileged_cap_t *ptr) noexcept : ptr_(ptr) {}
+    ~PrivilegedCap() noexcept { reset(); }
+
+    PrivilegedCap(const PrivilegedCap &) = delete;
+    PrivilegedCap &operator=(const PrivilegedCap &) = delete;
+
+    PrivilegedCap(PrivilegedCap &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    PrivilegedCap &operator=(PrivilegedCap &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    void reset(::risk_privileged_cap_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_privileged_cap_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] ::risk_privileged_cap_t *get() noexcept { return ptr_; }
+    [[nodiscard]] const ::risk_privileged_cap_t *get() const noexcept { return ptr_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_privileged_cap_t *ptr_{nullptr};
+};
+
+struct AdmissionGatePair;
+
+/// Move-only RAII wrapper over `risk_admission_gate_t*`.
+class AdmissionGate final {
+public:
+    AdmissionGate() noexcept = default;
+    explicit AdmissionGate(::risk_admission_gate_t *ptr) noexcept : ptr_(ptr) {}
+    ~AdmissionGate() noexcept { reset(); }
+
+    AdmissionGate(const AdmissionGate &) = delete;
+    AdmissionGate &operator=(const AdmissionGate &) = delete;
+
+    AdmissionGate(AdmissionGate &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    AdmissionGate &operator=(AdmissionGate &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static inline Result<AdmissionGatePair> create(
+        const ::risk_admission_gate_config_t &cfg,
+        const ::risk_linear_tier_t *tiers,
+        size_t tiers_len) noexcept;
+
+    void reset(::risk_admission_gate_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_admission_gate_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Result<uint64_t> gate_id() const noexcept {
+        uint64_t id = 0;
+        const ::risk_status_t st = ::risk_admission_gate_id(ptr_, &id);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return id;
+    }
+
+    [[nodiscard]] Result<size_t> active_holds() const noexcept {
+        size_t count = 0;
+        const ::risk_status_t st = ::risk_admission_gate_active_holds(ptr_, &count);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return count;
+    }
+
+    [[nodiscard]] Status set_scope_limits(::risk_scope_key_t scope,
+                                          const ::risk_scope_limits_t &limits) noexcept {
+        return Status{::risk_admission_gate_set_scope_limits(ptr_, scope, &limits)};
+    }
+
+    [[nodiscard]] Status set_scope_mode(::risk_scope_key_t scope,
+                                        ::risk_kill_switch_mode_t mode) noexcept {
+        return Status{::risk_admission_gate_set_scope_mode(ptr_, scope, mode)};
+    }
+
+    [[nodiscard]] Status pre_register(const ::risk_context_t &ctx) noexcept {
+        return Status{::risk_admission_gate_pre_register(ptr_, &ctx)};
+    }
+
+    [[nodiscard]] Status update_mark(uint64_t instrument_id,
+                                     U128 mark_price_ticks,
+                                     U128 index_price_ticks) noexcept {
+        return Status{::risk_admission_gate_update_mark(ptr_, instrument_id,
+                                                        mark_price_ticks.raw(),
+                                                        index_price_ticks.raw())};
+    }
+
+    [[nodiscard]] Result<::risk_hold_result_t> reserve(
+        const ::risk_context_t &ctx,
+        const ::risk_new_order_input_t &order,
+        const ::risk_account_snapshot_t &account_snapshot,
+        const ::risk_scope_exposure_t *scope_exposures,
+        size_t scope_exposures_len,
+        const ::risk_fee_model_config_t &fee_model,
+        const ::risk_reference_quote_t *quote_opt,
+        uint64_t now_ns) noexcept {
+        auto res = make_sized<::risk_hold_result_t>();
+        const ::risk_status_t st = ::risk_admission_gate_reserve(
+            ptr_, &ctx, &order, &account_snapshot, scope_exposures, scope_exposures_len,
+            &fee_model, quote_opt, now_ns, &res);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return res;
+    }
+
+    [[nodiscard]] Result<::risk_hold_result_t> resize(
+        const ::risk_context_t &ctx,
+        uint64_t order_id,
+        const ::risk_order_shape_t &old_shape,
+        const ::risk_order_shape_t &new_shape,
+        const ::risk_account_snapshot_t &account_snapshot,
+        const ::risk_scope_exposure_t *scope_exposures,
+        size_t scope_exposures_len,
+        const ::risk_fee_model_config_t &fee_model,
+        const ::risk_reference_quote_t *quote_opt,
+        uint64_t now_ns) noexcept {
+        auto res = make_sized<::risk_hold_result_t>();
+        const ::risk_status_t st = ::risk_admission_gate_resize(
+            ptr_, &ctx, order_id, &old_shape, &new_shape, &account_snapshot, scope_exposures,
+            scope_exposures_len, &fee_model, quote_opt, now_ns, &res);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return res;
+    }
+
+    [[nodiscard]] Result<::risk_commit_outcome_t> commit(::risk_hold_token_t token,
+                                                         uint64_t order_id) noexcept {
+        ::risk_commit_outcome_t outcome{};
+        const ::risk_status_t st =
+            ::risk_admission_gate_commit(ptr_, token, order_id, &outcome);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return outcome;
+    }
+
+    [[nodiscard]] Status rollback(::risk_hold_token_t token) noexcept {
+        return Status{::risk_admission_gate_rollback(ptr_, token)};
+    }
+
+    [[nodiscard]] Status rollback_replay_token(::risk_replay_token_t token) noexcept {
+        return Status{::risk_admission_gate_rollback_replay_token(ptr_, token)};
+    }
+
+    [[nodiscard]] Result<::risk_hold_token_t> rebind_replay_token(
+        ::risk_replay_token_t replay_token) const noexcept {
+        ::risk_hold_token_t out{};
+        const ::risk_status_t st =
+            ::risk_admission_gate_rebind_replay_token(ptr_, replay_token, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return out;
+    }
+
+    [[nodiscard]] Status rollback_replayed_token(uint64_t raw_token) noexcept {
+        return Status{::risk_admission_gate_rollback_replayed_token(ptr_, raw_token)};
+    }
+
+    [[nodiscard]] Status mark_pending_cancel(uint64_t order_id) noexcept {
+        return Status{::risk_admission_gate_mark_pending_cancel(ptr_, order_id)};
+    }
+
+    [[nodiscard]] Status on_fill(uint64_t order_id,
+                                 uint64_t filled_lots,
+                                 I128 fill_cash_quanta,
+                                 I128 fee_quanta) noexcept {
+        return Status{::risk_admission_gate_on_fill(
+            ptr_, order_id, filled_lots, fill_cash_quanta.raw(), fee_quanta.raw())};
+    }
+
+    [[nodiscard]] Status release(uint64_t order_id) noexcept {
+        return Status{::risk_admission_gate_release(ptr_, order_id)};
+    }
+
+    [[nodiscard]] Status reconcile_scope_orders(const ::risk_scope_order_count_t *host_counts,
+                                                size_t host_counts_len) const noexcept {
+        return Status{
+            ::risk_admission_gate_reconcile_scope_orders(ptr_, host_counts, host_counts_len)};
+    }
+
+    [[nodiscard]] Result<::risk_hold_result_t> evaluate_privileged(
+        const PrivilegedCap &cap,
+        ::risk_privileged_origin_t origin,
+        const ::risk_context_t &ctx,
+        const ::risk_new_order_input_t &order,
+        const ::risk_account_snapshot_t &account_snapshot,
+        const ::risk_fee_model_config_t &fee_model) noexcept {
+        auto res = make_sized<::risk_hold_result_t>();
+        const ::risk_status_t st = ::risk_admission_gate_evaluate_privileged(
+            ptr_, cap.get(), origin, &ctx, &order, &account_snapshot, &fee_model, &res);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return res;
+    }
+
+    [[nodiscard]] ::risk_admission_gate_t *get() noexcept { return ptr_; }
+    [[nodiscard]] const ::risk_admission_gate_t *get() const noexcept { return ptr_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_admission_gate_t *ptr_{nullptr};
+};
+
+/// Pair of `AdmissionGate` and optional `PrivilegedCap` returned by `AdmissionGate::create`.
+struct AdmissionGatePair final {
+    AdmissionGate gate;
+    PrivilegedCap cap;
+};
+
+[[nodiscard]] inline Result<AdmissionGatePair> AdmissionGate::create(
+    const ::risk_admission_gate_config_t &cfg,
+    const ::risk_linear_tier_t *tiers,
+    size_t tiers_len) noexcept {
+    ::risk_admission_gate_t *raw_gate = nullptr;
+    ::risk_privileged_cap_t *raw_cap = nullptr;
+    const ::risk_status_t st =
+        ::risk_admission_gate_create(&cfg, tiers, tiers_len, &raw_gate, &raw_cap);
+    if (st != RISK_STATUS_OK) {
+        return Status{st};
+    }
+    return AdmissionGatePair{AdmissionGate{raw_gate}, PrivilegedCap{raw_cap}};
+}
+
+/// Move-only RAII wrapper over `risk_monitor_t*`.
+class RiskMonitor final {
+public:
+    RiskMonitor() noexcept = default;
+    explicit RiskMonitor(::risk_monitor_t *ptr) noexcept : ptr_(ptr) {}
+    ~RiskMonitor() noexcept { reset(); }
+
+    RiskMonitor(const RiskMonitor &) = delete;
+    RiskMonitor &operator=(const RiskMonitor &) = delete;
+
+    RiskMonitor(RiskMonitor &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    RiskMonitor &operator=(RiskMonitor &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<RiskMonitor> create(const ::risk_monitor_config_t &cfg,
+                                                    I128 initial_equity,
+                                                    uint64_t now_ns) noexcept {
+        ::risk_monitor_t *raw = nullptr;
+        const ::risk_status_t st =
+            ::risk_monitor_create(&cfg, initial_equity.raw(), now_ns, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return RiskMonitor{raw};
+    }
+
+    void reset(::risk_monitor_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_monitor_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Status reserve_reject_window(size_t additional) noexcept {
+        return Status{::risk_monitor_reserve_reject_window(ptr_, additional)};
+    }
+
+    [[nodiscard]] Result<::risk_kill_switch_mode_t> current_mode() const noexcept {
+        ::risk_kill_switch_mode_t mode{};
+        const ::risk_status_t st = ::risk_monitor_current_mode(ptr_, &mode);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return mode;
+    }
+
+    [[nodiscard]] Result<::risk_monitor_actions_t> on_equity_update(I128 equity) noexcept {
+        auto actions = make_sized<::risk_monitor_actions_t>();
+        const ::risk_status_t st =
+            ::risk_monitor_on_equity_update(ptr_, equity.raw(), &actions);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return actions;
+    }
+
+    [[nodiscard]] Result<::risk_monitor_actions_t> on_trade_pnl(I128 realized_pnl) noexcept {
+        auto actions = make_sized<::risk_monitor_actions_t>();
+        const ::risk_status_t st =
+            ::risk_monitor_on_trade_pnl(ptr_, realized_pnl.raw(), &actions);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return actions;
+    }
+
+    [[nodiscard]] Result<::risk_monitor_actions_t> on_reject(uint64_t now_ns) noexcept {
+        auto actions = make_sized<::risk_monitor_actions_t>();
+        const ::risk_status_t st = ::risk_monitor_on_reject(ptr_, now_ns, &actions);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return actions;
+    }
+
+    [[nodiscard]] Status on_heartbeat(uint64_t now_ns) noexcept {
+        return Status{::risk_monitor_on_heartbeat(ptr_, now_ns)};
+    }
+
+    [[nodiscard]] Result<::risk_monitor_actions_t> check_deadman(uint64_t now_ns) noexcept {
+        auto actions = make_sized<::risk_monitor_actions_t>();
+        const ::risk_status_t st = ::risk_monitor_check_deadman(ptr_, now_ns, &actions);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return actions;
+    }
+
+    [[nodiscard]] ::risk_monitor_t *get() noexcept { return ptr_; }
+    [[nodiscard]] const ::risk_monitor_t *get() const noexcept { return ptr_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_monitor_t *ptr_{nullptr};
+};
+
+/// Move-only RAII wrapper over `risk_token_bucket_t*`.
+class TokenBucket final {
+public:
+    TokenBucket() noexcept = default;
+    explicit TokenBucket(::risk_token_bucket_t *ptr) noexcept : ptr_(ptr) {}
+    ~TokenBucket() noexcept { reset(); }
+
+    TokenBucket(const TokenBucket &) = delete;
+    TokenBucket &operator=(const TokenBucket &) = delete;
+
+    TokenBucket(TokenBucket &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    TokenBucket &operator=(TokenBucket &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<TokenBucket> create(uint64_t capacity,
+                                                    uint64_t rate_per_sec,
+                                                    uint64_t initial_ts_ns,
+                                                    bool exempt_cancels) noexcept {
+        ::risk_token_bucket_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_token_bucket_create(
+            capacity, rate_per_sec, initial_ts_ns, exempt_cancels ? 1u : 0u, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return TokenBucket{raw};
+    }
+
+    void reset(::risk_token_bucket_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_token_bucket_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Status refill(uint64_t now_ns) noexcept {
+        return Status{::risk_token_bucket_refill(ptr_, now_ns)};
+    }
+
+    [[nodiscard]] Result<bool> try_consume(uint64_t now_ns,
+                                           uint64_t cost,
+                                           bool is_cancel) noexcept {
+        uint8_t allowed = 0;
+        const ::risk_status_t st =
+            ::risk_token_bucket_try_consume(ptr_, now_ns, cost, is_cancel ? 1u : 0u, &allowed);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return allowed != 0;
+    }
+
+    [[nodiscard]] Result<U128> scaled_tokens() const noexcept {
+        ::risk_u128_t out{};
+        const ::risk_status_t st = ::risk_token_bucket_scaled_tokens(ptr_, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return U128::from_raw(out);
+    }
+
+    [[nodiscard]] Result<uint64_t> whole_tokens() const noexcept {
+        uint64_t out = 0;
+        const ::risk_status_t st = ::risk_token_bucket_whole_tokens(ptr_, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return out;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_token_bucket_t *ptr_{nullptr};
+};
+
+/// Move-only RAII wrapper over `risk_ring_window_t*`.
+class RingWindow final {
+public:
+    RingWindow() noexcept = default;
+    explicit RingWindow(::risk_ring_window_t *ptr) noexcept : ptr_(ptr) {}
+    ~RingWindow() noexcept { reset(); }
+
+    RingWindow(const RingWindow &) = delete;
+    RingWindow &operator=(const RingWindow &) = delete;
+
+    RingWindow(RingWindow &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    RingWindow &operator=(RingWindow &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<RingWindow> create(size_t max_commands,
+                                                   uint64_t window_ns,
+                                                   bool exempt_cancels) noexcept {
+        ::risk_ring_window_t *raw = nullptr;
+        const ::risk_status_t st =
+            ::risk_ring_window_create(max_commands, window_ns, exempt_cancels ? 1u : 0u, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return RingWindow{raw};
+    }
+
+    void reset(::risk_ring_window_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_ring_window_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Result<bool> check_and_record(uint64_t now_ns, bool is_cancel) noexcept {
+        uint8_t allowed = 0;
+        const ::risk_status_t st =
+            ::risk_ring_window_check_and_record(ptr_, now_ns, is_cancel ? 1u : 0u, &allowed);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return allowed != 0;
+    }
+
+    [[nodiscard]] Result<size_t> current_count() const noexcept {
+        size_t count = 0;
+        const ::risk_status_t st = ::risk_ring_window_current_count(ptr_, &count);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return count;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_ring_window_t *ptr_{nullptr};
+};
+
+/// Move-only RAII wrapper over `risk_bucketed_window_t*`.
+class BucketedWindow final {
+public:
+    BucketedWindow() noexcept = default;
+    explicit BucketedWindow(::risk_bucketed_window_t *ptr) noexcept : ptr_(ptr) {}
+    ~BucketedWindow() noexcept { reset(); }
+
+    BucketedWindow(const BucketedWindow &) = delete;
+    BucketedWindow &operator=(const BucketedWindow &) = delete;
+
+    BucketedWindow(BucketedWindow &&other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    BucketedWindow &operator=(BucketedWindow &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<BucketedWindow> create(uint64_t max_commands,
+                                                       uint64_t window_ns,
+                                                       size_t num_buckets,
+                                                       bool exempt_cancels) noexcept {
+        ::risk_bucketed_window_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_bucketed_window_create(
+            max_commands, window_ns, num_buckets, exempt_cancels ? 1u : 0u, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return BucketedWindow{raw};
+    }
+
+    void reset(::risk_bucketed_window_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_bucketed_window_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Result<bool> check_and_record(uint64_t now_ns, bool is_cancel) noexcept {
+        uint8_t allowed = 0;
+        const ::risk_status_t st = ::risk_bucketed_window_check_and_record(
+            ptr_, now_ns, is_cancel ? 1u : 0u, &allowed);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return allowed != 0;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_bucketed_window_t *ptr_{nullptr};
+};
+
+/// Move-only RAII wrapper over `risk_borrow_tracker_t*`.
+class BorrowTracker final {
+public:
+    BorrowTracker() noexcept = default;
+    explicit BorrowTracker(::risk_borrow_tracker_t *ptr) noexcept : ptr_(ptr) {}
+    ~BorrowTracker() noexcept { reset(); }
+
+    BorrowTracker(const BorrowTracker &) = delete;
+    BorrowTracker &operator=(const BorrowTracker &) = delete;
+
+    BorrowTracker(BorrowTracker &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    BorrowTracker &operator=(BorrowTracker &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<BorrowTracker> create() noexcept {
+        ::risk_borrow_tracker_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_borrow_tracker_create(&raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return BorrowTracker{raw};
+    }
+
+    void reset(::risk_borrow_tracker_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_borrow_tracker_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Status set_allocated_borrow(uint64_t account_id,
+                                              uint64_t asset_id,
+                                              uint64_t qty) noexcept {
+        return Status{::risk_borrow_tracker_set_allocated_borrow(ptr_, account_id, asset_id, qty)};
+    }
+
+    [[nodiscard]] Result<uint64_t> allocated_borrow(uint64_t account_id,
+                                                    uint64_t asset_id) const noexcept {
+        uint64_t qty = 0;
+        const ::risk_status_t st =
+            ::risk_borrow_tracker_allocated_borrow(ptr_, account_id, asset_id, &qty);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return qty;
+    }
+
+    [[nodiscard]] Result<::risk_verdict_t> check_short_locate(uint64_t account_id,
+                                                              uint64_t asset_id,
+                                                              I128 current_position,
+                                                              uint64_t resting_short_sells,
+                                                              uint64_t sell_qty) const noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st = ::risk_borrow_tracker_check_short_locate(
+            ptr_, account_id, asset_id, current_position.raw(), resting_short_sells, sell_qty,
+            &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_borrow_tracker_t *ptr_{nullptr};
+};
+
+/// Move-only RAII wrapper over `risk_luld_breaker_t*`.
+class LuldBreaker final {
+public:
+    LuldBreaker() noexcept = default;
+    explicit LuldBreaker(::risk_luld_breaker_t *ptr) noexcept : ptr_(ptr) {}
+    ~LuldBreaker() noexcept { reset(); }
+
+    LuldBreaker(const LuldBreaker &) = delete;
+    LuldBreaker &operator=(const LuldBreaker &) = delete;
+
+    LuldBreaker(LuldBreaker &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    LuldBreaker &operator=(LuldBreaker &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<LuldBreaker> create(uint32_t threshold_bps,
+                                                    uint64_t window_ns,
+                                                    uint64_t cooldown_ns,
+                                                    U128 initial_price_ticks,
+                                                    uint64_t now_ns) noexcept {
+        ::risk_luld_breaker_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_luld_breaker_create(
+            threshold_bps, window_ns, cooldown_ns, initial_price_ticks.raw(), now_ns, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return LuldBreaker{raw};
+    }
+
+    void reset(::risk_luld_breaker_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_luld_breaker_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Result<bool> is_halted(uint64_t now_ns) const noexcept {
+        uint8_t halted = 0;
+        const ::risk_status_t st = ::risk_luld_breaker_is_halted(ptr_, now_ns, &halted);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return halted != 0;
+    }
+
+    [[nodiscard]] Result<::risk_verdict_t> observe_price(U128 price_ticks,
+                                                         uint64_t now_ns) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st =
+            ::risk_luld_breaker_observe_price(ptr_, price_ticks.raw(), now_ns, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_luld_breaker_t *ptr_{nullptr};
+};
+
+/// Evaluates Order-to-Trade Ratio (OTR) threshold.
+[[nodiscard]] inline Result<bool> check_otr(uint64_t order_messages,
+                                            uint64_t fills,
+                                            const ::risk_otr_config_t &cfg,
+                                            bool is_cancel,
+                                            bool is_reduce_only) noexcept {
+    uint8_t allowed = 0;
+    const ::risk_status_t st = ::risk_check_otr(
+        order_messages, fills, &cfg, is_cancel ? 1u : 0u, is_reduce_only ? 1u : 0u, &allowed);
+    if (st != RISK_STATUS_OK) {
+        return Status{st};
+    }
+    return allowed != 0;
+}
+
+/// Move-only RAII wrapper over `risk_dense_scenario_cache_t*`.
+class DenseScenarioCache final {
+public:
+    DenseScenarioCache() noexcept = default;
+    explicit DenseScenarioCache(::risk_dense_scenario_cache_t *ptr) noexcept : ptr_(ptr) {}
+    ~DenseScenarioCache() noexcept { reset(); }
+
+    DenseScenarioCache(const DenseScenarioCache &) = delete;
+    DenseScenarioCache &operator=(const DenseScenarioCache &) = delete;
+
+    DenseScenarioCache(DenseScenarioCache &&other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    DenseScenarioCache &operator=(DenseScenarioCache &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<DenseScenarioCache> create(
+        const ::risk_dense_scenario_config_t &cfg) noexcept {
+        ::risk_dense_scenario_cache_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_dense_scenario_cache_create(&cfg, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return DenseScenarioCache{raw};
+    }
+
+    void reset(::risk_dense_scenario_cache_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_dense_scenario_cache_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Status reset_slab() noexcept {
+        return Status{::risk_dense_scenario_cache_reset(ptr_)};
+    }
+
+    [[nodiscard]] Result<size_t> num_scenarios() const noexcept {
+        size_t n = 0;
+        const ::risk_status_t st = ::risk_dense_scenario_cache_num_scenarios(ptr_, &n);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return n;
+    }
+
+    [[nodiscard]] Status apply_leg_delta(const ::risk_i128_t *old_leg,
+                                         size_t old_leg_len,
+                                         const ::risk_i128_t *new_leg,
+                                         size_t new_leg_len) noexcept {
+        return Status{::risk_dense_scenario_cache_apply_leg_delta(
+            ptr_, old_leg, old_leg_len, new_leg, new_leg_len)};
+    }
+
+    [[nodiscard]] Status apply_order_delta(const ::risk_i128_t *old_order_losses,
+                                           size_t old_order_losses_len,
+                                           I128 old_d_adm,
+                                           const ::risk_i128_t *new_order_losses,
+                                           size_t new_order_losses_len,
+                                           I128 new_d_adm) noexcept {
+        return Status{::risk_dense_scenario_cache_apply_order_delta(
+            ptr_, old_order_losses, old_order_losses_len, old_d_adm.raw(), new_order_losses,
+            new_order_losses_len, new_d_adm.raw())};
+    }
+
+    [[nodiscard]] Status set_floors(I128 short_option_floor, I128 linear_floor) noexcept {
+        return Status{::risk_dense_scenario_cache_set_floors(
+            ptr_, short_option_floor.raw(), linear_floor.raw())};
+    }
+
+    [[nodiscard]] Status add_floor_deltas(I128 short_delta, I128 linear_delta) noexcept {
+        return Status{::risk_dense_scenario_cache_add_floor_deltas(
+            ptr_, short_delta.raw(), linear_delta.raw())};
+    }
+
+    [[nodiscard]] Result<I128> current_b() const noexcept {
+        ::risk_i128_t out{};
+        const ::risk_status_t st = ::risk_dense_scenario_cache_current_b(ptr_, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return I128::from_raw(out);
+    }
+
+    [[nodiscard]] Result<I128> evaluate_candidate_delta(const ::risk_i128_t *cand_order_losses,
+                                                        size_t cand_order_losses_len,
+                                                        I128 cand_d_adm,
+                                                        I128 cand_short_floor_delta,
+                                                        I128 cand_linear_floor_delta) noexcept {
+        ::risk_i128_t out{};
+        const ::risk_status_t st = ::risk_dense_scenario_cache_evaluate_candidate_delta(
+            ptr_, cand_order_losses, cand_order_losses_len, cand_d_adm.raw(),
+            cand_short_floor_delta.raw(), cand_linear_floor_delta.raw(), &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return I128::from_raw(out);
+    }
+
+    [[nodiscard]] Result<I128> evaluate_portfolio_b(const ::risk_i128_t *leg_losses_by_scenario,
+                                                    size_t leg_losses_len,
+                                                    const ::risk_i128_t *order_losses_by_scenario,
+                                                    size_t order_losses_len,
+                                                    const ::risk_i128_t *order_d_adm_terms,
+                                                    size_t order_d_adm_len,
+                                                    I128 short_option_floor,
+                                                    I128 linear_floor) noexcept {
+        ::risk_i128_t out{};
+        const ::risk_status_t st = ::risk_dense_scenario_cache_evaluate_portfolio_b(
+            ptr_, leg_losses_by_scenario, leg_losses_len, order_losses_by_scenario,
+            order_losses_len, order_d_adm_terms, order_d_adm_len, short_option_floor.raw(),
+            linear_floor.raw(), &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return I128::from_raw(out);
+    }
+
+    [[nodiscard]] static Result<bool> check_xm3_13b_reducing(I128 order_cost_term,
+                                                             I128 b_before,
+                                                             I128 b_after) noexcept {
+        uint8_t red = 0;
+        const ::risk_status_t st = ::risk_dense_scenario_check_xm3_13b_reducing(
+            order_cost_term.raw(), b_before.raw(), b_after.raw(), &red);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return red != 0;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_dense_scenario_cache_t *ptr_{nullptr};
+};
+
+}  // namespace risk
+
+#endif  // RISK_HPP

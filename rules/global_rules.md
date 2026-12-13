@@ -1,6 +1,6 @@
 # Global Engineering Rules — `risk-rs` Workspace
 
-This document defines the mandatory engineering rules, workspace boundaries, and quality gates for the `risk-rs` Cargo workspace (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`, `risk-examples`, and the excluded `alloc-tests` crate).
+This document defines the mandatory engineering rules, workspace boundaries, and quality gates for the `risk-rs` Cargo workspace (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`, `risk-ffi`, `risk-examples`, and the excluded `alloc-tests` crate).
 
 ---
 
@@ -12,6 +12,7 @@ This document defines the mandatory engineering rules, workspace boundaries, and
 | `risk-portfolio` | Unit-typed `Decimal` `PortfolioGreeks`, concentration checks, `StressEngine`, and optional `MarginRsOracle` (`margin-rs` + `U768`) | `risk-core`, `rust_decimal`, `thiserror`, optional `serde`, optional `margin-rs` | `[lints.clippy] float_arithmetic = "deny"` |
 | `risk-analytics` | Deterministic IEEE-754 quantitative & tail-risk estimators (covariance shrinkage, Cholesky, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity) | `libm`, `thiserror`, optional `serde` | All transcendentals pinned to `libm`; `f64::mul_add` (FMA) **prohibited** |
 | `risk-rs` | Public facade crate re-exporting workspace modules, top-level API, `prelude`, feature gates, benchmarks, and integration suites | `risk-core`, optional `risk-portfolio`, `risk-analytics`, `rust_decimal` (with `serde` feature forwarding) | `[lints.clippy] float_arithmetic = "deny"` |
+| `risk-ffi` | Stable C11 ABI (`0.1`) bindings (`cdylib`, `staticlib`, `rlib`) over integer `risk-core` | `risk-core` only | `[lints.clippy] float_arithmetic = "deny"` |
 | `examples` (`risk-examples`) | Publishable = `false` binary integration examples and `tests/run_all_examples.rs` harness | `risk-rs` (`serde`, `decimal`, `margin`, `analytics`) | Follows target crate conventions |
 | `alloc-tests` | Isolated workspace-excluded crate enforcing `0` hot-path heap allocations via custom `#[global_allocator]` | `risk-rs` | `[lints.clippy] float_arithmetic = "deny"` |
 
@@ -27,7 +28,7 @@ This document defines the mandatory engineering rules, workspace boundaries, and
 
 ## 2. Compiler Attributes & Static Lints
 
-Every library crate (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) MUST enforce:
+Every pure-Rust library crate (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) MUST enforce:
 
 ```toml
 [lints.rust]
@@ -35,12 +36,23 @@ unsafe_code = "forbid"
 missing_docs = "deny"
 ```
 
-- `risk-core`, `risk-portfolio`, and `risk-rs` MUST additionally keep:
+- `risk-core`, `risk-portfolio`, `risk-rs`, and `risk-ffi` MUST additionally keep:
   ```toml
   [lints.clippy]
   float_arithmetic = "deny"
   ```
-- Every `unsafe` block is forbidden (`unsafe_code = "forbid"`).
+- Every `unsafe` block is forbidden (`unsafe_code = "forbid"`) outside `risk-ffi`.
+- **`risk-ffi`-only `unsafe` exception:** `risk-ffi` is the sole crate in the workspace permitted to use `unsafe` for its `extern "C"` ABI boundary, and MUST enforce:
+  ```toml
+  [lints.rust]
+  missing_docs = "deny"
+  unsafe_op_in_unsafe_fn = "deny"
+
+  [lints.clippy]
+  float_arithmetic = "deny"
+  undocumented_unsafe_blocks = "deny"
+  ```
+  Every `unsafe` block in `risk-ffi` MUST carry a `// SAFETY:` invariant proof, and every `unsafe fn` MUST carry a `# Safety` doc section.
 - Every public item (modules, structs, enums, variants, struct fields, traits, functions, methods, constants, type aliases) MUST carry clear `rustdoc` documentation (`missing_docs = "deny"`).
 - Fallible public functions returning `Result` MUST include an `# Errors` doc section.
 - Every crate exposes a cohesive `prelude` module (`risk_core::prelude`, `risk_portfolio::prelude`, `risk_analytics::prelude`, and the unified `risk_rs::prelude`).
@@ -87,5 +99,6 @@ missing_docs = "deny"
   6. `make doc` (`RUSTDOCFLAGS="-D warnings"`)
   7. `make alloc-test` (`alloc-tests` in `--release`)
   8. `make hygiene` (`scripts/check_public_hygiene.sh`)
-  9. `make package-check` (`cargo package --list` across all 4 publishable crates)
+  9. `make package-check` (`cargo package --list` across all 5 publishable crates)
   10. `make bench-check` (`cargo bench -p risk-rs --all-features --no-run`)
+  11. `make ffi-header-check`, `make c-test`, and `make cpp-test` (C11 & C++20 `-fno-exceptions -fno-rtti` under ASan + UBSan)

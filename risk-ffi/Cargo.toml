@@ -1,0 +1,28 @@
+[package]
+name = "risk-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/risk-ffi"
+keywords.workspace = true
+categories.workspace = true
+description = "Stable C11 ABI (0.1) bindings for risk-core deterministic integer risk engine"
+
+[lib]
+name = "risk_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+risk-core.workspace = true
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"
+undocumented_unsafe_blocks = "deny"

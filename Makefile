@@ -1,6 +1,24 @@
 MSRV ?= 1.90.0
+UNAME_S := $(shell uname -s)
+CARGO ?= cargo
+CBINDGEN ?= cbindgen
+CC ?= clang
+CXX ?= clang++
 
-.PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput bench-check pre-push
+FFI_CRATE := risk-ffi
+FFI_HEADER := $(FFI_CRATE)/include/risk.h
+FFI_STATIC_LIB := target/debug/librisk_ffi.a
+C_TEST_BIN := target/c_test_abi
+CPP_TEST_BIN := target/cpp_test
+
+ifeq ($(UNAME_S),Linux)
+	FFI_LINK_FLAGS := -lpthread -ldl -lm
+else
+	FFI_LINK_FLAGS :=
+endif
+
+.PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check \
+        bench throughput bench-check ffi-header ffi-header-check c-test cpp-test pre-push
 
 fmt:
 	cargo fmt --all -- --check
@@ -53,7 +71,7 @@ hygiene:
 	./scripts/check_public_hygiene.sh
 
 package-check:
-	@set -eu; for p in risk-core risk-portfolio risk-analytics risk-rs; do \
+	@set -eu; for p in risk-core risk-portfolio risk-analytics risk-rs risk-ffi; do \
 		echo "Checking cargo package --list for $$p..."; \
 		list=$$(cargo package --list --allow-dirty -p "$$p"); \
 		printf '%s\n' "$$list" | grep -qx "LICENSE" || { echo "ERROR: LICENSE missing from $$p tarball" >&2; exit 1; }; \
@@ -62,6 +80,41 @@ package-check:
 			exit 1; \
 		fi; \
 	done
+
+ffi-header:
+	$(CBINDGEN) --config $(FFI_CRATE)/cbindgen.toml --crate $(FFI_CRATE) --output $(FFI_HEADER)
+
+ffi-header-check:
+	@tmp=$$(mktemp); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	$(CBINDGEN) --config $(FFI_CRATE)/cbindgen.toml --crate $(FFI_CRATE) --output "$$tmp"; \
+	diff -u $(FFI_HEADER) "$$tmp"
+
+c-test:
+	$(CARGO) build -p $(FFI_CRATE)
+	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-I$(FFI_CRATE)/include \
+		$(FFI_CRATE)/tests/c/test_abi.c \
+		$(FFI_STATIC_LIB) $(FFI_LINK_FLAGS) -o $(C_TEST_BIN)_static
+	$(C_TEST_BIN)_static
+ifeq ($(UNAME_S),Darwin)
+	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.1.dylib
+else ifeq ($(UNAME_S),Linux)
+	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.1
+endif
+	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-I$(FFI_CRATE)/include \
+		$(FFI_CRATE)/tests/c/test_abi.c \
+		-Ltarget/debug -Wl,-rpath,target/debug -lrisk_ffi $(FFI_LINK_FLAGS) -o $(C_TEST_BIN)_shared
+	$(C_TEST_BIN)_shared
+
+cpp-test:
+	$(CARGO) build -p $(FFI_CRATE)
+	$(CXX) -std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-I$(FFI_CRATE)/include -Irisk-cpp/include \
+		risk-cpp/tests/test_cpp.cpp \
+		$(FFI_STATIC_LIB) $(FFI_LINK_FLAGS) -o $(CPP_TEST_BIN)
+	$(CPP_TEST_BIN)
 
 bench:
 	cargo bench -p risk-rs --all-features --bench core_bench
@@ -72,4 +125,4 @@ throughput:
 bench-check:
 	cargo bench -p risk-rs --all-features --no-run --locked
 
-pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene package-check bench-check
+pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene package-check bench-check ffi-header-check c-test cpp-test

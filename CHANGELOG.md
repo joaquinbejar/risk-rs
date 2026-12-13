@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `risk-rs` and its workspace crates (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) will be documented in this file.
+All notable changes to `risk-rs` and its workspace crates (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`, `risk-ffi`) will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -8,8 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `CommitOutcome` (`Committed`, `StaleEpoch`, `ResizeTargetMissing`, `DuplicateOrderId`) and `AdmissionGate::commit_with_outcome` to distinguish commit failure causes without changing `try_commit` semantics (`#256`).
+- `CommitOutcome` (`Committed`, `RolledBackStale`, `RolledBackResizeTargetMissing`, `RolledBackDuplicateOrderId`) and `AdmissionGate::commit_with_outcome` to distinguish commit failure causes without changing `try_commit` semantics (`#256`).
 - `RISK_MONITOR_MAX_ACTIONS` and non-allocating `RiskMonitor::{on_equity_update_into, on_trade_pnl_into, on_reject_into, check_deadman_into}` buffer-filling methods with zero-allocation parity coverage (`#257`).
+- `risk-ffi` crate (`C11` ABI `0.1`, auto-generated `risk-ffi/include/risk.h`, `risk_ffi.pc.in`, and `test_abi.c` ASan+UBSan suite) exposing `PreTradeGate`, `HierarchicalGate`, `AdmissionGate`/`PrivilegedCap`, `RiskMonitor`, `DenseScenarioCache`, rate limiters, `BorrowTracker`, and `LuldBreaker` with portable `risk_u128_t`/`risk_i128_t`, fail-closed `ScopeExposureView`, handle poisoning, and zero hot-path heap allocations (`#258`).
+- `risk-cpp` header-only C++20 wrapper (`risk-cpp/include/risk.hpp`, compiled with `-std=c++20 -fno-exceptions -fno-rtti`) providing move-only RAII handles, `Result<T>` / `Status`, and `U128` / `I128` helpers (`#258`).
 
 ## [0.5.0] - 2026-12-12
 
