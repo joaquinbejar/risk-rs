@@ -1,8 +1,8 @@
 //! Minimal prelude for `risk-core`.
 
 pub use crate::admission::{
-    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, HoldToken, PrivilegedCap,
-    ReplayToken,
+    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, CommitOutcome, HoldToken,
+    PrivilegedCap, ReplayToken,
 };
 pub use crate::gate::{
     HierarchicalGate, PreTradeGate, is_per_instrument_reducing, is_risk_reducing_input,

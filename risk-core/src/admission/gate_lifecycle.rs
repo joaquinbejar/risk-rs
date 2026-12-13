@@ -11,7 +11,69 @@ use crate::types::{
     Side, TimestampNs,
 };
 
+/// Outcome of attempting to commit an [`AdmissionHold`] via
+/// [`AdmissionGate::commit_with_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CommitOutcome {
+    /// The hold was valid and committed into resting state under `order_id`.
+    Committed,
+    /// The hold's pending slot generation or token was stale (already settled or
+    /// superseded), so the hold was forgotten without mutating resting state.
+    RolledBackStale,
+    /// The hold was produced by `resize`, but its target original order is no
+    /// longer active (or its slot changed via ABA reuse), so the hold was rolled back.
+    RolledBackResizeTargetMissing,
+    /// Another live resting order already occupies `order_id` (and this hold is not
+    /// an in-place resize of that `order_id`), so the hold was rolled back.
+    RolledBackDuplicateOrderId,
+}
+
 impl AdmissionGate {
+    /// Commits a settled [`AdmissionHold`] into resting state under `order_id`,
+    /// distinguishing committed vs. specific same-gate rollback reasons while returning
+    /// foreign-gate holds intact.
+    ///
+    /// # Errors
+    /// Returns `Err(hold)` intact (without consuming or rolling back the hold) when
+    /// `hold.gate_id() != self.gate_id()`, so the owning [`AdmissionGate`] can still
+    /// commit or roll it back.
+    #[allow(clippy::result_large_err)]
+    pub fn commit_with_outcome(
+        &mut self,
+        hold: AdmissionHold,
+        order_id: OrderId,
+    ) -> Result<CommitOutcome, AdmissionHold> {
+        if hold.gate_id != self.gate_id {
+            return Err(hold);
+        }
+        let pslot = hold.pending_slot;
+        let is_valid_pending = self
+            .pending_holds
+            .get(pslot)
+            .is_some_and(|p| p.active && p.token == hold.token);
+        if !is_valid_pending {
+            core::mem::forget(hold);
+            return Ok(CommitOutcome::RolledBackStale);
+        }
+        if let Some(target_id) = hold.replaces_order {
+            let linked_slot = self.pending_holds[pslot].linked_live_slot;
+            let target_ok = self
+                .find_slot(target_id)
+                .is_some_and(|s| self.live_orders[s].active && linked_slot == Some(s));
+            if !target_ok {
+                self.rollback(hold);
+                return Ok(CommitOutcome::RolledBackResizeTargetMissing);
+            }
+        }
+        if hold.replaces_order != Some(order_id) && self.find_slot(order_id).is_some() {
+            self.rollback(hold);
+            return Ok(CommitOutcome::RolledBackDuplicateOrderId);
+        }
+        self.commit(hold, order_id);
+        Ok(CommitOutcome::Committed)
+    }
+
     /// Commits a settled [`AdmissionHold`] into resting state under `order_id`,
     /// returning `Err(RejectReason::InvalidState)` and rolling back `hold` if
     /// `order_id` is already live (unless `hold` is an in-place resize of `order_id`),
@@ -52,34 +114,15 @@ impl AdmissionGate {
         hold: AdmissionHold,
         order_id: OrderId,
     ) -> Result<(), (Option<AdmissionHold>, RejectReason)> {
-        if hold.gate_id != self.gate_id {
-            return Err((Some(hold), RejectReason::InvalidState));
+        match self.commit_with_outcome(hold, order_id) {
+            Ok(CommitOutcome::Committed) => Ok(()),
+            Ok(
+                CommitOutcome::RolledBackStale
+                | CommitOutcome::RolledBackResizeTargetMissing
+                | CommitOutcome::RolledBackDuplicateOrderId,
+            ) => Err((None, RejectReason::InvalidState)),
+            Err(foreign_hold) => Err((Some(foreign_hold), RejectReason::InvalidState)),
         }
-        let pslot = hold.pending_slot;
-        let is_valid_pending = self
-            .pending_holds
-            .get(pslot)
-            .is_some_and(|p| p.active && p.token == hold.token);
-        if !is_valid_pending {
-            core::mem::forget(hold);
-            return Err((None, RejectReason::InvalidState));
-        }
-        if let Some(target_id) = hold.replaces_order {
-            let linked_slot = self.pending_holds[pslot].linked_live_slot;
-            let target_ok = self
-                .find_slot(target_id)
-                .is_some_and(|s| self.live_orders[s].active && linked_slot == Some(s));
-            if !target_ok {
-                self.rollback(hold);
-                return Err((None, RejectReason::InvalidState));
-            }
-        }
-        if hold.replaces_order != Some(order_id) && self.find_slot(order_id).is_some() {
-            self.rollback(hold);
-            return Err((None, RejectReason::InvalidState));
-        }
-        self.commit(hold, order_id);
-        Ok(())
     }
 
     /// Rolls back an unsettled [`AdmissionHold`] if it belongs to this [`AdmissionGate`],
