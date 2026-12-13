@@ -364,10 +364,24 @@ class AccountSnapshot:
 class ScopeExposureSnapshot:
     def __init__(
         self,
-        positions: Optional[Mapping[tuple[ScopeKey, int], int]] = None,
-        gross_notionals: Optional[Mapping[ScopeKey, int]] = None,
-        net_notionals: Optional[Mapping[ScopeKey, int]] = None,
-        equities: Optional[Mapping[ScopeKey, Optional[int]]] = None,
+        positions: Optional[
+            Union[
+                Mapping[tuple[ScopeKey, int], int],
+                Sequence[tuple[tuple[ScopeKey, int], int]],
+            ]
+        ] = None,
+        gross_notionals: Optional[
+            Union[Mapping[ScopeKey, int], Sequence[tuple[ScopeKey, int]]]
+        ] = None,
+        net_notionals: Optional[
+            Union[Mapping[ScopeKey, int], Sequence[tuple[ScopeKey, int]]]
+        ] = None,
+        equities: Optional[
+            Union[
+                Mapping[ScopeKey, Optional[int]],
+                Sequence[tuple[ScopeKey, Optional[int]]],
+            ]
+        ] = None,
     ) -> None: ...
     def set_position(self, scope: ScopeKey, instrument_id: int, lots: int) -> None: ...
     def set_gross_notional(self, scope: ScopeKey, gross_notional: int) -> None: ...

@@ -320,3 +320,120 @@ def test_admission_with_margin_rs_oracle() -> None:
     hold = gate.reserve(_ctx(), _sample_order(), acct, scope, fee, oracle=oracle)
     assert isinstance(hold, risk.Hold)
     assert hold.commit(501) == risk.CommitOutcome.Committed
+
+
+def test_admission_gate_scope_exposure_fail_closed_and_duplicates() -> None:
+    acct_scope = risk.ScopeKey.account(1)
+    wrong_scope = risk.ScopeKey.account(999)
+    gate, _ = _make_gate(pending_holds=4)
+    gate.hierarchy_set_scope_limits(
+        acct_scope,
+        risk.ScopeLimits(
+            max_order_qty=100,
+            aggregates=risk.ScopeAggregateThresholds(
+                max_position_abs=40,
+                max_gross_notional=50_000,
+                max_net_notional=50_000,
+            ),
+        ),
+    )
+
+    ctx = _ctx()
+    order = _sample_order(qty_lots=25, price=1_020)  # notional = 25,500
+    acct = risk.AccountSnapshot(cash_quanta=100_000, collateral_quanta=100_000)
+    fee = risk.ZeroFeeModel()
+
+    # Empty ScopeExposureSnapshot fails closed with InvalidState
+    res_empty = gate.reserve(ctx, order, acct, risk.ScopeExposureSnapshot(), fee)
+    assert isinstance(res_empty, risk.RiskVerdict)
+    assert res_empty.approved is False
+    assert res_empty.reason == risk.RejectReason.InvalidState
+
+    # Wrong scope key fails closed with InvalidState
+    wrong_snap = risk.ScopeExposureSnapshot(
+        positions={(wrong_scope, 100): 0},
+        gross_notionals={wrong_scope: 0},
+        net_notionals={wrong_scope: 0},
+    )
+    res_wrong = gate.reserve(ctx, order, acct, wrong_snap, fee)
+    assert isinstance(res_wrong, risk.RiskVerdict)
+    assert res_wrong.approved is False
+    assert res_wrong.reason == risk.RejectReason.InvalidState
+
+    # Gross notional 49,000 + 25,500 > 50,000 -> GrossNotionalExceeded
+    gross_high = risk.ScopeExposureSnapshot(
+        positions={(acct_scope, 100): 0},
+        gross_notionals={acct_scope: 49_000},
+        net_notionals={acct_scope: 0},
+    )
+    res_gross = gate.reserve(ctx, order, acct, gross_high, fee)
+    assert isinstance(res_gross, risk.RiskVerdict)
+    assert res_gross.approved is False
+    assert res_gross.reason == risk.RejectReason.GrossNotionalExceeded
+
+    # Net notional 49,000 + 25,500 > 50,000 -> NetNotionalExceeded
+    net_high = risk.ScopeExposureSnapshot(
+        positions={(acct_scope, 100): 0},
+        gross_notionals={acct_scope: 0},
+        net_notionals={acct_scope: 49_000},
+    )
+    res_net = gate.reserve(ctx, order, acct, net_high, fee)
+    assert isinstance(res_net, risk.RiskVerdict)
+    assert res_net.approved is False
+    assert res_net.reason == risk.RejectReason.NetNotionalExceeded
+
+    # Position 20 + 25 > 40 -> PositionLimitExceeded
+    pos_high = risk.ScopeExposureSnapshot(
+        positions={(acct_scope, 100): 20},
+        gross_notionals={acct_scope: 0},
+        net_notionals={acct_scope: 0},
+    )
+    res_pos = gate.reserve(ctx, order, acct, pos_high, fee)
+    assert isinstance(res_pos, risk.RiskVerdict)
+    assert res_pos.approved is False
+    assert res_pos.reason == risk.RejectReason.PositionLimitExceeded
+
+    # Explicit zero approves and commits, and resize fails closed on missing snapshot
+    flat_snap = risk.ScopeExposureSnapshot(
+        positions={(acct_scope, 100): 0},
+        gross_notionals={acct_scope: 0},
+        net_notionals={acct_scope: 0},
+    )
+    hold = gate.reserve(ctx, order, acct, flat_snap, fee)
+    assert isinstance(hold, risk.Hold)
+    assert hold.commit(801) == risk.CommitOutcome.Committed
+
+    res_resize_empty = gate.resize(
+        ctx,
+        801,
+        risk.OrderShape(risk.Side.Buy, 25, 1_020),
+        risk.OrderShape(risk.Side.Buy, 26, 1_020),
+        acct,
+        risk.ScopeExposureSnapshot(),
+        fee,
+    )
+    assert isinstance(res_resize_empty, risk.RiskVerdict)
+    assert res_resize_empty.approved is False
+    assert res_resize_empty.reason == risk.RejectReason.InvalidState
+
+    # Duplicate ScopeKey entries rejected with InvalidInputError
+    with pytest.raises(risk.InvalidInputError):
+        risk.ScopeExposureSnapshot(gross_notionals=[(acct_scope, 0), (acct_scope, 49_000)])
+    with pytest.raises(risk.InvalidInputError):
+        gate.reconcile_scope_orders([(acct_scope, 1), (acct_scope, 1)])
+
+
+def test_admission_gate_extreme_capacities_raise_value_error_not_panic() -> None:
+    tiers = risk.LinearTierTable.flat(im_bps=1_000, mm_bps=500, cash_quantum=1)
+    cfg = risk.AdmissionGateConfig()
+    for cap in (2**62, 2**63 - 1, 2**64 - 1):
+        with pytest.raises(ValueError):
+            risk.AdmissionGateConfig(initial_order_capacity=cap)
+        with pytest.raises(ValueError):
+            risk.AdmissionGate.create(cfg, tiers, pending_holds=cap)
+        with pytest.raises(ValueError):
+            risk.AdmissionGate.create(cfg, tiers, pending_holds=4, accounts=cap)
+        with pytest.raises(ValueError):
+            risk.AdmissionGate.create(cfg, tiers, pending_holds=4, lines=cap)
+        with pytest.raises(ValueError):
+            risk.AdmissionGate.create(cfg, tiers, pending_holds=4, orders=cap)

@@ -1,13 +1,13 @@
 //! Python bindings for `risk-core`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::{PyResourceWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PySequence};
+use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PySequence, PyString};
 use risk_core::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
     AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow, CommitOutcome, CompiledScopeRule,
@@ -26,8 +26,8 @@ use risk_core::{
 };
 
 use crate::errors::{
-    FeeModelError, HoldError, HoldTableFullError, HostViewError, MarginOracleError,
-    PrivilegedCapError, risk_error_to_py,
+    FeeModelError, HoldError, HoldTableFullError, HostViewError, InvalidInputError,
+    MarginOracleError, PrivilegedCapError, risk_error_to_py,
 };
 
 // ---------------------------------------------------------------------------
@@ -1908,33 +1908,35 @@ impl PyScopeExposureSnapshot {
     #[new]
     #[pyo3(signature = (positions = None, gross_notionals = None, net_notionals = None, equities = None))]
     fn new(
-        positions: Option<BTreeMap<(PyScopeKey, u64), i64>>,
-        gross_notionals: Option<BTreeMap<PyScopeKey, i128>>,
-        net_notionals: Option<BTreeMap<PyScopeKey, i128>>,
-        equities: Option<BTreeMap<PyScopeKey, Option<i128>>>,
-    ) -> Self {
-        Self {
-            positions: positions
-                .unwrap_or_default()
-                .into_iter()
-                .map(|((s, i), v)| ((s.inner, InstrumentId(i)), v))
-                .collect(),
-            gross_notionals: gross_notionals
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(s, v)| (s.inner, v))
-                .collect(),
-            net_notionals: net_notionals
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(s, v)| (s.inner, v))
-                .collect(),
-            equities: equities
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(s, v)| (s.inner, v))
-                .collect(),
-        }
+        positions: Option<&Bound<'_, PyAny>>,
+        gross_notionals: Option<&Bound<'_, PyAny>>,
+        net_notionals: Option<&Bound<'_, PyAny>>,
+        equities: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let positions = match positions {
+            Some(obj) => extract_unique_map(obj, "positions", |(s, i): (PyScopeKey, u64)| {
+                (s.inner, InstrumentId(i))
+            })?,
+            None => BTreeMap::new(),
+        };
+        let gross_notionals = match gross_notionals {
+            Some(obj) => extract_unique_map(obj, "gross_notionals", |s: PyScopeKey| s.inner)?,
+            None => BTreeMap::new(),
+        };
+        let net_notionals = match net_notionals {
+            Some(obj) => extract_unique_map(obj, "net_notionals", |s: PyScopeKey| s.inner)?,
+            None => BTreeMap::new(),
+        };
+        let equities = match equities {
+            Some(obj) => extract_unique_map(obj, "equities", |s: PyScopeKey| s.inner)?,
+            None => BTreeMap::new(),
+        };
+        Ok(Self {
+            positions,
+            gross_notionals,
+            net_notionals,
+            equities,
+        })
     }
 
     fn set_position(&mut self, scope: PyScopeKey, instrument_id: u64, lots: i64) {
@@ -1961,23 +1963,34 @@ impl ScopeExposureView for PyScopeExposureSnapshot {
         scope: ScopeKey,
         instrument: InstrumentId,
     ) -> Result<i64, RiskError> {
-        Ok(self
-            .positions
+        self.positions
             .get(&(scope, instrument))
             .copied()
-            .unwrap_or(0))
+            .ok_or_else(|| {
+                RiskError::HostView(format!(
+                    "missing scope position exposure for ({scope:?}, {instrument:?})"
+                ))
+            })
     }
 
     fn scope_gross_notional(&self, scope: ScopeKey) -> Result<i128, RiskError> {
-        Ok(self.gross_notionals.get(&scope).copied().unwrap_or(0))
+        self.gross_notionals.get(&scope).copied().ok_or_else(|| {
+            RiskError::HostView(format!("missing scope gross notional for {scope:?}"))
+        })
     }
 
     fn scope_net_notional(&self, scope: ScopeKey) -> Result<i128, RiskError> {
-        Ok(self.net_notionals.get(&scope).copied().unwrap_or(0))
+        self.net_notionals
+            .get(&scope)
+            .copied()
+            .ok_or_else(|| RiskError::HostView(format!("missing scope net notional for {scope:?}")))
     }
 
     fn scope_equity_quanta(&self, scope: ScopeKey) -> Result<Option<i128>, RiskError> {
-        Ok(self.equities.get(&scope).copied().unwrap_or(None))
+        self.equities
+            .get(&scope)
+            .copied()
+            .ok_or_else(|| RiskError::HostView(format!("missing scope equity for {scope:?}")))
     }
 }
 
@@ -2870,10 +2883,12 @@ impl PyScopeOrderLedger {
     }
 
     #[staticmethod]
-    fn with_capacity(sparse_scopes: usize, inst_exposures: usize) -> Self {
-        Self {
+    fn with_capacity(sparse_scopes: usize, inst_exposures: usize) -> PyResult<Self> {
+        validate_table_capacity("sparse_scopes", sparse_scopes, 0, 2, MAX_HASH_BUCKETS)?;
+        validate_table_capacity("inst_exposures", inst_exposures, 0, 2, MAX_HASH_BUCKETS)?;
+        Ok(Self {
             inner: ScopeOrderLedger::with_capacity(sparse_scopes, inst_exposures),
-        }
+        })
     }
 
     fn open_orders(&self, scope: PyScopeKey) -> u32 {
@@ -2988,8 +3003,7 @@ impl PyScopeOrderLedger {
     }
 
     fn reconcile_scope_orders(&self, host_counts: Vec<(PyScopeKey, u32)>) -> PyResult<()> {
-        let converted: Vec<(ScopeKey, u32)> =
-            host_counts.into_iter().map(|(k, c)| (k.inner, c)).collect();
+        let converted = convert_reconcile_counts(host_counts)?;
         self.inner
             .reconcile_scope_orders(&converted)
             .map_err(risk_error_to_py)
@@ -3018,8 +3032,13 @@ impl PyHierarchicalGate {
         strategies: usize,
         underlyings: usize,
         instruments: usize,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        validate_table_capacity("venues", venues, 0, 2, MAX_HASH_BUCKETS)?;
+        validate_table_capacity("accounts", accounts, 0, 2, MAX_HASH_BUCKETS)?;
+        validate_table_capacity("strategies", strategies, 0, 2, MAX_HASH_BUCKETS)?;
+        validate_table_capacity("underlyings", underlyings, 0, 2, MAX_HASH_BUCKETS)?;
+        validate_table_capacity("instruments", instruments, 0, 2, MAX_HASH_BUCKETS)?;
+        Ok(Self {
             inner: HierarchicalGate::with_sparse_capacities(
                 venues,
                 accounts,
@@ -3027,7 +3046,7 @@ impl PyHierarchicalGate {
                 underlyings,
                 instruments,
             ),
-        }
+        })
     }
 
     fn config_epoch(&self) -> u64 {
@@ -3288,19 +3307,22 @@ impl PyRiskMonitor {
         initial_equity: i128,
         now: u64,
         max_prealloc_runs: usize,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        validate_slice_capacity("max_prealloc_runs", max_prealloc_runs, 16, MAX_SLICE_ITEMS)?;
+        Ok(Self {
             inner: RiskMonitor::with_preallocated_reject_window(
                 config.inner,
                 initial_equity,
                 TimestampNs(now),
                 max_prealloc_runs,
             ),
-        }
+        })
     }
 
-    fn reserve_reject_window(&mut self, additional: usize) {
+    fn reserve_reject_window(&mut self, additional: usize) -> PyResult<()> {
+        validate_slice_capacity("additional", additional, 16, MAX_SLICE_ITEMS)?;
         self.inner.reserve_reject_window(additional);
+        Ok(())
     }
 
     fn current_mode(&self) -> PyKillSwitchMode {
@@ -3399,6 +3421,12 @@ impl PyRingSlidingWindow {
     #[new]
     #[pyo3(signature = (max_commands, window_ns, exempt_cancels = true))]
     fn new(max_commands: usize, window_ns: u64, exempt_cancels: bool) -> PyResult<Self> {
+        validate_slice_capacity(
+            "max_commands",
+            max_commands,
+            std::mem::size_of::<TimestampNs>(),
+            MAX_SLICE_ITEMS,
+        )?;
         RingSlidingWindow::new(max_commands, window_ns, exempt_cancels)
             .map(|inner| Self { inner })
             .map_err(risk_error_to_py)
@@ -3430,6 +3458,15 @@ impl PyBucketedSlidingWindow {
         num_buckets: usize,
         exempt_cancels: bool,
     ) -> PyResult<Self> {
+        let slots = num_buckets
+            .checked_add(1)
+            .ok_or_else(|| PyValueError::new_err("num_buckets capacity overflow"))?;
+        validate_slice_capacity(
+            "num_buckets",
+            slots,
+            2 * std::mem::size_of::<u64>(),
+            MAX_SLICE_ITEMS,
+        )?;
         BucketedSlidingWindow::new(max_commands, window_ns, num_buckets, exempt_cancels)
             .map(|inner| Self { inner })
             .map_err(risk_error_to_py)
@@ -3769,8 +3806,15 @@ impl PyAdmissionGateConfig {
         enable_privileged_cap: bool,
         initial_order_capacity: usize,
         logical_gate_id: Option<u64>,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        validate_table_capacity(
+            "initial_order_capacity",
+            initial_order_capacity,
+            0,
+            4,
+            MAX_HASH_BUCKETS,
+        )?;
+        Ok(Self {
             inner: AdmissionGateConfig {
                 fill_subset_semantics: fill_subset_semantics.into(),
                 fee_treatment: fee_treatment.into(),
@@ -3781,7 +3825,7 @@ impl PyAdmissionGateConfig {
                 initial_order_capacity,
                 logical_gate_id,
             },
-        }
+        })
     }
 
     #[getter]
@@ -3945,11 +3989,12 @@ struct PendingRollbackQueue {
 }
 
 impl PendingRollbackQueue {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(capacity),
-            capacity,
-        }
+    fn try_new(capacity: usize) -> PyResult<Self> {
+        let mut entries = Vec::new();
+        entries
+            .try_reserve(capacity)
+            .map_err(|e| PyValueError::new_err(format!("pending_holds allocation failed: {e}")))?;
+        Ok(Self { entries, capacity })
     }
 
     fn push(&mut self, entry: PendingRollbackEntry) {
@@ -4380,7 +4425,34 @@ impl PyAdmissionGate {
                 "pending_holds capacity must be positive",
             )));
         }
+        validate_slice_capacity(
+            "pending_holds",
+            pending_holds,
+            std::mem::size_of::<Option<HoldSlotEntry>>(),
+            MAX_PENDING_HOLDS,
+        )?;
+        validate_table_capacity("accounts", accounts, 0, 4, MAX_HASH_BUCKETS)?;
+        let lines_doubled = lines
+            .checked_mul(2)
+            .ok_or_else(|| PyValueError::new_err("lines capacity overflow"))?;
+        validate_table_capacity("lines", lines_doubled, 0, 4, MAX_HASH_BUCKETS)?;
         let orders_cap = orders.unwrap_or(config.inner.initial_order_capacity);
+        validate_table_capacity(
+            "initial_order_capacity",
+            config.inner.initial_order_capacity,
+            0,
+            4,
+            MAX_HASH_BUCKETS,
+        )?;
+        validate_table_capacity("orders", orders_cap, 0, 4, MAX_HASH_BUCKETS)?;
+
+        let mut hold_slots = Vec::new();
+        hold_slots
+            .try_reserve_exact(pending_holds)
+            .map_err(|e| PyValueError::new_err(format!("pending_holds allocation failed: {e}")))?;
+        let pending_rollbacks = Arc::new(Mutex::new(PendingRollbackQueue::try_new(pending_holds)?));
+        hold_slots.resize_with(pending_holds, || None);
+
         let (inner, cap_opt) = AdmissionGate::with_capacities(
             config.inner,
             tier_table.inner.clone(),
@@ -4392,9 +4464,6 @@ impl PyAdmissionGate {
         .map_err(risk_error_to_py)?;
 
         let gate_id = inner.gate_id();
-        let pending_rollbacks = Arc::new(Mutex::new(PendingRollbackQueue::new(pending_holds)));
-        let mut hold_slots = Vec::with_capacity(pending_holds);
-        hold_slots.resize_with(pending_holds, || None);
 
         let gate = Self {
             core: GateCore {
@@ -4865,8 +4934,7 @@ impl PyAdmissionGate {
 
     fn reconcile_scope_orders(&mut self, host_counts: Vec<(PyScopeKey, u32)>) -> PyResult<()> {
         self.ensure_open()?;
-        let converted: Vec<(ScopeKey, u32)> =
-            host_counts.into_iter().map(|(k, c)| (k.inner, c)).collect();
+        let converted = convert_reconcile_counts(host_counts)?;
         self.core
             .inner
             .reconcile_scope_orders(&converted)
@@ -4920,8 +4988,11 @@ impl PyAdmissionGate {
             .map_err(|_| PrivilegedCapError::new_err("PrivilegedCap is invalid or disabled"))?;
         let new_gate_id = cloned_inner.gate_id();
         let cap_slots = self.core.max_pending_holds;
-        let pending_rollbacks = Arc::new(Mutex::new(PendingRollbackQueue::new(cap_slots)));
-        let mut hold_slots = Vec::with_capacity(cap_slots);
+        let pending_rollbacks = Arc::new(Mutex::new(PendingRollbackQueue::try_new(cap_slots)?));
+        let mut hold_slots = Vec::new();
+        hold_slots
+            .try_reserve_exact(cap_slots)
+            .map_err(|e| PyValueError::new_err(format!("pending_holds allocation failed: {e}")))?;
         hold_slots.resize_with(cap_slots, || None);
         let gate = Self {
             core: GateCore {
@@ -4974,6 +5045,140 @@ impl PyAdmissionGate {
             }),
         }
     }
+}
+
+const MAX_HASH_BUCKETS: usize = 1 << 21;
+const MAX_SLICE_ITEMS: usize = 1 << 24;
+const MAX_PENDING_HOLDS: usize = 1 << 20;
+const MAX_PREALLOC_BYTES: usize = 256 * 1024 * 1024;
+
+fn validate_table_capacity(
+    name: &str,
+    requested: usize,
+    current_len: usize,
+    load_factor_mul: usize,
+    max_buckets: usize,
+) -> PyResult<()> {
+    let total = current_len
+        .checked_add(requested)
+        .ok_or_else(|| PyValueError::new_err(format!("{name} capacity overflow")))?;
+    if total == 0 {
+        return Ok(());
+    }
+    let scaled = total
+        .max(16)
+        .checked_mul(load_factor_mul)
+        .ok_or_else(|| PyValueError::new_err(format!("{name} table capacity overflow")))?;
+    let buckets = scaled.checked_next_power_of_two().ok_or_else(|| {
+        PyValueError::new_err(format!("{name} table power-of-two capacity overflow"))
+    })?;
+    if buckets > max_buckets {
+        return Err(PyValueError::new_err(format!(
+            "{name} capacity {requested} exceeds maximum preallocation limit"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_slice_capacity(
+    name: &str,
+    count: usize,
+    elem_bytes: usize,
+    max_items: usize,
+) -> PyResult<()> {
+    if count > max_items {
+        return Err(PyValueError::new_err(format!(
+            "{name} capacity {count} exceeds maximum preallocation limit"
+        )));
+    }
+    let total_bytes = count
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| PyValueError::new_err(format!("{name} byte capacity overflow")))?;
+    if total_bytes > MAX_PREALLOC_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "{name} capacity {count} exceeds maximum byte budget"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_unique_map<P, K, V, F>(
+    obj: &Bound<'_, PyAny>,
+    field: &str,
+    to_key: F,
+) -> PyResult<BTreeMap<K, V>>
+where
+    P: for<'a, 'py> FromPyObject<'a, 'py>,
+    for<'a, 'py> <P as FromPyObject<'a, 'py>>::Error: Into<PyErr>,
+    K: Ord + std::fmt::Debug,
+    V: for<'a, 'py> FromPyObject<'a, 'py>,
+    for<'a, 'py> <V as FromPyObject<'a, 'py>>::Error: Into<PyErr>,
+    F: Fn(P) -> K,
+{
+    if obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "{field} must be a mapping or sequence of (key, value) pairs"
+        )));
+    }
+
+    let mut out = BTreeMap::new();
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        for (k, v) in dict.iter() {
+            let key = to_key(k.extract::<P>().map_err(Into::into)?);
+            let val = v.extract::<V>().map_err(Into::into)?;
+            if out.insert(key, val).is_some() {
+                return Err(InvalidInputError::new_err(format!(
+                    "duplicate scope key in {field}"
+                )));
+            }
+        }
+        return Ok(out);
+    }
+
+    if obj.hasattr("items")? {
+        let items = obj.call_method0("items")?;
+        for item_res in items.try_iter()? {
+            let item = item_res?;
+            let (raw_key, val): (P, V) = item.extract()?;
+            let key = to_key(raw_key);
+            if out.insert(key, val).is_some() {
+                return Err(InvalidInputError::new_err(format!(
+                    "duplicate scope key in {field}"
+                )));
+            }
+        }
+        return Ok(out);
+    }
+
+    for item_res in obj.try_iter()? {
+        let item = item_res?;
+        let (raw_key, val): (P, V) = item.extract()?;
+        let key = to_key(raw_key);
+        if out.insert(key, val).is_some() {
+            return Err(InvalidInputError::new_err(format!(
+                "duplicate scope key in {field}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn convert_reconcile_counts(host_counts: Vec<(PyScopeKey, u32)>) -> PyResult<Vec<(ScopeKey, u32)>> {
+    let mut seen = BTreeSet::new();
+    let mut converted = Vec::with_capacity(host_counts.len());
+    for (k, c) in host_counts {
+        if !seen.insert(k.inner) {
+            return Err(InvalidInputError::new_err(format!(
+                "duplicate scope key in host_counts: {:?}",
+                k.inner
+            )));
+        }
+        converted.push((k.inner, c));
+    }
+    Ok(converted)
 }
 
 fn scope_chain_array(chain: &[PyScopeKey]) -> PyResult<[ScopeKey; 6]> {

@@ -231,3 +231,210 @@ def test_rate_limiters_borrow_and_luld() -> None:
     otr = risk.OtrConfig(free_allowance=2, max_ratio=5, exempt_reduce_only=True)
     assert risk.check_otr(6, 1, otr) is True
     assert risk.check_otr(7, 1, otr) is False
+
+
+def test_hierarchical_gate_scope_exposure_fail_closed_and_duplicates() -> None:
+    acct = risk.ScopeKey.account(7)
+    wrong_acct = risk.ScopeKey.account(999)
+
+    hgate = risk.HierarchicalGate()
+    hgate.set_scope_limits(
+        acct,
+        risk.ScopeLimits(
+            max_order_qty=100,
+            aggregates=risk.ScopeAggregateThresholds(max_gross_notional=50_000),
+        ),
+    )
+
+    ctx = risk.RiskContext(venue=1, account=7, strategy=3, underlying=9, instrument=100)
+    order = risk.NewOrderInput(
+        instrument_id=100,
+        kind=risk.InstrumentKind.LinearFutureOrPerp,
+        side=risk.Side.Buy,
+        qty_lots=25,
+        limit_price_ticks=1_020,
+        mark_price_ticks=1_000,
+        index_price_ticks=1_000,
+    )
+    ledger = risk.ScopeOrderLedger()
+    rule = hgate.compile_rule(ctx)
+
+    # Missing exposure must fail closed with InvalidState on both evaluate and evaluate_compiled
+    empty = risk.ScopeExposureSnapshot()
+    v_missing = hgate.evaluate(ctx, order, 0, 0, empty, ledger)
+    assert not v_missing.is_approved()
+    assert v_missing.reason == risk.RejectReason.InvalidState
+
+    v_missing_comp = hgate.evaluate_compiled(rule, ctx, order, 0, 0, empty, ledger)
+    assert not v_missing_comp.is_approved()
+    assert v_missing_comp.reason == risk.RejectReason.InvalidState
+
+    # Wrong scope key must also fail closed with InvalidState
+    wrong = risk.ScopeExposureSnapshot(
+        positions={(wrong_acct, 100): 0},
+        gross_notionals={wrong_acct: 0},
+    )
+    assert hgate.evaluate(ctx, order, 0, 0, wrong, ledger).reason == risk.RejectReason.InvalidState
+    assert (
+        hgate.evaluate_compiled(rule, ctx, order, 0, 0, wrong, ledger).reason
+        == risk.RejectReason.InvalidState
+    )
+
+    # Gross notional = 49,000 + order 25,500 > 50,000 -> GrossNotionalExceeded
+    near_limit = risk.ScopeExposureSnapshot(
+        positions={(acct, 100): 0},
+        gross_notionals={acct: 49_000},
+    )
+    v_exceeded = hgate.evaluate(ctx, order, 0, 0, near_limit, ledger)
+    assert not v_exceeded.is_approved()
+    assert v_exceeded.reason == risk.RejectReason.GrossNotionalExceeded
+
+    v_exceeded_comp = hgate.evaluate_compiled(rule, ctx, order, 0, 0, near_limit, ledger)
+    assert not v_exceeded_comp.is_approved()
+    assert v_exceeded_comp.reason == risk.RejectReason.GrossNotionalExceeded
+
+    # Gross notional = 49,000 without position entry must fail closed (InvalidState)
+    partial = risk.ScopeExposureSnapshot(gross_notionals={acct: 49_000})
+    assert hgate.evaluate(ctx, order, 0, 0, partial, ledger).reason == risk.RejectReason.InvalidState
+
+    # Explicit zero for flat account -> Approved
+    flat = risk.ScopeExposureSnapshot(
+        positions={(acct, 100): 0},
+        gross_notionals={acct: 0},
+    )
+    assert hgate.evaluate(ctx, order, 0, 0, flat, ledger).is_approved()
+    assert hgate.evaluate_compiled(rule, ctx, order, 0, 0, flat, ledger).is_approved()
+
+    # Position, net notional, and equity also fail closed when missing
+    hgate_all = risk.HierarchicalGate()
+    hgate_all.set_scope_limits(
+        acct,
+        risk.ScopeLimits(
+            max_order_qty=100,
+            aggregates=risk.ScopeAggregateThresholds(
+                max_position_abs=40,
+                max_gross_notional=50_000,
+                max_net_notional=50_000,
+                max_leverage_bps=20_000,
+            ),
+        ),
+    )
+    rule_all = hgate_all.compile_rule(ctx)
+
+    # Missing position
+    assert (
+        hgate_all.evaluate(
+            ctx,
+            order,
+            0,
+            0,
+            risk.ScopeExposureSnapshot(
+                gross_notionals={acct: 0},
+                net_notionals={acct: 0},
+                equities={acct: 100_000},
+            ),
+            ledger,
+        ).reason
+        == risk.RejectReason.InvalidState
+    )
+    # Missing net notional
+    assert (
+        hgate_all.evaluate(
+            ctx,
+            order,
+            0,
+            0,
+            risk.ScopeExposureSnapshot(
+                positions={(acct, 100): 0},
+                gross_notionals={acct: 0},
+                equities={acct: 100_000},
+            ),
+            ledger,
+        ).reason
+        == risk.RejectReason.InvalidState
+    )
+    # Missing equity
+    assert (
+        hgate_all.evaluate(
+            ctx,
+            order,
+            0,
+            0,
+            risk.ScopeExposureSnapshot(
+                positions={(acct, 100): 0},
+                gross_notionals={acct: 0},
+                net_notionals={acct: 0},
+            ),
+            ledger,
+        ).reason
+        == risk.RejectReason.InvalidState
+    )
+    # Explicit None equity -> LeverageExceeded
+    assert (
+        hgate_all.evaluate(
+            ctx,
+            order,
+            0,
+            0,
+            risk.ScopeExposureSnapshot(
+                positions={(acct, 100): 0},
+                gross_notionals={acct: 0},
+                net_notionals={acct: 0},
+                equities={acct: None},
+            ),
+            ledger,
+        ).reason
+        == risk.RejectReason.LeverageExceeded
+    )
+    # Explicit flat/valid exposure -> Approved on both evaluate and evaluate_compiled
+    full_flat = risk.ScopeExposureSnapshot(
+        positions={(acct, 100): 0},
+        gross_notionals={acct: 0},
+        net_notionals={acct: 0},
+        equities={acct: 100_000},
+    )
+    assert hgate_all.evaluate(ctx, order, 0, 0, full_flat, ledger).is_approved()
+    assert hgate_all.evaluate_compiled(rule_all, ctx, order, 0, 0, full_flat, ledger).is_approved()
+
+    # Duplicate ScopeKey entries rejected with InvalidInputError
+    with pytest.raises(risk.InvalidInputError):
+        risk.ScopeExposureSnapshot(gross_notionals=[(acct, 0), (acct, 49_000)])
+    with pytest.raises(risk.InvalidInputError):
+        risk.ScopeExposureSnapshot(net_notionals=[(acct, 0), (acct, 10_000)])
+    with pytest.raises(risk.InvalidInputError):
+        risk.ScopeExposureSnapshot(positions=[((acct, 100), 0), ((acct, 100), 5)])
+    with pytest.raises(risk.InvalidInputError):
+        risk.ScopeExposureSnapshot(equities=[(acct, 100_000), (acct, 200_000)])
+    with pytest.raises(risk.InvalidInputError):
+        ledger.reconcile_scope_orders([(acct, 0), (acct, 0)])
+
+
+def test_extreme_capacities_raise_value_error_not_panic() -> None:
+    extreme_values = [2**62, 2**63 - 1, 2**64 - 1]
+    for cap in extreme_values:
+        with pytest.raises(ValueError):
+            risk.ScopeOrderLedger.with_capacity(cap, 1)
+        with pytest.raises(ValueError):
+            risk.ScopeOrderLedger.with_capacity(1, cap)
+        with pytest.raises(ValueError):
+            risk.HierarchicalGate.with_sparse_capacities(cap, 0, 0, 0, 0)
+        with pytest.raises(ValueError):
+            risk.HierarchicalGate.with_sparse_capacities(0, cap, 0, 0, 0)
+        with pytest.raises(ValueError):
+            risk.HierarchicalGate.with_sparse_capacities(0, 0, cap, 0, 0)
+        with pytest.raises(ValueError):
+            risk.HierarchicalGate.with_sparse_capacities(0, 0, 0, cap, 0)
+        with pytest.raises(ValueError):
+            risk.HierarchicalGate.with_sparse_capacities(0, 0, 0, 0, cap)
+
+        cfg = risk.RiskMonitorConfig(reject_burst_limit=10, reject_burst_window_ns=1_000)
+        with pytest.raises(ValueError):
+            risk.RiskMonitor.with_preallocated_reject_window(cfg, 10_000, 0, cap)
+        mon = risk.RiskMonitor(cfg, initial_equity=10_000, now=0)
+        with pytest.raises(ValueError):
+            mon.reserve_reject_window(cap)
+
+        with pytest.raises(ValueError):
+            risk.RingSlidingWindow(max_commands=cap, window_ns=1_000)
+        with pytest.raises(ValueError):
+            risk.BucketedSlidingWindow(max_commands=10, window_ns=cap, num_buckets=cap)
