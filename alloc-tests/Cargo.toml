@@ -6,3 +6,4 @@ publish = false
 
 [dev-dependencies]
 risk-rs = { path = "../risk-rs" }
+risk-ffi = { path = "../risk-ffi" }

@@ -656,6 +656,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "risk-ffi"
+version = "0.5.0"
+dependencies = [
+ "risk-core",
+]
+
+[[package]]
 name = "risk-portfolio"
 version = "0.5.0"
 dependencies = [

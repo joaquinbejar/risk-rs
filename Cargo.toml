@@ -5,6 +5,7 @@ members = [
     "risk-portfolio",
     "risk-analytics",
     "risk-rs",
+    "risk-ffi",
     "examples",
 ]
 exclude = ["alloc-tests"]
