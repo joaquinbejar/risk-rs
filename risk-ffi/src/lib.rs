@@ -366,6 +366,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "invokes cbindgen subprocess blocked by Miri isolation; covered by make ffi-header-check"
+    )]
     fn test_cbindgen_header_has_zero_drift() {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let header_path = manifest_dir.join("include/risk.h");
