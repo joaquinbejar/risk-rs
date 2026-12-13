@@ -18,7 +18,8 @@ else
 endif
 
 .PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check \
-        bench throughput bench-check ffi-header ffi-header-check c-test cpp-test py-test pre-push
+        bench throughput bench-check ffi-header ffi-header-check c-test cpp-test \
+        py-fmt py-clippy py-test py-check pre-push
 
 fmt:
 	cargo fmt --all -- --check
@@ -125,6 +126,12 @@ throughput:
 bench-check:
 	cargo bench -p risk-rs --all-features --no-run --locked
 
+py-fmt:
+	cargo fmt --manifest-path risk-py/Cargo.toml -- --check
+
+py-clippy:
+	cargo clippy --manifest-path risk-py/Cargo.toml --all-targets --locked -- -D warnings
+
 py-test:
 	@set -eu; \
 	if [ -n "$${VIRTUAL_ENV:-}" ]; then \
@@ -140,4 +147,6 @@ py-test:
 	"$$VENV_DIR/bin/pytest" -v risk-py/tests/; \
 	if [ -x "$$VENV_DIR/bin/mypy" ]; then "$$VENV_DIR/bin/mypy" risk-py/python/risk_rs risk-py/tests; fi
 
-pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene package-check bench-check ffi-header-check c-test cpp-test
+py-check: py-fmt py-clippy py-test
+
+pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene package-check bench-check ffi-header-check c-test cpp-test py-check
