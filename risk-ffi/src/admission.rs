@@ -1,4 +1,8 @@
 //! C11 FFI bindings for [`AdmissionGate`] and [`PrivilegedCap`].
+//!
+//! In C ABI `0.1`, [`AdmissionGate`] evaluates additive tiered margin via [`LinearTierTable`] and
+//! [`IncrementalAccountCache`] (`oracle = None`). Portfolio scenario margin `B(P, O)` and XM3-13b
+//! risk-reducing evaluation are exposed separately via `risk_dense_scenario_cache_*`.
 
 #![allow(non_camel_case_types)]
 
@@ -18,13 +22,12 @@ use crate::guard::{
 use crate::types::{
     RISK_COMMIT_COMMITTED, RISK_COMMIT_ROLLED_BACK_DUPLICATE_ORDER_ID,
     RISK_COMMIT_ROLLED_BACK_RESIZE_TARGET_MISSING, RISK_COMMIT_ROLLED_BACK_STALE,
-    RISK_FEE_PROPORTIONAL, RISK_FEE_TREATMENT_ADR0014, RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED,
-    RISK_FEE_UNDERLYING_CAPPED, RISK_FEE_ZERO, RISK_FILL_SUBSET_ALL_ORDERS_FILLED,
-    RISK_FILL_SUBSET_WORST_CASE, RISK_OPTION_BUYBACK_COLLATERAL_DELTA,
-    RISK_OPTION_BUYBACK_PER_INSTRUMENT_EXEMPTION, RISK_OPTION_BUYBACK_STRICT_CASH,
-    RISK_REJECT_NONE, RISK_STRICT_CASH_ALLOW_IN_REDUCE_ONLY,
+    RISK_FEE_PROPORTIONAL, RISK_FEE_UNDERLYING_CAPPED, RISK_FEE_ZERO,
+    RISK_FILL_SUBSET_ALL_ORDERS_FILLED, RISK_FILL_SUBSET_WORST_CASE,
+    RISK_OPTION_BUYBACK_COLLATERAL_DELTA, RISK_OPTION_BUYBACK_PER_INSTRUMENT_EXEMPTION,
+    RISK_OPTION_BUYBACK_STRICT_CASH, RISK_REJECT_NONE, RISK_STRICT_CASH_ALLOW_IN_REDUCE_ONLY,
     RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY, RISK_STRICT_CASH_DENY_ALWAYS, SnapshotScopeExposure,
-    SnapshotScopeView, decode_bool, decode_context, decode_instrument_kind,
+    SnapshotScopeView, decode_bool, decode_context, decode_fee_treatment, decode_instrument_kind,
     decode_kill_switch_mode, decode_new_order, decode_privileged_origin, decode_reference_quote,
     decode_scope_exposures_into, decode_scope_key, decode_scope_limits, decode_side,
     encode_reject_reason, risk_account_snapshot_t, risk_admission_gate_config_t,
@@ -324,11 +327,7 @@ fn decode_gate_config(
         RISK_FILL_SUBSET_ALL_ORDERS_FILLED => FillSubsetSemantics::AllOrdersFilled,
         _ => return Err(RISK_STATUS_INVALID_ENUM),
     };
-    let fee_treatment = match cfg.fee_treatment {
-        RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED => FeeTreatment::RestingFeesIncluded,
-        RISK_FEE_TREATMENT_ADR0014 => FeeTreatment::Adr0014,
-        _ => return Err(RISK_STATUS_INVALID_ENUM),
-    };
+    let fee_treatment = decode_fee_treatment(cfg.fee_treatment)?;
     let strict_cash_default = match cfg.strict_cash_default_policy {
         RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY => StrictCashDefaultPolicy::AllowPrivilegedOnly,
         RISK_STRICT_CASH_ALLOW_IN_REDUCE_ONLY => StrictCashDefaultPolicy::AllowInReduceOnly,

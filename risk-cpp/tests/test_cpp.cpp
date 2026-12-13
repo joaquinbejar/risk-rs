@@ -147,6 +147,41 @@ int main() {
         std::move(risk::LuldBreaker::create(500, 1000, 5000, risk::U128::from_u64(1000), 0)).value();
     assert(lb.observe_price(risk::U128::from_u64(1020), 100).value().approved == 1);
 
+    // 6. DenseScenarioCache RAII + O(S) delta & XM3-13b
+    const int32_t grid[3]{-1000, 0, 1000};
+    auto sc_cfg = risk::make_sized<risk_dense_scenario_config_t>();
+    sc_cfg.cash_dp = 2;
+    sc_cfg.product_scale_k = 4;
+    sc_cfg.short_option_floor_bps = 500;
+    sc_cfg.linear_floor_bps = 200;
+    sc_cfg.fee_treatment = RISK_FEE_TREATMENT_ADR0014;
+    sc_cfg.num_scenarios = 3;
+    sc_cfg.grid_moves_bps = grid;
+    sc_cfg.grid_moves_len = 3;
+
+    auto sc_res = risk::DenseScenarioCache::create(sc_cfg);
+    assert(sc_res.has_value());
+    auto sc = std::move(sc_res).value();
+    assert(sc.num_scenarios().value() == 3);
+    const ::risk_i128_t leg[3]{
+        risk::I128::from_i64(-5000).raw(),
+        risk::I128::from_i64(0).raw(),
+        risk::I128::from_i64(5000).raw(),
+    };
+    assert(sc.apply_leg_delta(nullptr, 0, leg, 3).is_ok());
+    const ::risk_i128_t cand_losses[3]{
+        risk::I128::from_i64(1000).raw(),
+        risk::I128::from_i64(500).raw(),
+        risk::I128::from_i64(200).raw(),
+    };
+    const auto cand_b = sc.evaluate_candidate_delta(
+        cand_losses, 3, risk::I128::from_i64(500), risk::I128::from_i64(100),
+        risk::I128::from_i64(50));
+    assert(cand_b.has_value() && cand_b.value() == risk::I128::from_i64(5350));
+    assert(risk::DenseScenarioCache::check_xm3_13b_reducing(
+               risk::I128::from_i64(50), risk::I128::from_i64(500), risk::I128::from_i64(450))
+               .value());
+
     std::printf("test_cpp: all C++20 (-fno-exceptions -fno-rtti) checks passed\n");
     return 0;
 }

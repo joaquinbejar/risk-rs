@@ -21,6 +21,7 @@ pub mod limits;
 pub mod monitor;
 pub mod pre_trade;
 pub mod rate_limit;
+pub mod scenario;
 pub mod types;
 
 pub use admission::*;
@@ -30,6 +31,7 @@ pub use limits::*;
 pub use monitor::*;
 pub use pre_trade::*;
 pub use rate_limit::*;
+pub use scenario::*;
 pub use types::*;
 
 use core::ffi::c_char;
@@ -302,6 +304,65 @@ mod tests {
             },
             RISK_STATUS_INVALID_STRUCT_SIZE
         );
+    }
+
+    #[test]
+    fn test_consecutive_failures_do_not_leak_stale_tls_error_detail() {
+        let mut gate: *mut risk_admission_gate_t = core::ptr::null_mut();
+        let bad_cfg = risk_admission_gate_config_t {
+            struct_size: size_of::<risk_admission_gate_config_t>() as u32,
+            fill_subset_semantics: RISK_FILL_SUBSET_WORST_CASE,
+            fee_treatment: RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED,
+            option_buyback_policy: RISK_OPTION_BUYBACK_COLLATERAL_DELTA,
+            strict_cash_default_policy: RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY,
+            enable_privileged_cap: 0,
+            has_logical_gate_id: 0,
+            _pad: [0; 2],
+            logical_gate_id: 0,
+            cash_quantum: risk_u128_t::from_u128(1),
+            accounts_capacity: usize::MAX,
+            lines_capacity: 16,
+            orders_capacity: 16,
+            pending_holds_capacity: 4,
+        };
+        let tier = risk_linear_tier_t {
+            floor_notional: risk_u128_t::from_u128(0),
+            im_bps: 1_000,
+            mm_bps: 500,
+        };
+        assert_eq!(
+            // SAFETY: All pointers are valid stack locals.
+            unsafe {
+                risk_admission_gate_create(&bad_cfg, &tier, 1, &mut gate, core::ptr::null_mut())
+            },
+            RISK_STATUS_INVALID_CONFIG
+        );
+        let mut d1 = risk_error_detail_t::default();
+        // SAFETY: `d1` is a valid stack local with initialized `struct_size`.
+        assert_eq!(unsafe { risk_last_error_detail(&mut d1) }, RISK_STATUS_OK);
+        assert_eq!(d1.status, RISK_STATUS_INVALID_CONFIG);
+        // SAFETY: `d1.message` is NUL-terminated by `risk_last_error_detail`.
+        let msg1 = unsafe { core::ffi::CStr::from_ptr(d1.message.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(msg1.contains("capacity exceeds"), "unexpected msg1: {msg1}");
+
+        // Second failure with the SAME status code via guard_call without explicit detail
+        // must clear the prior message and report the generic default message instead.
+        let rc2 = guard::guard_call(|| Err(RISK_STATUS_INVALID_CONFIG));
+        assert_eq!(rc2, RISK_STATUS_INVALID_CONFIG);
+        let mut d2 = risk_error_detail_t::default();
+        // SAFETY: `d2` is a valid stack local with initialized `struct_size`.
+        assert_eq!(unsafe { risk_last_error_detail(&mut d2) }, RISK_STATUS_OK);
+        assert_eq!(d2.status, RISK_STATUS_INVALID_CONFIG);
+        // SAFETY: `d2.message` is NUL-terminated by `risk_last_error_detail`.
+        let msg2 = unsafe { core::ffi::CStr::from_ptr(d2.message.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(msg1, msg2, "stale TLS message leaked across calls");
+        assert_eq!(msg2, "risk-ffi operation failed");
     }
 
     #[test]

@@ -8,8 +8,8 @@
 use risk_core::prelude::*;
 
 use crate::error::{
-    RISK_STATUS_INVALID_ENUM, RISK_STATUS_INVALID_STRUCT_SIZE, RISK_STATUS_NULL_POINTER,
-    risk_status_t,
+    RISK_STATUS_INVALID_ENUM, RISK_STATUS_INVALID_INPUT, RISK_STATUS_INVALID_STRUCT_SIZE,
+    RISK_STATUS_NULL_POINTER, risk_status_t, set_last_error_msg,
 };
 use crate::guard::{check_struct_size, decode_slice};
 
@@ -821,6 +821,30 @@ pub struct risk_monitor_actions_t {
     pub actions: [risk_action_t; RISK_MONITOR_MAX_ACTIONS],
 }
 
+/// Configuration for `risk_dense_scenario_cache_create` (`DenseScenarioConfig`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct risk_dense_scenario_config_t {
+    /// Caller-populated `sizeof(risk_dense_scenario_config_t)`.
+    pub struct_size: u32,
+    /// Decimal places of cash (`<= 18`).
+    pub cash_dp: u32,
+    /// Product scale `K` of intermediate scenario terms (`<= 28`).
+    pub product_scale_k: u32,
+    /// Short option floor rate in basis points (`0..=10_000`).
+    pub short_option_floor_bps: u32,
+    /// Linear leg floor rate in basis points (`0..=10_000`).
+    pub linear_floor_bps: u32,
+    /// Fee treatment governing scenario order terms and `D_adm` (`RISK_FEE_TREATMENT_*`).
+    pub fee_treatment: risk_fee_treatment_t,
+    /// Number of scenarios `S >= 1`.
+    pub num_scenarios: usize,
+    /// Pointer to `grid_moves_len` strictly ascending `int32_t` grid moves in bps.
+    pub grid_moves_bps: *const i32,
+    /// Number of elements in `grid_moves_bps` (`>= 1`).
+    pub grid_moves_len: usize,
+}
+
 /// Decodes a C `u8` boolean (`0` or `1`; any other value yields `RISK_STATUS_INVALID_ENUM`).
 #[inline]
 pub(crate) fn decode_bool(v: u8) -> Result<bool, risk_status_t> {
@@ -927,6 +951,16 @@ pub(crate) const fn encode_scope_key(scope: ScopeKey) -> risk_scope_key_t {
             _pad: 0,
             id: i.0,
         },
+    }
+}
+
+/// Decodes `risk_fee_treatment_t` into [`FeeTreatment`].
+#[inline]
+pub(crate) fn decode_fee_treatment(v: risk_fee_treatment_t) -> Result<FeeTreatment, risk_status_t> {
+    match v {
+        RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED => Ok(FeeTreatment::RestingFeesIncluded),
+        RISK_FEE_TREATMENT_ADR0014 => Ok(FeeTreatment::Adr0014),
+        _ => Err(RISK_STATUS_INVALID_ENUM),
     }
 }
 
@@ -1083,6 +1117,8 @@ pub(crate) fn decode_scope_limits(l: &risk_scope_limits_t) -> Result<ScopeLimits
 
 /// Decodes a C `risk_scope_exposure_t` slice element-by-element into `out` (reusing allocation).
 ///
+/// Rejects duplicate `ScopeKey` entries with `RISK_STATUS_INVALID_INPUT`.
+///
 /// # Safety
 /// Same safety preconditions as [`decode_slice`].
 pub(crate) unsafe fn decode_scope_exposures_into(
@@ -1096,6 +1132,12 @@ pub(crate) unsafe fn decode_scope_exposures_into(
     out.reserve(raw.len());
     for item in raw {
         let scope = decode_scope_key(item.scope)?;
+        if out.iter().any(|existing| existing.scope == scope) {
+            return Err(set_last_error_msg(
+                RISK_STATUS_INVALID_INPUT,
+                "duplicate scope key in scope_exposures",
+            ));
+        }
         let equity_quanta = if decode_bool(item.has_equity_quanta)? {
             Some(item.equity_quanta.to_i128())
         } else {
@@ -1123,8 +1165,20 @@ pub(crate) struct SnapshotScopeExposure {
 }
 
 /// [`ScopeExposureView`] adapter backed by a handle-owned converted scratch slice.
+///
+/// Fails closed with [`RiskError::HostView`] whenever a queried scope is absent from `entries`.
 pub(crate) struct SnapshotScopeView<'a> {
     pub entries: &'a [SnapshotScopeExposure],
+}
+
+impl SnapshotScopeView<'_> {
+    #[inline]
+    fn find_entry(&self, scope: ScopeKey) -> Result<&SnapshotScopeExposure, RiskError> {
+        self.entries
+            .iter()
+            .find(|e| e.scope == scope)
+            .ok_or_else(|| RiskError::HostView(format!("missing scope exposure for {scope:?}")))
+    }
 }
 
 impl ScopeExposureView for SnapshotScopeView<'_> {
@@ -1133,35 +1187,19 @@ impl ScopeExposureView for SnapshotScopeView<'_> {
         scope: ScopeKey,
         _instrument: InstrumentId,
     ) -> Result<i64, RiskError> {
-        Ok(self
-            .entries
-            .iter()
-            .find(|e| e.scope == scope)
-            .map_or(0, |e| e.position_lots))
+        Ok(self.find_entry(scope)?.position_lots)
     }
 
     fn scope_gross_notional(&self, scope: ScopeKey) -> Result<i128, RiskError> {
-        Ok(self
-            .entries
-            .iter()
-            .find(|e| e.scope == scope)
-            .map_or(0, |e| e.gross_notional))
+        Ok(self.find_entry(scope)?.gross_notional)
     }
 
     fn scope_net_notional(&self, scope: ScopeKey) -> Result<i128, RiskError> {
-        Ok(self
-            .entries
-            .iter()
-            .find(|e| e.scope == scope)
-            .map_or(0, |e| e.net_notional))
+        Ok(self.find_entry(scope)?.net_notional)
     }
 
     fn scope_equity_quanta(&self, scope: ScopeKey) -> Result<Option<i128>, RiskError> {
-        Ok(self
-            .entries
-            .iter()
-            .find(|e| e.scope == scope)
-            .and_then(|e| e.equity_quanta))
+        Ok(self.find_entry(scope)?.equity_quanta)
     }
 }
 

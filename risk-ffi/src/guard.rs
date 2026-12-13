@@ -93,6 +93,7 @@ pub(crate) fn guard_call<F>(f: F) -> risk_status_t
 where
     F: FnOnce() -> Result<(), risk_status_t>,
 {
+    clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => {
             clear_last_error();
@@ -128,6 +129,7 @@ where
     if *poisoned {
         return set_last_error_msg(RISK_STATUS_POISONED, "handle is poisoned");
     }
+    clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => {
             clear_last_error();

@@ -1,6 +1,7 @@
 #ifndef RISK_HPP
 #define RISK_HPP
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -188,13 +189,26 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept { return has_val_; }
     [[nodiscard]] Status status() const noexcept { return status_; }
 
-    [[nodiscard]] T &value() & noexcept { return *ptr(); }
-    [[nodiscard]] const T &value() const & noexcept { return *ptr(); }
-    [[nodiscard]] T &&value() && noexcept { return std::move(*ptr()); }
+    [[nodiscard]] T &value() & noexcept {
+        assert(has_val_);
+        return *ptr();
+    }
+    [[nodiscard]] const T &value() const & noexcept {
+        assert(has_val_);
+        return *ptr();
+    }
+    [[nodiscard]] T &&value() && noexcept {
+        assert(has_val_);
+        return std::move(*ptr());
+    }
 
 private:
-    T *ptr() noexcept { return std::launder(reinterpret_cast<T *>(&storage_)); }
+    T *ptr() noexcept {
+        assert(has_val_);
+        return std::launder(reinterpret_cast<T *>(&storage_));
+    }
     const T *ptr() const noexcept {
+        assert(has_val_);
         return std::launder(reinterpret_cast<const T *>(&storage_));
     }
 
@@ -1075,6 +1089,146 @@ private:
     }
     return allowed != 0;
 }
+
+/// Move-only RAII wrapper over `risk_dense_scenario_cache_t*`.
+class DenseScenarioCache final {
+public:
+    DenseScenarioCache() noexcept = default;
+    explicit DenseScenarioCache(::risk_dense_scenario_cache_t *ptr) noexcept : ptr_(ptr) {}
+    ~DenseScenarioCache() noexcept { reset(); }
+
+    DenseScenarioCache(const DenseScenarioCache &) = delete;
+    DenseScenarioCache &operator=(const DenseScenarioCache &) = delete;
+
+    DenseScenarioCache(DenseScenarioCache &&other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    DenseScenarioCache &operator=(DenseScenarioCache &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<DenseScenarioCache> create(
+        const ::risk_dense_scenario_config_t &cfg) noexcept {
+        ::risk_dense_scenario_cache_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_dense_scenario_cache_create(&cfg, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return DenseScenarioCache{raw};
+    }
+
+    void reset(::risk_dense_scenario_cache_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_dense_scenario_cache_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    [[nodiscard]] Status reset_slab() noexcept {
+        return Status{::risk_dense_scenario_cache_reset(ptr_)};
+    }
+
+    [[nodiscard]] Result<size_t> num_scenarios() const noexcept {
+        size_t n = 0;
+        const ::risk_status_t st = ::risk_dense_scenario_cache_num_scenarios(ptr_, &n);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return n;
+    }
+
+    [[nodiscard]] Status apply_leg_delta(const ::risk_i128_t *old_leg,
+                                         size_t old_leg_len,
+                                         const ::risk_i128_t *new_leg,
+                                         size_t new_leg_len) noexcept {
+        return Status{::risk_dense_scenario_cache_apply_leg_delta(
+            ptr_, old_leg, old_leg_len, new_leg, new_leg_len)};
+    }
+
+    [[nodiscard]] Status apply_order_delta(const ::risk_i128_t *old_order_losses,
+                                           size_t old_order_losses_len,
+                                           I128 old_d_adm,
+                                           const ::risk_i128_t *new_order_losses,
+                                           size_t new_order_losses_len,
+                                           I128 new_d_adm) noexcept {
+        return Status{::risk_dense_scenario_cache_apply_order_delta(
+            ptr_, old_order_losses, old_order_losses_len, old_d_adm.raw(), new_order_losses,
+            new_order_losses_len, new_d_adm.raw())};
+    }
+
+    [[nodiscard]] Status set_floors(I128 short_option_floor, I128 linear_floor) noexcept {
+        return Status{::risk_dense_scenario_cache_set_floors(
+            ptr_, short_option_floor.raw(), linear_floor.raw())};
+    }
+
+    [[nodiscard]] Status add_floor_deltas(I128 short_delta, I128 linear_delta) noexcept {
+        return Status{::risk_dense_scenario_cache_add_floor_deltas(
+            ptr_, short_delta.raw(), linear_delta.raw())};
+    }
+
+    [[nodiscard]] Result<I128> current_b() const noexcept {
+        ::risk_i128_t out{};
+        const ::risk_status_t st = ::risk_dense_scenario_cache_current_b(ptr_, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return I128::from_raw(out);
+    }
+
+    [[nodiscard]] Result<I128> evaluate_candidate_delta(const ::risk_i128_t *cand_order_losses,
+                                                        size_t cand_order_losses_len,
+                                                        I128 cand_d_adm,
+                                                        I128 cand_short_floor_delta,
+                                                        I128 cand_linear_floor_delta) noexcept {
+        ::risk_i128_t out{};
+        const ::risk_status_t st = ::risk_dense_scenario_cache_evaluate_candidate_delta(
+            ptr_, cand_order_losses, cand_order_losses_len, cand_d_adm.raw(),
+            cand_short_floor_delta.raw(), cand_linear_floor_delta.raw(), &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return I128::from_raw(out);
+    }
+
+    [[nodiscard]] Result<I128> evaluate_portfolio_b(const ::risk_i128_t *leg_losses_by_scenario,
+                                                    size_t leg_losses_len,
+                                                    const ::risk_i128_t *order_losses_by_scenario,
+                                                    size_t order_losses_len,
+                                                    const ::risk_i128_t *order_d_adm_terms,
+                                                    size_t order_d_adm_len,
+                                                    I128 short_option_floor,
+                                                    I128 linear_floor) noexcept {
+        ::risk_i128_t out{};
+        const ::risk_status_t st = ::risk_dense_scenario_cache_evaluate_portfolio_b(
+            ptr_, leg_losses_by_scenario, leg_losses_len, order_losses_by_scenario,
+            order_losses_len, order_d_adm_terms, order_d_adm_len, short_option_floor.raw(),
+            linear_floor.raw(), &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return I128::from_raw(out);
+    }
+
+    [[nodiscard]] static Result<bool> check_xm3_13b_reducing(I128 order_cost_term,
+                                                             I128 b_before,
+                                                             I128 b_after) noexcept {
+        uint8_t red = 0;
+        const ::risk_status_t st = ::risk_dense_scenario_check_xm3_13b_reducing(
+            order_cost_term.raw(), b_before.raw(), b_after.raw(), &red);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return red != 0;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_dense_scenario_cache_t *ptr_{nullptr};
+};
 
 }  // namespace risk
 

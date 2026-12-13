@@ -45,6 +45,11 @@ typedef struct risk_borrow_tracker_t risk_borrow_tracker_t;
 typedef struct risk_bucketed_window_t risk_bucketed_window_t;
 
 /*
+ Opaque handle wrapping a [`DenseScenarioCache`] with pre-allocated `i128` conversion scratch buffers.
+ */
+typedef struct risk_dense_scenario_cache_t risk_dense_scenario_cache_t;
+
+/*
  Opaque handle wrapping a [`HierarchicalGate`] with reusable scratch storage.
  */
 typedef struct risk_hierarchical_gate_t risk_hierarchical_gate_t;
@@ -1182,6 +1187,48 @@ typedef struct risk_otr_config_t {
      */
     uint64_t max_ratio;
 } risk_otr_config_t;
+
+/*
+ Configuration for `risk_dense_scenario_cache_create` (`DenseScenarioConfig`).
+ */
+typedef struct risk_dense_scenario_config_t {
+    /*
+     Caller-populated `sizeof(risk_dense_scenario_config_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Decimal places of cash (`<= 18`).
+     */
+    uint32_t cash_dp;
+    /*
+     Product scale `K` of intermediate scenario terms (`<= 28`).
+     */
+    uint32_t product_scale_k;
+    /*
+     Short option floor rate in basis points (`0..=10_000`).
+     */
+    uint32_t short_option_floor_bps;
+    /*
+     Linear leg floor rate in basis points (`0..=10_000`).
+     */
+    uint32_t linear_floor_bps;
+    /*
+     Fee treatment governing scenario order terms and `D_adm` (`RISK_FEE_TREATMENT_*`).
+     */
+    risk_fee_treatment_t fee_treatment;
+    /*
+     Number of scenarios `S >= 1`.
+     */
+    uintptr_t num_scenarios;
+    /*
+     Pointer to `grid_moves_len` strictly ascending `int32_t` grid moves in bps.
+     */
+    const int32_t *grid_moves_bps;
+    /*
+     Number of elements in `grid_moves_bps` (`>= 1`).
+     */
+    uintptr_t grid_moves_len;
+} risk_dense_scenario_config_t;
 
 /*
  Operation succeeded.
@@ -2421,6 +2468,150 @@ risk_status_t risk_check_otr(uint64_t order_messages,
                              uint8_t is_cancel,
                              uint8_t is_reduce_only,
                              uint8_t *out_allowed);
+
+/*
+ Creates a new [`risk_dense_scenario_cache_t`] from `cfg`.
+
+ Pre-allocates the flat stride-`S` scenario slab and reusable FFI conversion scratch buffers.
+
+ # Safety
+ `cfg` and `out_cache` must be valid, aligned, non-null pointers; `cfg->grid_moves_bps`
+ must be valid for `cfg->grid_moves_len` reads when `grid_moves_len > 0`.
+ */
+risk_status_t risk_dense_scenario_cache_create(const struct risk_dense_scenario_config_t *cfg,
+                                               struct risk_dense_scenario_cache_t **out_cache);
+
+/*
+ Destroys a [`risk_dense_scenario_cache_t`] handle. Passing `NULL` is a safe no-op.
+
+ # Safety
+ `cache` must be `NULL` or a pointer returned by [`risk_dense_scenario_cache_create`] not yet destroyed.
+ */
+void risk_dense_scenario_cache_destroy(struct risk_dense_scenario_cache_t *cache);
+
+/*
+ Resets the scenario slab and cached `d_adm` / floor totals to zero.
+
+ # Safety
+ `cache` must be a valid non-null handle from [`risk_dense_scenario_cache_create`].
+ */
+risk_status_t risk_dense_scenario_cache_reset(struct risk_dense_scenario_cache_t *cache);
+
+/*
+ Returns the configured number of scenarios `S`.
+
+ # Safety
+ `cache` and `out_num_scenarios` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_dense_scenario_cache_num_scenarios(const struct risk_dense_scenario_cache_t *cache,
+                                                      uintptr_t *out_num_scenarios);
+
+/*
+ Applies an incremental leg delta `(old_leg, new_leg)` in `O(S)`.
+
+ `(NULL, 0)` represents `None` (no old or no new leg). Present slices must have length `S`.
+
+ # Safety
+ `cache` must be a valid non-null handle; present slices must be valid and aligned.
+ */
+risk_status_t risk_dense_scenario_cache_apply_leg_delta(struct risk_dense_scenario_cache_t *cache,
+                                                        const struct risk_i128_t *old_leg,
+                                                        uintptr_t old_leg_len,
+                                                        const struct risk_i128_t *new_leg,
+                                                        uintptr_t new_leg_len);
+
+/*
+ Incrementally applies an order delta `(old_order, new_order)` to `portfolio_r_s` and `d_adm` in `O(S)`.
+
+ `(NULL, 0)` represents `None`. Present slices must have length `S`.
+
+ # Safety
+ `cache` must be a valid non-null handle; present slices must be valid and aligned.
+ */
+risk_status_t risk_dense_scenario_cache_apply_order_delta(struct risk_dense_scenario_cache_t *cache,
+                                                          const struct risk_i128_t *old_order_losses,
+                                                          uintptr_t old_order_losses_len,
+                                                          struct risk_i128_t old_d_adm,
+                                                          const struct risk_i128_t *new_order_losses,
+                                                          uintptr_t new_order_losses_len,
+                                                          struct risk_i128_t new_d_adm);
+
+/*
+ Sets cached `short_option_floor` and `linear_floor` totals.
+
+ # Safety
+ `cache` must be a valid non-null handle.
+ */
+risk_status_t risk_dense_scenario_cache_set_floors(struct risk_dense_scenario_cache_t *cache,
+                                                   struct risk_i128_t short_option_floor,
+                                                   struct risk_i128_t linear_floor);
+
+/*
+ Adjusts cached `short_option_floor` and `linear_floor` by signed deltas.
+
+ # Safety
+ `cache` must be a valid non-null handle.
+ */
+risk_status_t risk_dense_scenario_cache_add_floor_deltas(struct risk_dense_scenario_cache_t *cache,
+                                                         struct risk_i128_t short_delta,
+                                                         struct risk_i128_t linear_delta);
+
+/*
+ Returns the current portfolio `B(P, O)` from cached `portfolio_r_s`, `d_adm`, and floors in `O(S)`.
+
+ # Safety
+ `cache` and `out_b` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_dense_scenario_cache_current_b(const struct risk_dense_scenario_cache_t *cache,
+                                                  struct risk_i128_t *out_b);
+
+/*
+ Evaluates projected `B(P, O U {cand})` in `O(S)` without mutating cached state.
+
+ # Safety
+ `cache` and `out_b` must be valid, aligned, non-null pointers; `cand_order_losses` must be
+ valid for `cand_order_losses_len` reads when `cand_order_losses_len > 0`.
+ */
+risk_status_t risk_dense_scenario_cache_evaluate_candidate_delta(struct risk_dense_scenario_cache_t *cache,
+                                                                 const struct risk_i128_t *cand_order_losses,
+                                                                 uintptr_t cand_order_losses_len,
+                                                                 struct risk_i128_t cand_d_adm,
+                                                                 struct risk_i128_t cand_short_floor_delta,
+                                                                 struct risk_i128_t cand_linear_floor_delta,
+                                                                 struct risk_i128_t *out_b);
+
+/*
+ Atomically evaluates portfolio `B(P, O)` over flat stride-`S` leg and order scenario vectors.
+
+ `(NULL, 0)` is allowed for any empty input array. On any error, cached state remains unchanged.
+
+ # Safety
+ `cache` and `out_b` must be valid, aligned, non-null pointers; non-empty input slices must
+ be valid and aligned.
+ */
+risk_status_t risk_dense_scenario_cache_evaluate_portfolio_b(struct risk_dense_scenario_cache_t *cache,
+                                                             const struct risk_i128_t *leg_losses_by_scenario,
+                                                             uintptr_t leg_losses_len,
+                                                             const struct risk_i128_t *order_losses_by_scenario,
+                                                             uintptr_t order_losses_len,
+                                                             const struct risk_i128_t *order_d_adm_terms,
+                                                             uintptr_t order_d_adm_len,
+                                                             struct risk_i128_t short_option_floor,
+                                                             struct risk_i128_t linear_floor,
+                                                             struct risk_i128_t *out_b);
+
+/*
+ Evaluates the XM3-13b portfolio risk-reducing condition `order_cost_term + b_after <= b_before`.
+
+ Writes `1` to `*out_reducing` if reducing, `0` otherwise.
+
+ # Safety
+ `out_reducing` must be a valid, aligned, writable pointer.
+ */
+risk_status_t risk_dense_scenario_check_xm3_13b_reducing(struct risk_i128_t order_cost_term,
+                                                         struct risk_i128_t b_before,
+                                                         struct risk_i128_t b_after,
+                                                         uint8_t *out_reducing);
 
 /*
  Returns a static NUL-terminated string name for `reason`.

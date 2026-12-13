@@ -41,6 +41,9 @@ _Static_assert(offsetof(risk_monitor_actions_t, struct_size) == 0 &&
 
 _Static_assert(sizeof(risk_error_detail_t) == 304 && alignof(risk_error_detail_t) == 8,
                "risk_error_detail_t layout");
+_Static_assert(sizeof(risk_dense_scenario_config_t) == 24u + 3u * sizeof(size_t) &&
+                   alignof(risk_dense_scenario_config_t) == alignof(size_t),
+               "risk_dense_scenario_config_t layout");
 
 /* ---- Safe C11 128-bit helpers using unsigned uint64_t arithmetic only ---- */
 static risk_u128_t u128_from_u64(uint64_t v) {
@@ -143,6 +146,7 @@ static void test_version_and_validation_edges(void) {
     risk_bucketed_window_destroy(NULL);
     risk_borrow_tracker_destroy(NULL);
     risk_luld_breaker_destroy(NULL);
+    risk_dense_scenario_cache_destroy(NULL);
 
     /* Invalid struct_size & enum validation */
     risk_pre_trade_gate_t *pre = NULL;
@@ -301,6 +305,71 @@ static void test_hierarchical_gate(void) {
     assert(risk_hierarchical_gate_evaluate(hgate, &ctx, &order, i128_from_i64(0), 0, &scope_exp, 1,
                                            &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
     assert(verdict.approved == 1);
+
+    /* Codex P1 regression checks on HierarchicalGate:
+     * Limit = 50,000; order = buy 25 @ 1,020 (notional = 25,500):
+     * - gross_notional = 49,000 -> rejected (GROSS_NOTIONAL_EXCEEDED = 9)
+     * - missing exposure (NULL, 0) -> fail closed (INVALID_STATE), NEVER approved
+     * - wrong scope key -> fail closed (INVALID_STATE)
+     * - explicit 0 row -> approved
+     * - duplicate scope keys -> RISK_STATUS_INVALID_INPUT */
+    scope_exp.gross_notional = i128_from_i64(49000);
+    assert(risk_hierarchical_gate_evaluate(hgate, &ctx, &order, i128_from_i64(0), 0, &scope_exp, 1,
+                                           &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_GROSS_NOTIONAL_EXCEEDED);
+
+    assert(risk_hierarchical_gate_evaluate(hgate, &ctx, &order, i128_from_i64(0), 0, NULL, 0,
+                                           &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_INVALID_STATE);
+
+    risk_scope_exposure_t wrong_scope = scope_exp;
+    wrong_scope.scope = (risk_scope_key_t){RISK_SCOPE_ACCOUNT, 0, 999};
+    wrong_scope.gross_notional = i128_from_i64(0);
+    assert(risk_hierarchical_gate_evaluate(hgate, &ctx, &order, i128_from_i64(0), 0, &wrong_scope, 1,
+                                           &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_INVALID_STATE);
+
+    scope_exp.gross_notional = i128_from_i64(0);
+    assert(risk_hierarchical_gate_evaluate(hgate, &ctx, &order, i128_from_i64(0), 0, &scope_exp, 1,
+                                           &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+
+    risk_scope_exposure_t dup_scopes[2] = {scope_exp, scope_exp};
+    assert(risk_hierarchical_gate_evaluate(hgate, &ctx, &order, i128_from_i64(0), 0, dup_scopes, 2,
+                                           &quote, 10000000000ULL,
+                                           &verdict) == RISK_STATUS_INVALID_INPUT);
+
+    /* Also verify position_abs and net_notional fail closed when missing and reject duplicates */
+    risk_hierarchical_gate_t *hgate_pn = NULL;
+    assert(risk_hierarchical_gate_create(&hgate_pn) == RISK_STATUS_OK);
+    risk_scope_limits_t pn_lim;
+    memset(&pn_lim, 0, sizeof(pn_lim));
+    pn_lim.struct_size = (uint32_t)sizeof(pn_lim);
+    pn_lim.kill_switch = RISK_KILL_SWITCH_ACTIVE;
+    pn_lim.aggregates.has_max_position_abs = 1;
+    pn_lim.aggregates.max_position_abs = i128_from_i64(30);
+    pn_lim.aggregates.has_max_net_notional = 1;
+    pn_lim.aggregates.max_net_notional = u128_from_u64(30000);
+    assert(risk_hierarchical_gate_set_limits(hgate_pn, acct_scope, &pn_lim) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_evaluate(hgate_pn, &ctx, &order, i128_from_i64(0), 0, NULL, 0,
+                                           &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_INVALID_STATE);
+    scope_exp.position_lots = 0;
+    scope_exp.gross_notional = i128_from_i64(0);
+    scope_exp.net_notional = i128_from_i64(0);
+    assert(risk_hierarchical_gate_evaluate(hgate_pn, &ctx, &order, i128_from_i64(0), 0, &scope_exp,
+                                           1, &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+    scope_exp.position_lots = 10;
+    assert(risk_hierarchical_gate_evaluate(hgate_pn, &ctx, &order, i128_from_i64(0), 0, &scope_exp,
+                                           1, &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_POSITION_LIMIT_EXCEEDED);
+    scope_exp.position_lots = 0;
+    scope_exp.net_notional = i128_from_i64(10000);
+    assert(risk_hierarchical_gate_evaluate(hgate_pn, &ctx, &order, i128_from_i64(0), 0, &scope_exp,
+                                           1, &quote, 10000000000ULL, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_NET_NOTIONAL_EXCEEDED);
+    risk_hierarchical_gate_destroy(hgate_pn);
 
     /* (NULL, 0) allowed when empty */
     risk_new_order_input_t big_order = make_perp_order(1, RISK_SIDE_BUY, 45, 1000, 1000);
@@ -764,6 +833,186 @@ static void test_admission_gate_lifecycle_and_replay(void) {
            RISK_STATUS_OK);
     assert(risk_admission_gate_rollback(unbound, rebound) == RISK_STATUS_OK);
     risk_admission_gate_destroy(unbound);
+
+    /* 7. Codex P1 regression checks on AdmissionGate (gross, position, net, duplicates) */
+    cfg.pending_holds_capacity = 4;
+    risk_admission_gate_t *ag_scope = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &ag_scope, NULL) == RISK_STATUS_OK);
+    risk_context_t ag_ctx = make_ctx(1, 1);
+    assert(risk_admission_gate_pre_register(ag_scope, &ag_ctx) == RISK_STATUS_OK);
+    risk_scope_key_t ag_acct = {RISK_SCOPE_ACCOUNT, 0, 1};
+    risk_scope_limits_t ag_lim;
+    memset(&ag_lim, 0, sizeof(ag_lim));
+    ag_lim.struct_size = (uint32_t)sizeof(ag_lim);
+    ag_lim.kill_switch = RISK_KILL_SWITCH_ACTIVE;
+    ag_lim.aggregates.has_max_gross_notional = 1;
+    ag_lim.aggregates.max_gross_notional = u128_from_u64(50000);
+    ag_lim.aggregates.has_max_position_abs = 1;
+    ag_lim.aggregates.max_position_abs = i128_from_i64(40);
+    ag_lim.aggregates.has_max_net_notional = 1;
+    ag_lim.aggregates.max_net_notional = u128_from_u64(50000);
+    assert(risk_admission_gate_set_scope_limits(ag_scope, ag_acct, &ag_lim) == RISK_STATUS_OK);
+
+    risk_new_order_input_t ag_order = make_perp_order(1, RISK_SIDE_BUY, 25, 1020, 1000);
+    risk_account_snapshot_t ag_snap = snap;
+    ag_snap.cash_quanta = i128_from_i64(100000);
+    ag_snap.collateral_quanta = i128_from_i64(100000);
+
+    risk_scope_exposure_t ag_exp;
+    memset(&ag_exp, 0, sizeof(ag_exp));
+    ag_exp.scope = ag_acct;
+    ag_exp.gross_notional = i128_from_i64(49000);
+    risk_hold_result_t ag_res = init_hold_result();
+    assert(risk_admission_gate_reserve(ag_scope, &ag_ctx, &ag_order, &ag_snap, &ag_exp, 1,
+                                       &fee_zero, NULL, 100, &ag_res) == RISK_STATUS_OK);
+    assert(ag_res.approved == 0 && ag_res.reject_reason == RISK_REJECT_GROSS_NOTIONAL_EXCEEDED);
+
+    /* Missing exposure (NULL, 0) fails closed */
+    assert(risk_admission_gate_reserve(ag_scope, &ag_ctx, &ag_order, &ag_snap, NULL, 0, &fee_zero,
+                                       NULL, 101, &ag_res) == RISK_STATUS_OK);
+    assert(ag_res.approved == 0 && ag_res.reject_reason == RISK_REJECT_INVALID_STATE);
+
+    /* Wrong scope key fails closed */
+    risk_scope_exposure_t ag_wrong = ag_exp;
+    ag_wrong.scope.id = 999;
+    ag_wrong.gross_notional = i128_from_i64(0);
+    assert(risk_admission_gate_reserve(ag_scope, &ag_ctx, &ag_order, &ag_snap, &ag_wrong, 1,
+                                       &fee_zero, NULL, 102, &ag_res) == RISK_STATUS_OK);
+    assert(ag_res.approved == 0 && ag_res.reject_reason == RISK_REJECT_INVALID_STATE);
+
+    /* Duplicate scope keys rejected with INVALID_INPUT */
+    ag_exp.gross_notional = i128_from_i64(0);
+    risk_scope_exposure_t ag_dups[2] = {ag_exp, ag_exp};
+    assert(risk_admission_gate_reserve(ag_scope, &ag_ctx, &ag_order, &ag_snap, ag_dups, 2,
+                                       &fee_zero, NULL, 103, &ag_res) == RISK_STATUS_INVALID_INPUT);
+
+    /* Explicit zero exposure approves and commits, then resize also fails closed on (NULL, 0) */
+    assert(risk_admission_gate_reserve(ag_scope, &ag_ctx, &ag_order, &ag_snap, &ag_exp, 1,
+                                       &fee_zero, NULL, 104, &ag_res) == RISK_STATUS_OK);
+    assert(ag_res.approved == 1);
+    assert(risk_admission_gate_commit(ag_scope, ag_res.hold_token, 7001, &outcome) ==
+           RISK_STATUS_OK);
+    assert(outcome == RISK_COMMIT_COMMITTED);
+
+    risk_order_shape_t rs_old = {(uint32_t)sizeof(rs_old), RISK_SIDE_BUY, 25, u128_from_u64(1020)};
+    risk_order_shape_t rs_new = {(uint32_t)sizeof(rs_new), RISK_SIDE_BUY, 30, u128_from_u64(1020)};
+    assert(risk_admission_gate_resize(ag_scope, &ag_ctx, 7001, &rs_old, &rs_new, &ag_snap, NULL, 0,
+                                      &fee_zero, NULL, 105, &ag_res) == RISK_STATUS_OK);
+    assert(ag_res.approved == 0 && ag_res.reject_reason == RISK_REJECT_INVALID_STATE);
+    assert(risk_admission_gate_resize(ag_scope, &ag_ctx, 7001, &rs_old, &rs_new, &ag_snap, ag_dups,
+                                      2, &fee_zero, NULL, 106,
+                                      &ag_res) == RISK_STATUS_INVALID_INPUT);
+    risk_admission_gate_destroy(ag_scope);
+}
+
+static void test_dense_scenario_cache_and_tls_clear(void) {
+    /* Invalid DenseScenarioConfig (non-ascending grid) */
+    int32_t bad_grid[3] = {100, 0, -100};
+    risk_dense_scenario_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_dp = 2;
+    cfg.product_scale_k = 4;
+    cfg.short_option_floor_bps = 500;
+    cfg.linear_floor_bps = 200;
+    cfg.fee_treatment = RISK_FEE_TREATMENT_ADR0014;
+    cfg.num_scenarios = 3;
+    cfg.grid_moves_bps = bad_grid;
+    cfg.grid_moves_len = 3;
+
+    risk_dense_scenario_cache_t *cache = NULL;
+    assert(risk_dense_scenario_cache_create(&cfg, &cache) == RISK_STATUS_INVALID_CONFIG);
+    assert(cache == NULL);
+
+    risk_error_detail_t d1;
+    memset(&d1, 0, sizeof(d1));
+    d1.struct_size = (uint32_t)sizeof(d1);
+    assert(risk_last_error_detail(&d1) == RISK_STATUS_OK);
+    assert(d1.status == RISK_STATUS_INVALID_CONFIG);
+    assert(d1.has_order_not_found == 0 && d1.has_reconciliation_mismatch == 0);
+
+    /* Consecutive INVALID_CONFIG with different cause reports distinct message */
+    risk_admission_gate_config_t bad_gcfg;
+    memset(&bad_gcfg, 0, sizeof(bad_gcfg));
+    bad_gcfg.struct_size = (uint32_t)sizeof(bad_gcfg);
+    bad_gcfg.cash_quantum = u128_from_u64(1);
+    bad_gcfg.accounts_capacity = SIZE_MAX;
+    risk_admission_gate_t *dummy_gate = NULL;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    assert(risk_admission_gate_create(&bad_gcfg, &tier, 1, &dummy_gate, NULL) ==
+           RISK_STATUS_INVALID_CONFIG);
+    risk_error_detail_t d2;
+    memset(&d2, 0, sizeof(d2));
+    d2.struct_size = (uint32_t)sizeof(d2);
+    assert(risk_last_error_detail(&d2) == RISK_STATUS_OK);
+    assert(d2.status == RISK_STATUS_INVALID_CONFIG);
+    assert(strcmp(d1.message, d2.message) != 0);
+
+    /* Valid DenseScenarioCache lifecycle */
+    int32_t grid[3] = {-1000, 0, 1000};
+    cfg.grid_moves_bps = grid;
+    assert(risk_dense_scenario_cache_create(&cfg, &cache) == RISK_STATUS_OK);
+    assert(cache != NULL);
+
+    size_t num_s = 0;
+    assert(risk_dense_scenario_cache_num_scenarios(cache, &num_s) == RISK_STATUS_OK && num_s == 3);
+
+    risk_i128_t leg1[3] = {i128_from_i64(-5000), i128_from_i64(0), i128_from_i64(5000)};
+    assert(risk_dense_scenario_cache_apply_leg_delta(cache, NULL, 0, leg1, 3) == RISK_STATUS_OK);
+
+    risk_i128_t cur_b = i128_from_i64(0);
+    assert(risk_dense_scenario_cache_current_b(cache, &cur_b) == RISK_STATUS_OK);
+    assert(i128_eq(cur_b, i128_from_i64(5000)));
+
+    risk_i128_t cand_losses[3] = {i128_from_i64(1000), i128_from_i64(500), i128_from_i64(200)};
+    risk_i128_t cand_b = i128_from_i64(0);
+    assert(risk_dense_scenario_cache_evaluate_candidate_delta(
+               cache, cand_losses, 3, i128_from_i64(500), i128_from_i64(100), i128_from_i64(50),
+               &cand_b) == RISK_STATUS_OK);
+    assert(i128_eq(cand_b, i128_from_i64(5350)));
+
+    assert(risk_dense_scenario_cache_apply_order_delta(
+               cache, NULL, 0, i128_from_i64(0), cand_losses, 3, i128_from_i64(500)) ==
+           RISK_STATUS_OK);
+    assert(risk_dense_scenario_cache_set_floors(cache, i128_from_i64(100), i128_from_i64(50)) ==
+           RISK_STATUS_OK);
+    assert(risk_dense_scenario_cache_add_floor_deltas(cache, i128_from_i64(25), i128_from_i64(25)) ==
+           RISK_STATUS_OK);
+    assert(risk_dense_scenario_cache_current_b(cache, &cur_b) == RISK_STATUS_OK);
+    assert(i128_eq(cur_b, i128_from_i64(5400)));
+
+    /* evaluate_portfolio_b + error atomicity on stride mismatch */
+    risk_i128_t bad_legs[2] = {i128_from_i64(1), i128_from_i64(2)};
+    risk_i128_t batch_b = i128_from_i64(0);
+    assert(risk_dense_scenario_cache_evaluate_portfolio_b(
+               cache, bad_legs, 2, NULL, 0, NULL, 0, i128_from_i64(0), i128_from_i64(0),
+               &batch_b) == RISK_STATUS_INVALID_INPUT);
+    assert(risk_dense_scenario_cache_current_b(cache, &cur_b) == RISK_STATUS_OK);
+    assert(i128_eq(cur_b, i128_from_i64(5400))); /* unchanged */
+
+    risk_i128_t batch_legs[3] = {i128_from_i64(100), i128_from_i64(200), i128_from_i64(300)};
+    risk_i128_t batch_ords[3] = {i128_from_i64(10), i128_from_i64(20), i128_from_i64(30)};
+    risk_i128_t batch_dadm[1] = {i128_from_i64(400)};
+    assert(risk_dense_scenario_cache_evaluate_portfolio_b(
+               cache, batch_legs, 3, batch_ords, 3, batch_dadm, 1, i128_from_i64(50),
+               i128_from_i64(25), &batch_b) == RISK_STATUS_OK);
+    assert(i128_eq(batch_b, i128_from_i64(475)));
+
+    uint8_t reducing = 0;
+    assert(risk_dense_scenario_check_xm3_13b_reducing(i128_from_i64(50), i128_from_i64(500),
+                                                      i128_from_i64(450), &reducing) ==
+           RISK_STATUS_OK);
+    assert(reducing == 1);
+    assert(risk_dense_scenario_check_xm3_13b_reducing(i128_from_i64(51), i128_from_i64(500),
+                                                      i128_from_i64(450), &reducing) ==
+           RISK_STATUS_OK);
+    assert(reducing == 0);
+
+    assert(risk_dense_scenario_cache_reset(cache) == RISK_STATUS_OK);
+    assert(risk_dense_scenario_cache_current_b(cache, &cur_b) == RISK_STATUS_OK);
+    assert(i128_eq(cur_b, i128_from_i64(0)));
+
+    risk_dense_scenario_cache_destroy(cache);
 }
 
 int main(void) {
@@ -773,6 +1022,7 @@ int main(void) {
     test_rate_limiters_and_limits();
     test_risk_monitor();
     test_admission_gate_lifecycle_and_replay();
+    test_dense_scenario_cache_and_tls_clear();
     printf("test_abi: all C11 ABI checks passed\n");
     return 0;
 }
