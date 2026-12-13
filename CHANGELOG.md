@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `CommitOutcome` (`Committed`, `StaleEpoch`, `ResizeTargetMissing`, `DuplicateOrderId`) and `AdmissionGate::commit_with_outcome` to distinguish commit failure causes without changing `try_commit` semantics (`#256`).
+
 ## [0.5.0] - 2026-12-12
 
 ### Changed
