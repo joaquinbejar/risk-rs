@@ -19,7 +19,7 @@ endif
 
 .PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check \
         bench throughput bench-check ffi-header ffi-header-check c-test cpp-test \
-        py-fmt py-clippy py-test py-check pre-push
+        py-fmt py-clippy py-test py-check go-test go-bench pre-push
 
 fmt:
 	cargo fmt --all -- --check
@@ -117,6 +117,38 @@ cpp-test:
 		$(FFI_STATIC_LIB) $(FFI_LINK_FLAGS) -o $(CPP_TEST_BIN)
 	$(CPP_TEST_BIN)
 
+go-test:
+	$(CARGO) build -p $(FFI_CRATE)
+ifeq ($(UNAME_S),Darwin)
+	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.1.dylib
+else ifeq ($(UNAME_S),Linux)
+	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.1
+endif
+	@mkdir -p target/pkgconfig
+	@sed -e 's|@PREFIX@|$(CURDIR)|g' \
+		-e 's|@LIBDIR@|$(CURDIR)/target/debug|g' \
+		-e 's|@INCLUDEDIR@|$(CURDIR)/$(FFI_CRATE)/include|g' \
+		-e 's|@VERSION@|0.5.0|g' \
+		-e 's|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g' \
+		$(FFI_CRATE)/risk_ffi.pc.in > target/pkgconfig/risk_ffi.pc
+	cd risk-go && PKG_CONFIG_PATH="$(CURDIR)/target/pkgconfig" CGO_LDFLAGS="-Wl,-rpath,$(CURDIR)/target/debug" GOEXPERIMENT=cgocheck2 go test -v -race ./...
+
+go-bench:
+	$(CARGO) build --release -p $(FFI_CRATE)
+ifeq ($(UNAME_S),Darwin)
+	ln -sf librisk_ffi.dylib target/release/librisk_ffi.0.1.dylib
+else ifeq ($(UNAME_S),Linux)
+	ln -sf librisk_ffi.so target/release/librisk_ffi.so.0.1
+endif
+	@mkdir -p target/pkgconfig-release
+	@sed -e 's|@PREFIX@|$(CURDIR)|g' \
+		-e 's|@LIBDIR@|$(CURDIR)/target/release|g' \
+		-e 's|@INCLUDEDIR@|$(CURDIR)/$(FFI_CRATE)/include|g' \
+		-e 's|@VERSION@|0.5.0|g' \
+		-e 's|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g' \
+		$(FFI_CRATE)/risk_ffi.pc.in > target/pkgconfig-release/risk_ffi.pc
+	cd risk-go && PKG_CONFIG_PATH="$(CURDIR)/target/pkgconfig-release" CGO_LDFLAGS="-Wl,-rpath,$(CURDIR)/target/release" go test -bench=. -benchmem -run=^$$ ./...
+
 bench:
 	cargo bench -p risk-rs --all-features --bench core_bench
 
@@ -149,4 +181,4 @@ py-test:
 
 py-check: py-fmt py-clippy py-test
 
-pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene package-check bench-check ffi-header-check c-test cpp-test py-check
+pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene package-check bench-check ffi-header-check c-test cpp-test py-check go-test
