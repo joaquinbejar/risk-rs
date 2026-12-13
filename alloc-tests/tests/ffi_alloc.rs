@@ -2,17 +2,27 @@
 //! (`risk_pre_trade_gate_evaluate` and `risk_monitor_on_reject` real 3-action trip).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::Mutex;
 
 use risk_ffi::*;
 
 struct CountingAllocator;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+
+#[inline]
+fn current_thread_alloc_count() -> usize {
+    THREAD_ALLOC_COUNT.with(Cell::get)
+}
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
         unsafe { System.alloc(layout) }
     }
 
@@ -21,7 +31,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -109,7 +119,8 @@ fn ffi_pre_trade_evaluate_and_monitor_on_reject_trip_zero_allocs() {
     );
     assert_eq!(verdict.approved, 1);
 
-    let start = ALLOC_COUNT.load(Ordering::SeqCst);
+    let _measure_guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let start = current_thread_alloc_count();
 
     for _ in 0..100 {
         assert_eq!(
@@ -165,11 +176,12 @@ fn ffi_pre_trade_evaluate_and_monitor_on_reject_trip_zero_allocs() {
     );
     assert_eq!(actions.len, 0);
 
-    let end = ALLOC_COUNT.load(Ordering::SeqCst);
+    let end = current_thread_alloc_count();
     assert_eq!(
         end, start,
         "expected 0 heap allocations on FFI pre_trade_gate_evaluate and monitor_on_reject trip"
     );
+    drop(_measure_guard);
 
     unsafe {
         risk_monitor_destroy(monitor);
@@ -398,7 +410,8 @@ fn ffi_admission_reserve_commit_release_and_dense_scenario_zero_allocs() {
         RISK_STATUS_OK
     );
 
-    let start = ALLOC_COUNT.load(Ordering::SeqCst);
+    let _measure_guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let start = current_thread_alloc_count();
 
     for i in 2..=101_u64 {
         assert_eq!(
@@ -443,11 +456,12 @@ fn ffi_admission_reserve_commit_release_and_dense_scenario_zero_allocs() {
         assert_eq!(b_out.to_i128(), 5350);
     }
 
-    let end = ALLOC_COUNT.load(Ordering::SeqCst);
+    let end = current_thread_alloc_count();
     assert_eq!(
         end, start,
         "expected 0 heap allocations on warmed FFI reserve/commit/release and DenseScenarioCache"
     );
+    drop(_measure_guard);
 
     let mut active_holds = 99_usize;
     assert_eq!(
