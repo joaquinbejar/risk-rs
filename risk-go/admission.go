@@ -39,6 +39,12 @@ func NewAdmissionScratch(positionsCap, scopesCap int) (*AdmissionScratch, error)
 	if positionsCap < 0 || scopesCap < 0 {
 		return nil, fmt.Errorf("%w: negative AdmissionScratch capacity", ErrInvalidConfig)
 	}
+	if _, err := checkedCAllocBytes(positionsCap, C.sizeof_risk_position_entry_t, "positions capacity"); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	if _, err := checkedCAllocBytes(scopesCap, C.sizeof_risk_scope_exposure_t, "scopes capacity"); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
 	snap := (*C.risk_account_snapshot_t)(C.calloc(1, C.sizeof_risk_account_snapshot_t))
 	if snap == nil {
 		return nil, fmt.Errorf("%w: failed to allocate C snapshot buffer", ErrInternalPanic)
@@ -121,18 +127,27 @@ func (s *AdmissionScratch) ScopesCapacity() (int, error) {
 	return st.scopesCap, nil
 }
 
+func maxAdmissionScratchCapacities() (positionsMax, scopesMax int) {
+	return int(maxSafeCAllocBytes / C.sizeof_risk_position_entry_t),
+		int(maxSafeCAllocBytes / C.sizeof_risk_scope_exposure_t)
+}
+
 // EnsureCapacity pre-grows the C-allocated buffers to at least positionsCap and scopesCap.
 func (s *AdmissionScratch) EnsureCapacity(positionsCap, scopesCap int) error {
 	st, err := s.activeState()
 	if err != nil {
 		return err
 	}
-	if positionsCap < 0 || scopesCap < 0 {
-		return fmt.Errorf("%w: negative capacity", ErrInvalidInput)
+	posBytes, err := checkedCAllocBytes(positionsCap, C.sizeof_risk_position_entry_t, "positions capacity")
+	if err != nil {
+		return err
+	}
+	scopeBytes, err := checkedCAllocBytes(scopesCap, C.sizeof_risk_scope_exposure_t, "scopes capacity")
+	if err != nil {
+		return err
 	}
 	if positionsCap > st.positionsCap {
-		bytes := C.size_t(positionsCap) * C.sizeof_risk_position_entry_t
-		newPtr := (*C.risk_position_entry_t)(C.realloc(unsafe.Pointer(st.positions), bytes))
+		newPtr := (*C.risk_position_entry_t)(C.realloc(unsafe.Pointer(st.positions), posBytes))
 		if newPtr == nil {
 			return fmt.Errorf("%w: failed to grow C positions buffer", ErrInternalPanic)
 		}
@@ -140,8 +155,7 @@ func (s *AdmissionScratch) EnsureCapacity(positionsCap, scopesCap int) error {
 		st.positionsCap = positionsCap
 	}
 	if scopesCap > st.scopesCap {
-		bytes := C.size_t(scopesCap) * C.sizeof_risk_scope_exposure_t
-		newPtr := (*C.risk_scope_exposure_t)(C.realloc(unsafe.Pointer(st.scopes), bytes))
+		newPtr := (*C.risk_scope_exposure_t)(C.realloc(unsafe.Pointer(st.scopes), scopeBytes))
 		if newPtr == nil {
 			return fmt.Errorf("%w: failed to grow C scopes buffer", ErrInternalPanic)
 		}
@@ -156,7 +170,10 @@ func (st *admissionScratchState) stageSnapshot(snap AccountSnapshot) (*C.risk_ac
 	var posPtr *C.risk_position_entry_t
 	if n > 0 {
 		if n > st.positionsCap {
-			bytes := C.size_t(n) * C.sizeof_risk_position_entry_t
+			bytes, err := checkedCAllocBytes(n, C.sizeof_risk_position_entry_t, "positions length")
+			if err != nil {
+				return nil, err
+			}
 			newPtr := (*C.risk_position_entry_t)(C.realloc(unsafe.Pointer(st.positions), bytes))
 			if newPtr == nil {
 				return nil, fmt.Errorf("%w: failed to grow C positions buffer", ErrInternalPanic)
@@ -276,6 +293,9 @@ func NewAdmissionGate(cfg AdmissionGateConfig, tiers []LinearTier) (*AdmissionGa
 
 	var tiersPtr *C.risk_linear_tier_t
 	if len(tiers) > 0 {
+		if _, err := checkedCAllocBytes(len(tiers), C.sizeof_risk_linear_tier_t, "tiers length"); err != nil {
+			return nil, nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
 		tiersPtr = (*C.risk_linear_tier_t)(C.calloc(C.size_t(len(tiers)), C.sizeof_risk_linear_tier_t))
 		if tiersPtr == nil {
 			return nil, nil, fmt.Errorf("%w: failed to allocate C tiers buffer", ErrInternalPanic)
@@ -638,7 +658,10 @@ func (g *AdmissionGate) ReconcileScopeOrders(hostCounts []ScopeOrderCount) error
 	var ptr *C.risk_scope_order_count_t
 	if n > 0 {
 		if n > s.reconcileCap {
-			bytes := C.size_t(n) * C.sizeof_risk_scope_order_count_t
+			bytes, err := checkedCAllocBytes(n, C.sizeof_risk_scope_order_count_t, "reconcile hostCounts length")
+			if err != nil {
+				return err
+			}
 			newPtr := (*C.risk_scope_order_count_t)(C.realloc(unsafe.Pointer(s.reconcile), bytes))
 			if newPtr == nil {
 				return fmt.Errorf("%w: failed to grow C reconcile buffer", ErrInternalPanic)

@@ -319,7 +319,10 @@ func stageScopeExposures(
 		return buf, cap, nil, 0, nil
 	}
 	if n > cap {
-		bytes := C.size_t(n) * C.sizeof_risk_scope_exposure_t
+		bytes, err := checkedCAllocBytes(n, C.sizeof_risk_scope_exposure_t, "scopes length")
+		if err != nil {
+			return buf, cap, nil, 0, err
+		}
 		newPtr := (*C.risk_scope_exposure_t)(C.realloc(unsafe.Pointer(buf), bytes))
 		if newPtr == nil {
 			return buf, cap, nil, 0, fmt.Errorf("%w: failed to grow C scope exposure buffer", ErrInternalPanic)

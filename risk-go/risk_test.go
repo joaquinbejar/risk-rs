@@ -1519,3 +1519,142 @@ func TestZeroAllocsHotPaths(t *testing.T) {
 		t.Fatalf("HierarchicalGate.Evaluate reject allocs = %v, want 0", allocs)
 	}
 }
+
+func TestAdmissionScratchCapacityValidation(t *testing.T) {
+	maxPos, maxScopes := maxAdmissionScratchCapacities()
+	if maxPos <= 0 || maxScopes <= 0 {
+		t.Fatalf("unexpected non-positive max capacities: pos=%d scopes=%d", maxPos, maxScopes)
+	}
+
+	// Constructor validation: negative and overflow capacities return ErrInvalidConfig.
+	ctorBad := []struct {
+		name      string
+		positions int
+		scopes    int
+	}{
+		{"negative positions", -1, 2},
+		{"negative scopes", 2, -1},
+		{"positions maxPos+1", maxPos + 1, 2},
+		{"scopes maxScopes+1", 2, maxScopes + 1},
+		{"positions MaxInt", math.MaxInt, 2},
+		{"scopes MaxInt", 2, math.MaxInt},
+	}
+	for _, tc := range ctorBad {
+		if sc, err := NewAdmissionScratch(tc.positions, tc.scopes); !errors.Is(err, ErrInvalidConfig) || sc != nil {
+			t.Fatalf("NewAdmissionScratch(%s): expected ErrInvalidConfig and nil, got sc=%v err=%v", tc.name, sc, err)
+		}
+	}
+
+	// checkedCAllocBytes boundary test (exact MaxInt / elemSize allowed, +1 rejected).
+	const testElemSize = 8
+	testMax := int(maxSafeCAllocBytes / testElemSize)
+	if bytes, err := checkedCAllocBytes(testMax, testElemSize, "boundary"); err != nil || bytes > maxSafeCAllocBytes {
+		t.Fatalf("checkedCAllocBytes(boundary) = (%d, %v), want <= %d and nil err", bytes, err, maxSafeCAllocBytes)
+	}
+	if _, err := checkedCAllocBytes(testMax+1, testElemSize, "overflow"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("checkedCAllocBytes(testMax+1) expected ErrInvalidInput, got %v", err)
+	}
+
+	scratch, err := NewAdmissionScratch(2, 3)
+	if err != nil {
+		t.Fatalf("NewAdmissionScratch(2, 3): %v", err)
+	}
+	defer scratch.Close()
+
+	assertCaps := func(wantPos, wantScopes int) {
+		t.Helper()
+		posCap, err := scratch.PositionsCapacity()
+		if err != nil {
+			t.Fatalf("PositionsCapacity: %v", err)
+		}
+		scopesCap, err := scratch.ScopesCapacity()
+		if err != nil {
+			t.Fatalf("ScopesCapacity: %v", err)
+		}
+		if posCap != wantPos || scopesCap != wantScopes {
+			t.Fatalf("scratch capacities = (%d, %d), want (%d, %d)", posCap, scopesCap, wantPos, wantScopes)
+		}
+	}
+	assertCaps(2, 3)
+
+	// EnsureCapacity: every invalid input (including when the other buffer requests growth)
+	// must fail with ErrInvalidInput and leave BOTH existing capacities untouched.
+	ensureBad := []struct {
+		name      string
+		positions int
+		scopes    int
+	}{
+		{"negative positions", -1, 3},
+		{"negative positions with scopes grow", -1, 10},
+		{"negative scopes", 2, -1},
+		{"negative scopes with positions grow", 10, -1},
+		{"positions maxPos+1", maxPos + 1, 3},
+		{"positions maxPos+1 with scopes grow", maxPos + 1, 10},
+		{"positions MaxInt", math.MaxInt, 3},
+		{"positions MaxInt with scopes grow", math.MaxInt, 10},
+		{"scopes maxScopes+1", 2, maxScopes + 1},
+		{"scopes maxScopes+1 with positions grow", 10, maxScopes + 1},
+		{"scopes MaxInt", 2, math.MaxInt},
+		{"scopes MaxInt with positions grow", 10, math.MaxInt},
+	}
+	for _, tc := range ensureBad {
+		if err := scratch.EnsureCapacity(tc.positions, tc.scopes); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("EnsureCapacity(%s): expected ErrInvalidInput, got %v", tc.name, err)
+		}
+		assertCaps(2, 3)
+	}
+
+	// Scratch must remain intact and usable after rejected EnsureCapacity calls.
+	tiers := []LinearTier{{FloorNotional: U128FromUint64(0), ImBps: 1000, MmBps: 500}}
+	ag, _, err := NewAdmissionGate(testGateConfig(4, false, false, 0), tiers)
+	if err != nil {
+		t.Fatalf("NewAdmissionGate: %v", err)
+	}
+	defer ag.Close()
+
+	ctx := testContext(9, 1)
+	if err := ag.PreRegister(ctx); err != nil {
+		t.Fatalf("PreRegister: %v", err)
+	}
+	acctScope := ScopeKey{Kind: ScopeAccount, ID: 9}
+	if err := ag.SetScopeLimits(acctScope, ScopeLimits{
+		KillSwitch:     KillSwitchActive,
+		HasMaxOrderQty: true,
+		MaxOrderQty:    50,
+	}); err != nil {
+		t.Fatalf("SetScopeLimits: %v", err)
+	}
+	snap := AccountSnapshot{
+		CashQuanta:       I128FromInt64(100_000),
+		CollateralQuanta: I128FromInt64(100_000),
+		Positions: []PositionEntry{{
+			InstrumentID:    1,
+			Kind:            InstrumentLinearFutureOrPerp,
+			PositionLots:    0,
+			MarkPriceTicks:  U128FromUint64(1000),
+			IndexPriceTicks: U128FromUint64(1000),
+			LotSize:         U128FromUint64(1),
+			ContractNum:     U128FromUint64(1),
+			ContractDen:     U128FromUint64(1),
+			TickSize:        U128FromUint64(1),
+		}},
+	}
+	scopes := []ScopeExposure{{Scope: acctScope}}
+	res, err := ag.Reserve(ctx, testPerpOrder(1, SideBuy, 10, 1000, 1000), snap, scopes, FeeModelConfig{Kind: FeeZero}, nil, 100, scratch)
+	if err != nil || !res.Approved {
+		t.Fatalf("Reserve with intact scratch failed: %+v, err=%v", res, err)
+	}
+	if _, err := ag.Commit(res.HoldToken, 1); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := ag.Release(1); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	assertCaps(2, 3)
+
+	// Valid growth still succeeds after prior rejections.
+	if err := scratch.EnsureCapacity(6, 7); err != nil {
+		t.Fatalf("EnsureCapacity(6, 7): %v", err)
+	}
+	assertCaps(6, 7)
+}

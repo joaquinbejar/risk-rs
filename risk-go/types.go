@@ -259,6 +259,22 @@ func freeErrDetail(p *C.risk_error_detail_t) {
 	}
 }
 
+const maxSafeCAllocBytes = C.size_t(math.MaxInt)
+
+func checkedCAllocBytes(count int, elemSize C.size_t, label string) (C.size_t, error) {
+	if count < 0 {
+		return 0, fmt.Errorf("%w: negative %s", ErrInvalidInput, label)
+	}
+	if elemSize == 0 {
+		return 0, nil
+	}
+	maxCount := maxSafeCAllocBytes / elemSize
+	if C.size_t(count) > maxCount {
+		return 0, fmt.Errorf("%w: %s %d exceeds max safe capacity %d", ErrInvalidInput, label, count, uint64(maxCount))
+	}
+	return C.size_t(count) * elemSize, nil
+}
+
 // Side represents trade direction.
 type Side uint32
 

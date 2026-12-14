@@ -56,6 +56,9 @@ func NewDenseScenarioCache(cfg DenseScenarioConfig) (*DenseScenarioCache, error)
 
 	var gridPtr *C.int32_t
 	if len(cfg.GridMovesBps) > 0 {
+		if _, err := checkedCAllocBytes(len(cfg.GridMovesBps), C.sizeof_int32_t, "GridMovesBps length"); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
 		gridPtr = (*C.int32_t)(C.calloc(C.size_t(len(cfg.GridMovesBps)), C.sizeof_int32_t))
 		if gridPtr == nil {
 			return nil, fmt.Errorf("%w: failed to allocate C grid buffer", ErrInternalPanic)
@@ -140,7 +143,10 @@ func stageI128Slice(
 		return buf, cap, nil, 0, nil
 	}
 	if n > cap {
-		bytes := C.size_t(n) * C.sizeof_risk_i128_t
+		bytes, err := checkedCAllocBytes(n, C.sizeof_risk_i128_t, "scenario slice length")
+		if err != nil {
+			return buf, cap, nil, 0, err
+		}
 		newPtr := (*C.risk_i128_t)(C.realloc(unsafe.Pointer(buf), bytes))
 		if newPtr == nil {
 			return buf, cap, nil, 0, fmt.Errorf("%w: failed to grow C scenario buffer", ErrInternalPanic)

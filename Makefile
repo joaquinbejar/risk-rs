@@ -118,36 +118,40 @@ cpp-test:
 	$(CPP_TEST_BIN)
 
 go-test:
-	$(CARGO) build -p $(FFI_CRATE)
+	$(CARGO) build --locked -p $(FFI_CRATE)
 ifeq ($(UNAME_S),Darwin)
 	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.1.dylib
 else ifeq ($(UNAME_S),Linux)
 	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.1
 endif
-	@mkdir -p target/pkgconfig
-	@sed -e 's|@PREFIX@|$(CURDIR)|g' \
+	@set -eu; ver=$$($(CARGO) pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
+	test -n "$$ver"; \
+	mkdir -p target/pkgconfig; \
+	sed -e 's|@PREFIX@|$(CURDIR)|g' \
 		-e 's|@LIBDIR@|$(CURDIR)/target/debug|g' \
 		-e 's|@INCLUDEDIR@|$(CURDIR)/$(FFI_CRATE)/include|g' \
-		-e 's|@VERSION@|0.5.0|g' \
+		-e "s|@VERSION@|$${ver}|g" \
 		-e 's|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g' \
 		$(FFI_CRATE)/risk_ffi.pc.in > target/pkgconfig/risk_ffi.pc
 	cd risk-go && PKG_CONFIG_PATH="$(CURDIR)/target/pkgconfig" CGO_LDFLAGS="-Wl,-rpath,$(CURDIR)/target/debug" GOEXPERIMENT=cgocheck2 go test -v -race ./...
 
 go-bench:
-	$(CARGO) build --release -p $(FFI_CRATE)
+	$(CARGO) build --locked --release -p $(FFI_CRATE)
 ifeq ($(UNAME_S),Darwin)
 	ln -sf librisk_ffi.dylib target/release/librisk_ffi.0.1.dylib
 else ifeq ($(UNAME_S),Linux)
 	ln -sf librisk_ffi.so target/release/librisk_ffi.so.0.1
 endif
-	@mkdir -p target/pkgconfig-release
-	@sed -e 's|@PREFIX@|$(CURDIR)|g' \
+	@set -eu; ver=$$($(CARGO) pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
+	test -n "$$ver"; \
+	mkdir -p target/pkg-config-bench; \
+	sed -e 's|@PREFIX@|$(CURDIR)|g' \
 		-e 's|@LIBDIR@|$(CURDIR)/target/release|g' \
 		-e 's|@INCLUDEDIR@|$(CURDIR)/$(FFI_CRATE)/include|g' \
-		-e 's|@VERSION@|0.5.0|g' \
+		-e "s|@VERSION@|$${ver}|g" \
 		-e 's|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g' \
-		$(FFI_CRATE)/risk_ffi.pc.in > target/pkgconfig-release/risk_ffi.pc
-	cd risk-go && PKG_CONFIG_PATH="$(CURDIR)/target/pkgconfig-release" CGO_LDFLAGS="-Wl,-rpath,$(CURDIR)/target/release" go test -bench=. -benchmem -run=^$$ ./...
+		$(FFI_CRATE)/risk_ffi.pc.in > target/pkg-config-bench/risk_ffi.pc
+	cd risk-go && PKG_CONFIG_PATH="$(CURDIR)/target/pkg-config-bench" CGO_LDFLAGS="-Wl,-rpath,$(CURDIR)/target/release" go test -bench=. -benchmem -run=^$$ ./...
 
 bench:
 	cargo bench -p risk-rs --all-features --bench core_bench
