@@ -1,0 +1,34 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "risk-rs"
+version = "0.6.0a1"
+description = "Deterministic, sans-I/O pre-trade, portfolio, and quantitative risk engine for Python (backed by risk-rs)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Joaquin Bejar", email = "jb@taunais.com" }]
+requires-python = ">=3.10"
+keywords = ["finance", "risk", "trading", "exchange", "pre-trade", "var", "greeks"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+
+[project.urls]
+Repository = "https://github.com/joaquinbejar/risk-rs"
+
+[tool.maturin]
+python-source = "python"
+module-name = "risk_rs._risk_rs"
+features = ["pyo3/extension-module"]

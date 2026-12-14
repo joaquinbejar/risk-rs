@@ -1,0 +1,27 @@
+[package]
+name = "risk-py"
+version = "0.6.0-alpha.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+authors = ["Joaquin Bejar <jb@taunais.com>"]
+repository = "https://github.com/joaquinbejar/risk-rs"
+description = "Python bindings for risk-rs — deterministic pre-trade, portfolio, and quantitative risk engine"
+
+[lib]
+name = "_risk_rs"
+crate-type = ["cdylib"]
+
+[features]
+default = ["margin"]
+margin = ["risk-portfolio/margin"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
+risk-core = { path = "../risk-core" }
+risk-portfolio = { path = "../risk-portfolio" }
+risk-analytics = { path = "../risk-analytics" }
+rust_decimal = { version = "1.43", default-features = false, features = ["std", "maths"] }
+
+[lints.rust]
+unsafe_code = "deny"

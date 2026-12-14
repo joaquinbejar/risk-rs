@@ -8,7 +8,7 @@ members = [
     "risk-ffi",
     "examples",
 ]
-exclude = ["alloc-tests"]
+exclude = ["alloc-tests", "risk-py"]
 
 [workspace.package]
 version = "0.5.0"
