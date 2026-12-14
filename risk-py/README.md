@@ -21,3 +21,7 @@ verdict = gate.evaluate(
 )
 assert verdict.is_approved()
 ```
+
+## Notes
+
+- `AdmissionGate.create(..., pending_holds=...)` caps `pending_holds` at `1,048,576` (`2**20`, `MAX_PENDING_HOLDS`) in the Python bindings — stricter than `risk-core`'s `2**24 - 1` slot limit — to bound per-gate preallocation; passing a larger value raises `ValueError`.

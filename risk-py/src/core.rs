@@ -4349,6 +4349,12 @@ impl PyHold {
     }
 }
 
+/// Transactional admission gate with RAII-style [`Hold`] reservations.
+///
+/// Note: `AdmissionGate.create(..., pending_holds=...)` enforces a Python binding cap of
+/// `1,048,576` (`2**20`, `MAX_PENDING_HOLDS`) pending holds, which is stricter than
+/// `risk-core`'s `2**24 - 1` slot limit, to bound per-gate preallocation; values above
+/// `1,048,576` raise `ValueError`.
 #[pyclass(name = "AdmissionGate", module = "risk_rs._risk_rs")]
 pub(crate) struct PyAdmissionGate {
     core: GateCore,
@@ -4403,6 +4409,11 @@ impl PyAdmissionGate {
 
 #[pymethods]
 impl PyAdmissionGate {
+    /// Create a new `AdmissionGate` and optional `PrivilegedCap`.
+    ///
+    /// `pending_holds` must be in `1..=1_048_576` (`2**20`, `MAX_PENDING_HOLDS`).
+    /// This Python binding cap is stricter than `risk-core`'s `2**24 - 1` slot limit
+    /// to bound per-gate preallocation; larger values raise `ValueError`.
     #[staticmethod]
     #[pyo3(signature = (
         config,

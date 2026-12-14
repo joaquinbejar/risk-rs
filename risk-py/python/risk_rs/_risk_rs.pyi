@@ -835,6 +835,14 @@ class Hold:
     def __deepcopy__(self, memo: Any) -> NoReturn: ...
 
 class AdmissionGate:
+    """Transactional admission gate with RAII-style ``Hold`` reservations.
+
+    Note: ``pending_holds`` in :meth:`create` is capped at ``1_048_576`` (``2**20``,
+    ``MAX_PENDING_HOLDS``) in the Python bindings — stricter than ``risk-core``'s
+    ``2**24 - 1`` slot limit — to bound per-gate preallocation; larger values raise
+    ``ValueError``.
+    """
+
     gate_id: int
     pending_hold_capacity: int
     pending_hold_count: int
@@ -847,7 +855,14 @@ class AdmissionGate:
         accounts: int = 16,
         lines: int = 16,
         orders: Optional[int] = None,
-    ) -> tuple[AdmissionGate, Optional[PrivilegedCap]]: ...
+    ) -> tuple[AdmissionGate, Optional[PrivilegedCap]]:
+        """Create a new ``AdmissionGate`` and optional ``PrivilegedCap``.
+
+        ``pending_holds`` must be in ``1..=1_048_576`` (``2**20``, ``MAX_PENDING_HOLDS``);
+        this binding cap is stricter than ``risk-core``'s ``2**24 - 1`` slot limit and
+        raises ``ValueError`` if exceeded.
+        """
+        ...
     def close(self) -> None: ...
     def hierarchy_set_scope_limits(
         self, scope: ScopeKey, limits: ScopeLimits
