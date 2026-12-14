@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "risk-analytics"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "libm",
  "thiserror",
@@ -348,14 +348,14 @@ dependencies = [
 
 [[package]]
 name = "risk-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "risk-portfolio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "margin-rs",
  "risk-core",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "risk-py"
-version = "0.6.0-alpha.1"
+version = "0.6.0"
 dependencies = [
  "pyo3",
  "risk-analytics",

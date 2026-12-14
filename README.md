@@ -143,12 +143,39 @@ risk-rs (workspace)
 ├── examples/                      # Runnable integration examples (`risk-examples`, publish = false)
 │   ├── src/bin/                   # 6 end-to-end binaries covering all workspace crates
 │   └── tests/run_all_examples.rs  # Integration test harness running every example binary
+├── risk-ffi/                      # Stable C11 ABI (`0.1`) shared/static library (`librisk_ffi`, `risk.h`)
+│   ├── include/risk.h             # Auto-generated C11 header (`cbindgen`)
+│   ├── src/                       # FFI bindings (`unsafe_op_in_unsafe_fn` / `undocumented_unsafe_blocks` denied)
+│   ├── risk_ffi.pc.in             # `pkg-config` template
+│   └── tests/c/test_abi.c         # C11 ABI suite (ASan + UBSan)
+├── risk-cpp/                      # Header-only C++20 RAII wrapper (`-fno-exceptions -fno-rtti`)
+│   ├── include/risk.hpp           # Move-only handles, `Result<T>`, `Status`, `U128` / `I128`
+│   └── tests/test_cpp.cpp         # C++20 ABI & RAII test suite (ASan + UBSan)
+├── risk-go/                       # Zero-allocation Go module (`github.com/joaquinbejar/risk-rs/risk-go`)
+│   ├── go.mod                     # Go 1.22+ CGo module over `risk-ffi` (`pkg-config: risk_ffi`)
+│   └── *.go / risk_go_shims.h     # Idempotent `Close()` handles, `AdmissionScratch`, TLS errors
+├── risk-py/                       # Python bindings (`risk-rs` / `import risk_rs`, excluded from Cargo workspace)
+│   ├── pyproject.toml             # Maturin + PyO3 `0.30` (`abi3-py310`, Python `>=3.10`)
+│   ├── python/risk_rs/            # Typed package + `.pyi` stubs (`py.typed`)
+│   ├── src/                       # `core`, `portfolio` (`margin`), and `analytics` bindings
+│   └── tests/                     # `pytest` + `mypy` suites
 ├── alloc-tests/                   # Excluded zero-heap-allocation counting GlobalAlloc verification crate
 ├── rules/global_rules.md          # Mandatory workspace architecture, determinism, and lint rules
 ├── scripts/check_public_hygiene.sh
 ├── CHANGELOG.md
 └── CONTRIBUTING.md
 ```
+
+### Workspace Crates
+
+| Crate / Module | Role | Unsafe Policy | Published Target |
+|---|---|---|---|
+| `risk-core` | Deterministic integer pre-trade, rate-limit, kill-switch, incremental/scenario caches, and `AdmissionGate` | `#![forbid(unsafe_code)]` | crates.io |
+| `risk-portfolio` | Unit-typed `Decimal` `PortfolioGreeks`, OI/DTL/venue checks, `StressEngine`, and `MarginRsOracle` | `#![forbid(unsafe_code)]` | crates.io |
+| `risk-analytics` | Standalone `libm`-pinned covariance, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity | `#![forbid(unsafe_code)]` | crates.io |
+| `risk-rs` | Unified facade crate re-exporting all Rust subsystems and `risk_rs::prelude::*` | `#![forbid(unsafe_code)]` | crates.io |
+| `risk-ffi` | Stable C11 ABI (`0.1`) bindings (`cdylib`, `staticlib`, `rlib`) exposing `risk-core` | `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"` | crates.io + `librisk_ffi` |
+| `risk-examples` | Runnable end-to-end integration examples (`publish = false`) | `#![forbid(unsafe_code)]` | — |
 
 ### Feature Flags (`risk-rs`)
 
@@ -165,10 +192,10 @@ Add `risk-rs` to your `Cargo.toml` (minimal integer core or with optional module
 ```toml
 [dependencies]
 # Minimal zero-float integer core (risk-core + thiserror only)
-risk-rs = "0.5"
+risk-rs = "0.6"
 
 # Or enable Greeks, stress testing, margin-rs oracle, analytics, and serde
-# risk-rs = { version = "0.5", features = ["serde", "margin", "analytics"] }
+# risk-rs = { version = "0.6", features = ["serde", "margin", "analytics"] }
 ```
 
 ### Crates.io Publish Order
@@ -176,12 +203,12 @@ risk-rs = "0.5"
 When releasing workspace crates to crates.io, publish in topological dependency order:
 
 1. `risk-core`
-2. `risk-portfolio` and `risk-analytics` (independent of each other; `risk-portfolio` depends on `risk-core`)
-3. `risk-rs` (facade re-exporting all workspace crates)
+2. `risk-portfolio`, `risk-analytics`, and `risk-ffi` (`risk-portfolio` and `risk-ffi` depend on `risk-core`; `risk-analytics` is standalone)
+3. `risk-rs` (facade re-exporting `risk-core`, `risk-portfolio`, and `risk-analytics`)
 
 ## Status
 
-`risk-rs` is currently at **`v0.5.0`** (Rust Edition **2024**, MSRV **`1.90`**). All library crates enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`; `risk-core`, `risk-portfolio`, and `risk-rs` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, package-tarball, and rustdoc gates verified.
+`risk-rs` is currently at **`v0.6.0`** (Rust Edition **2024**, MSRV **`1.90`**). All pure-Rust library crates (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]` (while `risk-ffi` enforces `missing_docs = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`, and `undocumented_unsafe_blocks = "deny"` at its `extern "C"` boundary); `risk-core`, `risk-portfolio`, `risk-rs`, and `risk-ffi` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, package-tarball, rustdoc, and polyglot (`ffi-header-check`, `c-test`, `cpp-test`, `go-test`, `py-check`) gates verified.
 
 ## Quick Start
 
@@ -393,6 +420,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Polyglot Bindings (C11, C++20, Go, Python)
+
+`risk-rs` provides first-class bindings for C, C++, Go, and Python backed directly by the Rust workspace:
+
+| Binding | Directory | ABI / Runtime | Exposed Scope | Key Guarantees |
+|---|---|---|---|---|
+| **C11 (`risk-ffi`)** | [`risk-ffi/`](risk-ffi) | C11 ABI `0.1` (`librisk_ffi`, `risk.h`, `risk_ffi.pc.in`) | `risk-core` (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `RiskMonitor`, `DenseScenarioCache`, rate limiters, `BorrowTracker`, `LuldBreaker`) | `catch_unwind` + handle poisoning, `risk_u128_t`/`risk_i128_t`, zero hot-path allocations |
+| **C++20 (`risk-cpp`)** | [`risk-cpp/`](risk-cpp) | Header-only (`risk.hpp`, `-std=c++20 -fno-exceptions -fno-rtti`) | C11 ABI `0.1` via RAII wrappers | Move-only handles, `risk::Result<T>` / `risk::Status`, `risk::U128` / `risk::I128` |
+| **Go (`risk-go`)** | [`risk-go/`](risk-go) | Go `1.22+` CGo (`pkg-config: risk_ffi`) | C11 ABI `0.1` | `sync.Once` ABI guard, idempotent `Close()`, TLS error capture, `AdmissionScratch` (0 hot-path Go allocs) |
+| **Python (`risk-py`)** | [`risk-py/`](risk-py) | Python `>=3.10` (`PyO3 0.30` `abi3-py310` + `maturin`) | `risk-core`, `risk-portfolio` (`margin`), `risk-analytics` | `risk-rs` package (`import risk_rs`), `.pyi` type stubs (`py.typed`), `pytest` + `mypy` verified |
+
+### C11 (`risk-ffi`) & C++20 (`risk-cpp`)
+
+Build `librisk_ffi` (static and shared library) and include [`risk-ffi/include/risk.h`](risk-ffi/include/risk.h) for C11 or [`risk-cpp/include/risk.hpp`](risk-cpp/include/risk.hpp) for zero-exception C++20:
+
+```sh
+cargo build --release -p risk-ffi
+clang++ -std=c++20 -fno-exceptions -fno-rtti -Irisk-ffi/include -Irisk-cpp/include \
+  your_app.cpp target/release/librisk_ffi.a -o your_app
+```
+
+### Go (`risk-go`)
+
+Install the Go module (requires `librisk_ffi` and `risk_ffi.pc` discoverable via `PKG_CONFIG_PATH`):
+
+```sh
+go get github.com/joaquinbejar/risk-rs/risk-go@v0.6.0
+```
+
+See [`risk-go/README.md`](risk-go/README.md) or run `make go-test` from the repository root to verify with `-race` and `GOEXPERIMENT=cgocheck2`.
+
+### Python (`risk-py`)
+
+Install or build the `risk-rs` Python package and import `risk_rs`:
+
+```sh
+cd risk-py && maturin develop --release
+```
+
+```python
+import risk_rs as risk
+
+gate = risk.PreTradeGate()
+gate.set_limits(1, risk.OrderLimits(max_order_qty=10, max_position_abs=20))
+verdict = gate.evaluate(
+    risk.OrderCheckInput(instrument_id=1, side=risk.Side.Buy, qty=5, current_position=0)
+)
+assert verdict.is_approved()
+```
+
+See [`risk-py/README.md`](risk-py/README.md) for details (`pytest` + `mypy` verified via `make py-check`).
+
 ## Performance Analysis
 
 Full per-batch mean latency percentiles (`p50`, `p95`, `p99`, `p99.9`), sustained throughput (`ops/sec`), Criterion point estimates with 95% confidence intervals, memory footprint tables, and methodology live in [**`BENCHMARKS.md`**](BENCHMARKS.md).
@@ -443,7 +522,12 @@ make bench           # Run Criterion microbenchmarks (cargo bench -p risk-rs --a
 make throughput      # Run batched percentile & throughput suite (throughput_bench)
 make alloc-test      # Run the zero-heap-allocation GlobalAlloc verification suite (release)
 make hygiene         # Verify public hygiene (scripts/check_public_hygiene.sh)
-make pre-push        # Run full gate: fmt, clippy, msrv, feature-matrix, test, doc, alloc-test, hygiene, bench-check
+make ffi-header-check # Verify risk-ffi/include/risk.h matches cbindgen output
+make c-test          # Run C11 ABI tests (static + shared) under ASan + UBSan
+make cpp-test        # Run C++20 RAII tests (-fno-exceptions -fno-rtti) under ASan + UBSan
+make go-test         # Run Go CGo tests with -race and GOEXPERIMENT=cgocheck2
+make py-check        # Run Python fmt, clippy, maturin build, pytest, and mypy
+make pre-push        # Run full release gate across Rust, C11, C++20, Go, Python, hygiene, and packaging
 ```
 
 ## Contribution, Governance & Contact

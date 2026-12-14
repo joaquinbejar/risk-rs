@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "risk-rs"
-version = "0.6.0a1"
+version = "0.6.0"
 description = "Deterministic, sans-I/O pre-trade, portfolio, and quantitative risk engine for Python (backed by risk-rs)"
 readme = "README.md"
 license = { text = "MIT" }
