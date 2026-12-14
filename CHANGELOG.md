@@ -7,11 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
 ### Added
 - `CommitOutcome` (`Committed`, `RolledBackStale`, `RolledBackResizeTargetMissing`, `RolledBackDuplicateOrderId`) and `AdmissionGate::commit_with_outcome` to distinguish commit failure causes without changing `try_commit` semantics (`#256`).
 - `RISK_MONITOR_MAX_ACTIONS` and non-allocating `RiskMonitor::{on_equity_update_into, on_trade_pnl_into, on_reject_into, check_deadman_into}` buffer-filling methods with zero-allocation parity coverage (`#257`).
 - `risk-ffi` crate (`C11` ABI `0.1`, auto-generated `risk-ffi/include/risk.h`, `risk_ffi.pc.in`, and `test_abi.c` ASan+UBSan suite) exposing `PreTradeGate`, `HierarchicalGate`, `AdmissionGate`/`PrivilegedCap`, `RiskMonitor`, `DenseScenarioCache`, rate limiters, `BorrowTracker`, and `LuldBreaker` with portable `risk_u128_t`/`risk_i128_t`, fail-closed `ScopeExposureView`, handle poisoning, and zero hot-path heap allocations (`#258`).
 - `risk-cpp` header-only C++20 wrapper (`risk-cpp/include/risk.hpp`, compiled with `-std=c++20 -fno-exceptions -fno-rtti`) providing move-only RAII handles, `Result<T>` / `Status`, and `U128` / `I128` helpers (`#258`).
+- `risk-py` Python bindings (`risk-rs` package / `import risk_rs`) via PyO3 `0.30` (`abi3-py310`, Python `>=3.10`) and maturin exposing `risk-core`, `risk-portfolio` (`margin`), and `risk-analytics`, complete with `.pyi` type stubs (`py.typed`) and `pytest` / `mypy` verification (`#259`).
+- `risk-go` Go module (`github.com/joaquinbejar/risk-rs/risk-go`, Go `1.22+`) via CGo over `risk-ffi` C11 ABI `0.1`, featuring an ABI `0.1` `sync.Once` check, copy-safe idempotent `Close()` handles, same-call TLS error capture, and zero Go heap allocations on hot paths (`GOEXPERIMENT=cgocheck2` and `-race` verified, `#260`).
 
 ## [0.5.0] - 2026-12-12
 
@@ -51,3 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Initial public release of deterministic pre-trade risk primitives, sliding-window rate limiters, scaled token bucket, and kill-switch monitoring.
+
+[Unreleased]: https://github.com/joaquinbejar/risk-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.4.2...v0.5.0
+[0.4.2]: https://github.com/joaquinbejar/risk-rs/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/joaquinbejar/risk-rs/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/joaquinbejar/risk-rs/releases/tag/v0.4.0
+[0.1.0]: https://github.com/joaquinbejar/risk-rs/releases/tag/v0.1.0
