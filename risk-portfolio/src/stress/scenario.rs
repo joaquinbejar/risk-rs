@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use risk_core::{InstrumentId, UnderlyingId};
+use risk_core::{InstrumentId, RiskError, UnderlyingId};
 use rust_decimal::Decimal;
 
 use crate::greeks::UnitGreeks;
@@ -27,6 +27,53 @@ pub struct StressScenario {
     pub underlying_shocks: BTreeMap<UnderlyingId, UnderlyingShock>,
     /// Optional exact full-revaluation instrument prices `V_i(s)` supplied by host pricer.
     pub full_repriced_values: BTreeMap<InstrumentId, Decimal>,
+}
+
+impl StressScenario {
+    /// Builds the joint grid of every spot return with every volatility shift, applied at once to
+    /// all `underlyings`.
+    ///
+    /// Scenario IDs are consecutive from `first_scenario_id`; the volatility shift varies fastest.
+    /// `full_repriced_values` is left empty for the caller to fill.
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidInput`] when an argument list is empty or a spot return is
+    /// below `-1`, and [`RiskError::ArithmeticOverflow`] when the IDs overflow.
+    pub fn joint_spot_vol_grid(
+        first_scenario_id: u64,
+        underlyings: &[UnderlyingId],
+        spot_returns: &[Decimal],
+        vol_point_shifts: &[Decimal],
+    ) -> Result<Vec<Self>, RiskError> {
+        if underlyings.is_empty() || spot_returns.is_empty() || vol_point_shifts.is_empty() {
+            return Err(RiskError::InvalidInput(
+                "joint stress grid requires underlyings, spot returns, and vol shifts",
+            ));
+        }
+        if spot_returns.iter().any(|r| *r < Decimal::NEGATIVE_ONE) {
+            return Err(RiskError::InvalidInput(
+                "joint stress grid spot return cannot be below -1",
+            ));
+        }
+        let mut grid = Vec::new();
+        let mut next_id = Some(first_scenario_id);
+        for &spot_return in spot_returns {
+            for &vol_point_shift in vol_point_shifts {
+                let scenario_id = next_id.ok_or(RiskError::ArithmeticOverflow)?;
+                let shock = UnderlyingShock {
+                    spot_return,
+                    vol_point_shift,
+                };
+                grid.push(Self {
+                    scenario_id,
+                    underlying_shocks: underlyings.iter().map(|&u| (u, shock)).collect(),
+                    full_repriced_values: BTreeMap::new(),
+                });
+                next_id = scenario_id.checked_add(1);
+            }
+        }
+        Ok(grid)
+    }
 }
 
 /// Derivative position evaluated across stress grids.

@@ -634,6 +634,10 @@ pub fn ledoit_wolf_scaled_identity(
 
 /// Ledoit-Wolf shrinkage toward the constant-correlation target matrix `F` (ADR 0005 §4.1).
 ///
+/// The shrinkage intensity is `max(0, min((pi - rho) / gamma / T, 1))` as derived in Ledoit & Wolf
+/// (2004), "Honey, I Shrunk the Sample Covariance Matrix", including the covariance term `rho`
+/// between the sample entries and the estimated target.
+///
 /// Verifies average correlation `r_bar` lies in the PD region `(-1/(N-1), 1)`; if outside
 /// or numerically ill-conditioned, applies [`project_psd_jacobi`] so output is guaranteed PSD/PD.
 ///
@@ -695,26 +699,49 @@ pub fn ledoit_wolf_constant_correlation(
         }
     }
 
+    // Estimators of Ledoit & Wolf (2004), Appendix B, all sharing the common 1/T factor:
+    //   pi  = sum_ij AsyVar(s_ij)
+    //   rho = sum_i pi_ii
+    //       + sum_{i != j} (r_bar / 2) * (sqrt(s_jj/s_ii) * theta_ii,ij + sqrt(s_ii/s_jj) * theta_jj,ij)
+    //   theta_kk,ij = (1/T) * sum_t ((y_kt - m_k)^2 - s_kk) * ((y_it - m_i) * (y_jt - m_j) - s_ij)
+    // The diagonal of pi cancels against the diagonal of rho, so only i < j terms are accumulated.
     let t = t_obs as f64;
-    let mut pi_sum = 0.0_f64;
+    let mut pi_off_sum = 0.0_f64;
+    let mut rho_off_sum = 0.0_f64;
+    let mut dev = vec![0.0_f64; n_assets];
+    let mut rel_var_dev = vec![0.0_f64; n_assets];
     for obs in 0..t_obs {
         let row = &returns_row_major[obs * n_assets..(obs + 1) * n_assets];
         for i in 0..n_assets {
             let di = row[i] - means[i];
-            let d_diag = di * di - sample_mle.get(i, i);
-            pi_sum += d_diag * d_diag;
+            let s_ii = sample_mle.get(i, i);
+            dev[i] = di;
+            rel_var_dev[i] = (di * di - s_ii) / s_ii;
+        }
+        for i in 0..n_assets {
             for j in (i + 1)..n_assets {
-                let dj = row[j] - means[j];
-                let d_off = di * dj - sample_mle.get(i, j);
-                pi_sum += 2.0 * (d_off * d_off);
+                let d_off = dev[i] * dev[j] - sample_mle.get(i, j);
+                pi_off_sum += 2.0 * (d_off * d_off);
+                // Uses sqrt(s_jj / s_ii) == vol_i * vol_j / s_ii.
+                rho_off_sum += vols[i] * vols[j] * d_off * (rel_var_dev[i] + rel_var_dev[j]);
             }
         }
     }
-    let pi_hat = pi_sum / (t * t);
-    let delta = if gamma_hat <= 0.0 {
+    let kappa_over_t = (pi_off_sum - r_bar * rho_off_sum) / (t * t);
+
+    // The target equals the sample matrix up to rounding when every pairwise correlation is the
+    // same (always for N = 2): intensity is then irrelevant and reported as full shrinkage.
+    let mut sample_sq = 0.0_f64;
+    for i in 0..n_assets {
+        for j in 0..n_assets {
+            let s_ij = sample_mle.get(i, j);
+            sample_sq += s_ij * s_ij;
+        }
+    }
+    let delta = if gamma_hat <= 1.0e-24 * sample_sq {
         1.0
     } else {
-        (pi_hat / gamma_hat).clamp(0.0, 1.0)
+        (kappa_over_t / gamma_hat).clamp(0.0, 1.0)
     };
 
     let mut shrunk = vec![0.0_f64; n_assets * n_assets];

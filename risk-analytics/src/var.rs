@@ -297,7 +297,7 @@ pub fn cornish_fisher_var(
 }
 
 #[inline]
-fn tail_count(m: usize, alpha: f64) -> usize {
+pub(crate) fn tail_count(m: usize, alpha: f64) -> usize {
     let tail_exact = (1.0 - alpha) * (m as f64);
     let k = libm::floor(tail_exact + 1.0e-12) as usize;
     k.clamp(1, m)
@@ -413,8 +413,120 @@ pub fn historical_var_es(
     })
 }
 
+/// Default number of leading observations that seed the EWMA variance in
+/// [`filtered_historical_var_es`] (capped at half of the available history).
+pub const FHS_DEFAULT_WARMUP_OBS: usize = 20;
+
+/// Smallest EWMA variance used to standardize a return.
+const FHS_VARIANCE_FLOOR: f64 = 1.0e-12;
+
+fn mean_square_column(
+    returns_row_major: &[f64],
+    n_assets: usize,
+    col: usize,
+    rows: usize,
+) -> Result<f64, AnalyticsError> {
+    let mut sum = 0.0_f64;
+    for t in 0..rows {
+        let r = returns_row_major[t * n_assets + col];
+        sum += r * r;
+    }
+    let mean_sq = sum / (rows as f64);
+    if !mean_sq.is_finite() {
+        return Err(AnalyticsError::NonFiniteResult(
+            "FHS initial EWMA variance overflowed to non-finite value",
+        ));
+    }
+    Ok(mean_sq)
+}
+
+/// Rescales each return column to its current EWMA volatility and returns the filtered panel of
+/// `(t_obs - warmup_obs) * n_assets` row-major values, oldest row first.
+///
+/// For every column:
+///
+/// - The variance is seeded with the mean squared return of the first `warmup_obs` rows. Those
+///   rows only seed the filter and are **not** part of the output. If that seed is below `1e-12`
+///   (for example, a column that did not move during the warm-up), the mean squared return of the
+///   whole history is used instead, so that the first ordinary move is not scaled by the floor.
+/// - Each remaining return is divided by the volatility forecast made from earlier rows only.
+/// - The current volatility includes the latest return.
+///
+/// Combine it with [`historical_full_reval_var_es`](crate::reval::historical_full_reval_var_es)
+/// or use [`filtered_historical_full_reval_var_es`](crate::reval::filtered_historical_full_reval_var_es)
+/// for non-linear portfolios.
+///
+/// # Errors
+/// Returns [`AnalyticsError::InvalidInput`] when dimensions mismatch, `decay_lambda` is outside
+/// `(0.0, 1.0)`, `warmup_obs` is `0` or leaves no observation, or an input is non-finite, and
+/// [`AnalyticsError::NonFiniteResult`] when a variance or a rescaled return overflows.
+pub fn filtered_historical_returns(
+    returns_row_major: &[f64],
+    t_obs: usize,
+    n_assets: usize,
+    decay_lambda: f64,
+    warmup_obs: usize,
+) -> Result<Vec<f64>, AnalyticsError> {
+    if t_obs < 2 || n_assets == 0 || t_obs.checked_mul(n_assets) != Some(returns_row_major.len()) {
+        return Err(AnalyticsError::InvalidInput(
+            "FHS requires T >= 2 and matching dimensions",
+        ));
+    }
+    if !decay_lambda.is_finite() || decay_lambda <= 0.0 || decay_lambda >= 1.0 {
+        return Err(AnalyticsError::InvalidInput(
+            "FHS EWMA decay_lambda must lie in (0.0, 1.0)",
+        ));
+    }
+    if warmup_obs == 0 || warmup_obs >= t_obs {
+        return Err(AnalyticsError::InvalidInput(
+            "FHS warmup_obs must satisfy 1 <= warmup_obs < t_obs",
+        ));
+    }
+    for &x in returns_row_major {
+        if !x.is_finite() {
+            return Err(AnalyticsError::InvalidInput("non-finite FHS input"));
+        }
+    }
+
+    let one_minus_l = 1.0 - decay_lambda;
+    let out_rows = t_obs - warmup_obs;
+    let mut filtered = vec![0.0_f64; out_rows * n_assets];
+    for j in 0..n_assets {
+        let mut seed = mean_square_column(returns_row_major, n_assets, j, warmup_obs)?;
+        if seed < FHS_VARIANCE_FLOOR {
+            seed = mean_square_column(returns_row_major, n_assets, j, t_obs)?;
+        }
+        let mut variance = seed.max(FHS_VARIANCE_FLOOR);
+        for k in 0..out_rows {
+            let r = returns_row_major[(warmup_obs + k) * n_assets + j];
+            filtered[k * n_assets + j] = r / libm::sqrt(variance);
+            variance = (decay_lambda * variance + one_minus_l * (r * r)).max(FHS_VARIANCE_FLOOR);
+            if !variance.is_finite() {
+                return Err(AnalyticsError::NonFiniteResult(
+                    "FHS EWMA variance overflowed to non-finite value",
+                ));
+            }
+        }
+        let current_vol = libm::sqrt(variance);
+        for k in 0..out_rows {
+            let val = filtered[k * n_assets + j] * current_vol;
+            if !val.is_finite() {
+                return Err(AnalyticsError::NonFiniteResult(
+                    "FHS rescaled return overflowed to non-finite value",
+                ));
+            }
+            filtered[k * n_assets + j] = val;
+        }
+    }
+    Ok(filtered)
+}
+
 /// Filtered Historical Simulation (FHS): rescales historical standardized innovations by
 /// current EWMA volatility ratio before computing Historical Simulation VaR/ES.
+///
+/// Uses a warm-up of `min(FHS_DEFAULT_WARMUP_OBS, t_obs / 2)` observations; use
+/// [`filtered_historical_var_es_with_warmup`] to choose it. See [`filtered_historical_returns`]
+/// for the filter.
 ///
 /// # Errors
 /// Returns [`AnalyticsError`] when EWMA decay `lambda`, return history, or weights are invalid,
@@ -428,81 +540,46 @@ pub fn filtered_historical_var_es(
     decay_lambda: f64,
     fd_eps: f64,
 ) -> Result<EmpiricalTailReport, AnalyticsError> {
-    if t_obs < 2
-        || n_assets == 0
-        || t_obs.checked_mul(n_assets) != Some(returns_row_major.len())
-        || weights.len() != n_assets
-    {
-        return Err(AnalyticsError::InvalidInput(
-            "FHS requires T >= 2 and matching dimensions",
-        ));
-    }
-    if !decay_lambda.is_finite() || decay_lambda <= 0.0 || decay_lambda >= 1.0 {
-        return Err(AnalyticsError::InvalidInput(
-            "FHS EWMA decay_lambda must lie in (0.0, 1.0)",
-        ));
-    }
-    if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 || !fd_eps.is_finite() || fd_eps <= 0.0 {
-        return Err(AnalyticsError::InvalidInput(
-            "alpha must be in (0, 1) and fd_eps > 0",
-        ));
-    }
-    for &x in returns_row_major.iter().chain(weights.iter()) {
-        if !x.is_finite() {
-            return Err(AnalyticsError::InvalidInput("non-finite FHS input"));
-        }
-    }
-    let one_minus_l = 1.0 - decay_lambda;
-    let mut vars_t = vec![0.0_f64; t_obs * n_assets];
-    for j in 0..n_assets {
-        let r0 = returns_row_major[j];
-        let v0 = (r0 * r0).max(1.0e-12);
-        if !v0.is_finite() {
-            return Err(AnalyticsError::NonFiniteResult(
-                "FHS initial EWMA variance overflowed to non-finite value",
-            ));
-        }
-        vars_t[j] = v0;
-    }
-    for t in 1..t_obs {
-        for j in 0..n_assets {
-            let prev = vars_t[(t - 1) * n_assets + j];
-            let r_prev = returns_row_major[(t - 1) * n_assets + j];
-            let next = (decay_lambda * prev + one_minus_l * (r_prev * r_prev)).max(1.0e-12);
-            if !next.is_finite() {
-                return Err(AnalyticsError::NonFiniteResult(
-                    "FHS EWMA variance overflowed to non-finite value",
-                ));
-            }
-            vars_t[t * n_assets + j] = next;
-        }
-    }
-    let mut current_vol = Vec::with_capacity(n_assets);
-    for j in 0..n_assets {
-        let vol = libm::sqrt(vars_t[(t_obs - 1) * n_assets + j]);
-        if !vol.is_finite() {
-            return Err(AnalyticsError::NonFiniteResult(
-                "FHS current volatility is non-finite",
-            ));
-        }
-        current_vol.push(vol);
-    }
+    filtered_historical_var_es_with_warmup(
+        returns_row_major,
+        t_obs,
+        n_assets,
+        weights,
+        alpha,
+        decay_lambda,
+        FHS_DEFAULT_WARMUP_OBS.min(t_obs / 2),
+        fd_eps,
+    )
+}
 
-    let mut rescaled = vec![0.0_f64; t_obs * n_assets];
-    for t in 0..t_obs {
-        for j in 0..n_assets {
-            let sig_t = libm::sqrt(vars_t[t * n_assets + j]);
-            let r = returns_row_major[t * n_assets + j];
-            let val = (r / sig_t) * current_vol[j];
-            if !sig_t.is_finite() || !val.is_finite() {
-                return Err(AnalyticsError::NonFiniteResult(
-                    "FHS rescaled return overflowed to non-finite value",
-                ));
-            }
-            rescaled[t * n_assets + j] = val;
-        }
-    }
-    historical_var_es(&rescaled, t_obs, n_assets, weights, alpha, fd_eps)
+/// [`filtered_historical_var_es`] with an explicit warm-up of `warmup_obs` observations.
+///
+/// The warm-up rows only seed the variance: VaR and ES are computed over the remaining
+/// `t_obs - warmup_obs` rows.
+///
+/// # Errors
+/// Same conditions as [`filtered_historical_returns`] and [`historical_var_es`].
+#[allow(clippy::too_many_arguments)]
+pub fn filtered_historical_var_es_with_warmup(
+    returns_row_major: &[f64],
+    t_obs: usize,
+    n_assets: usize,
+    weights: &[f64],
+    alpha: f64,
+    decay_lambda: f64,
+    warmup_obs: usize,
+    fd_eps: f64,
+) -> Result<EmpiricalTailReport, AnalyticsError> {
+    let filtered =
+        filtered_historical_returns(returns_row_major, t_obs, n_assets, decay_lambda, warmup_obs)?;
+    historical_var_es(
+        &filtered,
+        t_obs - warmup_obs,
+        n_assets,
+        weights,
+        alpha,
+        fd_eps,
+    )
 }
 
 /// Seeded antithetic Monte Carlo VaR & ES supporting either linear covariance paths or

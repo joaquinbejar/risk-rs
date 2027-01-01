@@ -29,9 +29,11 @@ A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, 
   - Flat stride-`S` `DenseScenarioCache` supporting `O(S)` incremental `apply_leg_delta` / `apply_order_delta` / `evaluate_candidate_delta` and `evaluate_portfolio_b`.
 - **Unit-Typed Portfolio Greeks & Stress Engine (`feature = "decimal"`)**:
   - Unit-typed `Decimal` sensitivities (`Delta`, `Gamma`, `VegaPerVolPoint`, `ThetaPerDay`, `RhoPerRatePoint`, `Vanna`, `Volga`), `ExpiryBucket` term-structure attribution, `PortfolioGreeks`, OI/DTL/venue concentration checks (`check_oi_concentration`, `check_days_to_liquidate`, `check_venue_exposure`), and `StressEngine` supporting exact full revaluation and 2nd-order Taylor expansion across `StressScenario` grids.
+  - `PerUnderlyingGreeksLimits` with separate caps on net short gamma and vega, `StressMode::{RequireShocks, Strict}` to reject incomplete scenarios, joint spot and volatility grids (`StressScenario::joint_spot_vol_grid`), and an opt-in stress budget exemption for orders that lower the worst loss (`check_stress_budget_allowing_reduction`).
+  - `largest_tradable_quantity`: largest quantity on a (min, step) grid at which every caller-supplied budget holds, revalued at each quantity without assuming monotonic risk, and reporting the binding budget.
 - **Quantitative & Tail-Risk Analytics (`feature = "analytics"`)**:
   - All floating-point code is isolated strictly in the `risk-analytics` crate using pinned `libm` transcendentals, banning `f64::mul_add` (FMA) and non-deterministic parallel reductions.
-  - Provides `sample_covariance`, `ewma_covariance`, `ledoit_wolf_scaled_identity`, `ledoit_wolf_constant_correlation`, `project_psd_jacobi`, `cholesky_lower`, `parametric_var_es`, `cornish_fisher_var` (with Maillard monotonicity guard), `historical_var_es`, `filtered_historical_var_es`, seeded antithetic `monte_carlo_var_es` (`Xoshiro256PlusPlus` / `SplitMix64` + `FullRevalPricer`), `fit_gpd_pot` / `evt_var_es`, `compute_drawdown_metrics`, `kelly_weights`, `volatility_target_scale`, and `risk_parity_weights`.
+  - Provides `sample_covariance`, `ewma_covariance`, `ledoit_wolf_scaled_identity`, `ledoit_wolf_constant_correlation`, `project_psd_jacobi`, `cholesky_lower`, `parametric_var_es`, `cornish_fisher_var` (with Maillard monotonicity guard), `historical_var_es`, `filtered_historical_var_es` (explicit warm-up through `filtered_historical_var_es_with_warmup`), full-repricing `historical_full_reval_var_es` / `filtered_historical_full_reval_var_es` with component ES, seeded antithetic `monte_carlo_var_es` (`Xoshiro256PlusPlus` / `SplitMix64` + `FullRevalPricer`), `fit_gpd_pot` / `evt_var_es`, `compute_drawdown_metrics`, `kelly_weights`, `volatility_target_scale`, and `risk_parity_weights`.
 
 ## Design Goals
 
@@ -97,9 +99,9 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 
 | Feature | Module(s) | Key Types & Functions |
 |---|---|---|
-| `decimal` | `greeks`, `stress` | `PortfolioGreeks`, `UnitGreeks` (`Delta`, `Gamma`, `VegaPerVolPoint`, `ThetaPerDay`, `RhoPerRatePoint`, `Vanna`, `Volga`), `ExpiryBucket`, `GreeksLimits`, `check_oi_concentration`, `check_days_to_liquidate`, `check_venue_exposure`, `StressEngine`, `StressScenario`, `StressReport` |
+| `decimal` | `greeks`, `stress`, `sizing` | `PortfolioGreeks`, `UnitGreeks` (`Delta`, `Gamma`, `VegaPerVolPoint`, `ThetaPerDay`, `RhoPerRatePoint`, `Vanna`, `Volga`), `ExpiryBucket`, `GreeksLimits`, `check_oi_concentration`, `check_days_to_liquidate`, `check_venue_exposure`, `StressEngine`, `StressScenario`, `StressReport`, `StressMode`, `PerUnderlyingGreeksLimits`, `largest_tradable_quantity` |
 | `margin` | `margin_adapter` *(implies `decimal`)* | `MarginRsOracle` bridging `margin-rs` (`TieredLinearIm`) with `U768` wide arithmetic for differential testing and out-of-domain fallback |
-| `analytics` | `analytics::{cov, var, tail, sizing, rng}` | `CovarianceMatrix`, `sample_covariance`, `ewma_covariance`, `ledoit_wolf_scaled_identity`, `ledoit_wolf_constant_correlation`, `project_psd_jacobi`, `cholesky_lower`, `parametric_var_es`, `cornish_fisher_var`, `historical_var_es`, `filtered_historical_var_es`, `monte_carlo_var_es`, `FullRevalPricer`, `fit_gpd_pot`, `evt_var_es`, `compute_drawdown_metrics`, `kelly_weights`, `risk_parity_weights`, `volatility_target_scale`, `SplitMix64`, `Xoshiro256PlusPlus` |
+| `analytics` | `analytics::{cov, var, reval, tail, sizing, rng}` | `CovarianceMatrix`, `sample_covariance`, `ewma_covariance`, `ledoit_wolf_scaled_identity`, `ledoit_wolf_constant_correlation`, `project_psd_jacobi`, `cholesky_lower`, `parametric_var_es`, `cornish_fisher_var`, `historical_var_es`, `filtered_historical_var_es`, `monte_carlo_var_es`, `FullRevalPricer`, `historical_full_reval_var_es`, `filtered_historical_full_reval_var_es`, `PositionRevalPricer`, `RevalPortfolio`, `fit_gpd_pot`, `evt_var_es`, `compute_drawdown_metrics`, `kelly_weights`, `risk_parity_weights`, `volatility_target_scale`, `SplitMix64`, `Xoshiro256PlusPlus` |
 
 ## Workspace & Crate Architecture
 
@@ -122,7 +124,8 @@ risk-rs (workspace)
 │       ├── lib.rs                 # Crate root (float_arithmetic = "deny")
 │       ├── prelude.rs             # risk_portfolio::prelude::*
 │       ├── greeks/                # Unit-typed PortfolioGreeks, ExpiryBucket, OI/DTL/venue concentration
-│       ├── stress/                # StressEngine (full reval + 2nd-order Taylor), StressReport
+│       ├── stress/                # StressEngine (full reval + 2nd-order Taylor, strict mode), StressReport
+│       ├── sizing.rs              # Largest tradable quantity within a set of budgets
 │       └── margin_adapter/        # [margin] MarginRsOracle wrapping margin-rs TieredLinearIm + U768
 ├── risk-analytics/                # [analytics] Standalone pinned-libm quantitative & tail-risk estimators
 │   └── src/
@@ -132,6 +135,7 @@ risk-rs (workspace)
 │       ├── rng.rs                 # Deterministic SplitMix64 & Xoshiro256PlusPlus PRNGs
 │       ├── cov.rs                 # Sample, EWMA, Ledoit-Wolf shrinkage, Jacobi PSD projection, Cholesky
 │       ├── var.rs                 # Parametric/Cornish-Fisher/Historical/FHS/Monte Carlo VaR & ES
+│       ├── reval.rs               # Historical / FHS VaR & ES with full repricing and component ES
 │       ├── tail.rs                # EVT (GPD/POT) & Drawdown/Ulcer/Calmar metrics
 │       └── sizing.rs              # Kelly weights, volatility targeting, risk parity
 ├── risk-rs/                       # Facade crate re-exporting all subsystems & unified prelude (`risk_rs::prelude::*`)
@@ -192,10 +196,10 @@ Add `risk-rs` to your `Cargo.toml` (minimal integer core or with optional module
 ```toml
 [dependencies]
 # Minimal zero-float integer core (risk-core + thiserror only)
-risk-rs = "0.6"
+risk-rs = "0.7"
 
 # Or enable Greeks, stress testing, margin-rs oracle, analytics, and serde
-# risk-rs = { version = "0.6", features = ["serde", "margin", "analytics"] }
+# risk-rs = { version = "0.7", features = ["serde", "margin", "analytics"] }
 ```
 
 ### Crates.io Publish Order
@@ -208,7 +212,7 @@ When releasing workspace crates to crates.io, publish in topological dependency 
 
 ## Status
 
-`risk-rs` is currently at **`v0.6.0`** (Rust Edition **2024**, MSRV **`1.90`**). All pure-Rust library crates (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]` (while `risk-ffi` enforces `missing_docs = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`, and `undocumented_unsafe_blocks = "deny"` at its `extern "C"` boundary); `risk-core`, `risk-portfolio`, `risk-rs`, and `risk-ffi` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, package-tarball, rustdoc, and polyglot (`ffi-header-check`, `c-test`, `cpp-test`, `go-test`, `py-check`) gates verified.
+`risk-rs` is currently at **`v0.7.0`** (Rust Edition **2024**, MSRV **`1.90`**). All pure-Rust library crates (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]` (while `risk-ffi` enforces `missing_docs = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`, and `undocumented_unsafe_blocks = "deny"` at its `extern "C"` boundary); `risk-core`, `risk-portfolio`, `risk-rs`, and `risk-ffi` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, package-tarball, rustdoc, and polyglot (`ffi-header-check`, `c-test`, `cpp-test`, `go-test`, `py-check`) gates verified.
 
 ## Quick Start
 
@@ -446,7 +450,7 @@ clang++ -std=c++20 -fno-exceptions -fno-rtti -Irisk-ffi/include -Irisk-cpp/inclu
 Install the Go module (requires `librisk_ffi` and `risk_ffi.pc` discoverable via `PKG_CONFIG_PATH`):
 
 ```sh
-go get github.com/joaquinbejar/risk-rs/risk-go@v0.6.0
+go get github.com/joaquinbejar/risk-rs/risk-go@v0.7.0
 ```
 
 See [`risk-go/README.md`](risk-go/README.md) or run `make go-test` from the repository root to verify with `-race` and `GOEXPERIMENT=cgocheck2`.

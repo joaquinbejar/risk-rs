@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
+Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).
+
+### Changed
+- `filtered_historical_var_es` uses the first `min(20, t_obs / 2)` observations as a warm-up: they seed the EWMA variance and no longer enter the tail sample, so VaR and ES are computed over the remaining rows.
+- With `feature = "serde"`, `StressEngine` serializes a new `mode` field. Input without it is read as `StressMode::Permissive` in self-describing formats such as JSON; positional binary formats need the data to be written again.
+
+### Fixed
+- `filtered_historical_var_es` no longer starts the variance at the squared first return. A zero first return floored it at `1e-12` and scaled the next move by thousands. A warm-up without movement now falls back to the mean squared return of the whole history.
+- `filtered_historical_var_es` includes the latest return in the current volatility. It stopped one observation earlier.
+- `ledoit_wolf_constant_correlation` computes the intensity as `(pi - rho) / gamma / T`, as in Ledoit & Wolf (2004). The `rho` term was missing and the estimator usually shrank too much.
+
+### Added
+- `historical_full_reval_var_es` and `filtered_historical_full_reval_var_es`: VaR, ES, and component ES with every position repriced in every scenario, through `PositionRevalPricer`, the ready-made `RevalPortfolio` (whose `value_floor` caps the loss of a long option at its value), or any existing `FullRevalPricer` wrapped in `AggregateRevalPricer`.
+- `filtered_historical_var_es_with_warmup` and `filtered_historical_returns` to choose the warm-up and to reuse the filtered panel.
+- `StressMode` (`Permissive` by default, `RequireShocks`, `Strict`), `StressEngine::with_mode`, and `StressEngine::missing_inputs`. The stricter modes return an error when a shock or a repriced value is missing.
+- `StressScenario::joint_spot_vol_grid` for joint spot and volatility shocks.
+- `StressEngine::check_stress_budget_allowing_reduction`: opt-in approval of orders that stay over budget but strictly lower the worst loss of the portfolio.
+- `PerUnderlyingGreeksLimits`, `PortfolioGreeks::evaluate_with_underlying_limits`, and `PortfolioGreeks::underlying_totals`: limits on the net Greeks of each underlying, with separate limits for net short gamma and net short vega.
+- `largest_tradable_quantity`: largest quantity on a (min, step) grid at which every supplied budget holds, and the budgets that prevent a larger one. It does not assume that risk grows with quantity.
+- `RiskMonitor::start_session`, `RiskMonitor::rearm`, and `RiskMonitor::apply_cash_flow`.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
@@ -56,7 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release of deterministic pre-trade risk primitives, sliding-window rate limiters, scaled token bucket, and kill-switch monitoring.
 
-[Unreleased]: https://github.com/joaquinbejar/risk-rs/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/joaquinbejar/risk-rs/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/joaquinbejar/risk-rs/compare/v0.4.1...v0.4.2
