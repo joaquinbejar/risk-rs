@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 use risk_core::{RejectReason, RiskError, UnderlyingId};
 use rust_decimal::Decimal;
 
+use super::mode::StressMode;
 use super::scenario::{StressPosition, StressReport, StressScenario, UnderlyingShock};
 
 /// Evaluates deterministic SPAN/TIMS-style stress scenarios using exact `Decimal` math.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StressEngine {
-    scenarios: Vec<StressScenario>,
+    pub(super) scenarios: Vec<StressScenario>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(super) mode: StressMode,
 }
 
 const DEC_MAX_MANTISSA: u128 = (1_u128 << 96) - 1;
@@ -269,11 +272,14 @@ impl TaylorCoeffs {
 }
 
 impl StressEngine {
-    /// Constructs a [`StressEngine`] from declared scenarios.
+    /// Constructs a [`StressEngine`] from declared scenarios in [`StressMode::Permissive`].
     #[must_use]
     pub fn new(mut scenarios: Vec<StressScenario>) -> Self {
         scenarios.sort_by_key(|s| s.scenario_id);
-        Self { scenarios }
+        Self {
+            scenarios,
+            mode: StressMode::Permissive,
+        }
     }
 
     #[inline]
@@ -486,7 +492,9 @@ impl StressEngine {
     /// Evaluates full stress grid over `positions`.
     ///
     /// # Errors
-    /// Returns [`RiskError`] on invalid inputs or arithmetic overflow.
+    /// Returns [`RiskError`] on invalid inputs or arithmetic overflow, and
+    /// [`RiskError::InvalidInput`] when the [`StressMode`] requires a shock or a repriced value
+    /// that a scenario does not provide (see [`StressEngine::missing_inputs`]).
     pub fn evaluate(&self, positions: &[StressPosition]) -> Result<StressReport, RiskError> {
         // Validate all positions once up front.
         for pos in positions {
@@ -496,6 +504,8 @@ impl StressEngine {
                 ));
             }
         }
+
+        self.require_inputs(positions)?;
 
         let mut report = StressReport::default();
         if self.scenarios.is_empty() {
@@ -746,20 +756,23 @@ impl StressEngine {
         positions_with_candidate: &[StressPosition],
         stress_budget: Decimal,
     ) -> Result<StressReport, RejectReason> {
-        if self.scenarios.is_empty() {
-            return Err(RejectReason::InvalidState);
-        }
-        let report = self
-            .evaluate(positions_with_candidate)
-            .map_err(|err| match err {
-                RiskError::InvalidInput(_) | RiskError::InvalidConfig(_) => {
-                    RejectReason::InvalidState
-                }
-                _ => RejectReason::ArithmeticOverflow,
-            })?;
+        let report = self.evaluate_for_budget(positions_with_candidate)?;
         if report.worst_case_loss > stress_budget {
             return Err(RejectReason::StressBudgetExceeded);
         }
         Ok(report)
+    }
+
+    pub(super) fn evaluate_for_budget(
+        &self,
+        positions: &[StressPosition],
+    ) -> Result<StressReport, RejectReason> {
+        if self.scenarios.is_empty() {
+            return Err(RejectReason::InvalidState);
+        }
+        self.evaluate(positions).map_err(|err| match err {
+            RiskError::InvalidInput(_) | RiskError::InvalidConfig(_) => RejectReason::InvalidState,
+            _ => RejectReason::ArithmeticOverflow,
+        })
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use super::config::{RiskAction, RiskMonitorConfig};
-use crate::types::{KillSwitchActionFilter, KillSwitchMode, TimestampNs};
+use crate::types::{KillSwitchActionFilter, KillSwitchMode, RiskError, TimestampNs};
 
 /// Maximum number of [`RiskAction`]s a single [`RiskMonitor`] trigger can emit
 /// (`[SetKillSwitch, CancelAllResting?, EmitAlert]`).
@@ -159,6 +159,61 @@ impl RiskMonitor {
     #[must_use]
     pub const fn current_mode(&self) -> KillSwitchMode {
         self.current_mode
+    }
+
+    /// Starts a new trading session at `equity`.
+    ///
+    /// Resets the daily-loss baseline, the peak equity, the consecutive-loss count, and the
+    /// recorded rejects. It does **not** change [`current_mode`](Self::current_mode): a tripped
+    /// monitor stays tripped until [`rearm`](Self::rearm). The heartbeat is also kept, so a
+    /// session start never hides a deadman timeout.
+    pub fn start_session(&mut self, equity: i128) {
+        self.session_start_equity = equity;
+        self.peak_equity = equity;
+        self.current_equity = equity;
+        self.consecutive_losses = 0;
+        self.reject_count = 0;
+        self.reject_window.runs.clear();
+        self.reject_window.total = 0;
+    }
+
+    /// Returns a tripped monitor to [`KillSwitchMode::Active`] and returns the action that
+    /// propagates it, or `None` if it was already active.
+    ///
+    /// Thresholds still breached trip again on the next update, so call
+    /// [`start_session`](Self::start_session) first when the baselines must change too.
+    pub fn rearm(&mut self) -> Option<RiskAction> {
+        if self.current_mode == KillSwitchMode::Active {
+            return None;
+        }
+        self.current_mode = KillSwitchMode::Active;
+        Some(RiskAction::SetKillSwitch {
+            scope: self.config.scope,
+            mode: KillSwitchMode::Active,
+        })
+    }
+
+    /// Records a deposit (`amount > 0`) or withdrawal (`amount < 0`) by moving the session start,
+    /// peak, and current equity by `amount`.
+    ///
+    /// Drawdown and daily loss are unchanged: a withdrawal is not a loss and a deposit does not
+    /// hide one. Call it before the first equity update that includes the cash flow.
+    ///
+    /// # Errors
+    /// Returns [`RiskError::ArithmeticOverflow`] and leaves the monitor unchanged on overflow.
+    pub fn apply_cash_flow(&mut self, amount: i128) -> Result<(), RiskError> {
+        let shift = |equity: i128| {
+            equity
+                .checked_add(amount)
+                .ok_or(RiskError::ArithmeticOverflow)
+        };
+        let session_start = shift(self.session_start_equity)?;
+        let peak = shift(self.peak_equity)?;
+        let current = shift(self.current_equity)?;
+        self.session_start_equity = session_start;
+        self.peak_equity = peak;
+        self.current_equity = current;
+        Ok(())
     }
 
     /// Updates equity snapshot, checks drawdown & daily loss triggers, and writes any

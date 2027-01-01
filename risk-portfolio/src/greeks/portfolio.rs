@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use super::types::{ExpiryBucket, GreeksPosition, GreeksTotals, UnitGreeks};
 
 #[cfg(feature = "serde")]
-mod map_as_vec {
+pub(super) mod map_as_vec {
     use std::collections::BTreeMap;
 
     use serde::de::{SeqAccess, Visitor};

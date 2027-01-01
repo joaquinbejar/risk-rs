@@ -27,7 +27,7 @@ pub use risk_core::{admission, gate, incremental, kill_switch, limits, rate_limi
 #[cfg(feature = "margin")]
 pub use risk_portfolio::margin_adapter;
 #[cfg(feature = "decimal")]
-pub use risk_portfolio::{greeks, stress};
+pub use risk_portfolio::{greeks, sizing, stress};
 
 pub use risk_core::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
@@ -50,10 +50,13 @@ pub use risk_core::{
 
 #[cfg(feature = "decimal")]
 pub use risk_portfolio::{
-    Delta, ExpiryBucket, Gamma, GreeksLimits, GreeksPosition, GreeksTotals, PortfolioGreeks,
-    RhoPerRatePoint, StressEngine, StressPosition, StressReport, StressScenario, ThetaPerDay,
+    BudgetUsage, Delta, ExpiryBucket, Gamma, GreeksLimits, GreeksPosition, GreeksTotals,
+    MissingStressInput, PerUnderlyingGreeksLimits, PortfolioGreeks, QuantityGrid, RhoPerRatePoint,
+    SizingBinding, SizingBudget, SizingDecision, StressBudgetApproval, StressEngine, StressMode,
+    StressPosition, StressReport, StressScenario, ThetaPerDay, UnderlyingGreeksLimits,
     UnderlyingShock, UnitGreeks, Vanna, VegaPerVolPoint, VenueExposure, VenueExposureLimits, Volga,
     check_days_to_liquidate, check_oi_concentration, check_venue_exposure,
+    largest_tradable_quantity,
 };
 
 #[cfg(feature = "decimal")]
@@ -64,11 +67,13 @@ pub use risk_portfolio::MarginRsOracle;
 
 #[cfg(feature = "analytics")]
 pub use risk_analytics::{
-    AnalyticsError, CovarianceMatrix, DrawdownMetrics, EmpiricalTailReport, FullRevalPricer,
-    GpdFit, ParametricVarReport, SplitMix64, Xoshiro256PlusPlus, cholesky_lower,
-    compute_drawdown_metrics, cornish_fisher_var, evt_var_es, ewma_covariance,
-    filtered_historical_var_es, fit_gpd_pot, historical_var_es, kelly_weights,
-    ledoit_wolf_constant_correlation, ledoit_wolf_scaled_identity, monte_carlo_var_es,
-    norm_inv_cdf, norm_pdf, parametric_var_es, project_psd_jacobi, risk_parity_weights,
-    sample_covariance, volatility_target_scale,
+    AggregateRevalPricer, AnalyticsError, CovarianceMatrix, DrawdownMetrics, EmpiricalTailReport,
+    FHS_DEFAULT_WARMUP_OBS, FullRevalPricer, FullRevalTailReport, GpdFit, ParametricVarReport,
+    PositionRevalPricer, RevalPortfolio, RevalPosition, SplitMix64, Xoshiro256PlusPlus,
+    cholesky_lower, compute_drawdown_metrics, cornish_fisher_var, evt_var_es, ewma_covariance,
+    filtered_historical_full_reval_var_es, filtered_historical_returns, filtered_historical_var_es,
+    filtered_historical_var_es_with_warmup, fit_gpd_pot, historical_full_reval_var_es,
+    historical_var_es, kelly_weights, ledoit_wolf_constant_correlation,
+    ledoit_wolf_scaled_identity, monte_carlo_var_es, norm_inv_cdf, norm_pdf, parametric_var_es,
+    project_psd_jacobi, risk_parity_weights, sample_covariance, volatility_target_scale,
 };
