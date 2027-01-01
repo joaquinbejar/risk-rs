@@ -1920,7 +1920,7 @@ fn issue219_fused_portfolio_variance_and_parametric_var_release_perf() {
         // (`mat_vec_mul_and_quad_into` sliced block inner loop, stack `sigma_w` for `n <= 256`,
         // and hardware `f64::sqrt` replacing ~101 `libm::sqrt` calls in `parametric_var_es`):
         // - arm64: portfolio_variance 0.88x..1.25x, parametric_var_es 0.96x..1.47x
-        // - x86_64 (pre-fix R27-02 on swarmer03): portfolio_variance 1.31x..1.34x,
+        // - x86_64 Linux (before the fix): portfolio_variance 1.31x..1.34x,
         //   parametric_var_es 2.97x..3.08x (14.2 us vs 6.2 us from `libm::sqrt` + heap alloc);
         //   post-fix removes ~7-8 us of software sqrt + heap alloc + bounds-check overhead.
         // Bounds <= 2.25x (portfolio_variance) and <= 2.60x (parametric_var_es) pass reliably on
