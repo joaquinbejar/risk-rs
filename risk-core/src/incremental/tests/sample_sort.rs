@@ -828,9 +828,9 @@ fn issue171_r17_01_sample_sort_adversarial_strided_periodic_and_depth_guard() {
         // Broken-MSD-skew-fallback detector (< 3.000x after 1 untimed warmup + 11 alternating
         // paired rounds; fallback failure reads > 5x). This is intentionally not a tight
         // relative regression gate — release perf acceptance is gated by native x86_64
-        // paired runs on flumix (~35% headroom above 2.226x on x86_64 flumix 7eda151 full
+        // paired runs on x86_64 Linux (~35% headroom above 2.226x at 7eda151 in the full
         // parallel run 2).
-        // Measured release distributions: arm64 ~1.28x..1.45x; x86_64 flumix up to 2.226x.
+        // Measured release distributions: arm64 ~1.28x..1.45x; x86_64 Linux up to 2.226x.
         assert!(
             med_ratio < 3_000,
             "R19-P03 MSD skew fallback failed: paired_med_ratio={:.3}x >= 3.000x",
@@ -3169,7 +3169,7 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
             // #210 / #236 / #250: pair64w 12,289 vs 8,192 per-key ratio must stay <= 1.350x
             // (matching `pair64w 8,192 -> 8,193`, because `8,192` uses `sort_leaf_radix_wide_mark`
             // while `12,289` enters multibucket Eytzinger `u128_u64` + 64 leaf passes).
-            // Measured release medians: arm64 ~0.806x..0.810x; x86_64 (swarmer03, R27-02) 1.214x..1.259x.
+            // Measured release medians: arm64 ~0.806x..0.810x; x86_64 Linux 1.214x..1.259x.
             {
                 let mut lo_ent = prep_shape("pair64w", 8_192);
                 let mut hi_ent = prep_shape("pair64w", 12_289);
@@ -3277,7 +3277,7 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
             // 4-bucket multibucket (`8,193..=12,288`) step (~10% headroom above `1.364x` on x86_64):
             // - arm64: outl20 1.201x..1.277x / 0.991x..1.026x, outl30 1.233x..1.266x / 0.960x..1.009x,
             //   outlier 0.827x..0.830x / 0.966x..0.982x;
-            // - x86_64 (flumix aecfbf9, full parallel run 2): outl20 n=8,193 1.301x / 0.971x,
+            // - x86_64 Linux (aecfbf9, full parallel run 2): outl20 n=8,193 1.301x / 0.971x,
             //   n=10,000 1.310x / 0.987x, n=12,288 1.364x / 1.041x.
             for shape in ["outl20", "outl30", "outlier"] {
                 let mut base_lo = prep_shape(shape, 8_192);
