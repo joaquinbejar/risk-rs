@@ -522,7 +522,7 @@ proptest! {
                     let expected = host.expected(&ord, None);
                     // A clone drops cached totals: its evaluation starts from zero.
                     let mut copy = gate.clone();
- let full = reserve(&mut copy, ACCT, &host, &ord).map(|h| settle(&mut copy, h));
+                    let full = reserve(&mut copy, ACCT, &host, &ord).map(|h| settle(&mut copy, h));
                     let hold = reserve(&mut gate, ACCT, &host, &ord);
                     prop_assert_eq!(hold.as_ref().map(AdmissionHold::reserved_cash).map_err(|e| *e), full);
                     prop_assert_eq!(hold.as_ref().map(|_| ()).map_err(|e| *e), expected);
@@ -548,7 +548,7 @@ proptest! {
                     };
                     let expected = host.expected(&ord, Some(live.id));
                     let mut copy = gate.clone();
- let full = resize(&mut copy, ACCT, &host, &live, qty).map(|h| settle(&mut copy, h));
+                    let full = resize(&mut copy, ACCT, &host, &live, qty).map(|h| settle(&mut copy, h));
                     let hold = resize(&mut gate, ACCT, &host, &live, qty);
                     prop_assert_eq!(hold.as_ref().map(AdmissionHold::reserved_cash).map_err(|e| *e), full);
                     prop_assert_eq!(hold.as_ref().map(|_| ()).map_err(|e| *e), expected);
@@ -577,6 +577,7 @@ proptest! {
                     gate.on_fill(OrderId(live.id), qty, 0, 0);
                     host.live[k].left -= qty;
                     if host.live[k].left == 0 {
+                        gate.release(OrderId(live.id));
                         host.live.remove(k);
                     }
                 }
@@ -713,6 +714,8 @@ proptest! {
                 mixed.on_fill(OrderId(live.id), qty, 0, 0);
                 host.live[k].left -= qty;
                 if host.live[k].left == 0 {
+                    plain.release(OrderId(live.id));
+                    mixed.release(OrderId(live.id));
                     host.live.remove(k);
                 }
             } else if let Op::Mark(i, mark) = op {
@@ -783,6 +786,7 @@ mod oracle {
                         gate.on_fill(OrderId(live.id), qty, 0, 0);
                         host.live[k].left -= qty;
                         if host.live[k].left == 0 {
+                            gate.release(OrderId(live.id));
                             host.live.remove(k);
                         }
                     }

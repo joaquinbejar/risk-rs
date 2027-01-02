@@ -232,7 +232,7 @@ impl AdmissionGate {
     /// Returns:
     /// - [`RejectReason::MarginModeInUse`] while the instrument has a position, a live order, a
     ///   cancel not yet confirmed, a hold, a replacement in progress or, in an isolated mode, a
-    ///   balance.
+    ///   balance. A filled order is live until it is released.
     /// - [`RejectReason::InstrumentPoolUnassigned`] if pools are in use and it has none.
     /// - [`RejectReason::InvalidState`] if the host view fails.
     ///

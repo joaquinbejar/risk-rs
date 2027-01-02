@@ -507,6 +507,9 @@ fn the_mode_cannot_change_while_the_instrument_is_in_use() {
             gate.rollback(replacement);
             gate.mark_pending_cancel(OrderId(1)).unwrap();
             in_use(&mut gate, &host);
+            // A filled order is live until the host releases it.
+            gate.on_fill(OrderId(1), 2, 0, 0);
+            in_use(&mut gate, &host);
             gate.release(OrderId(1));
 
             if start == MarginMode::Cross {
