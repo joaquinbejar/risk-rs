@@ -138,7 +138,7 @@ impl AdmissionGate {
     ///
     /// `view` is asked for the position of every account known to the gate and of every account
     /// in `accounts`: pass there any account that may hold the instrument without having used
-    /// this gate.
+    /// this gate. A spot holding counts only if `position_lots` reports it.
     ///
     /// # Errors
     /// Returns [`RiskError::InvalidConfig`] if `pool` is unknown, or while the instrument has a
