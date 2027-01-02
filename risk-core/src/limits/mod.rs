@@ -5,6 +5,7 @@ mod borrow;
 mod checks;
 mod ledger;
 mod luld;
+mod market_state;
 mod rules;
 mod slot_map;
 
@@ -15,6 +16,7 @@ pub use checks::{
 };
 pub use ledger::ScopeOrderLedger;
 pub use luld::LuldBreaker;
+pub use market_state::{MarketState, ReduceOnlyCause, ReduceOnlyCauses};
 pub use rules::{
     CompiledScopeRule, EffectiveOrderRule, ScopeAggregateThresholds, ScopeLimits,
     ScopeThresholdList,

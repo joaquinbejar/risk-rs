@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::reducing::is_per_instrument_reducing;
 use crate::limits::{
-    CompiledScopeRule, EffectiveOrderRule, ScopeAggregateThresholds, ScopeLimits, ScopeOrderLedger,
-    SlotMap, check_price_band_and_freshness, compute_order_notional_with_ref,
+    CompiledScopeRule, EffectiveOrderRule, MarketState, ScopeAggregateThresholds, ScopeLimits,
+    ScopeOrderLedger, SlotMap, check_price_band_and_freshness, compute_order_notional_with_ref,
 };
 use crate::rate_limit::OtrConfig;
 use crate::traits::ScopeExposureView;
@@ -20,7 +20,7 @@ const DENSE_LIMIT: usize = 4_096;
 static NEXT_HIERARCHY_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-fn next_global_epoch() -> u64 {
+pub(super) fn next_global_epoch() -> u64 {
     NEXT_HIERARCHY_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -45,13 +45,14 @@ pub struct HierarchicalGate {
     sparse_underlyings: SlotMap<u64, ScopeLimits>,
     sparse_instruments: SlotMap<u64, ScopeLimits>,
     #[cfg_attr(feature = "serde", serde(skip))]
-    config_epoch: u64,
+    pub(super) config_epoch: u64,
     configured_tiers: u8,
     aggregate_tiers: u8,
     #[cfg_attr(feature = "serde", serde(skip))]
     tier_cfg_counts: [usize; 6],
     #[cfg_attr(feature = "serde", serde(skip))]
     tier_agg_counts: [usize; 6],
+    pub(super) market_states: SlotMap<u64, MarketState>,
 }
 
 impl Default for HierarchicalGate {
@@ -79,6 +80,7 @@ impl Clone for HierarchicalGate {
             aggregate_tiers: self.aggregate_tiers,
             tier_cfg_counts: self.tier_cfg_counts,
             tier_agg_counts: self.tier_agg_counts,
+            market_states: self.market_states.clone(),
         }
     }
 }
@@ -98,6 +100,7 @@ impl PartialEq for HierarchicalGate {
             && self.sparse_instruments == other.sparse_instruments
             && self.configured_tiers == other.configured_tiers
             && self.aggregate_tiers == other.aggregate_tiers
+            && self.market_states == other.market_states
     }
 }
 
@@ -125,6 +128,8 @@ impl<'de> serde::Deserialize<'de> for HierarchicalGate {
             sparse_instruments: SlotMap<u64, ScopeLimits>,
             configured_tiers: u8,
             aggregate_tiers: u8,
+            #[serde(default)]
+            market_states: SlotMap<u64, MarketState>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
@@ -146,6 +151,7 @@ impl<'de> serde::Deserialize<'de> for HierarchicalGate {
             aggregate_tiers: 0,
             tier_cfg_counts: [0; 6],
             tier_agg_counts: [0; 6],
+            market_states: wire.market_states,
         };
         gate.recompute_tier_masks();
         Ok(gate)
@@ -272,6 +278,7 @@ impl HierarchicalGate {
             aggregate_tiers: 0,
             tier_cfg_counts: [0; 6],
             tier_agg_counts: [0; 6],
+            market_states: SlotMap::new(),
         }
     }
 
@@ -497,6 +504,7 @@ impl HierarchicalGate {
                 compiled.aggregates.push(scope_key, lim.aggregates, lim.otr);
             }
         });
+        compiled.scalar.market = self.market_state(ctx.instrument);
         compiled
     }
 
@@ -525,6 +533,9 @@ impl HierarchicalGate {
         );
         if scalar.kill_switch == KillSwitchMode::ReduceOnly && !is_reducing {
             return Err(RejectReason::ReduceOnlyRequired);
+        }
+        if !is_reducing && let Some(cause) = scalar.market.active_causes(now).first() {
+            return Err(cause.reject_reason());
         }
 
         if scalar.max_order_qty.is_some_and(|max| order.qty_lots > max) {
@@ -778,6 +789,7 @@ impl HierarchicalGate {
                 agg_len += 1;
             }
         });
+        scalar.market = self.market_state(ctx.instrument);
 
         let (is_reducing, order_notional) = match Self::evaluate_scalar(
             &scalar,

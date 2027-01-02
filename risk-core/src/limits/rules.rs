@@ -1,7 +1,8 @@
 //! Scope threshold definitions and compiled 6-level hierarchical risk rules.
 
+use super::market_state::MarketState;
 use crate::rate_limit::OtrConfig;
-use crate::types::{KillSwitchMode, RiskError, ScopeKey};
+use crate::types::{KillSwitchMode, RiskError, ScopeKey, TimestampNs};
 
 /// Per-order and per-scope thresholds assignable at any level of the 6-level hierarchy.
 ///
@@ -88,6 +89,9 @@ pub struct EffectiveOrderRule {
     pub max_md_age_ns: Option<u64>,
     /// True if any parent/instrument scope marked `restricted`.
     pub restricted: bool,
+    /// Reduce-only causes and rule expiry of the instrument.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub market: MarketState,
 }
 
 #[inline]
@@ -127,6 +131,13 @@ impl EffectiveOrderRule {
         self.price_band_bps = min_opt_u32(self.price_band_bps, scope.price_band_bps);
         self.max_md_age_ns = min_opt_u64(self.max_md_age_ns, scope.max_md_age_ns);
         self.restricted |= scope.restricted;
+    }
+
+    /// Mode in force at `now`: the stricter of the kill switch and the market causes.
+    #[inline]
+    #[must_use]
+    pub const fn mode_at(&self, now: TimestampNs) -> KillSwitchMode {
+        self.kill_switch.stricter(self.market.mode(now))
     }
 }
 

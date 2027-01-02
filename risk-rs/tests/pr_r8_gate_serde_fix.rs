@@ -10,8 +10,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use risk_rs::{
-    AccountId, HierarchicalGate, InstrumentId, KillSwitchMode, OtrConfig, ScopeAggregateThresholds,
-    ScopeKey, ScopeLimits, StrategyId, UnderlyingId, VenueId,
+    AccountId, HierarchicalGate, InstrumentId, KillSwitchMode, OtrConfig, ReduceOnlyCause,
+    ReduceOnlyCauses, ScopeAggregateThresholds, ScopeKey, ScopeLimits, StrategyId, TimestampNs,
+    UnderlyingId, VenueId,
 };
 use serde::de::{self, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{
@@ -1028,4 +1029,42 @@ fn issue84_and_issue99_live_epochs_stay_unique_across_all_lifecycle_events() {
     assert_eq!(serialize_json_bytes(&g_clone), bytes);
     assert_eq!(serialize_json_bytes(&g_de_1), bytes);
     assert_eq!(serialize_json_bytes(&g_de_2), bytes);
+}
+
+#[test]
+fn issue277_market_states_round_trip_and_old_snapshots_still_load() {
+    let original = build_sample_hierarchy();
+    let text = String::from_utf8(serialize_json_bytes(&original)).unwrap();
+
+    // A snapshot written before the field existed.
+    let idx = text
+        .find(",\"market_states\":")
+        .expect("market_states is the last field");
+    let old = format!("{}}}", &text[..idx]);
+    let decoded: HierarchicalGate = deserialize_json_bytes(old.as_bytes()).unwrap();
+    assert_eq!(decoded, original);
+
+    let mut gate = original.clone();
+    let (dense, sparse) = (InstrumentId(7), InstrumentId(1_000_007));
+    gate.set_reduce_only_cause(dense, ReduceOnlyCause::VenueNotice)
+        .unwrap();
+    gate.set_reduce_only_cause(sparse, ReduceOnlyCause::HostDefined)
+        .unwrap();
+    gate.set_market_rules_expiry(sparse, Some(TimestampNs(50)));
+    assert_ne!(gate, original);
+
+    let bytes = serialize_json_bytes(&gate);
+    let restored: HierarchicalGate = deserialize_json_bytes(&bytes).unwrap();
+    assert_eq!(restored, gate);
+    assert_eq!(serialize_json_bytes(&restored), bytes);
+    for (instrument, now) in [(dense, 0), (sparse, 49), (sparse, 50)] {
+        assert_eq!(
+            restored.reduce_only_causes(instrument, TimestampNs(now)),
+            gate.reduce_only_causes(instrument, TimestampNs(now))
+        );
+    }
+
+    // Unknown bits are refused instead of being read as an open market.
+    assert!(deserialize_json_bytes::<ReduceOnlyCauses>(b"15").is_ok());
+    assert!(deserialize_json_bytes::<ReduceOnlyCauses>(b"16").is_err());
 }
