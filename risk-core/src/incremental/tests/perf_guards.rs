@@ -783,6 +783,11 @@ fn kway_budget_guards_round(guards: &TimingGuards) {
 #[cfg(not(debug_assertions))]
 #[test]
 fn issue233_disjoint_run_dispatch_vs_kway_perf_guards() {
+    TimingGuards::run(disjoint_run_dispatch_round);
+}
+
+#[cfg(not(debug_assertions))]
+fn disjoint_run_dispatch_round(guards: &TimingGuards) {
     let _unit_perf_guard = unit_perf_write_guard();
     let mut scratch = MaterializeSortScratch::default();
     scratch.ensure_full_reserved();
@@ -919,11 +924,13 @@ fn issue233_disjoint_run_dispatch_vs_kway_perf_guards() {
                 "R25-13/R26-02 (#233) {label}: dispatch/kway paired_med={:.3}x",
                 med as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med <= max_ratio,
-                "R25-13/R26-02 (#233) {label}: dispatch/kway paired_med={:.3}x > {:.3}x",
-                med as f64 / 1_000.0,
-                max_ratio as f64 / 1_000.0
+                format_args!(
+                    "R25-13/R26-02 (#233) {label}: dispatch/kway paired_med={:.3}x > {:.3}x",
+                    med as f64 / 1_000.0,
+                    max_ratio as f64 / 1_000.0
+                ),
             );
         };
 
@@ -1056,10 +1063,12 @@ fn issue233_disjoint_run_dispatch_vs_kway_perf_guards() {
             "R25-13 (#233) {label} 32768->32769 per_key={:.3}x",
             med as f64 / 1_000.0
         );
-        assert!(
+        guards.check(
             med <= 1_150,
-            "R25-13 (#233) {label} 32768->32769 per_key={:.3}x > 1.150x",
-            med as f64 / 1_000.0
+            format_args!(
+                "R25-13 (#233) {label} 32768->32769 per_key={:.3}x > 1.150x",
+                med as f64 / 1_000.0
+            ),
         );
     }
 }

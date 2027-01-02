@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
 This version breaks source compatibility in Rust, the C ABI, and data saved in positional binary formats. Results do not change while the new features are not used.
 
 ### Breaking in Rust
@@ -91,7 +93,7 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - `PortfolioGreeks::evaluate_with_underlying_limits` rejects with `InvalidState` when a limit of the underlying is negative. It approved every order that reduced the Greek (`#285`).
 - `PortfolioGreeks::evaluate_with_greeks` does the same for the portfolio limits and the limits of the bucket of the order, in Rust and in Python (`#285`).
 - `historical_full_reval_var_es` no longer fails when the sum of the tail losses overflows but their mean does not. Other results do not change (`#286`).
-- The README installs the Go module at `v0.6.0`, the latest version with a `risk-go/` tag. `make go-version-check` compares the documented version with the remote tags as a release step (`#280`).
+- The README installs a version of the Go module that has a `risk-go/` tag; `v0.7.0` has none. `make go-version-check` compares the documented version with the remote tags as a release step (`#280`).
 - The release timing guards no longer fail on unchanged code because of the CPU or of other load on the host: they compare the sample sort with itself on a plain input of the same size, measure again before they fail, and use a fixed sampling salt in the feature-counter test. The library code does not change (`#287`).
 
 ## [0.7.0] - 2027-01-01
@@ -166,7 +168,8 @@ Existing code compiles without changes. The results of `filtered_historical_var_
 ### Added
 - Initial public release of deterministic pre-trade risk primitives, sliding-window rate limiters, scaled token bucket, and kill-switch monitoring.
 
-[Unreleased]: https://github.com/joaquinbejar/risk-rs/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/joaquinbejar/risk-rs/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/joaquinbejar/risk-rs/compare/v0.4.2...v0.5.0
