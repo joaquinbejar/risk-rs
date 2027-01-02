@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `BorrowTracker::check_short_locate` counts `resting_short_sells` also when the position stays long or flat after the sale, as documented. It approved those sales without looking at the borrow. Hosts must pass only the resting orders marked as short, not every resting sell (`#282`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).
