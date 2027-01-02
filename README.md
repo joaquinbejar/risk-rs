@@ -463,6 +463,7 @@ fn pools(gate: &mut AdmissionGate) -> Result<(), RiskError> {
 - After the first registration or assignment, an instrument without a pool is rejected with `InstrumentPoolUnassigned`.
 - Order counts and lots add across pools. Monetary scope limits are in the asset and quantum of the default pool; an order of a pool with another unit and no valuation is rejected with `PoolValuationMissing` wherever such a limit applies, reductions included. Notionals and equity returned by `ScopeExposureView` must be in that unit too.
 - `change_instrument_pool` fails while the instrument has a position, an order, a cancel not yet confirmed, a hold, or a replacement in progress.
+- Pools also take exact fractional rates such as `1/15`: `LinearTierTable::from_rational` in Rust and Python, `risk_admission_gate_register_pool_rational` in C, `register_pool_rational` in C++, and `RegisterPoolRational` in Go.
 - `MarginRsOracle::new_for_pool` and `IncrementalAccountCache::with_pool` build the oracle and the cache of one pool.
 - To restore a gate, save `collateral_pools()`, `instrument_pools()`, and the tiers, apply them to a new gate, and replay.
 

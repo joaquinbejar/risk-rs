@@ -3,17 +3,18 @@
 #![allow(non_camel_case_types)]
 
 use risk_core::{
-    AccountExposureView, AccountId, AssetId, CollateralPool, InstrumentId, PoolId, PoolValuation,
-    PositionEntry, RiskError,
+    AccountExposureView, AccountId, AssetId, CollateralPool, InstrumentId, LinearTierTable, PoolId,
+    PoolValuation, PositionEntry, RiskError,
 };
 
-use crate::admission::{decode_tier_table, risk_admission_gate_t};
+use crate::admission::{decode_rational_tier_table, decode_tier_table, risk_admission_gate_t};
 use crate::error::{RISK_STATUS_NULL_POINTER, record_risk_error, risk_status_t};
 use crate::guard::{
     check_struct_size, decode_slice, guard_call, guard_mut, guard_ref, validate_out_ptr,
 };
 use crate::types::{
-    risk_account_position_t, risk_collateral_pool_t, risk_i128_t, risk_linear_tier_t, risk_u128_t,
+    risk_account_position_t, risk_collateral_pool_t, risk_i128_t, risk_linear_tier_t,
+    risk_rational_tier_t, risk_u128_t,
 };
 
 const MISSING: RiskError =
@@ -65,6 +66,46 @@ pub unsafe extern "C" fn risk_admission_gate_register_pool(
     tiers: *const risk_linear_tier_t,
     tiers_len: usize,
 ) -> risk_status_t {
+    // SAFETY: The caller contract of this function covers every pointer used here.
+    unsafe {
+        register_pool(gate, pool, |cash_quantum| {
+            decode_tier_table(decode_slice(tiers, tiers_len)?, cash_quantum)
+        })
+    }
+}
+
+/// Registers a collateral pool like [`risk_admission_gate_register_pool`], from tiers with exact
+/// fractional rates such as `1/15` and `1/30`.
+///
+/// Returns `RISK_STATUS_INVALID_CONFIG` if a rate is outside `(0, 1]`, if a tier invariant fails,
+/// or if the common denominator of the rates exceeds `10^12`.
+///
+/// # Safety
+/// Same contract as [`risk_admission_gate_register_pool`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn risk_admission_gate_register_pool_rational(
+    gate: *mut risk_admission_gate_t,
+    pool: *const risk_collateral_pool_t,
+    tiers: *const risk_rational_tier_t,
+    tiers_len: usize,
+) -> risk_status_t {
+    // SAFETY: The caller contract of this function covers every pointer used here.
+    unsafe {
+        register_pool(gate, pool, |cash_quantum| {
+            decode_rational_tier_table(decode_slice(tiers, tiers_len)?, cash_quantum)
+        })
+    }
+}
+
+/// Shared registration: validates the pool, then builds its tier table.
+///
+/// # Safety
+/// `gate` and `pool` must each be null or valid for their access.
+unsafe fn register_pool(
+    gate: *mut risk_admission_gate_t,
+    pool: *const risk_collateral_pool_t,
+    build_table: impl FnOnce(u128) -> Result<LinearTierTable, risk_status_t>,
+) -> risk_status_t {
     if gate.is_null() {
         return guard_call(|| Err(RISK_STATUS_NULL_POINTER));
     }
@@ -77,14 +118,12 @@ pub unsafe extern "C" fn risk_admission_gate_register_pool(
         // SAFETY: `pool` is non-null and valid for reads.
         let raw = unsafe { &*pool };
         check_struct_size::<risk_collateral_pool_t>(raw.struct_size)?;
-        // SAFETY: Caller guarantees `tiers` is valid for `tiers_len` reads.
-        let raw_tiers = unsafe { decode_slice(tiers, tiers_len)? };
         let pool = CollateralPool {
             id: PoolId(raw.pool_id),
             asset: AssetId(raw.asset_id),
             cash_quantum: raw.cash_quantum.to_u128(),
         };
-        let table = decode_tier_table(raw_tiers, pool.cash_quantum)?;
+        let table = build_table(pool.cash_quantum)?;
         g.inner
             .register_collateral_pool(pool, table)
             .map_err(|e| record_risk_error(&e))
@@ -280,4 +319,168 @@ pub unsafe extern "C" fn risk_admission_gate_pool_reserved(
         *out_base_ref = risk_u128_t::from_u128(base);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+    use std::collections::BTreeMap;
+
+    use risk_core::{
+        AdmissionEngine, AdmissionGate, AdmissionGateConfig, InstrumentKind, MarginRate,
+        NewOrderInput, RationalMarginTier, RejectReason, RiskContext, Side, StrategyId,
+        TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
+    };
+
+    use super::*;
+    use crate::admission::{SnapshotAccountView, risk_admission_gate_destroy};
+    use crate::error::{RISK_STATUS_INVALID_CONFIG, RISK_STATUS_OK};
+    use crate::types::SnapshotScopeView;
+
+    const ALT: PoolId = PoolId(7);
+
+    fn exact_tier() -> risk_rational_tier_t {
+        risk_rational_tier_t {
+            floor_notional: risk_u128_t::from_u128(0),
+            im_num: 1,
+            im_den: 15,
+            mm_num: 1,
+            mm_den: 30,
+        }
+    }
+
+    fn reserve(gate: &mut AdmissionGate, funds: i128) -> Result<(), RejectReason> {
+        let ctx = RiskContext {
+            venue: VenueId(1),
+            account: AccountId(1),
+            strategy: StrategyId(1),
+            underlying: UnderlyingId(1),
+            instrument: InstrumentId(1),
+        };
+        let order = NewOrderInput {
+            instrument_id: InstrumentId(1),
+            kind: InstrumentKind::LinearFutureOrPerp,
+            side: Side::Buy,
+            qty_lots: 1_000,
+            limit_price_ticks: 1_000,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            mark_price_ticks: 1_000,
+            index_price_ticks: 1_000,
+            tick_size: 1,
+            is_cancel: false,
+            reduce_only: false,
+            trigger: false,
+        };
+        let view = SnapshotAccountView {
+            cash_quanta: funds,
+            collateral_quanta: funds,
+            base_quanta: 0,
+            positions: &[],
+            pool: ALT,
+        };
+        let scopes = SnapshotScopeView { entries: &[] };
+        gate.reserve(
+            &ctx,
+            &order,
+            &view,
+            &scopes,
+            &ZeroFeeModel,
+            None,
+            None,
+            TimestampNs(1),
+        )
+        .map(|hold| gate.rollback(hold))
+    }
+
+    /// The C, C++ and Go suites check the same figure, `66_667`, through the public functions.
+    #[test]
+    fn a_rational_pool_has_the_margin_of_the_rust_table() {
+        let table = LinearTierTable::from_rational(
+            vec![RationalMarginTier {
+                floor_notional: 0,
+                initial_rate: MarginRate::new(1, 15).unwrap(),
+                maintenance_rate: MarginRate::new(1, 30).unwrap(),
+            }],
+            1,
+        )
+        .unwrap();
+        let decoded = decode_rational_tier_table(&[exact_tier()], 1).unwrap();
+        for lots in [1, 7, 1_000, 123_457] {
+            assert_eq!(
+                decoded.margin_for_lots(lots, 1_000, 1, 1, 1).unwrap(),
+                table.margin_for_lots(lots, 1_000, 1, 1, 1).unwrap()
+            );
+        }
+        // Basis points would give 66_700 and 33_300 or 33_400.
+        assert_eq!(
+            table.margin_for_lots(1_000, 1_000, 1, 1, 1).unwrap(),
+            (66_667, 33_334)
+        );
+
+        let new_gate = || {
+            AdmissionGate::new(
+                AdmissionGateConfig::default(),
+                LinearTierTable::flat(1_000, 500, 1).unwrap(),
+            )
+            .unwrap()
+            .0
+        };
+        let mut native = new_gate();
+        native
+            .register_collateral_pool(
+                CollateralPool {
+                    id: ALT,
+                    asset: AssetId(9),
+                    cash_quantum: 1,
+                },
+                table,
+            )
+            .unwrap();
+        let handle = Box::into_raw(Box::new(risk_admission_gate_t {
+            inner: new_gate(),
+            logical_gate_id: None,
+            hold_slots: Vec::new(),
+            max_pending_holds: 0,
+            active_holds: 0,
+            scope_shadow: BTreeMap::new(),
+            scratch_positions: Vec::new(),
+            scratch_scopes: Vec::new(),
+            scratch_reconcile: Vec::new(),
+            poisoned: false,
+        }));
+        let pool = risk_collateral_pool_t {
+            struct_size: size_of::<risk_collateral_pool_t>() as u32,
+            pool_id: ALT.0,
+            asset_id: 9,
+            cash_quantum: risk_u128_t::from_u128(1),
+            ..Default::default()
+        };
+        let mut above_initial = exact_tier();
+        above_initial.mm_den = 10;
+        for (tier, expected) in [
+            (above_initial, RISK_STATUS_INVALID_CONFIG),
+            (exact_tier(), RISK_STATUS_OK),
+            (exact_tier(), RISK_STATUS_INVALID_CONFIG),
+        ] {
+            assert_eq!(
+                // SAFETY: Every pointer is valid for the call.
+                unsafe { risk_admission_gate_register_pool_rational(handle, &pool, &tier, 1) },
+                expected
+            );
+        }
+        // SAFETY: `handle` is valid and not shared.
+        let foreign = unsafe { &mut (*handle).inner };
+        for gate in [&mut native, foreign] {
+            gate.assign_instrument_pool(InstrumentId(1), ALT).unwrap();
+            assert_eq!(
+                reserve(gate, 66_666),
+                Err(RejectReason::InsufficientCollateral)
+            );
+            assert_eq!(reserve(gate, 66_667), Ok(()));
+        }
+        // SAFETY: `handle` came from `Box::into_raw` and is destroyed once.
+        unsafe { risk_admission_gate_destroy(handle) };
+    }
 }

@@ -665,6 +665,17 @@ static inline risk_status_t risk_go_admission_gate_register_pool(
         risk_admission_gate_register_pool(gate, &pool, tiers, tiers_len), err_detail);
 }
 
+static inline risk_status_t risk_go_admission_gate_register_pool_rational(
+    risk_admission_gate_t *gate,
+    risk_collateral_pool_t pool,
+    const risk_rational_tier_t *tiers,
+    size_t tiers_len,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_register_pool_rational(gate, &pool, tiers, tiers_len), err_detail);
+}
+
 static inline risk_status_t risk_go_admission_gate_set_default_pool_asset(
     risk_admission_gate_t *gate,
     uint64_t asset_id,

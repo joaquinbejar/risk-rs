@@ -672,6 +672,14 @@ public:
         return Status{::risk_admission_gate_register_pool(ptr_, &pool, tiers, tiers_len)};
     }
 
+    /// Same as `register_pool`, from tiers with exact fractional rates such as 1/15 and 1/30.
+    [[nodiscard]] Status register_pool_rational(const ::risk_collateral_pool_t &pool,
+                                                const ::risk_rational_tier_t *tiers,
+                                                size_t tiers_len) noexcept {
+        return Status{
+            ::risk_admission_gate_register_pool_rational(ptr_, &pool, tiers, tiers_len)};
+    }
+
     [[nodiscard]] Status set_default_pool_asset(uint64_t asset_id) noexcept {
         return Status{::risk_admission_gate_set_default_pool_asset(ptr_, asset_id)};
     }

@@ -27,12 +27,6 @@ func (g *AdmissionGate) RegisterPool(pool CollateralPool, tiers []LinearTier) er
 	if err != nil {
 		return err
 	}
-	cPool := C.risk_collateral_pool_t{
-		struct_size:  C.uint32_t(C.sizeof_risk_collateral_pool_t),
-		pool_id:      C.uint64_t(pool.ID),
-		asset_id:     C.uint64_t(pool.AssetID),
-		cash_quantum: toCU128(pool.CashQuantum),
-	}
 	rows := make([]C.risk_linear_tier_t, len(tiers))
 	for i, t := range tiers {
 		rows[i] = C.risk_linear_tier_t{
@@ -45,8 +39,43 @@ func (g *AdmissionGate) RegisterPool(pool CollateralPool, tiers []LinearTier) er
 	if len(rows) > 0 {
 		ptr = &rows[0]
 	}
-	st := C.risk_go_admission_gate_register_pool(s.ptr, cPool, ptr, C.size_t(len(rows)), s.errDetail)
+	st := C.risk_go_admission_gate_register_pool(s.ptr, toCCollateralPool(pool), ptr, C.size_t(len(rows)), s.errDetail)
 	return errorFromDetail("AdmissionGate.RegisterPool", st, s.errDetail)
+}
+
+// RegisterPoolRational registers a collateral pool like RegisterPool, from tiers with exact
+// fractional rates such as 1/15 and 1/30.
+func (g *AdmissionGate) RegisterPoolRational(pool CollateralPool, tiers []RationalTier) error {
+	s, err := g.activeState()
+	if err != nil {
+		return err
+	}
+	rows := make([]C.risk_rational_tier_t, len(tiers))
+	for i, t := range tiers {
+		rows[i] = C.risk_rational_tier_t{
+			floor_notional: toCU128(t.FloorNotional),
+			im_num:         C.uint64_t(t.ImNum),
+			im_den:         C.uint64_t(t.ImDen),
+			mm_num:         C.uint64_t(t.MmNum),
+			mm_den:         C.uint64_t(t.MmDen),
+		}
+	}
+	var ptr *C.risk_rational_tier_t
+	if len(rows) > 0 {
+		ptr = &rows[0]
+	}
+	st := C.risk_go_admission_gate_register_pool_rational(
+		s.ptr, toCCollateralPool(pool), ptr, C.size_t(len(rows)), s.errDetail)
+	return errorFromDetail("AdmissionGate.RegisterPoolRational", st, s.errDetail)
+}
+
+func toCCollateralPool(pool CollateralPool) C.risk_collateral_pool_t {
+	return C.risk_collateral_pool_t{
+		struct_size:  C.uint32_t(C.sizeof_risk_collateral_pool_t),
+		pool_id:      C.uint64_t(pool.ID),
+		asset_id:     C.uint64_t(pool.AssetID),
+		cash_quantum: toCU128(pool.CashQuantum),
+	}
 }
 
 // SetDefaultPoolAsset sets the asset of the default pool, the unit of monetary scope limits.

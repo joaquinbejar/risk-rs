@@ -415,6 +415,24 @@ pub(crate) fn decode_tier_table(
     LinearTierTable::new(tiers, cash_quantum).map_err(|e| record_risk_error(&e))
 }
 
+pub(crate) fn decode_rational_tier_table(
+    tiers: &[risk_rational_tier_t],
+    cash_quantum: u128,
+) -> Result<LinearTierTable, risk_status_t> {
+    tiers
+        .iter()
+        .map(|t| {
+            Ok(RationalMarginTier {
+                floor_notional: t.floor_notional.to_u128(),
+                initial_rate: MarginRate::new(t.im_num, t.im_den)?,
+                maintenance_rate: MarginRate::new(t.mm_num, t.mm_den)?,
+            })
+        })
+        .collect::<Result<Vec<_>, RiskError>>()
+        .and_then(|tiers| LinearTierTable::from_rational(tiers, cash_quantum))
+        .map_err(|e| record_risk_error(&e))
+}
+
 fn encode_replay_token(tok: ReplayToken) -> risk_replay_token_t {
     match tok.logical_gate_id() {
         Some(id) => risk_replay_token_t {
@@ -519,15 +537,7 @@ pub unsafe extern "C" fn risk_admission_gate_create(
     // SAFETY: The caller contract of this function covers every pointer used here.
     unsafe {
         create_gate(cfg, out_gate, out_priv_cap, |cash_quantum| {
-            let tier_vec = decode_slice(tiers, tiers_len)?
-                .iter()
-                .map(|t| LinearMarginTier {
-                    floor_notional: t.floor_notional.to_u128(),
-                    im_bps: t.im_bps,
-                    mm_bps: t.mm_bps,
-                })
-                .collect();
-            LinearTierTable::new(tier_vec, cash_quantum).map_err(|e| record_risk_error(&e))
+            decode_tier_table(decode_slice(tiers, tiers_len)?, cash_quantum)
         })
     }
 }
@@ -551,19 +561,7 @@ pub unsafe extern "C" fn risk_admission_gate_create_rational(
     // SAFETY: The caller contract of this function covers every pointer used here.
     unsafe {
         create_gate(cfg, out_gate, out_priv_cap, |cash_quantum| {
-            let tier_vec = decode_slice(tiers, tiers_len)?
-                .iter()
-                .map(|t| {
-                    Ok(RationalMarginTier {
-                        floor_notional: t.floor_notional.to_u128(),
-                        initial_rate: MarginRate::new(t.im_num, t.im_den)?,
-                        maintenance_rate: MarginRate::new(t.mm_num, t.mm_den)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, RiskError>>()
-                .map_err(|e| record_risk_error(&e))?;
-            LinearTierTable::from_rational(tier_vec, cash_quantum)
-                .map_err(|e| record_risk_error(&e))
+            decode_rational_tier_table(decode_slice(tiers, tiers_len)?, cash_quantum)
         })
     }
 }
