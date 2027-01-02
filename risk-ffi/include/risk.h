@@ -1083,6 +1083,56 @@ typedef struct risk_monitor_actions_t {
 } risk_monitor_actions_t;
 
 /*
+ Unit of the open interest figures of an instrument.
+ */
+typedef uint32_t risk_open_interest_unit_t;
+
+/*
+ Figure that bounds the orders of an instrument.
+ */
+typedef uint32_t risk_open_interest_source_t;
+
+/*
+ Open interest limit configuration of an instrument.
+ */
+typedef struct risk_open_interest_config_t {
+    /*
+     Caller-populated `sizeof(risk_open_interest_config_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Unit of every figure supplied for the instrument.
+     */
+    risk_open_interest_unit_t unit;
+    /*
+     Which figure applies.
+     */
+    risk_open_interest_source_t source;
+    /*
+     Explicit padding (must be zero).
+     */
+    uint32_t _pad;
+    /*
+     Maximum age of the data in nanoseconds.
+     */
+    uint64_t max_data_age_ns;
+} risk_open_interest_config_t;
+
+/*
+ Estimated capacity in use, in lots.
+ */
+typedef struct risk_open_interest_usage_t {
+    /*
+     Lots that live orders and unsettled holds would open.
+     */
+    struct risk_u128_t resting_lots;
+    /*
+     Lots opened by fills that the data of the host does not include yet.
+     */
+    struct risk_u128_t unconfirmed_fill_lots;
+} risk_open_interest_usage_t;
+
+/*
  Per-instrument limits for `risk_pre_trade_gate_t`.
  */
 typedef struct risk_order_limits_t {
@@ -1324,6 +1374,26 @@ typedef struct risk_dense_scenario_config_t {
  Rust panic caught at FFI boundary during this call (handle is now poisoned).
  */
 #define RISK_STATUS_INTERNAL_PANIC -99
+
+/*
+ Integer lots (`OpenInterestUnit::Lots`).
+ */
+#define RISK_OPEN_INTEREST_UNIT_LOTS 0
+
+/*
+ Notional in quote quanta (`OpenInterestUnit::Notional`).
+ */
+#define RISK_OPEN_INTEREST_UNIT_NOTIONAL 1
+
+/*
+ Open interest and cap of the market (`OpenInterestSource::ConservativeEstimate`).
+ */
+#define RISK_OPEN_INTEREST_SOURCE_CONSERVATIVE_ESTIMATE 0
+
+/*
+ Capacity of the account (`OpenInterestSource::AccountCapacity`).
+ */
+#define RISK_OPEN_INTEREST_SOURCE_ACCOUNT_CAPACITY 1
 
 /*
  Buy order (`Side::Buy`).
@@ -1684,6 +1754,21 @@ typedef struct risk_dense_scenario_config_t {
  `RejectReason::InstrumentRestricted`.
  */
 #define RISK_REJECT_INSTRUMENT_RESTRICTED 26
+
+/*
+ `RejectReason::OpenInterestCapExceeded`.
+ */
+#define RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED 54
+
+/*
+ `RejectReason::OpenInterestDataUnavailable`.
+ */
+#define RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE 55
+
+/*
+ `RejectReason::OpenInterestDataFromFuture`.
+ */
+#define RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE 56
 
 #ifdef __cplusplus
 extern "C" {
@@ -2261,6 +2346,95 @@ risk_status_t risk_monitor_on_heartbeat(struct risk_monitor_t *monitor, uint64_t
 risk_status_t risk_monitor_check_deadman(struct risk_monitor_t *monitor,
                                          uint64_t now_ns,
                                          struct risk_monitor_actions_t *out_actions);
+
+/*
+ Sets the open interest limit of `instrument_id`, or removes it when `config_opt` is `NULL`.
+
+ Orders that add exposure are rejected until data arrives.
+
+ # Safety
+ `gate` must be a valid non-null handle; `config_opt` may be `NULL`.
+ */
+risk_status_t risk_admission_gate_set_open_interest_limit(struct risk_admission_gate_t *gate,
+                                                          uint64_t instrument_id,
+                                                          const struct risk_open_interest_config_t *config_opt);
+
+/*
+ Supplies the open interest and the cap of a market.
+
+ Writes `1` to `*out_accepted`, or `0` when the data is older than the current one and is ignored.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_accepted` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_update_open_interest(struct risk_admission_gate_t *gate,
+                                                       uint64_t instrument_id,
+                                                       struct risk_u128_t open_interest,
+                                                       struct risk_u128_t cap,
+                                                       uint64_t timestamp_ns,
+                                                       uint8_t *out_accepted);
+
+/*
+ Supplies the authoritative capacity of an account in a market.
+
+ Writes `1` to `*out_accepted`, or `0` when the data is older than the current one and is ignored.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_accepted` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_update_account_open_interest_capacity(struct risk_admission_gate_t *gate,
+                                                                        uint64_t account_id,
+                                                                        uint64_t instrument_id,
+                                                                        struct risk_u128_t available,
+                                                                        uint64_t timestamp_ns,
+                                                                        uint8_t *out_accepted);
+
+/*
+ Discards the open interest data of `instrument_id` and keeps its unconfirmed fills.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_clear_open_interest_data(struct risk_admission_gate_t *gate,
+                                                           uint64_t instrument_id);
+
+/*
+ Declares that the current data already includes every fill reported without a time.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_acknowledge_untimed_open_interest_fills(struct risk_admission_gate_t *gate,
+                                                                          uint64_t instrument_id);
+
+/*
+ Reads the estimated capacity in use by `account_id`, or by the whole gate when `has_account` is `0`.
+
+ Returns `RISK_STATUS_INVALID_INPUT` if the instrument has no open interest limit.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_usage` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_open_interest_usage(const struct risk_admission_gate_t *gate,
+                                                      uint64_t instrument_id,
+                                                      uint8_t has_account,
+                                                      uint64_t account_id,
+                                                      struct risk_open_interest_usage_t *out_usage);
+
+/*
+ Records a partial or full fill like `risk_admission_gate_on_fill`, with the time of the fill.
+
+ An open interest limit keeps the capacity of the fill until data later than `fill_time_ns`.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_on_fill_at(struct risk_admission_gate_t *gate,
+                                             uint64_t order_id,
+                                             uint64_t filled_lots,
+                                             struct risk_i128_t fill_cash_quanta,
+                                             struct risk_i128_t fee_quanta,
+                                             uint64_t fill_time_ns);
 
 /*
  Creates a new [`risk_pre_trade_gate_t`] in `RISK_KILL_SWITCH_ACTIVE` mode with no limits.
