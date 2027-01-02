@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `BorrowTracker::check_short_locate` counts `resting_short_sells` also when the position stays long or flat after the sale, as documented. It approved those sales without looking at the borrow. Hosts must pass only the resting orders marked as short, not every resting sell (`#282`).
+- `RevalPortfolio::scenario_loss`, `RevalPortfolio::position_losses`, and `parametric_var_es` return `NonFiniteResult` when a figure overflows. They returned `Ok` with an infinite value (`#283`).
 
 ## [0.7.0] - 2027-01-01
 

@@ -125,7 +125,13 @@ where
             Some(floor) if repriced < floor => floor,
             _ => repriced,
         };
-        Ok(pos.quantity * pos.multiplier * (pos.current_value - value))
+        let loss = pos.quantity * pos.multiplier * (pos.current_value - value);
+        if !loss.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "repriced position loss is non-finite",
+            ));
+        }
+        Ok(loss)
     }
 }
 
@@ -159,6 +165,11 @@ where
         let mut total = 0.0_f64;
         for i in 0..self.positions.len() {
             total += self.loss(i, returns)?;
+        }
+        if !total.is_finite() {
+            return Err(AnalyticsError::NonFiniteResult(
+                "repriced portfolio loss is non-finite",
+            ));
         }
         Ok(total)
     }
