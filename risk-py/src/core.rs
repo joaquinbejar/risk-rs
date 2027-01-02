@@ -12,11 +12,11 @@ use risk_core::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
     AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow, CollateralPool, CommitOutcome,
     CompiledScopeRule, FeeModel, FeeTreatment, FillSubsetSemantics, HierarchicalGate, HoldToken,
-    InstrumentId, InstrumentKind, KillSwitchActionFilter, KillSwitchMode, Leverage,
-    LinearMarginTier, LinearTierTable, LuldBreaker, MarginOracle, MarginQuery, MarginRate,
-    MarginResult, NewOrderInput, OpenOrderLimit, OpenOrderSchedule, OptionBuybackPolicy,
-    OrderCheckInput, OrderId, OrderLimits, OrderShape, OtrConfig, PoolId, PoolValuation,
-    PositionEntry, PreTradeGate, PriceSource, PrivilegedCap, PrivilegedOrigin,
+    InstrumentId, InstrumentKind, IsolatedMargin, KillSwitchActionFilter, KillSwitchMode, Leverage,
+    LinearMarginTier, LinearTierTable, LuldBreaker, MarginBucket, MarginOracle, MarginQuery,
+    MarginRate, MarginResult, NewOrderInput, OpenOrderLimit, OpenOrderSchedule,
+    OptionBuybackPolicy, OrderCheckInput, OrderId, OrderLimits, OrderShape, OtrConfig, PoolId,
+    PoolValuation, PositionEntry, PreTradeGate, PriceSource, PrivilegedCap, PrivilegedOrigin,
     ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS, RationalMarginTier, ReferenceQuote,
     RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction, RiskContext,
     RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
@@ -30,6 +30,10 @@ use risk_core::{
 use crate::errors::{
     FeeModelError, HoldError, HoldTableFullError, HostViewError, InvalidInputError,
     MarginOracleError, PrivilegedCapError, risk_error_to_py,
+};
+use crate::isolated::{
+    PyBucketMargin, PyIsolatedFill, PyIsolatedMargin, PyIsolatedSettlement, PyMarginBucket,
+    PyMarginMode, or_verdict, verdict,
 };
 
 // ---------------------------------------------------------------------------
@@ -594,6 +598,10 @@ pub(crate) enum PyRejectReason {
     ActionQuotaExceeded = 35,
     OpenOrderLimitExceeded = 36,
     ProtectiveOrderLimitExceeded = 37,
+    MarginModeInUse = 57,
+    MarginModeUnsupported = 58,
+    IsolatedWithdrawalNotAllowed = 59,
+    IsolatedMarginInsufficient = 60,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -632,6 +640,10 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
             RejectReason::OpenOrderLimitExceeded => Self::OpenOrderLimitExceeded,
             RejectReason::ProtectiveOrderLimitExceeded => Self::ProtectiveOrderLimitExceeded,
+            RejectReason::MarginModeInUse => Self::MarginModeInUse,
+            RejectReason::MarginModeUnsupported => Self::MarginModeUnsupported,
+            RejectReason::IsolatedWithdrawalNotAllowed => Self::IsolatedWithdrawalNotAllowed,
+            RejectReason::IsolatedMarginInsufficient => Self::IsolatedMarginInsufficient,
         }
     }
 }
@@ -672,6 +684,10 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
             PyRejectReason::OpenOrderLimitExceeded => Self::OpenOrderLimitExceeded,
             PyRejectReason::ProtectiveOrderLimitExceeded => Self::ProtectiveOrderLimitExceeded,
+            PyRejectReason::MarginModeInUse => Self::MarginModeInUse,
+            PyRejectReason::MarginModeUnsupported => Self::MarginModeUnsupported,
+            PyRejectReason::IsolatedWithdrawalNotAllowed => Self::IsolatedWithdrawalNotAllowed,
+            PyRejectReason::IsolatedMarginInsufficient => Self::IsolatedMarginInsufficient,
         }
     }
 }
@@ -1919,6 +1935,7 @@ pub(crate) struct PyAccountSnapshot {
     pub(crate) positions: Vec<PositionEntry>,
     pub(crate) base_balances: BTreeMap<u64, i128>,
     pub(crate) pool: PoolId,
+    pub(crate) isolated: BTreeMap<u64, IsolatedMargin>,
 }
 
 impl PyAccountSnapshot {
@@ -1932,18 +1949,26 @@ impl PyAccountSnapshot {
             ))
         }
     }
+
+    fn position(&self, instrument: InstrumentId) -> Option<&PositionEntry> {
+        self.positions
+            .iter()
+            .find(|p| p.instrument_id == instrument)
+            .or_else(|| self.isolated.get(&instrument.0)?.position.as_ref())
+    }
 }
 
 #[pymethods]
 impl PyAccountSnapshot {
     #[new]
-    #[pyo3(signature = (cash_quanta = 0, collateral_quanta = 0, positions = None, base_balances = None, pool_id = 0))]
+    #[pyo3(signature = (cash_quanta = 0, collateral_quanta = 0, positions = None, base_balances = None, pool_id = 0, isolated = None))]
     fn new(
         cash_quanta: i128,
         collateral_quanta: i128,
         positions: Option<&Bound<'_, PyAny>>,
         base_balances: Option<BTreeMap<u64, i128>>,
         pool_id: u64,
+        isolated: Option<BTreeMap<u64, PyIsolatedMargin>>,
     ) -> PyResult<Self> {
         let mut pos_vec = Vec::new();
         if let Some(seq_obj) = positions {
@@ -1961,6 +1986,11 @@ impl PyAccountSnapshot {
             positions: pos_vec,
             base_balances: base_balances.unwrap_or_default(),
             pool: PoolId(pool_id),
+            isolated: isolated
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(instrument, margin)| (instrument, margin.inner))
+                .collect(),
         })
     }
 
@@ -2001,6 +2031,13 @@ impl PyAccountSnapshot {
     fn set_positions(&mut self, positions: Vec<PyPositionEntry>) {
         self.positions = positions.into_iter().map(|p| p.inner).collect();
     }
+
+    fn set_isolated_margin(&mut self, instrument_id: u64, margin: Option<PyIsolatedMargin>) {
+        match margin {
+            Some(margin) => self.isolated.insert(instrument_id, margin.inner),
+            None => self.isolated.remove(&instrument_id),
+        };
+    }
 }
 
 impl AccountExposureView for PyAccountSnapshot {
@@ -2021,11 +2058,7 @@ impl AccountExposureView for PyAccountSnapshot {
         _account: AccountId,
         instrument: InstrumentId,
     ) -> Result<i64, RiskError> {
-        Ok(self
-            .positions
-            .iter()
-            .find(|p| p.instrument_id == instrument)
-            .map_or(0, |p| p.position_lots))
+        Ok(self.position(instrument).map_or(0, |p| p.position_lots))
     }
 
     fn basis_quanta(
@@ -2033,11 +2066,7 @@ impl AccountExposureView for PyAccountSnapshot {
         _account: AccountId,
         instrument: InstrumentId,
     ) -> Result<i128, RiskError> {
-        Ok(self
-            .positions
-            .iter()
-            .find(|p| p.instrument_id == instrument)
-            .map_or(0, |p| p.basis_quanta))
+        Ok(self.position(instrument).map_or(0, |p| p.basis_quanta))
     }
 
     fn open_positions(&self, _account: AccountId) -> Result<&[PositionEntry], RiskError> {
@@ -2058,6 +2087,19 @@ impl AccountExposureView for PyAccountSnapshot {
         pool: PoolId,
     ) -> Result<&[PositionEntry], RiskError> {
         self.for_pool(pool, self.positions.as_slice())
+    }
+
+    fn isolated_margin(
+        &self,
+        _account: AccountId,
+        instrument: InstrumentId,
+    ) -> Result<IsolatedMargin, RiskError> {
+        self.isolated
+            .get(&instrument.0)
+            .copied()
+            .ok_or(RiskError::InvalidInput(
+                "account snapshot has no figures for the isolated instrument",
+            ))
     }
 }
 
@@ -2191,6 +2233,17 @@ impl AccountExposureView for PyAccountCallbackView<'_> {
                 "positions were read for another collateral pool",
             ))
         }
+    }
+
+    fn isolated_margin(
+        &self,
+        account: AccountId,
+        instrument: InstrumentId,
+    ) -> Result<IsolatedMargin, RiskError> {
+        self.obj
+            .call_method1("isolated_margin", (account.0, instrument.0))
+            .and_then(|v| Ok(v.extract::<PyIsolatedMargin>()?.inner))
+            .map_err(|e| self.record_err(e))
     }
 }
 
@@ -4955,6 +5008,48 @@ impl PyAdmissionGate {
         Ok(())
     }
 
+    /// Runs `f` with the host objects and raises the first exception of any of them.
+    fn with_host<T>(
+        &mut self,
+        (account, pool): (u64, PoolId),
+        account_exposure: &Bound<'_, PyAny>,
+        fee_model: &Bound<'_, PyAny>,
+        oracle: Option<&Bound<'_, PyAny>>,
+        f: impl FnOnce(
+            &mut AdmissionGate,
+            &dyn AccountExposureView,
+            &dyn FeeModel,
+            Option<&dyn MarginOracle>,
+        ) -> T,
+    ) -> PyResult<T> {
+        let acct_view = AccountViewHandle::from_py(account_exposure, AccountId(account), pool)?;
+        let fee_h = FeeModelHandle::from_py(fee_model);
+        let oracle_h = oracle.map(OracleHandle::from_py);
+        let res = f(
+            &mut self.core.inner,
+            acct_view.as_dyn(),
+            fee_h.as_dyn(),
+            oracle_h.as_ref().map(OracleHandle::as_dyn),
+        );
+        if let Some(err) = acct_view.take_err() {
+            return Err(HostViewError::new_err(err.to_string()));
+        }
+        if let Some(err) = fee_h.take_err() {
+            return Err(FeeModelError::new_err(err.to_string()));
+        }
+        if let Some(err) = oracle_h.as_ref().and_then(OracleHandle::take_err) {
+            return Err(MarginOracleError::new_err(err.to_string()));
+        }
+        Ok(res)
+    }
+
+    fn pool_of(&self, instrument_id: u64) -> PoolId {
+        self.core
+            .inner
+            .instrument_pool(InstrumentId(instrument_id))
+            .unwrap_or_default()
+    }
+
     fn store_hold(
         &mut self,
         py: Python<'_>,
@@ -5767,6 +5862,231 @@ impl PyAdmissionGate {
             .core
             .inner
             .pool_reserved(AccountId(account), PoolId(pool_id)))
+    }
+
+    fn set_margin_mode(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        mode: PyMarginMode,
+        account_exposure: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        let pool = self.pool_of(instrument_id);
+        let acct_view = AccountViewHandle::from_py(account_exposure, AccountId(account), pool)?;
+        let res = self.core.inner.set_margin_mode(
+            AccountId(account),
+            InstrumentId(instrument_id),
+            mode.into(),
+            acct_view.as_dyn(),
+        );
+        if let Some(err) = acct_view.take_err() {
+            return Err(HostViewError::new_err(err.to_string()));
+        }
+        Ok(verdict(res))
+    }
+
+    /// Sets a margin mode without the host figures, only to restore saved state or to replay.
+    fn restore_margin_mode(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        mode: PyMarginMode,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        Ok(verdict(self.core.inner.restore_margin_mode(
+            AccountId(account),
+            InstrumentId(instrument_id),
+            mode.into(),
+        )))
+    }
+
+    fn margin_mode(&mut self, account: u64, instrument_id: u64) -> PyResult<PyMarginMode> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .margin_mode(AccountId(account), InstrumentId(instrument_id))
+            .into())
+    }
+
+    /// Every instrument in an isolated mode as `(account, instrument_id, mode)`.
+    fn margin_modes(&mut self) -> PyResult<Vec<(u64, u64, PyMarginMode)>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .margin_modes()
+            .map(|(account, instrument, mode)| (account.0, instrument.0, mode.into()))
+            .collect())
+    }
+
+    fn margin_bucket(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+    ) -> PyResult<Option<PyMarginBucket>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .margin_bucket(AccountId(account), InstrumentId(instrument_id))
+            .map(|inner| PyMarginBucket { inner }))
+    }
+
+    fn isolated_reserved(&mut self, account: u64, instrument_id: u64) -> PyResult<(i128, u128)> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .isolated_reserved(AccountId(account), InstrumentId(instrument_id)))
+    }
+
+    #[pyo3(signature = (account, bucket, account_exposure, fee_model, oracle = None))]
+    fn bucket_margin<'py>(
+        &mut self,
+        py: Python<'py>,
+        account: u64,
+        bucket: PyMarginBucket,
+        account_exposure: &Bound<'py, PyAny>,
+        fee_model: &Bound<'py, PyAny>,
+        oracle: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_open()?;
+        let pool = match bucket.inner {
+            MarginBucket::Pool(pool) => pool,
+            MarginBucket::Isolated(instrument) => self.pool_of(instrument.0),
+        };
+        let res = self.with_host(
+            (account, pool),
+            account_exposure,
+            fee_model,
+            oracle,
+            |gate, view, fee, oracle| {
+                gate.bucket_margin(AccountId(account), bucket.inner, view, fee, oracle)
+            },
+        )?;
+        or_verdict(py, res.map(|inner| PyBucketMargin { inner }))
+    }
+
+    /// Margins of the isolated instruments of the pool and, at the end, of its cross bucket.
+    #[pyo3(signature = (account, pool_id, account_exposure, fee_model, oracle = None))]
+    fn account_margins<'py>(
+        &mut self,
+        py: Python<'py>,
+        account: u64,
+        pool_id: u64,
+        account_exposure: &Bound<'py, PyAny>,
+        fee_model: &Bound<'py, PyAny>,
+        oracle: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_open()?;
+        let pool = PoolId(pool_id);
+        let mut out = Vec::new();
+        let res = self.with_host(
+            (account, pool),
+            account_exposure,
+            fee_model,
+            oracle,
+            |gate, view, fee, oracle| {
+                gate.account_margins(AccountId(account), pool, view, fee, oracle, &mut |m| {
+                    out.push(PyBucketMargin { inner: *m });
+                })
+            },
+        )?;
+        or_verdict(
+            py,
+            res.map(|inner| {
+                out.push(PyBucketMargin { inner });
+                out
+            }),
+        )
+    }
+
+    #[pyo3(signature = (account, instrument_id, amount_quanta, account_exposure, fee_model, oracle = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn check_isolated_deposit(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        amount_quanta: i128,
+        account_exposure: &Bound<'_, PyAny>,
+        fee_model: &Bound<'_, PyAny>,
+        oracle: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        let pool = self.pool_of(instrument_id);
+        self.with_host(
+            (account, pool),
+            account_exposure,
+            fee_model,
+            oracle,
+            |gate, view, fee, oracle| {
+                verdict(gate.check_isolated_deposit(
+                    AccountId(account),
+                    InstrumentId(instrument_id),
+                    amount_quanta,
+                    view,
+                    fee,
+                    oracle,
+                ))
+            },
+        )
+    }
+
+    #[pyo3(signature = (
+        account,
+        instrument_id,
+        amount_quanta,
+        transfer_requirement_quanta,
+        account_exposure,
+        fee_model,
+        oracle = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn check_isolated_withdrawal(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        amount_quanta: i128,
+        transfer_requirement_quanta: i128,
+        account_exposure: &Bound<'_, PyAny>,
+        fee_model: &Bound<'_, PyAny>,
+        oracle: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        let pool = self.pool_of(instrument_id);
+        self.with_host(
+            (account, pool),
+            account_exposure,
+            fee_model,
+            oracle,
+            |gate, view, fee, oracle| {
+                verdict(gate.check_isolated_withdrawal(
+                    AccountId(account),
+                    InstrumentId(instrument_id),
+                    amount_quanta,
+                    transfer_requirement_quanta,
+                    view,
+                    fee,
+                    oracle,
+                ))
+            },
+        )
+    }
+
+    fn settle_isolated_fill<'py>(
+        &mut self,
+        py: Python<'py>,
+        account: u64,
+        fill: &PyIsolatedFill,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_open()?;
+        let res = self
+            .core
+            .inner
+            .settle_isolated_fill(AccountId(account), &fill.inner);
+        or_verdict(py, res.map(|inner| PyIsolatedSettlement { inner }))
     }
 
     fn order_booking_stats(&mut self, order_id: u64) -> PyResult<Option<(u64, i128, i128, i128)>> {

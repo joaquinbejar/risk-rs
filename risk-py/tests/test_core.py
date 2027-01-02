@@ -56,6 +56,10 @@ def test_enums_completeness_and_hashability() -> None:
         "ActionQuotaExceeded",
         "OpenOrderLimitExceeded",
         "ProtectiveOrderLimitExceeded",
+        "MarginModeInUse",
+        "MarginModeUnsupported",
+        "IsolatedWithdrawalNotAllowed",
+        "IsolatedMarginInsufficient",
     ]
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
     assert len(reasons) == len(reject_names)
@@ -66,6 +70,10 @@ def test_enums_completeness_and_hashability() -> None:
     assert risk.RejectReason.ActionQuotaExceeded == 35
     assert risk.RejectReason.OpenOrderLimitExceeded == 36
     assert risk.RejectReason.ProtectiveOrderLimitExceeded == 37
+    assert risk.RejectReason.MarginModeInUse == 57
+    assert risk.RejectReason.MarginModeUnsupported == 58
+    assert risk.RejectReason.IsolatedWithdrawalNotAllowed == 59
+    assert risk.RejectReason.IsolatedMarginInsufficient == 60
 
     commit_names = [
         "Committed",
