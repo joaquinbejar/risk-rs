@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This version breaks source compatibility in Rust, the C ABI, and data saved in positional binary formats. Results do not change while the new features are not used.
 
 ### Breaking in Rust
-- `RejectReason` has seven new variants: `LeverageAboveMaximum` (`#269`), `InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (`#270`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded`, and `ProtectiveOrderLimitExceeded` (`#273`). An exhaustive `match` needs them.
+- `RejectReason` has eleven new variants: `LeverageAboveMaximum` (`#269`), `InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (`#270`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded`, and `ProtectiveOrderLimitExceeded` (`#273`), `MarginModeInUse`, `MarginModeUnsupported`, `IsolatedWithdrawalNotAllowed`, and `IsolatedMarginInsufficient` (`#271`). An exhaustive `match` needs them.
 - `NewOrderInput` and `OrderShape` have two new fields, `reduce_only` and `trigger`, and `ScopeAggregateThresholds` has `open_order_limit` (`#273`).
 - `MarginQuery` has a new `leverages` field. Code that builds one needs `leverages: &[]`; a custom `MarginOracle` must apply these leverages to agree with the gate. A Python oracle receives the `leverages` keyword once an account has chosen one (`#269`).
 - `MarginQuery` also has a new `pool` field. Code that builds one adds `pool: CollateralPool::default()`, or ends the literal with `..MarginQuery::default()`, which covers both new fields (`#270`).
@@ -19,7 +19,7 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 
 ### Breaking in C, C++, and Go
 - The C ABI is now `0.2`: the library is `librisk_ffi.so.0.2` (`librisk_ffi.0.2.dylib` on macOS) and the Go package requires it. Programs built for `0.1` must be compiled again.
-- `risk_account_snapshot_t` ends with a new field `pool_id`, `0` for the default pool (`#270`).
+- `risk_account_snapshot_t` ends with a new field `pool_id`, `0` for the default pool (`#270`), and then `isolated` and `isolated_len`, `NULL` and `0` without isolated positions (`#271`).
 - `risk_order_shape_t`, `risk_scope_aggregate_thresholds_t`, and `risk_scope_limits_t` are larger. `risk_new_order_input_t` keeps its size: `reduce_only` and `trigger` use bytes that were padding, so they must be set (`#273`).
 
 ### Breaking in saved data
@@ -43,6 +43,12 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - The same pool operations in C (`risk_admission_gate_*_pool*`), C++, Go, and Python (`#270`).
 - `RejectReason::InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (C codes `29`, `30`, and `31`) (`#270`).
 - `set_leverage` uses the tiers, positions, and collateral of the pool of the instrument, and a chosen leverage follows its instrument to another pool (`#269`, `#270`).
+- Margin mode per account and instrument (`#271`): `MarginMode::{Cross, Isolated, IsolatedNoWithdrawal}`, set with `AdmissionGate::set_margin_mode` and read with `margin_mode`, `margin_modes`, and `restore_margin_mode`. An isolated position has its own collateral and its own margin result, and its orders reserve from the pool what they may move to it. An account in cross mode decides as before.
+- `AdmissionGate::margin_bucket`, `bucket_margin`, `account_margins`, and `isolated_reserved`: what backs an instrument, and the collateral, reserve, and margin of each bucket (`#271`).
+- `AdmissionGate::check_isolated_deposit`, `check_isolated_withdrawal`, and `settle_isolated_fill`: checks of manual transfers and the transfers that a fill causes, with proportional release and no residue after a full close. The host keeps the balances (`#271`).
+- `AccountExposureView::isolated_margin`, which returns an `IsolatedMargin`. By default it is an error, so a view without it cannot back an isolated instrument (`#271`).
+- `RejectReason::MarginModeInUse` (C code `57`), `MarginModeUnsupported` (`58`), `IsolatedWithdrawalNotAllowed` (`59`), and `IsolatedMarginInsufficient` (`60`) (`#271`).
+- C `risk_isolated_margin_t`, `risk_bucket_margin_t`, `risk_isolated_fill_t`, `risk_isolated_settlement_t`, `risk_account_margin_mode_t`, and the `risk_admission_gate_*` functions of the methods above, with their C++, Go, and Python equivalents (`#271`).
 
 ## [0.7.0] - 2027-01-01
 
