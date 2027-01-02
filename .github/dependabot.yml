@@ -2,7 +2,17 @@ version: 2
 
 updates:
   - package-ecosystem: "cargo"
-    directory: "/"
+    # `alloc-tests` and `risk-py` are outside the workspace and have their own Cargo.lock.
+    directories:
+      - "/"
+      - "/alloc-tests"
+      - "/risk-py"
+    # One pull request per dependency, with every lock file.
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        group-by: "dependency-name"
     schedule:
       interval: "weekly"
       day: "monday"
