@@ -14,7 +14,7 @@ A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, 
 
 - **6-Level Hierarchical Pre-Trade Gate (`PreTradeGate`, `HierarchicalGate`)**:
   - Single-level `PreTradeGate` (`O(1)` dense lookup for instrument IDs `< 4_096`, `BTreeMap` fallback for sparse IDs) and 6-level `HierarchicalGate` (`Global -> Venue -> Account -> Strategy -> Underlying -> Instrument`, `RiskContext::scope_chain`).
-  - Separates `min`/`stricter`-composed scalar limits (`EffectiveOrderRule`: kill switch, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`, `reference_prices`) from independent per-scope aggregate exposure checks (`ScopeAggregateThresholds` + `OtrConfig` evaluated against `ScopeExposureView` and `ScopeOrderLedger`).
+  - Separates `min`/`stricter`-composed scalar limits (`EffectiveOrderRule`: kill switch, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`, `reference_prices`, `min_liquidation_distance_bps`) from independent per-scope aggregate exposure checks (`ScopeAggregateThresholds` + `OtrConfig` evaluated against `ScopeExposureView` and `ScopeOrderLedger`).
   - Precompiled stack rules (`CompiledScopeRule` via `compile_rule`) with monotonic `config_epoch` invalidation, checked `u128` price bands (`check_price_band_and_freshness`), separate limits against the oracle and mark prices with their own maximum age (`check_reference_prices`, `ReferencePriceLimits`), look-ahead and staleness guards, LULD volatility circuit breakers (`LuldBreaker`), short-locate tracking (`BorrowTracker`), and automated kill-switch triggers (`RiskMonitor`).
 - **Deterministic Rate Limiters & OTR (`rate_limit`)**:
   - Allocation-free `RingSlidingWindow`, fixed-memory `BucketedSlidingWindow` for high-volume thresholds, path-independent zero-division `ScaledTokenBucket` (`10^-9` scaled integer tokens), regulatory Order-to-Trade Ratio checks (`check_otr`, `OtrConfig`), and a cumulative quota that grows with traded volume (`ActionQuota`).
@@ -67,7 +67,7 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 
 | Limit Category | Fields | Composition Across Levels | Authoritative Data Source |
 |---|---|---|---|
-| **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`, `reference_prices` | Merged by `min` / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
+| **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`, `reference_prices`, `min_liquidation_distance_bps` | Merged by `min` (the minimum distance by `max`) / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
 | **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps`, `open_order_limit` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
 | **Order-to-Trade Ratio (`OtrConfig`)** | `free_allowance`, `max_ratio`, `exempt_reduce_only` | Checked per configured scope (`order_messages + 1 <= free_allowance + max_ratio * max(1, fills)`); cancels always exempt | `ScopeOrderLedger` |
 
@@ -164,10 +164,10 @@ risk-rs (workspace)
 │   ├── src/
 │   │   ├── lib.rs
 │   │   └── prelude.rs
-│   ├── benches/                   # Criterion (core_bench) & throughput percentile (throughput_bench) suites
+│   ├── benches/                   # Criterion (core_bench, liquidation_bench) & throughput percentile (throughput_bench) suites
 │   └── tests/                     # Integration, property-based (proptest), and regression test suites
 ├── examples/                      # Runnable integration examples (`risk-examples`, publish = false)
-│   ├── src/bin/                   # 6 end-to-end binaries covering all workspace crates
+│   ├── src/bin/                   # 7 end-to-end binaries covering all workspace crates
 │   └── tests/run_all_examples.rs  # Integration test harness running every example binary
 ├── risk-ffi/                      # Stable C11 ABI (`0.2`) shared/static library (`librisk_ffi`, `risk.h`)
 │   ├── include/risk.h             # Auto-generated C11 header (`cbindgen`)
@@ -514,6 +514,46 @@ fn isolate(
 - `check_isolated_withdrawal` leaves in the position the greater of its initial margin and the transfer requirement of the venue, which the host supplies. `IsolatedNoWithdrawal` rejects every manual withdrawal; reducing or closing the position still releases margin.
 - `settle_isolated_fill` computes the transfers of a fill. Reductions release margin in proportion and the last one releases everything. A loss beyond the margin is reported as `shortfall_quanta` and is not charged to the pool. The host applies the result, updates the position, and calls `on_fill` as one step.
 - To restore a gate, apply `margin_modes()` with `restore_margin_mode` after the pools and before the leverages and the orders.
+
+#### Minimum distance to liquidation
+
+`ScopeLimits::min_liquidation_distance_bps` asks that, after an order, every position that shares collateral with it stays at least that far from its liquidation price: `(mark - price) / mark` for a long position and `(price - mark) / mark` for a short one. The gate does not compute liquidation prices. The host gives them through `AccountExposureView::liquidation_prices`, and the gate describes the state after the order:
+
+```rust
+use risk_rs::prelude::*;
+
+/// Gives the gate the prices of a host function, or nothing when it does not know them.
+struct Prices<F>(F);
+
+impl<F: Fn(&LiquidationQuery<'_>) -> Option<u128>> LiquidationPriceSource for Prices<F> {
+    fn liquidation_price(&self, q: &LiquidationQuery<'_>) -> Result<LiquidationPrice, RiskError> {
+        // `q` has the positions of the bucket after the fills, the one to price
+        // (`target_position`), and the equity at their marks (`collateral_quanta`).
+        Ok((self.0)(q).map_or(LiquidationPrice::Unknown, LiquidationPrice::At))
+    }
+}
+
+fn require_five_percent(gate: &mut AdmissionGate, account: AccountId) -> Result<(), RiskError> {
+    gate.hierarchy_mut().set_scope_limits(
+        ScopeKey::Account(account),
+        ScopeLimits {
+            min_liquidation_distance_bps: Some(500),
+            ..ScopeLimits::default()
+        },
+    )
+}
+```
+
+- An order that adds risk needs every affected position at the minimum: all those of the cross bucket, or the isolated one and also the cross bucket of the pool that gives its margin.
+- The check covers partial fills of the order, the resting orders, and the holds. It asks for one state per position that is at least as bad as any of those combinations, so it can reject an order whose full fill alone would pass. The proof is in the documentation of the module `admission::liquidation`.
+- A reduction below the minimum passes if it does not make the worst case of any position shorter. A position already beyond its liquidation price has a negative distance, and its orders are rejected with `BeyondLiquidationPrice`, reductions included: use the privileged closeout.
+- An unknown price or an error rejects orders that add risk with `LiquidationPriceUnknown` and lets reductions pass. `NotLiquidatable` passes.
+- The source must use a maintenance margin that adds an amount per position, with a rate that does not go down with size. A margin with offsets has to answer for their worst case.
+- Cost: one call per position for an order that adds risk and two for a reduction, more for positions that the orders can flip and for isolated ones. `cargo bench -p risk-rs --bench liquidation_bench` measures it without the time of the source: on a server CPU, 0.2 µs more per order with one position and 9 µs more with 128, or 0.3 µs and 12 µs for a reduction. There are no calls without the limit.
+- `PreTradeGate` does not have this limit, and `HierarchicalGate::evaluate` rejects with `LiquidationPriceUnknown` the orders that add risk while it is set. Withdrawals and changes of leverage do not check it.
+- In C the source is a callback of `risk_account_snapshot_t`; C++ has `risk::set_liquidation_source`, Go `AccountSnapshot.LiquidationPrice`, and Python `AccountSnapshot(liquidation_price=...)`.
+
+The example [`minimum_liquidation_distance`](examples/src/bin/minimum_liquidation_distance.rs) gets the prices from [`liquidation-rs`](https://github.com/joaquinbejar/liquidation-rs), with maintenance tiers.
 
 ## Polyglot Bindings (C11, C++20, Go, Python)
 

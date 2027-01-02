@@ -38,11 +38,10 @@
 //! **Reductions.** They pass below the limit when no position ends closer than before. Both states
 //! have the same resting orders, now with their whole cost. By 2, a partial fill of the order is
 //! never worse than the worse of both states. So the order never makes the worst case shorter; with
-//! only some of the resting orders filled, the distance can still change a little in either
-//! direction, always within that worst case. If the state before the order is already
-//! beyond a liquidation price, the resting orders could do that by themselves, and the comparison
-//! uses the positions as they are now. A position that
-//! is beyond it already does not pass, even if the order would bring it back.
+//! only some of the resting orders filled, the distance can still change in either direction, always
+//! within that worst case. If the state before the order is already beyond a liquidation price, the
+//! resting orders could do that by themselves, and the comparison uses the positions as they are
+//! now. A position that is beyond it already does not pass, even if the order would bring it back.
 //!
 //! The bounds are exact up to one cash quantum of rounding.
 //!
