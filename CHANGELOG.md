@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The release timing guards no longer fail on unchanged code because of the CPU or of other load on the host: they compare the sample sort with itself on a plain input of the same size, measure again before they fail, and use a fixed sampling salt in the feature-counter test. The library code does not change (`#287`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).
