@@ -1102,9 +1102,9 @@ class Hold:
     def __enter__(self) -> Hold: ...
     def __exit__(
         self,
-        exc_type: Optional[type[BaseException]],
-        exc_val: Optional[BaseException],
-        exc_tb: Optional[TracebackType],
+        exc_type: Optional[type[BaseException]] = None,
+        exc_val: Optional[BaseException] = None,
+        exc_tb: Optional[TracebackType] = None,
     ) -> bool: ...
     def __copy__(self) -> NoReturn: ...
     def __deepcopy__(self, memo: Any) -> NoReturn: ...
@@ -1133,8 +1133,8 @@ class OpenInterestConfig:
     def __init__(
         self,
         max_data_age_ns: int,
-        unit: OpenInterestUnit = ...,
-        source: OpenInterestSource = ...,
+        unit: OpenInterestUnit = OpenInterestUnit.Lots,
+        source: OpenInterestSource = OpenInterestSource.ConservativeEstimate,
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...

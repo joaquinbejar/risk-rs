@@ -2760,8 +2760,10 @@ impl PyZeroFeeModel {
             .map_err(risk_error_to_py)
     }
 
-    fn sell_fee_bound(&self, _instrument_id: u64) -> PySellFeeBound {
-        PySellFeeBound::NonIncreasing
+    fn sell_fee_bound(&self, instrument_id: u64) -> PySellFeeBound {
+        ZeroFeeModel
+            .sell_fee_bound(InstrumentId(instrument_id))
+            .into()
     }
 }
 
@@ -4827,7 +4829,8 @@ impl PyPrivilegedCap {
         Err(PyTypeError::new_err("PrivilegedCap cannot be copied"))
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __deepcopy__(&self, memo: &Bound<'_, PyAny>) -> PyResult<()> {
+        let _ = memo;
         Err(PyTypeError::new_err("PrivilegedCap cannot be deep-copied"))
     }
 
@@ -5174,14 +5177,16 @@ impl PyHold {
         Ok(slf)
     }
 
-    #[pyo3(signature = (_exc_type = None, _exc_val = None, _exc_tb = None))]
+    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
     fn __exit__(
         &mut self,
         py: Python<'_>,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_val: Option<&Bound<'_, PyAny>>,
-        _exc_tb: Option<&Bound<'_, PyAny>>,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        exc_val: Option<&Bound<'_, PyAny>>,
+        exc_tb: Option<&Bound<'_, PyAny>>,
     ) -> bool {
+        // Named without an underscore because Python sees these names.
+        let _ = (exc_type, exc_val, exc_tb);
         if self.settled_flag.swap(true, Ordering::AcqRel) {
             return false;
         }
@@ -5214,7 +5219,8 @@ impl PyHold {
         Err(PyTypeError::new_err("Hold cannot be copied"))
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __deepcopy__(&self, memo: &Bound<'_, PyAny>) -> PyResult<()> {
+        let _ = memo;
         Err(PyTypeError::new_err("Hold cannot be deep-copied"))
     }
 }
