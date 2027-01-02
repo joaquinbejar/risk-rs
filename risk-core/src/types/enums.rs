@@ -243,6 +243,12 @@ pub enum RejectReason {
     ReduceOnlyRulesExpired,
     /// The market is in reduce-only for a cause defined by the host.
     ReduceOnlyHostDefined,
+    /// Estimated open interest after the order exceeds the cap or the capacity of the account.
+    OpenInterestCapExceeded,
+    /// Open interest data is missing or older than its maximum age.
+    OpenInterestDataUnavailable,
+    /// Open interest data has a timestamp ahead of logical `now`.
+    OpenInterestDataFromFuture,
 }
 
 impl fmt::Display for RejectReason {

@@ -117,6 +117,21 @@ pub trait AdmissionEngine {
         fee_quanta: i128,
     );
 
+    /// Like [`AdmissionEngine::on_fill`], with the time of the fill.
+    ///
+    /// An open interest limit keeps the capacity of a fill until the host supplies later data, so
+    /// it needs this time. Default implementation forwards to [`AdmissionEngine::on_fill`].
+    fn on_fill_at(
+        &mut self,
+        order_id: OrderId,
+        filled_lots: u64,
+        fill_cash_quanta: i128,
+        fee_quanta: i128,
+        _fill_time: TimestampNs,
+    ) {
+        self.on_fill(order_id, filled_lots, fill_cash_quanta, fee_quanta);
+    }
+
     /// Releases a terminal order (`Filled`, `Cancelled`, or `Expired`) and zeroes its reserve (**I3**).
     fn release(&mut self, order_id: OrderId);
 

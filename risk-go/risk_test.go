@@ -216,11 +216,11 @@ func TestRejectReasonAndCommitOutcomeCoverage(t *testing.T) {
 	if len(reasons) != 28 {
 		t.Fatalf("expected 28 consecutive reject reasons (0..27), got %d", len(reasons))
 	}
-	codes := make([]int, 0, len(reasons)+19)
+	codes := make([]int, 0, len(reasons)+22)
 	for i := range reasons {
 		codes = append(codes, i)
 	}
-	// Codes 28, 32..34 and 47 are not assigned.
+	// Codes 28, 32..34, 47, 52 and 53 are not assigned.
 	reasons = append(reasons,
 		RejectInstrumentPoolUnassigned,
 		RejectPoolValuationMissing,
@@ -241,8 +241,11 @@ func TestRejectReasonAndCommitOutcomeCoverage(t *testing.T) {
 		RejectReduceOnlyVenueNotice,
 		RejectReduceOnlyRulesExpired,
 		RejectReduceOnlyHostDefined,
+		RejectOpenInterestCapExceeded,
+		RejectOpenInterestDataUnavailable,
+		RejectOpenInterestDataFromFuture,
 	)
-	codes = append(codes, 29, 30, 31, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 51)
+	codes = append(codes, 29, 30, 31, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 54, 55, 56)
 	for i, r := range reasons {
 		if int(r) != codes[i] {
 			t.Fatalf("expected reason[%d] == %d, got %d", i, codes[i], r)

@@ -9,6 +9,7 @@ use super::config::{
 };
 use super::engine::AdmissionEngine;
 use super::leverage::LeverageBook;
+use super::open_interest::OpenInterestBook;
 use super::pending_ledger::PendingScopeLedger;
 use super::pools::{DEFAULT_POOL_IDX, PoolRegistry};
 use super::slot_table::{DENSE_LIMIT, NEXT_GATE_ID, SlotHashTable};
@@ -81,6 +82,7 @@ pub struct AdmissionGate {
     pub(super) rule_cache_generation: u64,
     pub(super) rule_cache_body_epoch: u64,
     pub(super) leverages: LeverageBook,
+    pub(super) open_interest: OpenInterestBook,
 }
 
 /// Plain [`Clone::clone`] assigns a fresh `gate_id` and yields a gate **without** privileged
@@ -132,6 +134,7 @@ impl Clone for AdmissionGate {
             rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
             leverages: self.leverages.clone(),
+            open_interest: self.open_interest.clone(),
         };
         for acct in &mut cloned.accounts {
             acct.pending_reserved_cash = 0;
@@ -260,6 +263,7 @@ impl AdmissionGate {
             rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
             leverages: LeverageBook::default(),
+            open_interest: OpenInterestBook::default(),
         };
         Ok((gate, cap))
     }
@@ -1258,6 +1262,9 @@ impl AdmissionEngine for AdmissionGate {
             }
         }
 
+        // The replaced order can be the last one of its line, which is then recycled below.
+        let tracked_position = self.acct_lines[hold.line_slot].tracked_position;
+
         // Copy refreshed mark, loss, and mark_seq from `pending_holds[pslot]` before settling (#6).
         let (eff_d_lot, eff_frag_loss, eff_raw_loss, eff_mark, eff_index, eff_mark_seq) = {
             let ph = &self.pending_holds[pslot];
@@ -1510,6 +1517,9 @@ impl AdmissionEngine for AdmissionGate {
                 eff_order.contract_den,
             )
         };
+        if self.acct_lines[line_slot].tracked_position.is_none() {
+            self.acct_lines[line_slot].tracked_position = tracked_position;
+        }
         let old_head = self.acct_lines[line_slot].head_order_in_line;
         let entry = LiveOrder {
             order_id,
@@ -1695,6 +1705,8 @@ impl AdmissionEngine for AdmissionGate {
         };
 
         let cash_quantum = self.pools.cash_quantum(self.accounts[acct_slot].pool_idx);
+        self.note_open_interest_fill(line_slot, kind, side, filled);
+
         let new_remaining = remaining_lots - filled;
         let new_remaining_notional =
             scale_order_notional(initial_order_notional, new_remaining, initial_qty_lots);
@@ -2072,6 +2084,19 @@ impl AdmissionEngine for AdmissionGate {
             filled,
             filled_notional,
         );
+    }
+
+    fn on_fill_at(
+        &mut self,
+        order_id: OrderId,
+        filled_lots: u64,
+        fill_cash_quanta: i128,
+        fee_quanta: i128,
+        fill_time: TimestampNs,
+    ) {
+        self.set_open_interest_fill_time(Some(fill_time));
+        self.on_fill(order_id, filled_lots, fill_cash_quanta, fee_quanta);
+        self.set_open_interest_fill_time(None);
     }
 
     fn release(&mut self, order_id: OrderId) {

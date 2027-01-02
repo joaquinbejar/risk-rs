@@ -190,6 +190,36 @@ int main() {
     const auto own_pool = gate.set_leverage(ctx.account_id, 1, &chosen, snap, fee);
     assert(own_pool.has_value() && own_pool.value().approved == 1);
 
+    // Open interest limit: 8 of a cap of 10 lots are open, so 10 more do not fit
+    auto oi = risk::make_sized<risk_open_interest_config_t>();
+    oi.unit = RISK_OPEN_INTEREST_UNIT_LOTS;
+    oi.source = RISK_OPEN_INTEREST_SOURCE_CONSERVATIVE_ESTIMATE;
+    oi.max_data_age_ns = 1000;
+    assert(gate.set_open_interest_limit(1, &oi).is_ok());
+    assert(gate.update_open_interest(1, risk::U128::from_u64(8), risk::U128::from_u64(10), 100)
+               .value());
+    auto oi_rej = gate.reserve(ctx, order, snap, nullptr, 0, fee, nullptr, 100);
+    assert(oi_rej.has_value() && oi_rej.value().approved == 0 &&
+           oi_rej.value().reject_reason == RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED);
+    assert(!gate.update_open_interest(1, risk::U128::from_u64(0), risk::U128::from_u64(10), 99)
+                .value());
+    assert(gate.update_open_interest(1, risk::U128::from_u64(0), risk::U128::from_u64(10), 101)
+               .value());
+    auto oi_hold = gate.reserve(ctx, order, snap, nullptr, 0, fee, nullptr, 101);
+    assert(oi_hold.has_value() && oi_hold.value().approved == 1);
+    assert(gate.commit(oi_hold.value().hold_token, 4002).has_value());
+    assert(gate.on_fill_at(4002, 4, risk::I128::from_i64(0), risk::I128::from_i64(0), 102)
+               .is_ok());
+    auto oi_use = gate.open_interest_usage(1);
+    assert(oi_use.has_value() && oi_use.value().resting_lots.lo == 6 &&
+           oi_use.value().unconfirmed_fill_lots.lo == 4);
+    assert(gate.open_interest_usage(1, 999).value().resting_lots.lo == 0);
+    assert(gate.release(4002).is_ok());
+    assert(gate.acknowledge_untimed_open_interest_fills(1).is_ok());
+    assert(gate.clear_open_interest_data(1).is_ok());
+    assert(gate.set_open_interest_limit(1, nullptr).is_ok());
+    assert(!gate.open_interest_usage(1).has_value());
+
     // Error Result path & typed error detail
     auto missing_st = gate.mark_pending_cancel(999999);
     assert(!missing_st.is_ok() && missing_st.code() == RISK_STATUS_ORDER_NOT_FOUND);

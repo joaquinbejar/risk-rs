@@ -138,6 +138,9 @@ class RejectReason(IntEnum):
     ReduceOnlyVenueNotice = 49
     ReduceOnlyRulesExpired = 50
     ReduceOnlyHostDefined = 51
+    OpenInterestCapExceeded = 54
+    OpenInterestDataUnavailable = 55
+    OpenInterestDataFromFuture = 56
 
 class ReduceOnlyCause(IntEnum):
     SessionClosed = 1
@@ -1096,6 +1099,35 @@ class ExposureAddingOrder:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class OpenInterestUnit(IntEnum):
+    Lots = 0
+    Notional = 1
+
+class OpenInterestSource(IntEnum):
+    ConservativeEstimate = 0
+    AccountCapacity = 1
+
+class OpenInterestConfig:
+    unit: OpenInterestUnit
+    source: OpenInterestSource
+    max_data_age_ns: int
+    def __init__(
+        self,
+        max_data_age_ns: int,
+        unit: OpenInterestUnit = ...,
+        source: OpenInterestSource = ...,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class OpenInterestUsage:
+    """Estimated capacity in use, in lots."""
+
+    resting_lots: int
+    unconfirmed_fill_lots: int
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class AdmissionGate:
     """Transactional admission gate with RAII-style ``Hold`` reservations.
 
@@ -1204,6 +1236,28 @@ class AdmissionGate:
         fill_cash_quanta: int,
         fee_quanta: int,
     ) -> None: ...
+    def on_fill_at(
+        self,
+        order_id: int,
+        filled_lots: int,
+        fill_cash_quanta: int,
+        fee_quanta: int,
+        fill_time: int,
+    ) -> None: ...
+    def set_open_interest_limit(
+        self, instrument_id: int, config: Optional[OpenInterestConfig]
+    ) -> None: ...
+    def update_open_interest(
+        self, instrument_id: int, open_interest: int, cap: int, timestamp: int
+    ) -> bool: ...
+    def update_account_open_interest_capacity(
+        self, account: int, instrument_id: int, available: int, timestamp: int
+    ) -> bool: ...
+    def clear_open_interest_data(self, instrument_id: int) -> None: ...
+    def acknowledge_untimed_open_interest_fills(self, instrument_id: int) -> None: ...
+    def open_interest_usage(
+        self, instrument_id: int, account: Optional[int] = None
+    ) -> Optional[OpenInterestUsage]: ...
     def release(self, order_id: int) -> None: ...
     def reconcile_scope_orders(
         self, host_counts: Sequence[tuple[ScopeKey, int]]

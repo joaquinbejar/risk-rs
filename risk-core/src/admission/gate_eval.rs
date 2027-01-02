@@ -2205,6 +2205,18 @@ impl AdmissionGate {
                 .ok_or(RejectReason::ArithmeticOverflow)?;
         }
 
+        if !is_privileged {
+            self.check_open_interest(
+                ctx.account,
+                order,
+                cur_pos,
+                cand_line_slot_opt,
+                delta_buys,
+                delta_sells,
+                now,
+            )?;
+        }
+
         let line_slot = match cand_line_slot_opt {
             Some(ls) => ls,
             None => self.get_or_create_line_slot(
@@ -2297,6 +2309,7 @@ impl AdmissionGate {
             l.pending_cash_sell += delta_cash_sell;
             l.pending_base += delta_reserved_base;
             l.pending_order_count = l.pending_order_count.saturating_add(1);
+            l.tracked_position = Some(i128::from(cur_pos));
             l.kind = order.kind;
             l.lot_size = order.lot_size;
             l.contract_num = order.contract_num;

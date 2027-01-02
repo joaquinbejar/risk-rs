@@ -56,6 +56,22 @@ def test_enums_completeness_and_hashability() -> None:
         "ActionQuotaExceeded",
         "OpenOrderLimitExceeded",
         "ProtectiveOrderLimitExceeded",
+        "OraclePriceMissing",
+        "MarkPriceMissing",
+        "LookAheadOraclePrice",
+        "LookAheadMarkPrice",
+        "StaleOraclePrice",
+        "StaleMarkPrice",
+        "MarkOracleBandExceeded",
+        "OracleBandExceeded",
+        "MarkBandExceeded",
+        "ReduceOnlySessionClosed",
+        "ReduceOnlyVenueNotice",
+        "ReduceOnlyRulesExpired",
+        "ReduceOnlyHostDefined",
+        "OpenInterestCapExceeded",
+        "OpenInterestDataUnavailable",
+        "OpenInterestDataFromFuture",
     ]
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
     assert len(reasons) == len(reject_names)
@@ -66,6 +82,22 @@ def test_enums_completeness_and_hashability() -> None:
     assert risk.RejectReason.ActionQuotaExceeded == 35
     assert risk.RejectReason.OpenOrderLimitExceeded == 36
     assert risk.RejectReason.ProtectiveOrderLimitExceeded == 37
+    assert risk.RejectReason.OraclePriceMissing == 38
+    assert risk.RejectReason.MarkPriceMissing == 39
+    assert risk.RejectReason.LookAheadOraclePrice == 40
+    assert risk.RejectReason.LookAheadMarkPrice == 41
+    assert risk.RejectReason.StaleOraclePrice == 42
+    assert risk.RejectReason.StaleMarkPrice == 43
+    assert risk.RejectReason.MarkOracleBandExceeded == 44
+    assert risk.RejectReason.OracleBandExceeded == 45
+    assert risk.RejectReason.MarkBandExceeded == 46
+    assert risk.RejectReason.ReduceOnlySessionClosed == 48
+    assert risk.RejectReason.ReduceOnlyVenueNotice == 49
+    assert risk.RejectReason.ReduceOnlyRulesExpired == 50
+    assert risk.RejectReason.ReduceOnlyHostDefined == 51
+    assert risk.RejectReason.OpenInterestCapExceeded == 54
+    assert risk.RejectReason.OpenInterestDataUnavailable == 55
+    assert risk.RejectReason.OpenInterestDataFromFuture == 56
 
     commit_names = [
         "Committed",

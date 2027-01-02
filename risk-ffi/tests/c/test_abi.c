@@ -1049,6 +1049,46 @@ static void test_admission_gate_lifecycle_and_replay(void) {
     assert(res_opt.approved == 1);
     assert(risk_admission_gate_rollback(gate_a, res_opt.hold_token) == RISK_STATUS_OK);
 
+    /* Open interest limit: argument validation and the reject codes */
+    risk_open_interest_config_t oi_cfg;
+    memset(&oi_cfg, 0, sizeof(oi_cfg));
+    uint8_t accepted = 9;
+    assert(risk_admission_gate_update_open_interest(gate_a, 1, u128_from_u64(0), u128_from_u64(1), 1,
+                                                    &accepted) == RISK_STATUS_INVALID_INPUT);
+    assert(accepted == 9);
+    assert(risk_admission_gate_set_open_interest_limit(gate_a, 1, &oi_cfg) ==
+           RISK_STATUS_INVALID_STRUCT_SIZE);
+    oi_cfg.struct_size = (uint32_t)sizeof(oi_cfg);
+    oi_cfg.source = 2;
+    assert(risk_admission_gate_set_open_interest_limit(gate_a, 1, &oi_cfg) ==
+           RISK_STATUS_INVALID_ENUM);
+    oi_cfg.source = RISK_OPEN_INTEREST_SOURCE_CONSERVATIVE_ESTIMATE;
+    oi_cfg.max_data_age_ns = 10;
+    assert(risk_admission_gate_set_open_interest_limit(gate_a, 1, &oi_cfg) == RISK_STATUS_OK);
+    assert(risk_admission_gate_update_open_interest(gate_a, 1, u128_from_u64(1), u128_from_u64(10),
+                                                    100, NULL) == RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_update_open_interest(gate_a, 1, u128_from_u64(1), u128_from_u64(10),
+                                                    100, &accepted) == RISK_STATUS_OK);
+    assert(accepted == 1);
+    assert(risk_admission_gate_open_interest_usage(gate_a, 1, 0, 0, NULL) ==
+           RISK_STATUS_NULL_POINTER);
+    static const struct {
+        uint64_t now_ns;
+        uint32_t reason;
+    } oi_cases[] = {
+        {100, 54}, /* 1 open + 10 new > 10 */
+        {111, 55}, /* older than 10 ns */
+        {99, 56},  /* from the future */
+    };
+    for (size_t i = 0; i < sizeof(oi_cases) / sizeof(oi_cases[0]); i++) {
+        risk_hold_result_t res_oi = init_hold_result();
+        assert(risk_admission_gate_reserve(gate_a, &ctx, &order, &snap, NULL, 0, &fee_zero, NULL,
+                                           oi_cases[i].now_ns, &res_oi) == RISK_STATUS_OK);
+        assert(res_oi.approved == 0 && res_oi.reject_reason == oi_cases[i].reason);
+        assert(strcmp(risk_reject_reason_str(res_oi.reject_reason), "UNKNOWN") != 0);
+    }
+    assert(risk_admission_gate_set_open_interest_limit(gate_a, 1, NULL) == RISK_STATUS_OK);
+
     /* 4. Reconciliation mismatch + OrderNotFound typed error details */
     assert(risk_admission_gate_mark_pending_cancel(gate_a, 999999) == RISK_STATUS_ORDER_NOT_FOUND);
     risk_error_detail_t detail;

@@ -15,6 +15,7 @@ mod gate_eval;
 mod gate_lifecycle;
 mod gate_pools;
 mod leverage;
+mod open_interest;
 mod open_order_class;
 mod pending_ledger;
 mod pools;
@@ -29,4 +30,8 @@ pub use engine::AdmissionEngine;
 pub use exposure_query::ExposureAddingOrder;
 pub use gate::AdmissionGate;
 pub use gate_lifecycle::CommitOutcome;
+pub use open_interest::{
+    AccountOpenInterestCapacity, OpenInterestBook, OpenInterestConfig, OpenInterestData,
+    OpenInterestSource, OpenInterestUnit, OpenInterestUsage,
+};
 pub use tokens::{AdmissionHold, HoldToken, PrivilegedCap, ReplayToken};

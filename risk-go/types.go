@@ -475,6 +475,9 @@ const (
 	RejectReduceOnlyVenueNotice        RejectReason = C.RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE
 	RejectReduceOnlyRulesExpired       RejectReason = C.RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED
 	RejectReduceOnlyHostDefined        RejectReason = C.RISK_REJECT_REDUCE_ONLY_HOST_DEFINED
+	RejectOpenInterestCapExceeded      RejectReason = C.RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED
+	RejectOpenInterestDataUnavailable  RejectReason = C.RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE
+	RejectOpenInterestDataFromFuture   RejectReason = C.RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE
 )
 
 // String returns the canonical static string name of the reject reason.

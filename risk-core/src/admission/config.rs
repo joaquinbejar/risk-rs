@@ -288,6 +288,8 @@ pub(super) struct AcctLineState {
     pub(super) pre_registered: bool,
     pub(super) active: bool,
     pub(super) leverage: Option<Leverage>,
+    /// Host position at the last admission of the line, advanced by its fills.
+    pub(super) tracked_position: Option<i128>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

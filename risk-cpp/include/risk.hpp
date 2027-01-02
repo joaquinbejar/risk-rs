@@ -663,6 +663,75 @@ public:
             ptr_, order_id, filled_lots, fill_cash_quanta.raw(), fee_quanta.raw())};
     }
 
+    // Like on_fill, with the time of the fill, which an open interest limit needs.
+    [[nodiscard]] Status on_fill_at(uint64_t order_id,
+                                    uint64_t filled_lots,
+                                    I128 fill_cash_quanta,
+                                    I128 fee_quanta,
+                                    uint64_t fill_time_ns) noexcept {
+        return Status{::risk_admission_gate_on_fill_at(ptr_, order_id, filled_lots,
+                                                       fill_cash_quanta.raw(), fee_quanta.raw(),
+                                                       fill_time_ns)};
+    }
+
+    // A null config removes the limit.
+    [[nodiscard]] Status set_open_interest_limit(
+        uint64_t instrument_id, const ::risk_open_interest_config_t *config_opt) noexcept {
+        return Status{
+            ::risk_admission_gate_set_open_interest_limit(ptr_, instrument_id, config_opt)};
+    }
+
+    // Returns false when the data is older than the current one and is ignored.
+    [[nodiscard]] Result<bool> update_open_interest(uint64_t instrument_id,
+                                                    U128 open_interest,
+                                                    U128 cap,
+                                                    uint64_t timestamp_ns) noexcept {
+        uint8_t accepted = 0;
+        const ::risk_status_t st = ::risk_admission_gate_update_open_interest(
+            ptr_, instrument_id, open_interest.raw(), cap.raw(), timestamp_ns, &accepted);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return accepted == 1;
+    }
+
+    // Returns false when the data is older than the current one and is ignored.
+    [[nodiscard]] Result<bool> update_account_open_interest_capacity(
+        uint64_t account_id,
+        uint64_t instrument_id,
+        U128 available,
+        uint64_t timestamp_ns) noexcept {
+        uint8_t accepted = 0;
+        const ::risk_status_t st = ::risk_admission_gate_update_account_open_interest_capacity(
+            ptr_, account_id, instrument_id, available.raw(), timestamp_ns, &accepted);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return accepted == 1;
+    }
+
+    [[nodiscard]] Status clear_open_interest_data(uint64_t instrument_id) noexcept {
+        return Status{::risk_admission_gate_clear_open_interest_data(ptr_, instrument_id)};
+    }
+
+    [[nodiscard]] Status acknowledge_untimed_open_interest_fills(
+        uint64_t instrument_id) noexcept {
+        return Status{
+            ::risk_admission_gate_acknowledge_untimed_open_interest_fills(ptr_, instrument_id)};
+    }
+
+    // Capacity in use by every account of the gate.
+    [[nodiscard]] Result<::risk_open_interest_usage_t> open_interest_usage(
+        uint64_t instrument_id) const noexcept {
+        return open_interest_usage_inner(instrument_id, 0, 0);
+    }
+
+    // Capacity in use by one account.
+    [[nodiscard]] Result<::risk_open_interest_usage_t> open_interest_usage(
+        uint64_t instrument_id, uint64_t account_id) const noexcept {
+        return open_interest_usage_inner(instrument_id, 1, account_id);
+    }
+
     [[nodiscard]] Status release(uint64_t order_id) noexcept {
         return Status{::risk_admission_gate_release(ptr_, order_id)};
     }
@@ -806,6 +875,17 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
 private:
+    [[nodiscard]] Result<::risk_open_interest_usage_t> open_interest_usage_inner(
+        uint64_t instrument_id, uint8_t has_account, uint64_t account_id) const noexcept {
+        ::risk_open_interest_usage_t usage{};
+        const ::risk_status_t st = ::risk_admission_gate_open_interest_usage(
+            ptr_, instrument_id, has_account, account_id, &usage);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return usage;
+    }
+
     ::risk_admission_gate_t *ptr_{nullptr};
 };
 

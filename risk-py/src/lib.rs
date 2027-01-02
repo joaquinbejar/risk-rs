@@ -7,6 +7,7 @@ mod analytics;
 mod core;
 mod errors;
 mod market;
+mod open_interest;
 mod portfolio;
 
 use pyo3::prelude::*;
@@ -18,6 +19,7 @@ fn _risk_rs(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     core::register(m)?;
     action_quota::register(m)?;
     market::register(m)?;
+    open_interest::register(m)?;
     portfolio::register(m)?;
     analytics::register(m)?;
     Ok(())
