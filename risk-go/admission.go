@@ -23,6 +23,7 @@ type admissionScratchState struct {
 	scopesCap    int
 	isolated     *C.risk_isolated_margin_t
 	isolatedCap  int
+	liquidation  *liquidationSource
 	closed       bool
 }
 
@@ -97,6 +98,10 @@ func (s *AdmissionScratch) Close() error {
 	}
 	if s.state.isolated != nil {
 		C.free(unsafe.Pointer(s.state.isolated))
+	}
+	if s.state.liquidation != nil {
+		s.state.liquidation.free()
+		s.state.liquidation = nil
 	}
 	s.state.isolated = nil
 	s.state.isolatedCap = 0
@@ -210,6 +215,9 @@ func (st *admissionScratchState) stageSnapshot(snap AccountSnapshot) (*C.risk_ac
 		pool_id:               C.uint64_t(snap.PoolID),
 		isolated:              isolatedPtr,
 		isolated_len:          C.uintptr_t(len(snap.Isolated)),
+	}
+	if err := st.stageLiquidation(snap.LiquidationPrice); err != nil {
+		return nil, err
 	}
 	return st.snapshot, nil
 }
