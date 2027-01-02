@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Reduce-only state per market with independent causes (`#277`): `ReduceOnlyCause` (`SessionClosed`, `VenueNotice`, `RulesExpired`, `HostDefined`), set and cleared one by one with `HierarchicalGate::set_reduce_only_cause` and `clear_reduce_only_cause`. The market stays in reduce-only while any cause is active, whatever the kill switch or the scope limits say, and `Halted` still blocks everything.
+- `HierarchicalGate::set_market_rules_expiry`: from that timestamp on, the market is in reduce-only without any other call from the host.
+- `HierarchicalGate::reduce_only_causes` returns every active cause. The reject reasons `ReduceOnlySessionClosed`, `ReduceOnlyVenueNotice`, `ReduceOnlyRulesExpired`, and `ReduceOnlyHostDefined` name the first one in that order.
+- `AdmissionGate::visit_exposure_adding_orders` and `exposure_adding_orders_into`: resting orders of a market that add exposure, in every account, so that the host can cancel them.
+- The same functions in C, C++, Go, and Python. The new reject reasons have the C codes 48 to 51.
+
+### Changed
+- `RejectReason` has four new variants and `EffectiveOrderRule` a new `market` field. Exhaustive matches and struct literals need an update.
+- `StrictCashDefaultPolicy::AllowInReduceOnly` also applies while a reduce-only cause is active.
+- With `feature = "serde"`, `HierarchicalGate` serializes a new `market_states` field and `EffectiveOrderRule` a new `market` field. Input without them is read as a market without causes in self-describing formats such as JSON; positional binary formats need the data to be written again.
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).
