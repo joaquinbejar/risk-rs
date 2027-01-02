@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RejectReason::LeverageAboveMaximum` (C code `27`): an order that adds exposure, or a change of leverage, is above the maximum of the tier of the resulting notional. Reductions still pass (`#269`).
 - `LinearTierTable::{im_for_lots_at, margin_for_lots_at, max_leverage_for_lots, highest_max_leverage}`, `IncrementalAccountCache::{set_leverage, leverage, leverages}`, and `InstrumentLeverage` (`#269`).
 - C `risk_leverage_t`, `risk_account_leverage_t`, and `risk_admission_gate_{set,restore,get}_leverage` and `risk_admission_gate_leverages`, with their C++, Go, and Python equivalents (`#269`).
+- `ActionQuota`: a cumulative action quota that grows with traded volume, with a separate ceiling for cancels, a reserve for orders that reduce risk, batches with weights, resynchronization with the usage reported by the venue, and optional recovery with time. Available in Rust, C, C++, Go, and Python. New reject reason `ActionQuotaExceeded` (C code `35`) (`#272`).
 
 ### Changed
 - `LinearTierTable::tiers` returns an empty slice when a rate is not a whole number of basis points; `rational_tiers` always returns the exact tiers (`#268`).

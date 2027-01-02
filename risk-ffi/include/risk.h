@@ -30,6 +30,16 @@
 #define RISK_MONITOR_MAX_ACTIONS 3
 
 /*
+ Largest number of entries in one `risk_action_quota_*` batch.
+ */
+#define RISK_ACTION_QUOTA_MAX_BATCH 64
+
+/*
+ Opaque handle wrapping an [`ActionQuota`].
+ */
+typedef struct risk_action_quota_t risk_action_quota_t;
+
+/*
  Opaque handle wrapping an [`AdmissionGate`] with a fixed-capacity hold table and reusable scratch buffers.
  */
 typedef struct risk_admission_gate_t risk_admission_gate_t;
@@ -761,7 +771,7 @@ typedef struct risk_reference_quote_t {
 } risk_reference_quote_t;
 
 /*
- Domain rejection reason (`0 = NONE`, `1..=26` mapping 1:1 to `RejectReason`).
+ Domain rejection reason (`0 = NONE`, any other value maps 1:1 to `RejectReason`).
  */
 typedef uint32_t risk_reject_reason_t;
 
@@ -1291,6 +1301,152 @@ typedef struct risk_dense_scenario_config_t {
 } risk_dense_scenario_config_t;
 
 /*
+ Parameters of a `risk_action_quota_t`.
+ */
+typedef struct risk_action_quota_config_t {
+    /*
+     Caller-populated `sizeof(risk_action_quota_config_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Multiplicative term of the cancel ceiling (`>= 1`).
+     */
+    uint32_t cancel_multiplier;
+    /*
+     Actions available before any traded volume.
+     */
+    uint64_t initial_allowance;
+    /*
+     Actions earned for every `credit_notional` traded.
+     */
+    uint64_t credit_actions;
+    /*
+     Traded notional that earns `credit_actions` (`>= 1`).
+     */
+    struct risk_u128_t credit_notional;
+    /*
+     Additive term of the cancel ceiling.
+     */
+    uint64_t cancel_extra;
+    /*
+     Actions of the limit that ordinary orders cannot use.
+     */
+    uint64_t reserve;
+    /*
+     Actions sent this long before a report are treated as not included in it.
+     */
+    uint64_t report_lag_ns;
+    /*
+     Interval of the recovery with time (used when `has_recovery_interval_ns == 1`).
+     */
+    uint64_t recovery_interval_ns;
+    /*
+     `1` if `recovery_interval_ns` is set.
+     */
+    uint8_t has_recovery_interval_ns;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[7];
+} risk_action_quota_config_t;
+
+/*
+ Class of an action (`RISK_QUOTA_CLASS_*`).
+ */
+typedef uint32_t risk_quota_class_t;
+
+/*
+ One entry of a batch: `weight` actions of the same class.
+ */
+typedef struct risk_quota_action_t {
+    /*
+     Class of the actions (`RISK_QUOTA_CLASS_*`).
+     */
+    risk_quota_class_t class_;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Number of actions that the venue counts (`>= 1`).
+     */
+    uint64_t weight;
+} risk_quota_action_t;
+
+/*
+ Meaning of `risk_action_quota_report_t.credit` (`RISK_QUOTA_CREDIT_*`).
+ */
+typedef uint32_t risk_quota_credit_kind_t;
+
+/*
+ Usage of the quota as reported by the venue.
+ */
+typedef struct risk_action_quota_report_t {
+    /*
+     Caller-populated `sizeof(risk_action_quota_report_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Meaning of `credit` (`RISK_QUOTA_CREDIT_*`).
+     */
+    risk_quota_credit_kind_t credit_kind;
+    /*
+     Time at which the host received the report.
+     */
+    uint64_t timestamp_ns;
+    /*
+     Cumulative number of actions used, from every session.
+     */
+    uint64_t used;
+    /*
+     Traded notional or limit, according to `credit_kind`.
+     */
+    struct risk_u128_t credit;
+} risk_action_quota_report_t;
+
+/*
+ Snapshot of a `risk_action_quota_t`.
+ */
+typedef struct risk_action_quota_status_t {
+    /*
+     Caller-populated `sizeof(risk_action_quota_status_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     `1` if `recovery_at_ns` is set.
+     */
+    uint8_t has_recovery_at_ns;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[3];
+    /*
+     Actions used.
+     */
+    uint64_t used;
+    /*
+     Current limit, without the extra room for cancels.
+     */
+    uint64_t limit;
+    /*
+     Ordinary orders left.
+     */
+    uint64_t remaining_ordinary;
+    /*
+     Orders that only reduce risk left.
+     */
+    uint64_t remaining_risk_reducing;
+    /*
+     Cancels left.
+     */
+    uint64_t remaining_cancel;
+    /*
+     Earliest time for an action above the ceiling, when recovery is configured.
+     */
+    uint64_t recovery_at_ns;
+} risk_action_quota_status_t;
+
+/*
  Operation succeeded.
  */
 #define RISK_STATUS_OK 0
@@ -1749,6 +1905,36 @@ typedef struct risk_dense_scenario_config_t {
  `RejectReason::LeverageAboveMaximum`.
  */
 #define RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM 27
+
+/*
+ `RejectReason::ActionQuotaExceeded`.
+ */
+#define RISK_REJECT_ACTION_QUOTA_EXCEEDED 35
+
+/*
+ Order that can add risk (`QuotaActionClass::Ordinary`).
+ */
+#define RISK_QUOTA_CLASS_ORDINARY 0
+
+/*
+ Order that only reduces risk (`QuotaActionClass::RiskReducing`).
+ */
+#define RISK_QUOTA_CLASS_RISK_REDUCING 1
+
+/*
+ Cancel (`QuotaActionClass::Cancel`).
+ */
+#define RISK_QUOTA_CLASS_CANCEL 2
+
+/*
+ `credit` is the cumulative traded notional.
+ */
+#define RISK_QUOTA_CREDIT_TRADED_NOTIONAL 0
+
+/*
+ `credit` is the limit itself (it must fit in 64 bits).
+ */
+#define RISK_QUOTA_CREDIT_LIMIT 1
 
 #ifdef __cplusplus
 extern "C" {
@@ -2781,6 +2967,85 @@ risk_status_t risk_dense_scenario_check_xm3_13b_reducing(struct risk_i128_t orde
  Returns a static NUL-terminated string name for `reason`.
  */
 const char *risk_reject_reason_str(risk_reject_reason_t reason);
+
+/*
+ Creates a new [`risk_action_quota_t`].
+
+ # Safety
+ `config` must be valid and readable; `out_quota` must be a valid, aligned, writable pointer.
+ */
+risk_status_t risk_action_quota_create(const struct risk_action_quota_config_t *config,
+                                       uint64_t initial_ts_ns,
+                                       struct risk_action_quota_t **out_quota);
+
+/*
+ Destroys a [`risk_action_quota_t`] handle. Passing `NULL` is a safe no-op.
+
+ # Safety
+ `quota` must be `NULL` or a pointer returned by [`risk_action_quota_create`] not yet destroyed.
+ */
+void risk_action_quota_destroy(struct risk_action_quota_t *quota);
+
+/*
+ Checks a batch without using quota.
+
+ # Safety
+ `quota` must be a valid handle, `actions` must point to `actions_len` readable entries, and
+ `out_verdict` must be writable with `struct_size` set.
+ */
+risk_status_t risk_action_quota_check(const struct risk_action_quota_t *quota,
+                                      uint64_t now_ns,
+                                      const struct risk_quota_action_t *actions,
+                                      uintptr_t actions_len,
+                                      struct risk_verdict_t *out_verdict);
+
+/*
+ Uses quota for a batch that is about to be sent, or rejects the whole batch.
+
+ Entries go in the order in which the venue counts them. Nothing is used when the call fails or
+ the verdict is a rejection (`RISK_REJECT_ACTION_QUOTA_EXCEEDED`).
+
+ # Safety
+ `quota` must be a valid handle, `actions` must point to `actions_len` readable entries, and
+ `out_verdict` must be writable with `struct_size` set.
+ */
+risk_status_t risk_action_quota_try_consume(struct risk_action_quota_t *quota,
+                                            uint64_t now_ns,
+                                            const struct risk_quota_action_t *actions,
+                                            uintptr_t actions_len,
+                                            struct risk_verdict_t *out_verdict);
+
+/*
+ Adds the credit of a fill; writes `0` when the last report already includes it, else `1`.
+
+ # Safety
+ `quota` and `out_counted` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_action_quota_record_fill(struct risk_action_quota_t *quota,
+                                            uint64_t now_ns,
+                                            uint64_t fill_ts_ns,
+                                            struct risk_u128_t notional,
+                                            uint8_t *out_counted);
+
+/*
+ Applies a venue report; writes `0` when it is not later than the last one applied, else `1`.
+
+ # Safety
+ `quota`, `report`, and `out_applied` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_action_quota_resync(struct risk_action_quota_t *quota,
+                                       uint64_t now_ns,
+                                       const struct risk_action_quota_report_t *report,
+                                       uint8_t *out_applied);
+
+/*
+ Writes usage, limit, and what is left for each class.
+
+ # Safety
+ `quota` must be a valid handle and `out_status` must be writable with `struct_size` set.
+ */
+risk_status_t risk_action_quota_status(const struct risk_action_quota_t *quota,
+                                       struct risk_action_quota_status_t *out_status);
 
 #ifdef __cplusplus
 }  // extern "C"

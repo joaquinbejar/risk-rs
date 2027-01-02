@@ -497,6 +497,88 @@ static void test_rate_limiters_and_limits(void) {
     risk_luld_breaker_destroy(lb);
 }
 
+static void test_action_quota(void) {
+    risk_action_quota_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.initial_allowance = 100;
+    cfg.credit_actions = 1;
+    cfg.credit_notional = u128_from_u64(10);
+    cfg.cancel_extra = 50;
+    cfg.cancel_multiplier = 2;
+    cfg.reserve = 10;
+    cfg.recovery_interval_ns = 1000;
+    cfg.has_recovery_interval_ns = 1;
+
+    risk_action_quota_t *quota = NULL;
+    risk_action_quota_destroy(NULL);
+    assert(risk_action_quota_create(NULL, 0, &quota) == RISK_STATUS_NULL_POINTER);
+    cfg.cancel_multiplier = 0;
+    assert(risk_action_quota_create(&cfg, 0, &quota) == RISK_STATUS_INVALID_CONFIG);
+    cfg.cancel_multiplier = 2;
+    assert(risk_action_quota_create(&cfg, 0, &quota) == RISK_STATUS_OK);
+
+    risk_quota_action_t batch[3];
+    memset(batch, 0, sizeof(batch));
+    batch[0].class_ = RISK_QUOTA_CLASS_ORDINARY;
+    batch[0].weight = 90;
+    batch[1].class_ = RISK_QUOTA_CLASS_RISK_REDUCING;
+    batch[1].weight = 10;
+    batch[2].class_ = RISK_QUOTA_CLASS_CANCEL;
+    batch[2].weight = 51;
+    risk_verdict_t verdict = init_verdict();
+    assert(risk_action_quota_try_consume(quota, 1, batch, 3, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_ACTION_QUOTA_EXCEEDED);
+    assert(RISK_REJECT_ACTION_QUOTA_EXCEEDED == 35);
+    batch[2].weight = 50;
+    assert(risk_action_quota_check(quota, 1, batch, 3, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+
+    /* A call that fails uses nothing */
+    risk_verdict_t bad_verdict = init_verdict();
+    bad_verdict.struct_size = 1;
+    assert(risk_action_quota_try_consume(quota, 1, batch, 3, &bad_verdict) ==
+           RISK_STATUS_INVALID_STRUCT_SIZE);
+    assert(risk_action_quota_try_consume(quota, 1, batch, 0, &verdict) ==
+           RISK_STATUS_INVALID_INPUT);
+    batch[0].class_ = 9;
+    assert(risk_action_quota_try_consume(quota, 1, batch, 3, &verdict) ==
+           RISK_STATUS_INVALID_ENUM);
+    batch[0].class_ = RISK_QUOTA_CLASS_ORDINARY;
+    risk_action_quota_status_t status;
+    memset(&status, 0, sizeof(status));
+    status.struct_size = (uint32_t)sizeof(status);
+    assert(risk_action_quota_status(quota, &status) == RISK_STATUS_OK);
+    assert(status.used == 0 && status.limit == 100 && status.remaining_ordinary == 90 &&
+           status.remaining_risk_reducing == 100 && status.remaining_cancel == 150 &&
+           status.has_recovery_at_ns == 1 && status.recovery_at_ns == 1000);
+
+    assert(risk_action_quota_try_consume(quota, 1, batch, 3, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+
+    uint8_t flag = 0;
+    assert(risk_action_quota_record_fill(quota, 2, 2, u128_from_u64(25), &flag) ==
+           RISK_STATUS_OK);
+    assert(flag == 1);
+    risk_action_quota_report_t report;
+    memset(&report, 0, sizeof(report));
+    report.struct_size = (uint32_t)sizeof(report);
+    report.credit_kind = RISK_QUOTA_CREDIT_TRADED_NOTIONAL;
+    report.timestamp_ns = 5;
+    report.used = 40;
+    report.credit = u128_from_u64(200);
+    assert(risk_action_quota_resync(quota, 6, &report, &flag) == RISK_STATUS_OK && flag == 1);
+    assert(risk_action_quota_resync(quota, 6, &report, &flag) == RISK_STATUS_OK && flag == 0);
+    assert(risk_action_quota_status(quota, &status) == RISK_STATUS_OK);
+    assert(status.used == 40 && status.limit == 120);
+    report.credit_kind = RISK_QUOTA_CREDIT_LIMIT;
+    report.timestamp_ns = 6;
+    assert(risk_action_quota_resync(quota, 6, &report, &flag) == RISK_STATUS_OK && flag == 1);
+    assert(risk_action_quota_status(quota, &status) == RISK_STATUS_OK);
+    assert(status.limit == 200);
+    risk_action_quota_destroy(quota);
+}
+
 static void test_risk_monitor(void) {
     /* 1. 3-action trip: Active + reject_burst_limit=1 + cancel_increasing_on_loss_trip=true */
     risk_monitor_config_t cfg;
@@ -1152,6 +1234,7 @@ int main(void) {
     test_i128_and_pre_trade_gate();
     test_hierarchical_gate();
     test_rate_limiters_and_limits();
+    test_action_quota();
     test_risk_monitor();
     test_rational_tiers();
     test_position_leverage();

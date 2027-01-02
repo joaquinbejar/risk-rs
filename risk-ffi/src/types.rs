@@ -236,7 +236,7 @@ pub const RISK_ALERT_REJECT_BURST: risk_alert_code_t = 4;
 /// Heartbeat deadman timeout breached (`"DEADMAN_TIMEOUT"`).
 pub const RISK_ALERT_DEADMAN_TIMEOUT: risk_alert_code_t = 5;
 
-/// Domain rejection reason (`0 = NONE`, `1..=26` mapping 1:1 to `RejectReason`).
+/// Domain rejection reason (`0 = NONE`, any other value maps 1:1 to `RejectReason`).
 pub type risk_reject_reason_t = u32;
 /// Order approved (no rejection).
 pub const RISK_REJECT_NONE: risk_reject_reason_t = 0;
@@ -294,6 +294,8 @@ pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
 /// `RejectReason::LeverageAboveMaximum`.
 pub const RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM: risk_reject_reason_t = 27;
+/// `RejectReason::ActionQuotaExceeded`.
+pub const RISK_REJECT_ACTION_QUOTA_EXCEEDED: risk_reject_reason_t = 35;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -1245,7 +1247,7 @@ impl ScopeExposureView for SnapshotScopeView<'_> {
     }
 }
 
-/// Maps every [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
+/// Maps all [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
 #[inline]
 #[must_use]
 pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_reason_t {
@@ -1277,6 +1279,7 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
         RejectReason::LeverageAboveMaximum => RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM,
+        RejectReason::ActionQuotaExceeded => RISK_REJECT_ACTION_QUOTA_EXCEEDED,
     }
 }
 
@@ -1347,6 +1350,7 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
         RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM => b"LEVERAGE_ABOVE_MAXIMUM\0",
+        RISK_REJECT_ACTION_QUOTA_EXCEEDED => b"ACTION_QUOTA_EXCEEDED\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

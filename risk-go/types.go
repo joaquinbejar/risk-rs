@@ -422,7 +422,7 @@ func (c AlertCode) String() string {
 	return C.GoString(C.risk_alert_code_str(C.risk_alert_code_t(c)))
 }
 
-// RejectReason identifies a domain rejection reason (0 = RejectNone, 1..27).
+// RejectReason identifies a domain rejection reason (0 = RejectNone).
 type RejectReason uint32
 
 const (
@@ -454,6 +454,7 @@ const (
 	RejectInvalidState               RejectReason = C.RISK_REJECT_INVALID_STATE
 	RejectInstrumentRestricted       RejectReason = C.RISK_REJECT_INSTRUMENT_RESTRICTED
 	RejectLeverageAboveMaximum       RejectReason = C.RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM
+	RejectActionQuotaExceeded        RejectReason = C.RISK_REJECT_ACTION_QUOTA_EXCEEDED
 )
 
 // String returns the canonical static string name of the reject reason.

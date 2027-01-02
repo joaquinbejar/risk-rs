@@ -905,6 +905,109 @@ private:
     ::risk_token_bucket_t *ptr_{nullptr};
 };
 
+/// Move-only RAII wrapper over `risk_action_quota_t*`.
+class ActionQuota final {
+public:
+    ActionQuota() noexcept = default;
+    explicit ActionQuota(::risk_action_quota_t *ptr) noexcept : ptr_(ptr) {}
+    ~ActionQuota() noexcept { reset(); }
+
+    ActionQuota(const ActionQuota &) = delete;
+    ActionQuota &operator=(const ActionQuota &) = delete;
+
+    ActionQuota(ActionQuota &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    ActionQuota &operator=(ActionQuota &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<ActionQuota> create(::risk_action_quota_config_t cfg,
+                                                    uint64_t initial_ts_ns) noexcept {
+        cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+        ::risk_action_quota_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_action_quota_create(&cfg, initial_ts_ns, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return ActionQuota{raw};
+    }
+
+    void reset(::risk_action_quota_t *ptr = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_action_quota_destroy(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+    /// Checks a batch without using quota.
+    [[nodiscard]] Result<::risk_verdict_t> check(uint64_t now_ns,
+                                                 const ::risk_quota_action_t *actions,
+                                                 size_t len) const noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st =
+            ::risk_action_quota_check(ptr_, now_ns, actions, len, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    /// Uses quota for a batch about to be sent, or rejects it whole.
+    [[nodiscard]] Result<::risk_verdict_t> try_consume(uint64_t now_ns,
+                                                       const ::risk_quota_action_t *actions,
+                                                       size_t len) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st =
+            ::risk_action_quota_try_consume(ptr_, now_ns, actions, len, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    /// Adds the credit of a fill; `false` when the last report already includes it.
+    [[nodiscard]] Result<bool> record_fill(uint64_t now_ns,
+                                           uint64_t fill_ts_ns,
+                                           U128 notional) noexcept {
+        uint8_t counted = 0;
+        const ::risk_status_t st =
+            ::risk_action_quota_record_fill(ptr_, now_ns, fill_ts_ns, notional.raw(), &counted);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return counted != 0;
+    }
+
+    /// Applies a venue report; `false` when it is not later than the last one applied.
+    [[nodiscard]] Result<bool> resync(uint64_t now_ns,
+                                      ::risk_action_quota_report_t report) noexcept {
+        report.struct_size = static_cast<uint32_t>(sizeof(report));
+        uint8_t applied = 0;
+        const ::risk_status_t st = ::risk_action_quota_resync(ptr_, now_ns, &report, &applied);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return applied != 0;
+    }
+
+    [[nodiscard]] Result<::risk_action_quota_status_t> status() const noexcept {
+        auto out = make_sized<::risk_action_quota_status_t>();
+        const ::risk_status_t st = ::risk_action_quota_status(ptr_, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return out;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ::risk_action_quota_t *ptr_{nullptr};
+};
+
 /// Move-only RAII wrapper over `risk_ring_window_t*`.
 class RingWindow final {
 public:

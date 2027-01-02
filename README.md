@@ -17,7 +17,7 @@ A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, 
   - Separates `min`/`stricter`-composed scalar limits (`EffectiveOrderRule`: kill switch, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`) from independent per-scope aggregate exposure checks (`ScopeAggregateThresholds` + `OtrConfig` evaluated against `ScopeExposureView` and `ScopeOrderLedger`).
   - Precompiled stack rules (`CompiledScopeRule` via `compile_rule`) with monotonic `config_epoch` invalidation, checked `u128` price bands (`check_price_band_and_freshness`), look-ahead and staleness guards, LULD volatility circuit breakers (`LuldBreaker`), short-locate tracking (`BorrowTracker`), and automated kill-switch triggers (`RiskMonitor`).
 - **Deterministic Rate Limiters & OTR (`rate_limit`)**:
-  - Allocation-free `RingSlidingWindow`, fixed-memory `BucketedSlidingWindow` for high-volume thresholds, path-independent zero-division `ScaledTokenBucket` (`10^-9` scaled integer tokens), and regulatory Order-to-Trade Ratio checks (`check_otr`, `OtrConfig`).
+  - Allocation-free `RingSlidingWindow`, fixed-memory `BucketedSlidingWindow` for high-volume thresholds, path-independent zero-division `ScaledTokenBucket` (`10^-9` scaled integer tokens), regulatory Order-to-Trade Ratio checks (`check_otr`, `OtrConfig`), and a cumulative quota that grows with traded volume (`ActionQuota`).
   - All limiters accept caller-supplied `TimestampNs`, read no wall clocks, and clamp backward timestamps safely without resetting windows or refilling tokens.
 - **Transactional Admission Gate (`AdmissionGate`, `AdmissionEngine`)**:
   - Move-only `AdmissionHold` (`#[must_use]`, debug-mode drop guard) enforcing atomic `reserve` / `resize` / `commit` / `try_commit` / `rollback` / `release` lifecycles, plus `HoldToken` (process-local gate-bound) and `ReplayToken` (durable journal token with optional `logical_gate_id`).
@@ -95,6 +95,7 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | `RingSlidingWindow` | `O(1)` amortized, `O(max_commands)` ring buffer | Exact sliding window (`check_and_record`); optional cancel exemption; clamps backward timestamps. |
 | `BucketedSlidingWindow` | `O(1)` amortized, `O(num_buckets)` slots | Fixed-bucket sliding window for high-volume limits (e.g., `100_000` cmds/min) covering `>= window_ns` regardless of phase. |
 | `ScaledTokenBucket` | `O(1)`, zero division on refill (`u128`, `10^-9` scale) | Path-independent refills (`refill`, `try_consume`); sub-step refills match a single `dt` step identically. |
+| `ActionQuota` | `O(batch)` check, fixed memory | Cumulative quota (`initial_allowance` plus credit for traded notional) with separate ceilings for ordinary orders, risk-reducing orders, and cancels; `resync` takes the venue figures and keeps counting the actions still in flight. |
 | `check_otr` | `O(1)` stateless check | Enforces `free_allowance + max_ratio * max(1, fills)` with optional `exempt_reduce_only` and cancel exemption. |
 
 ### Optional Modules (`decimal`, `margin`, `analytics`)

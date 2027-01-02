@@ -204,6 +204,8 @@ pub enum RejectReason {
     InstrumentRestricted,
     /// Chosen leverage exceeds the maximum of the tier that the resulting notional falls in.
     LeverageAboveMaximum,
+    /// Cumulative action quota left for this class of action is not enough.
+    ActionQuotaExceeded,
 }
 
 impl fmt::Display for RejectReason {

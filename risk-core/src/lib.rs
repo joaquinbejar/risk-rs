@@ -35,7 +35,9 @@ pub use limits::{
     check_price_band_and_freshness, compute_order_notional,
 };
 pub use rate_limit::{
-    BucketedSlidingWindow, OtrConfig, RingSlidingWindow, ScaledTokenBucket, check_otr,
+    ACTION_QUOTA_TRACKED_EVENTS, ActionQuota, ActionQuotaConfig, ActionQuotaReport,
+    ActionQuotaStatus, BucketedSlidingWindow, OtrConfig, QuotaAction, QuotaActionClass,
+    ReportedCredit, RingSlidingWindow, ScaledTokenBucket, check_otr,
 };
 pub use traits::{
     AccountExposureView, FeeModel, FeeScheduleIdentity, MarginOracle, MarginQuery, MarginResult,

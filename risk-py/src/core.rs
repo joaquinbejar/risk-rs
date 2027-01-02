@@ -587,6 +587,7 @@ pub(crate) enum PyRejectReason {
     InvalidState = 25,
     InstrumentRestricted = 26,
     LeverageAboveMaximum = 27,
+    ActionQuotaExceeded = 35,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -619,6 +620,7 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::InvalidState => Self::InvalidState,
             RejectReason::InstrumentRestricted => Self::InstrumentRestricted,
             RejectReason::LeverageAboveMaximum => Self::LeverageAboveMaximum,
+            RejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
         }
     }
 }
@@ -653,6 +655,7 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::InvalidState => Self::InvalidState,
             PyRejectReason::InstrumentRestricted => Self::InstrumentRestricted,
             PyRejectReason::LeverageAboveMaximum => Self::LeverageAboveMaximum,
+            PyRejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
         }
     }
 }
