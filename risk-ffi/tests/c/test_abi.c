@@ -1316,6 +1316,174 @@ static void test_open_order_limit(void) {
     risk_admission_gate_destroy(gate);
 }
 
+static void test_isolated_margin(void) {
+    assert(strcmp(risk_reject_reason_str(57), "MARGIN_MODE_IN_USE") == 0);
+    assert(strcmp(risk_reject_reason_str(58), "MARGIN_MODE_UNSUPPORTED") == 0);
+    assert(strcmp(risk_reject_reason_str(59), "ISOLATED_WITHDRAWAL_NOT_ALLOWED") == 0);
+    assert(strcmp(risk_reject_reason_str(60), "ISOLATED_MARGIN_INSUFFICIENT") == 0);
+    assert(sizeof(risk_isolated_margin_t) == 168);
+
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 4;
+    cfg.lines_capacity = 4;
+    cfg.orders_capacity = 4;
+    cfg.pending_holds_capacity = 4;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.cash_quanta = i128_from_i64(10000);
+    snap.collateral_quanta = i128_from_i64(10000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+    risk_verdict_t v = init_verdict();
+
+    assert(risk_admission_gate_set_margin_mode(gate, 1, 1, 9, &snap, &v) ==
+           RISK_STATUS_INVALID_ENUM);
+    assert(risk_admission_gate_set_margin_mode(gate, 1, 1, RISK_MARGIN_MODE_ISOLATED, NULL, &v) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_set_margin_mode(gate, 1, 1, RISK_MARGIN_MODE_ISOLATED, &snap, &v) ==
+           RISK_STATUS_OK);
+    assert(v.approved == 1);
+    uint8_t assigned = 0;
+    risk_margin_bucket_t kind = RISK_MARGIN_BUCKET_POOL;
+    uint64_t id = 0;
+    assert(risk_admission_gate_margin_bucket(gate, 1, 1, &assigned, &kind, &id) ==
+           RISK_STATUS_OK);
+    assert(assigned == 1 && kind == RISK_MARGIN_BUCKET_ISOLATED && id == 1);
+
+    /* Without the row of the isolated instrument the order is rejected. */
+    risk_context_t ctx = make_ctx(1, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 10, 110, 100);
+    risk_hold_result_t res = init_hold_result();
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_INVALID_STATE);
+
+    risk_isolated_margin_t rows[2];
+    memset(rows, 0, sizeof(rows));
+    rows[0].instrument_id = 1;
+    rows[1].instrument_id = 1;
+    snap.isolated = rows;
+    snap.isolated_len = 2;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_INVALID_STATE);
+    snap.isolated_len = 1;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    risk_i128_t cash;
+    risk_u128_t base;
+    assert(risk_admission_gate_isolated_reserved(gate, 1, 1, &cash, &base) == RISK_STATUS_OK);
+    assert(i128_eq(cash, i128_from_i64(100)) && u128_eq(base, u128_from_u64(0)));
+    assert(risk_admission_gate_set_margin_mode(gate, 1, 1, RISK_MARGIN_MODE_CROSS, &snap, &v) ==
+           RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_MARGIN_MODE_IN_USE);
+    risk_commit_outcome_t outcome = RISK_COMMIT_COMMITTED;
+    assert(risk_admission_gate_commit(gate, res.hold_token, 1, &outcome) == RISK_STATUS_OK);
+
+    /* The fill takes from the pool what the order had reserved. */
+    risk_isolated_fill_t fill;
+    memset(&fill, 0, sizeof(fill));
+    fill.struct_size = (uint32_t)sizeof(fill);
+    fill.side = RISK_SIDE_BUY;
+    fill.instrument_id = 1;
+    fill.qty_lots = 10;
+    fill.price_ticks = u128_from_u64(100);
+    fill.mark_price_ticks = u128_from_u64(100);
+    fill.lot_size = u128_from_u64(1);
+    fill.contract_num = u128_from_u64(1);
+    fill.contract_den = u128_from_u64(1);
+    risk_isolated_settlement_t moved;
+    memset(&moved, 0, sizeof(moved));
+    assert(risk_admission_gate_settle_isolated_fill(gate, 1, &fill, &v, &moved) ==
+           RISK_STATUS_INVALID_STRUCT_SIZE);
+    moved.struct_size = (uint32_t)sizeof(moved);
+    assert(risk_admission_gate_settle_isolated_fill(gate, 1, &fill, &v, &moved) == RISK_STATUS_OK);
+    assert(v.approved == 1 && moved.opened_lots == 10 && moved.closed_lots == 0);
+    assert(i128_eq(moved.from_pool_quanta, i128_from_i64(100)));
+    assert(i128_eq(moved.margin_quanta, i128_from_i64(100)));
+    assert(risk_admission_gate_on_fill(gate, 1, 10, i128_from_i64(-1000), i128_from_i64(0)) ==
+           RISK_STATUS_OK);
+    assert(risk_admission_gate_release(gate, 1) == RISK_STATUS_OK);
+
+    rows[0].has_position = 1;
+    rows[0].collateral_quanta = i128_from_i64(120);
+    rows[0].position.instrument_id = 1;
+    rows[0].position.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    rows[0].position.position_lots = 10;
+    rows[0].position.basis_quanta = i128_from_i64(1000);
+    rows[0].position.mark_price_ticks = u128_from_u64(100);
+    rows[0].position.index_price_ticks = u128_from_u64(100);
+    rows[0].position.lot_size = u128_from_u64(1);
+    rows[0].position.contract_num = u128_from_u64(1);
+    rows[0].position.contract_den = u128_from_u64(1);
+    rows[0].position.tick_size = u128_from_u64(1);
+    const risk_i128_t zero = i128_from_i64(0);
+    assert(risk_admission_gate_check_isolated_withdrawal(gate, 1, 1, i128_from_i64(20), zero, &snap,
+                                                         &fee, &v) == RISK_STATUS_OK);
+    assert(v.approved == 1);
+    assert(risk_admission_gate_check_isolated_withdrawal(gate, 1, 1, i128_from_i64(20),
+                                                         i128_from_i64(110), &snap, &fee,
+                                                         &v) == RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT);
+    assert(risk_admission_gate_check_isolated_deposit(gate, 1, 1, i128_from_i64(10000), &snap,
+                                                      &fee, &v) == RISK_STATUS_OK);
+    assert(v.approved == 1);
+    assert(risk_admission_gate_check_isolated_deposit(gate, 1, 1, i128_from_i64(10001), &snap,
+                                                      &fee, &v) == RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_INSUFFICIENT_COLLATERAL);
+
+    risk_bucket_margin_t one;
+    assert(risk_admission_gate_bucket_margin(gate, 1, RISK_MARGIN_BUCKET_ISOLATED, 1, &snap, &fee,
+                                             &v, &one) == RISK_STATUS_OK);
+    assert(v.approved == 1 && one.kind == RISK_MARGIN_BUCKET_ISOLATED && one.id == 1);
+    assert(i128_eq(one.collateral_quanta, i128_from_i64(120)));
+    assert(i128_eq(one.initial_margin_positions_only, i128_from_i64(100)));
+    assert(i128_eq(one.free_quanta, i128_from_i64(20)));
+    assert(risk_admission_gate_bucket_margin(gate, 1, RISK_MARGIN_BUCKET_ISOLATED, 2, &snap, &fee,
+                                             &v, &one) == RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_MARGIN_MODE_UNSUPPORTED);
+    assert(i128_eq(one.collateral_quanta, zero));
+    risk_bucket_margin_t all[2];
+    uintptr_t len = 0;
+    assert(risk_admission_gate_account_margins(gate, 1, &snap, &fee, &v, NULL, 0, &len) ==
+           RISK_STATUS_OK);
+    assert(v.approved == 1 && len == 2);
+    assert(risk_admission_gate_account_margins(gate, 1, &snap, &fee, &v, all, 2, &len) ==
+           RISK_STATUS_OK);
+    assert(all[0].kind == RISK_MARGIN_BUCKET_ISOLATED && all[1].kind == RISK_MARGIN_BUCKET_POOL);
+    assert(i128_eq(all[1].free_quanta, i128_from_i64(10000)));
+
+    /* Save, restore and the mode without withdrawal. */
+    risk_account_margin_mode_t saved[1];
+    assert(risk_admission_gate_margin_modes(gate, NULL, 0, &len) == RISK_STATUS_OK && len == 1);
+    assert(risk_admission_gate_margin_modes(gate, saved, 1, &len) == RISK_STATUS_OK);
+    assert(saved[0].account_id == 1 && saved[0].instrument_id == 1);
+    assert(saved[0].mode == RISK_MARGIN_MODE_ISOLATED);
+    risk_admission_gate_destroy(gate);
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+    assert(risk_admission_gate_restore_margin_mode(
+               gate, 1, 1, RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL, &v) == RISK_STATUS_OK);
+    assert(v.approved == 1);
+    risk_margin_mode_t mode = RISK_MARGIN_MODE_CROSS;
+    assert(risk_admission_gate_get_margin_mode(gate, 1, 1, &mode) == RISK_STATUS_OK);
+    assert(mode == RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL);
+    assert(risk_admission_gate_check_isolated_withdrawal(gate, 1, 1, i128_from_i64(1), zero, &snap,
+                                                         &fee, &v) == RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED);
+    risk_admission_gate_destroy(gate);
+}
+
 int main(void) {
     test_version_and_validation_edges();
     test_i128_and_pre_trade_gate();
@@ -1328,6 +1496,7 @@ int main(void) {
     test_admission_gate_lifecycle_and_replay();
     test_dense_scenario_cache_and_tls_clear();
     test_open_order_limit();
+    test_isolated_margin();
     printf("test_abi: all C11 ABI checks passed\n");
     return 0;
 }

@@ -4,9 +4,7 @@
 
 use risk_core::prelude::*;
 
-use crate::admission::{
-    SnapshotAccountView, decode_account_snapshot_into, decode_fee_model, risk_admission_gate_t,
-};
+use crate::admission::{decode_account_snapshot, decode_fee_model, risk_admission_gate_t};
 use crate::error::{
     RISK_STATUS_INVALID_ALIGNMENT, RISK_STATUS_NULL_POINTER, record_risk_error, risk_status_t,
 };
@@ -84,16 +82,13 @@ pub unsafe extern "C" fn risk_admission_gate_set_leverage(
         let leverage = unsafe { decode_leverage(leverage_opt)? };
         // SAFETY: `fee_model` is non-null and valid for reads.
         let core_fee = decode_fee_model(unsafe { &*fee_model })?;
-        // SAFETY: `account_snapshot` is non-null and its `positions` slice is valid.
-        let (cash, collateral, base, _) =
-            unsafe { decode_account_snapshot_into(&*account_snapshot, &mut g.scratch_positions)? };
-        let acct_view = SnapshotAccountView {
-            cash_quanta: cash,
-            collateral_quanta: collateral,
-            base_quanta: base,
-            positions: &g.scratch_positions,
-            // SAFETY: `account_snapshot` is non-null and valid for reads.
-            pool: PoolId(unsafe { (*account_snapshot).pool_id }),
+        // SAFETY: `account_snapshot` is non-null and its slices are valid.
+        let (acct_view, _) = unsafe {
+            decode_account_snapshot(
+                account_snapshot,
+                &mut g.scratch_positions,
+                &mut g.scratch_isolated,
+            )?
         };
         if let Err(reason) = g.inner.set_leverage(
             AccountId(account_id),

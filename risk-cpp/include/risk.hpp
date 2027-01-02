@@ -727,6 +727,171 @@ public:
         return std::pair<::risk_i128_t, ::risk_u128_t>{cash, base};
     }
 
+    /// Changes the margin mode of an account on an instrument that is not in use.
+    [[nodiscard]] Result<::risk_verdict_t> set_margin_mode(
+        uint64_t account_id,
+        uint64_t instrument_id,
+        ::risk_margin_mode_t mode,
+        const ::risk_account_snapshot_t &account_snapshot) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st = ::risk_admission_gate_set_margin_mode(
+            ptr_, account_id, instrument_id, mode, &account_snapshot, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    /// Sets a margin mode without the host figures, only to restore saved state or replay.
+    [[nodiscard]] Result<::risk_verdict_t> restore_margin_mode(
+        uint64_t account_id,
+        uint64_t instrument_id,
+        ::risk_margin_mode_t mode) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st = ::risk_admission_gate_restore_margin_mode(
+            ptr_, account_id, instrument_id, mode, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    [[nodiscard]] Result<::risk_margin_mode_t> margin_mode(uint64_t account_id,
+                                                          uint64_t instrument_id) const noexcept {
+        ::risk_margin_mode_t mode = RISK_MARGIN_MODE_CROSS;
+        const ::risk_status_t st =
+            ::risk_admission_gate_get_margin_mode(ptr_, account_id, instrument_id, &mode);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return mode;
+    }
+
+    /// Copies up to `capacity` isolated instruments and returns the total number of them.
+    [[nodiscard]] Result<size_t> margin_modes(::risk_account_margin_mode_t *out_entries,
+                                              size_t capacity) const noexcept {
+        uintptr_t total = 0;
+        const ::risk_status_t st =
+            ::risk_admission_gate_margin_modes(ptr_, out_entries, capacity, &total);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return static_cast<size_t>(total);
+    }
+
+    /// Kind and identifier of the bucket that backs an instrument; `first` is false when the
+    /// instrument needs a pool.
+    [[nodiscard]] Result<std::pair<bool, std::pair<::risk_margin_bucket_t, uint64_t>>>
+    margin_bucket(uint64_t account_id, uint64_t instrument_id) const noexcept {
+        uint8_t assigned = 0;
+        ::risk_margin_bucket_t kind = RISK_MARGIN_BUCKET_POOL;
+        uint64_t id = 0;
+        const ::risk_status_t st = ::risk_admission_gate_margin_bucket(
+            ptr_, account_id, instrument_id, &assigned, &kind, &id);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return std::pair<bool, std::pair<::risk_margin_bucket_t, uint64_t>>{assigned != 0,
+                                                                            {kind, id}};
+    }
+
+    /// Reserved cash and base quanta of an isolated instrument, without the margin of its orders.
+    [[nodiscard]] Result<std::pair<::risk_i128_t, ::risk_u128_t>> isolated_reserved(
+        uint64_t account_id, uint64_t instrument_id) const noexcept {
+        ::risk_i128_t cash{};
+        ::risk_u128_t base{};
+        const ::risk_status_t st = ::risk_admission_gate_isolated_reserved(
+            ptr_, account_id, instrument_id, &cash, &base);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return std::pair<::risk_i128_t, ::risk_u128_t>{cash, base};
+    }
+
+    /// Collateral and margin of one bucket; it has no meaning when the verdict is a rejection.
+    [[nodiscard]] Result<std::pair<::risk_verdict_t, ::risk_bucket_margin_t>> bucket_margin(
+        uint64_t account_id,
+        ::risk_margin_bucket_t kind,
+        uint64_t id,
+        const ::risk_account_snapshot_t &account_snapshot,
+        const ::risk_fee_model_config_t &fee_model) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        ::risk_bucket_margin_t margin{};
+        const ::risk_status_t st = ::risk_admission_gate_bucket_margin(
+            ptr_, account_id, kind, id, &account_snapshot, &fee_model, &verdict, &margin);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return std::pair<::risk_verdict_t, ::risk_bucket_margin_t>{verdict, margin};
+    }
+
+    /// Margin of every isolated instrument of the pool and then of its cross bucket. `second` is
+    /// the total number of entries, `0` on a rejection.
+    [[nodiscard]] Result<std::pair<::risk_verdict_t, size_t>> account_margins(
+        uint64_t account_id,
+        const ::risk_account_snapshot_t &account_snapshot,
+        const ::risk_fee_model_config_t &fee_model,
+        ::risk_bucket_margin_t *out_entries,
+        size_t capacity) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        uintptr_t total = 0;
+        const ::risk_status_t st = ::risk_admission_gate_account_margins(
+            ptr_, account_id, &account_snapshot, &fee_model, &verdict, out_entries, capacity,
+            &total);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return std::pair<::risk_verdict_t, size_t>{verdict, static_cast<size_t>(total)};
+    }
+
+    /// Checks that `amount` can move from the pool to an isolated position. The host moves it.
+    [[nodiscard]] Result<::risk_verdict_t> check_isolated_deposit(
+        uint64_t account_id,
+        uint64_t instrument_id,
+        I128 amount,
+        const ::risk_account_snapshot_t &account_snapshot,
+        const ::risk_fee_model_config_t &fee_model) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st = ::risk_admission_gate_check_isolated_deposit(
+            ptr_, account_id, instrument_id, amount.raw(), &account_snapshot, &fee_model, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    /// Checks that `amount` can move from an isolated position to the pool.
+    [[nodiscard]] Result<::risk_verdict_t> check_isolated_withdrawal(
+        uint64_t account_id,
+        uint64_t instrument_id,
+        I128 amount,
+        I128 transfer_requirement,
+        const ::risk_account_snapshot_t &account_snapshot,
+        const ::risk_fee_model_config_t &fee_model) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st = ::risk_admission_gate_check_isolated_withdrawal(
+            ptr_, account_id, instrument_id, amount.raw(), transfer_requirement.raw(),
+            &account_snapshot, &fee_model, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    /// Transfers between an isolated position and its pool that `fill` causes. They have no
+    /// meaning when the verdict is a rejection.
+    [[nodiscard]] Result<std::pair<::risk_verdict_t, ::risk_isolated_settlement_t>>
+    settle_isolated_fill(uint64_t account_id, const ::risk_isolated_fill_t &fill) const noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        auto settlement = make_sized<::risk_isolated_settlement_t>();
+        const ::risk_status_t st = ::risk_admission_gate_settle_isolated_fill(
+            ptr_, account_id, &fill, &verdict, &settlement);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return std::pair<::risk_verdict_t, ::risk_isolated_settlement_t>{verdict, settlement};
+    }
+
     [[nodiscard]] ::risk_admission_gate_t *get() noexcept { return ptr_; }
     [[nodiscard]] const ::risk_admission_gate_t *get() const noexcept { return ptr_; }
     [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }

@@ -5,7 +5,85 @@
 
 #include "risk.hpp"
 
+static void test_isolated_margin() {
+    auto cfg = risk::make_sized<risk_admission_gate_config_t>();
+    cfg.cash_quantum = risk::U128::from_u64(1).raw();
+    cfg.pending_holds_capacity = 4;
+    const risk_linear_tier_t tier{risk::U128::from_u64(0).raw(), 1000, 500};
+    auto created = risk::AdmissionGate::create(cfg, &tier, 1);
+    assert(created.has_value());
+    auto gate = std::move(created.value().gate);
+
+    auto snap = risk::make_sized<risk_account_snapshot_t>();
+    snap.cash_quanta = risk::I128::from_i64(10000).raw();
+    snap.collateral_quanta = snap.cash_quanta;
+    auto fee = risk::make_sized<risk_fee_model_config_t>();
+    fee.kind = RISK_FEE_ZERO;
+    assert(gate.set_margin_mode(1, 1, RISK_MARGIN_MODE_ISOLATED, snap).value().approved == 1);
+    assert(gate.margin_mode(1, 1).value() == RISK_MARGIN_MODE_ISOLATED);
+    const auto bucket = gate.margin_bucket(1, 1).value();
+    assert(bucket.first && bucket.second.first == RISK_MARGIN_BUCKET_ISOLATED);
+    assert(bucket.second.second == 1);
+
+    auto fill = risk::make_sized<risk_isolated_fill_t>();
+    fill.side = RISK_SIDE_BUY;
+    fill.instrument_id = 1;
+    fill.qty_lots = 10;
+    fill.price_ticks = risk::U128::from_u64(100).raw();
+    fill.mark_price_ticks = fill.price_ticks;
+    fill.lot_size = risk::U128::from_u64(1).raw();
+    fill.contract_num = fill.lot_size;
+    fill.contract_den = fill.lot_size;
+    const auto settled = gate.settle_isolated_fill(1, fill).value();
+    assert(settled.first.approved == 1 && settled.second.from_pool_quanta.lo == 100);
+
+    risk_isolated_margin_t row{};
+    row.instrument_id = 1;
+    row.has_position = 1;
+    row.collateral_quanta = risk::I128::from_i64(120).raw();
+    row.position.instrument_id = 1;
+    row.position.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    row.position.position_lots = 10;
+    row.position.mark_price_ticks = fill.mark_price_ticks;
+    row.position.index_price_ticks = fill.mark_price_ticks;
+    row.position.lot_size = fill.lot_size;
+    row.position.contract_num = fill.lot_size;
+    row.position.contract_den = fill.lot_size;
+    row.position.tick_size = fill.lot_size;
+    snap.isolated = &row;
+    snap.isolated_len = 1;
+    const auto zero = risk::I128::from_i64(0);
+    assert(gate.check_isolated_deposit(1, 1, risk::I128::from_i64(50), snap, fee)
+               .value()
+               .approved == 1);
+    assert(gate.check_isolated_withdrawal(1, 1, risk::I128::from_i64(20), zero, snap, fee)
+               .value()
+               .approved == 1);
+    assert(gate.check_isolated_withdrawal(1, 1, risk::I128::from_i64(21), zero, snap, fee)
+               .value()
+               .reject_reason == RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT);
+    assert(gate.set_margin_mode(1, 1, RISK_MARGIN_MODE_CROSS, snap).value().reject_reason ==
+           RISK_REJECT_MARGIN_MODE_IN_USE);
+    const auto own = gate.bucket_margin(1, RISK_MARGIN_BUCKET_ISOLATED, 1, snap, fee).value();
+    assert(own.first.approved == 1 && own.second.free_quanta.lo == 20);
+    risk_bucket_margin_t all[2]{};
+    const auto margins = gate.account_margins(1, snap, fee, all, 2).value();
+    assert(margins.first.approved == 1 && margins.second == 2);
+    assert(all[1].kind == RISK_MARGIN_BUCKET_POOL);
+    assert(gate.isolated_reserved(1, 1).value().first.lo == 0);
+
+    risk_account_margin_mode_t saved[1]{};
+    assert(gate.margin_modes(saved, 1).value() == 1 && saved[0].instrument_id == 1);
+    assert(gate.restore_margin_mode(1, 2, RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL)
+               .value()
+               .approved == 1);
+    assert(gate.check_isolated_withdrawal(1, 2, risk::I128::from_i64(1), zero, snap, fee)
+               .value()
+               .reject_reason == RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED);
+}
+
 int main() {
+    test_isolated_margin();
     // 1. Version & U128/I128 helpers
     const auto ver = risk::abi_version();
     assert(ver.major == 0u && ver.minor == 2u);

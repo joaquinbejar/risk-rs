@@ -626,6 +626,32 @@ typedef struct risk_position_entry_t {
 } risk_position_entry_t;
 
 /*
+ Fixed-layout array element: balance and position of an instrument in an isolated margin mode.
+ */
+typedef struct risk_isolated_margin_t {
+    /*
+     Instrument identifier.
+     */
+    uint64_t instrument_id;
+    /*
+     `1` if `position` is present, `0` without an open position.
+     */
+    uint8_t has_position;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[7];
+    /*
+     Assigned margin plus unrealized profit and loss, in cash quanta of the pool.
+     */
+    struct risk_i128_t collateral_quanta;
+    /*
+     Open position on `instrument_id`.
+     */
+    struct risk_position_entry_t position;
+} risk_isolated_margin_t;
+
+/*
  Host account exposure snapshot passed to `risk_admission_gate_*`.
  */
 typedef struct risk_account_snapshot_t {
@@ -670,6 +696,16 @@ typedef struct risk_account_snapshot_t {
      instrument of another pool is rejected.
      */
     uint64_t pool_id;
+    /*
+     Instruments in an isolated margin mode (may be `NULL` iff `isolated_len == 0`). The
+     figures and `positions` above must not include them. Without the row of an isolated
+     instrument, its orders are rejected.
+     */
+    const struct risk_isolated_margin_t *isolated;
+    /*
+     Number of elements in `isolated`.
+     */
+    uintptr_t isolated_len;
 } risk_account_snapshot_t;
 
 /*
@@ -1035,6 +1071,183 @@ typedef struct risk_verdict_t {
      */
     risk_reject_reason_t reject_reason;
 } risk_verdict_t;
+
+/*
+ Margin mode of an account on an instrument.
+ */
+typedef uint32_t risk_margin_mode_t;
+
+/*
+ Fixed-layout array element: an instrument in an isolated margin mode.
+ */
+typedef struct risk_account_margin_mode_t {
+    /*
+     Account identifier.
+     */
+    uint64_t account_id;
+    /*
+     Instrument identifier.
+     */
+    uint64_t instrument_id;
+    /*
+     `RISK_MARGIN_MODE_*`.
+     */
+    risk_margin_mode_t mode;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+} risk_account_margin_mode_t;
+
+/*
+ What backs a position: `RISK_MARGIN_BUCKET_*`.
+ */
+typedef uint32_t risk_margin_bucket_t;
+
+/*
+ Fixed-layout array element: collateral and margin of one bucket, in cash quanta of its pool.
+ */
+typedef struct risk_bucket_margin_t {
+    /*
+     `RISK_MARGIN_BUCKET_*`.
+     */
+    risk_margin_bucket_t kind;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Pool or instrument identifier, according to `kind`.
+     */
+    uint64_t id;
+    /*
+     Pool of the bucket.
+     */
+    uint64_t pool_id;
+    /*
+     Collateral from the host.
+     */
+    struct risk_i128_t collateral_quanta;
+    /*
+     For a pool, spot reservations plus what the orders of its isolated positions take from
+     it. For an isolated position, the part that its own orders take from the pool.
+     */
+    struct risk_i128_t reserved_quanta;
+    /*
+     Collateral available for more exposure, negative when it is short: for a pool, what is
+     left after `reserved_quanta` and the requirement with orders; for an isolated position,
+     what is left after the initial margin of the position.
+     */
+    struct risk_i128_t free_quanta;
+    /*
+     Initial margin of the positions.
+     */
+    struct risk_i128_t initial_margin_positions_only;
+    /*
+     Maintenance margin.
+     */
+    struct risk_i128_t maintenance_margin;
+    /*
+     Initial margin with the orders and their adverse loss.
+     */
+    struct risk_i128_t required_with_orders;
+} risk_bucket_margin_t;
+
+/*
+ A fill on an isolated instrument, with the host figures from just before it.
+ */
+typedef struct risk_isolated_fill_t {
+    /*
+     Caller-populated `sizeof(risk_isolated_fill_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Side of the fill (`RISK_SIDE_*`).
+     */
+    risk_side_t side;
+    /*
+     Instrument identifier.
+     */
+    uint64_t instrument_id;
+    /*
+     Filled lots (`> 0`).
+     */
+    uint64_t qty_lots;
+    /*
+     Signed position in lots before the fill.
+     */
+    int64_t position_lots;
+    /*
+     Fill price in ticks.
+     */
+    struct risk_u128_t price_ticks;
+    /*
+     Mark price in ticks.
+     */
+    struct risk_u128_t mark_price_ticks;
+    /*
+     Lot size (`>= 1`).
+     */
+    struct risk_u128_t lot_size;
+    /*
+     Contract numerator (`>= 1`).
+     */
+    struct risk_u128_t contract_num;
+    /*
+     Contract denominator (`>= 1`).
+     */
+    struct risk_u128_t contract_den;
+    /*
+     Margin assigned before the fill, without unrealized profit and loss.
+     */
+    struct risk_i128_t margin_quanta;
+    /*
+     Profit or loss that the fill realizes; zero when it closes nothing.
+     */
+    struct risk_i128_t realized_pnl_quanta;
+    /*
+     Fee of the fill; negative for a rebate.
+     */
+    struct risk_i128_t fee_quanta;
+} risk_isolated_fill_t;
+
+/*
+ Transfers that a fill causes between an isolated position and its pool.
+ */
+typedef struct risk_isolated_settlement_t {
+    /*
+     Caller-populated `sizeof(risk_isolated_settlement_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Lots that the fill closed.
+     */
+    uint64_t closed_lots;
+    /*
+     Lots that the fill opened.
+     */
+    uint64_t opened_lots;
+    /*
+     Amount that leaves the pool.
+     */
+    struct risk_i128_t from_pool_quanta;
+    /*
+     Amount that returns to the pool.
+     */
+    struct risk_i128_t to_pool_quanta;
+    /*
+     Margin assigned after the fill, without unrealized profit and loss.
+     */
+    struct risk_i128_t margin_quanta;
+    /*
+     Loss beyond the margin of a position closed in full. It is never charged to the pool.
+     */
+    struct risk_i128_t shortfall_quanta;
+} risk_isolated_settlement_t;
 
 /*
  Leverage as an exact fraction `num / den` of at least `1`, so `2.5` is `5 / 2`.
@@ -1632,6 +1845,31 @@ typedef struct risk_action_quota_status_t {
 #define RISK_STATUS_INTERNAL_PANIC -99
 
 /*
+ `MarginMode::Cross`.
+ */
+#define RISK_MARGIN_MODE_CROSS 0
+
+/*
+ `MarginMode::Isolated`.
+ */
+#define RISK_MARGIN_MODE_ISOLATED 1
+
+/*
+ `MarginMode::IsolatedNoWithdrawal`.
+ */
+#define RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL 2
+
+/*
+ Cross margin of a collateral pool; the identifier is the pool.
+ */
+#define RISK_MARGIN_BUCKET_POOL 0
+
+/*
+ Own collateral of an isolated position; the identifier is the instrument.
+ */
+#define RISK_MARGIN_BUCKET_ISOLATED 1
+
+/*
  Buy order (`Side::Buy`).
  */
 #define RISK_SIDE_BUY 0
@@ -2025,6 +2263,26 @@ typedef struct risk_action_quota_status_t {
  `RejectReason::ProtectiveOrderLimitExceeded`.
  */
 #define RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED 37
+
+/*
+ `RejectReason::MarginModeInUse`.
+ */
+#define RISK_REJECT_MARGIN_MODE_IN_USE 57
+
+/*
+ `RejectReason::MarginModeUnsupported`.
+ */
+#define RISK_REJECT_MARGIN_MODE_UNSUPPORTED 58
+
+/*
+ `RejectReason::IsolatedWithdrawalNotAllowed`.
+ */
+#define RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED 59
+
+/*
+ `RejectReason::IsolatedMarginInsufficient`.
+ */
+#define RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT 60
 
 /*
  Order that can add risk (`QuotaActionClass::Ordinary`).
@@ -2462,6 +2720,175 @@ risk_status_t risk_hierarchical_gate_evaluate(struct risk_hierarchical_gate_t *g
  */
 risk_status_t risk_hierarchical_gate_config_epoch(const struct risk_hierarchical_gate_t *gate,
                                                   uint64_t *out_epoch);
+
+/*
+ Changes the margin mode of `account_id` on `instrument_id` (`RISK_MARGIN_MODE_*`).
+
+ A position, an isolated balance, a live order, a cancel not yet confirmed, a hold or a
+ replacement in progress gives `RISK_REJECT_MARGIN_MODE_IN_USE`. An instrument that is already
+ isolated needs its row in `account_snapshot->isolated`. Assign the pool of the instrument
+ first, and do not leave a position out of the snapshot.
+
+ # Safety
+ `gate`, `account_snapshot` and `out_verdict` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_set_margin_mode(struct risk_admission_gate_t *gate,
+                                                  uint64_t account_id,
+                                                  uint64_t instrument_id,
+                                                  risk_margin_mode_t mode,
+                                                  const struct risk_account_snapshot_t *account_snapshot,
+                                                  struct risk_verdict_t *out_verdict);
+
+/*
+ Sets a margin mode without the host figures, only to restore saved state or to replay a
+ change that was already accepted. Call it after the pools and before the orders.
+
+ # Safety
+ `gate` and `out_verdict` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_restore_margin_mode(struct risk_admission_gate_t *gate,
+                                                      uint64_t account_id,
+                                                      uint64_t instrument_id,
+                                                      risk_margin_mode_t mode,
+                                                      struct risk_verdict_t *out_verdict);
+
+/*
+ Reads the margin mode of `account_id` on `instrument_id`.
+
+ # Safety
+ `gate` and `out_mode` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_get_margin_mode(const struct risk_admission_gate_t *gate,
+                                                  uint64_t account_id,
+                                                  uint64_t instrument_id,
+                                                  risk_margin_mode_t *out_mode);
+
+/*
+ Copies up to `capacity` isolated instruments into `out_entries`, to save the state of the gate.
+
+ `out_len` always receives the total: call once with `(NULL, 0)` to size the buffer. Restore
+ each entry with `risk_admission_gate_restore_margin_mode`.
+
+ # Safety
+ `out_entries` must be valid for `capacity` writes (`NULL` only when `capacity == 0`);
+ `gate` and `out_len` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_margin_modes(const struct risk_admission_gate_t *gate,
+                                               struct risk_account_margin_mode_t *out_entries,
+                                               uintptr_t capacity,
+                                               uintptr_t *out_len);
+
+/*
+ Writes the bucket that backs `instrument_id` for `account_id`. `*out_assigned` is `0` when the
+ instrument needs a pool, and then `*out_kind` and `*out_id` are `0` too.
+
+ # Safety
+ `gate` and the three outputs must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_margin_bucket(const struct risk_admission_gate_t *gate,
+                                                uint64_t account_id,
+                                                uint64_t instrument_id,
+                                                uint8_t *out_assigned,
+                                                risk_margin_bucket_t *out_kind,
+                                                uint64_t *out_id);
+
+/*
+ Returns the `(cash_quanta, base_quanta)` reserved by the orders of an isolated instrument,
+ zero in cross mode. It is their cost without their margin: `reserved_quanta` of
+ `risk_admission_gate_bucket_margin` has what they take from the pool.
+
+ # Safety
+ `gate`, `out_cash` and `out_base` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_isolated_reserved(const struct risk_admission_gate_t *gate,
+                                                    uint64_t account_id,
+                                                    uint64_t instrument_id,
+                                                    struct risk_i128_t *out_cash,
+                                                    struct risk_u128_t *out_base);
+
+/*
+ Collateral and margin of one bucket of `account_id` (`RISK_MARGIN_BUCKET_*` and its
+ identifier). A rejection zeroes `out_margin`.
+
+ # Safety
+ Every pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_bucket_margin(struct risk_admission_gate_t *gate,
+                                                uint64_t account_id,
+                                                risk_margin_bucket_t kind,
+                                                uint64_t id,
+                                                const struct risk_account_snapshot_t *account_snapshot,
+                                                const struct risk_fee_model_config_t *fee_model,
+                                                struct risk_verdict_t *out_verdict,
+                                                struct risk_bucket_margin_t *out_margin);
+
+/*
+ Margin of every isolated instrument of `account_id` in the pool of `account_snapshot`, and
+ then, as the last entry, of the cross bucket of that pool.
+
+ `out_len` receives the total: when it is above `capacity`, the last entries are missing. A
+ rejection leaves `*out_len = 0`, and then `out_entries` has no meaning.
+
+ # Safety
+ `out_entries` must be valid for `capacity` writes (`NULL` only when `capacity == 0`); every
+ other pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_account_margins(struct risk_admission_gate_t *gate,
+                                                  uint64_t account_id,
+                                                  const struct risk_account_snapshot_t *account_snapshot,
+                                                  const struct risk_fee_model_config_t *fee_model,
+                                                  struct risk_verdict_t *out_verdict,
+                                                  struct risk_bucket_margin_t *out_entries,
+                                                  uintptr_t capacity,
+                                                  uintptr_t *out_len);
+
+/*
+ Checks that `amount_quanta` can move from the pool to an isolated position. The host moves it.
+
+ # Safety
+ Every pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_check_isolated_deposit(struct risk_admission_gate_t *gate,
+                                                         uint64_t account_id,
+                                                         uint64_t instrument_id,
+                                                         struct risk_i128_t amount_quanta,
+                                                         const struct risk_account_snapshot_t *account_snapshot,
+                                                         const struct risk_fee_model_config_t *fee_model,
+                                                         struct risk_verdict_t *out_verdict);
+
+/*
+ Checks that `amount_quanta` can move from an isolated position to the pool. The position has
+ to keep the greater of its initial margin and `transfer_requirement_quanta`, the rule of the
+ venue. `RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL` always gives
+ `RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED`.
+
+ # Safety
+ Every pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_check_isolated_withdrawal(struct risk_admission_gate_t *gate,
+                                                            uint64_t account_id,
+                                                            uint64_t instrument_id,
+                                                            struct risk_i128_t amount_quanta,
+                                                            struct risk_i128_t transfer_requirement_quanta,
+                                                            const struct risk_account_snapshot_t *account_snapshot,
+                                                            const struct risk_fee_model_config_t *fee_model,
+                                                            struct risk_verdict_t *out_verdict);
+
+/*
+ Computes the transfers between an isolated position and its pool that `fill` causes.
+
+ The gate does not change: the host applies `out_settlement` to its balances, updates the
+ position and calls `risk_admission_gate_on_fill` as one step. A rejection leaves
+ `out_settlement` without changes.
+
+ # Safety
+ Every pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_settle_isolated_fill(const struct risk_admission_gate_t *gate,
+                                                       uint64_t account_id,
+                                                       const struct risk_isolated_fill_t *fill,
+                                                       struct risk_verdict_t *out_verdict,
+                                                       struct risk_isolated_settlement_t *out_settlement);
 
 /*
  Chooses the leverage of `account_id` on `instrument_id`, or returns it to the tier table when
