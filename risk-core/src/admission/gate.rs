@@ -8,6 +8,7 @@ use super::config::{
     RuleCacheTag, ceil_scale_i128, order_cash_signed_cq, scale_order_notional,
 };
 use super::engine::AdmissionEngine;
+use super::isolated::IsolatedBook;
 use super::leverage::LeverageBook;
 use super::pending_ledger::PendingScopeLedger;
 use super::pools::{DEFAULT_POOL_IDX, PoolRegistry};
@@ -81,6 +82,7 @@ pub struct AdmissionGate {
     pub(super) rule_cache_generation: u64,
     pub(super) rule_cache_body_epoch: u64,
     pub(super) leverages: LeverageBook,
+    pub(super) isolated: IsolatedBook,
 }
 
 /// Plain [`Clone::clone`] assigns a fresh `gate_id` and yields a gate **without** privileged
@@ -132,6 +134,7 @@ impl Clone for AdmissionGate {
             rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
             leverages: self.leverages.clone(),
+            isolated: self.isolated.clone(),
         };
         for acct in &mut cloned.accounts {
             acct.pending_reserved_cash = 0;
@@ -260,6 +263,7 @@ impl AdmissionGate {
             rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
             leverages: LeverageBook::default(),
+            isolated: IsolatedBook::default(),
         };
         Ok((gate, cap))
     }
@@ -753,7 +757,7 @@ impl AdmissionGate {
     /// operations on that `(account, instrument)` perform zero heap allocations (**I10**, #53).
     pub fn pre_register_account_line(&mut self, account: AccountId, instrument: InstrumentId) {
         let pool_idx = self.pools.effective(instrument);
-        let acct_slot = self.get_or_create_account_slot(account, pool_idx);
+        let acct_slot = self.get_or_create_bucket_slot(account, instrument, pool_idx);
         let _ = self.get_or_create_mark_entry_mut(instrument);
         let line_slot = self.get_or_create_line_slot(
             acct_slot,
@@ -802,7 +806,7 @@ impl AdmissionGate {
 
         for &inst in instruments {
             let pool_idx = self.pools.effective(inst);
-            let acct_slot = self.get_or_create_account_slot(account, pool_idx);
+            let acct_slot = self.get_or_create_bucket_slot(account, inst, pool_idx);
             let _ = self.get_or_create_mark_entry_mut(inst);
             let line_slot = self.get_or_create_line_slot(
                 acct_slot,

@@ -2,7 +2,7 @@
 
 use super::gate::AdmissionGate;
 use crate::incremental::{InstrumentLeverage, Leverage};
-use crate::traits::{AccountExposureView, FeeModel, MarginOracle, MarginQuery};
+use crate::traits::{AccountExposureView, FeeModel, MarginOracle, MarginQuery, MarginResult};
 use crate::types::{
     AccountId, InstrumentId, InstrumentKind, NewOrderInput, PositionEntry, RejectReason, Side,
 };
@@ -25,7 +25,12 @@ impl LeverageBook {
         InstrumentLeverage::find(self.of_account(acct_slot), instrument)
     }
 
-    fn store(&mut self, acct_slot: usize, instrument: InstrumentId, leverage: Option<Leverage>) {
+    pub(super) fn store(
+        &mut self,
+        acct_slot: usize,
+        instrument: InstrumentId,
+        leverage: Option<Leverage>,
+    ) {
         if acct_slot >= self.by_slot.len() {
             if leverage.is_none() {
                 return;
@@ -36,7 +41,7 @@ impl LeverageBook {
     }
 
     /// Removes and returns the entry, without touching any line.
-    fn take(&mut self, acct_slot: usize, instrument: InstrumentId) -> Option<Leverage> {
+    pub(super) fn take(&mut self, acct_slot: usize, instrument: InstrumentId) -> Option<Leverage> {
         let chosen = self.get(acct_slot, instrument)?;
         self.store(acct_slot, instrument, None);
         Some(chosen)
@@ -73,7 +78,7 @@ impl AdmissionGate {
     pub fn leverage(&self, account: AccountId, instrument: InstrumentId) -> Option<Leverage> {
         let pool_idx = self.pools.effective(instrument);
         self.leverages
-            .get(self.get_account_slot(account, pool_idx)?, instrument)
+            .get(self.bucket_slot(account, instrument, pool_idx)?, instrument)
     }
 
     /// Carries the chosen leverages of `instrument` from one pool to another, for every account.
@@ -87,7 +92,10 @@ impl AdmissionGate {
         to_pool: usize,
     ) {
         for slot in 0..self.accounts.len() {
-            if self.accounts[slot].pool_idx != from_pool {
+            // The leverage of an isolated position stays in its bucket.
+            if self.accounts[slot].pool_idx != from_pool
+                || self.accounts[slot].isolated_instrument.is_some()
+            {
                 continue;
             }
             if let Some(chosen) = self.leverages.take(slot, instrument) {
@@ -121,7 +129,7 @@ impl AdmissionGate {
         leverage: Option<Leverage>,
     ) {
         let pool_idx = self.pools.effective(instrument);
-        let acct_slot = self.get_or_create_account_slot(account, pool_idx);
+        let acct_slot = self.get_or_create_bucket_slot(account, instrument, pool_idx);
         self.apply_leverage(acct_slot, instrument, leverage);
     }
 
@@ -137,6 +145,9 @@ impl AdmissionGate {
     /// those of that pool; other pools of the account are neither read nor changed. The leverage
     /// follows the instrument when it moves to another pool.
     ///
+    /// For an isolated position, its own balance has to cover the new requirement of the
+    /// position, and the free collateral of the pool that of its orders.
+    ///
     /// # Errors
     /// Returns:
     /// - [`RejectReason::LeverageAboveMaximum`] if `leverage` exceeds the maximum of the first
@@ -144,7 +155,8 @@ impl AdmissionGate {
     ///   present one is accepted even if it is still above the maximum of a tier that the mark
     ///   reached later.
     /// - [`RejectReason::InsufficientCollateral`] if the free collateral does not cover the new
-    ///   requirement.
+    ///   requirement, or [`RejectReason::IsolatedMarginInsufficient`] if the balance of an
+    ///   isolated position does not.
     /// - [`RejectReason::InstrumentPoolUnassigned`] if pools are in use and the instrument has
     ///   none, or [`RejectReason::CollateralPoolMismatch`] if the host view mixes pools.
     /// - [`RejectReason::InvalidState`] or [`RejectReason::ArithmeticOverflow`] if the host view
@@ -170,15 +182,39 @@ impl AdmissionGate {
         if leverage.is_some_and(|chosen| chosen > highest) {
             return Err(RejectReason::LeverageAboveMaximum);
         }
-        let positions = account_exposure
-            .pool_open_positions(account, pool)
-            .map_err(|_| RejectReason::InvalidState)?;
-        self.check_positions_pool(positions, pool_idx)?;
-        let collateral = account_exposure
-            .pool_collateral_quanta(account, pool)
-            .map_err(|_| RejectReason::InvalidState)?;
+        let isolated_slot = self.isolated_slot(account, instrument);
+        let host;
+        let (positions, collateral, pool_free) = if let Some(slot) = isolated_slot {
+            host = Self::isolated_figures(account_exposure, account, instrument)?;
+            let pool_free =
+                self.pool_free_for_isolated(slot, account_exposure, fee_model, oracle)?;
+            (
+                host.position.as_slice(),
+                host.collateral_quanta,
+                Some(pool_free),
+            )
+        } else {
+            let positions = account_exposure
+                .pool_open_positions(account, pool)
+                .map_err(|_| RejectReason::InvalidState)?;
+            self.check_positions_pool(account, positions, pool_idx)?;
+            let reserved = self.isolated_order_reserves(
+                account,
+                pool_idx,
+                None,
+                account_exposure,
+                fee_model,
+                oracle,
+            )?;
+            let collateral = account_exposure
+                .pool_collateral_quanta(account, pool)
+                .map_err(|_| RejectReason::InvalidState)?
+                .checked_sub(reserved)
+                .ok_or(RejectReason::ArithmeticOverflow)?;
+            (positions, collateral, None)
+        };
 
-        let acct_slot = self.get_or_create_account_slot(account, pool_idx);
+        let acct_slot = self.get_or_create_bucket_slot(account, instrument, pool_idx);
         if let Some((mark, index, seq)) = self.leverage_mark(acct_slot, positions, instrument) {
             // The lines follow the host positions from here on, as in any reserve.
             self.accounts[acct_slot].last_positions_version = None;
@@ -187,8 +223,8 @@ impl AdmissionGate {
                 acct_slot, account, positions, instrument, line_slot, mark, index, seq, fee_model,
             )?;
             self.check_leverage_change(
-                acct_slot, instrument, previous, leverage, positions, collateral, mark, index, seq,
-                fee_model, oracle,
+                acct_slot, instrument, previous, leverage, positions, collateral, pool_free, mark,
+                index, seq, fee_model, oracle,
             )?;
         }
         self.apply_leverage(acct_slot, instrument, leverage);
@@ -241,6 +277,7 @@ impl AdmissionGate {
         leverage: Option<Leverage>,
         positions: &[PositionEntry],
         collateral: i128,
+        pool_free: Option<i128>,
         mark: u128,
         index: u128,
         seq: u64,
@@ -301,7 +338,20 @@ impl AdmissionGate {
                     .checked_sub(self.compute_stored_line_req(&line)?)
                     .and_then(|rest| rest.checked_add(self.compute_stored_line_req(&changed).ok()?))
                     .ok_or(RejectReason::ArithmeticOverflow)?;
-                (before, after)
+                let margin = |required_with_orders, leverage| {
+                    // Only an isolated position needs its own margin apart.
+                    let initial_margin_positions_only = if pool_free.is_some() {
+                        self.line_position_margin(&line, leverage)?
+                    } else {
+                        0
+                    };
+                    Ok(MarginResult {
+                        initial_margin_positions_only,
+                        maintenance_margin: 0,
+                        required_with_orders,
+                    })
+                };
+                (margin(before, previous)?, margin(after, leverage)?)
             }
             Some(oracle) => {
                 self.collect_resting_with_oracle(
@@ -314,7 +364,24 @@ impl AdmissionGate {
                 (before, after?)
             }
         };
-        if after > before && free < after {
+        if let Some(pool_free) = pool_free {
+            if after.required_with_orders > before.required_with_orders
+                || after.initial_margin_positions_only > before.initial_margin_positions_only
+            {
+                let lots = positions.first().map_or(0, |p| p.position_lots);
+                self.check_isolated_requirement(
+                    acct_slot,
+                    instrument,
+                    (collateral, pool_free),
+                    lots,
+                    &after,
+                )?;
+            }
+            return Ok(());
+        }
+        if after.required_with_orders > before.required_with_orders
+            && free < after.required_with_orders
+        {
             return Err(RejectReason::InsufficientCollateral);
         }
         Ok(())
@@ -326,7 +393,7 @@ impl AdmissionGate {
         positions: &[PositionEntry],
         collateral_quanta: i128,
         oracle: &dyn MarginOracle,
-    ) -> Result<i128, RejectReason> {
+    ) -> Result<MarginResult, RejectReason> {
         oracle
             .evaluate_margin(&MarginQuery {
                 account: self.accounts[acct_slot].account,
@@ -338,7 +405,6 @@ impl AdmissionGate {
                 leverages: self.leverages.of_account(acct_slot),
                 pool: self.pools.entries[self.accounts[acct_slot].pool_idx].pool,
             })
-            .map(|result| result.required_with_orders)
             .map_err(|_| RejectReason::InvalidState)
     }
 

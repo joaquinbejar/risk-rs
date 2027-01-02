@@ -5,9 +5,9 @@ use super::{AdmissionGate, AdmissionHold, PrivilegedCap, ReplayToken};
 use crate::incremental::Leverage;
 use crate::traits::quantize_fee_quanta;
 use crate::types::{
-    AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, NewOrderInput,
-    OptionBuybackPolicy, OrderId, RejectReason, RiskContext, RiskError, ScopeKey, SellFeeBound,
-    Side, StrategyId, UnderlyingId, VenueId,
+    AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, MarginMode,
+    NewOrderInput, OptionBuybackPolicy, OrderId, RejectReason, RiskContext, RiskError, ScopeKey,
+    SellFeeBound, Side, StrategyId, UnderlyingId, VenueId,
 };
 
 /// Configuration for [`AdmissionGate`].
@@ -213,7 +213,7 @@ pub(super) struct PendingHold {
     pub(super) unvalued: bool,
 }
 
-/// Reserves and cached margin of one `(account, pool)` bucket.
+/// Reserves and cached margin of one `(account, pool)` bucket or isolated position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct AccountAdmissionState {
     pub(super) account: AccountId,
@@ -237,6 +237,12 @@ pub(super) struct AccountAdmissionState {
     pub(super) active: bool,
     /// Collateral pool of this `(account, pool)` bucket.
     pub(super) pool_idx: usize,
+    /// Instrument of an isolated bucket.
+    pub(super) isolated_instrument: Option<InstrumentId>,
+    /// `Cross` in an isolated bucket means that it is idle.
+    pub(super) margin_mode: MarginMode,
+    /// Next isolated bucket of the same account.
+    pub(super) next_isolated: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

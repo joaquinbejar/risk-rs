@@ -1,11 +1,15 @@
 //! Read-only host exposure and market-data interfaces.
 
 use crate::types::{
-    AccountId, InstrumentId, PoolId, PositionEntry, ReferenceQuote, RiskError, ScopeKey,
+    AccountId, InstrumentId, IsolatedMargin, PoolId, PositionEntry, ReferenceQuote, RiskError,
+    ScopeKey,
 };
 
 const POOL_UNSUPPORTED: RiskError =
     RiskError::InvalidInput("account exposure view has no figures for this collateral pool");
+
+const ISOLATED_UNSUPPORTED: RiskError =
+    RiskError::InvalidInput("account exposure view has no figures for isolated positions");
 
 /// Read-only host balance and position interface (ADR 0002, ADR 0003).
 ///
@@ -65,6 +69,20 @@ pub trait AccountExposureView {
         } else {
             Err(POOL_UNSUPPORTED)
         }
+    }
+
+    /// Balance and position of an instrument in an isolated margin mode. By default, an error.
+    ///
+    /// The host keeps these figures apart: the cash, collateral and positions of the pool must
+    /// not include them, neither the assigned margin nor the unrealized profit.
+    /// [`AccountExposureView::position_lots`] does report the position.
+    fn isolated_margin(
+        &self,
+        account: AccountId,
+        instrument: InstrumentId,
+    ) -> Result<IsolatedMargin, RiskError> {
+        let _ = (account, instrument);
+        Err(ISOLATED_UNSUPPORTED)
     }
 }
 

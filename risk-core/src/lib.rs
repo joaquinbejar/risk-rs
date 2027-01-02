@@ -17,8 +17,8 @@ pub mod traits;
 pub mod types;
 
 pub use admission::{
-    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, CommitOutcome, HoldToken,
-    PrivilegedCap, ReplayToken,
+    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, BucketMargin,
+    CommitOutcome, HoldToken, PrivilegedCap, ReplayToken,
 };
 pub use gate::{
     HierarchicalGate, PreTradeGate, is_per_instrument_reducing, is_risk_reducing_input,
@@ -46,8 +46,9 @@ pub use traits::{
 };
 pub use types::{
     AccountId, AssetId, CollateralPool, FeeTreatment, FillSubsetSemantics, InstrumentId,
-    InstrumentKind, KillSwitchActionFilter, KillSwitchMode, NewOrderInput, OptionBuybackPolicy,
-    OrderCheckInput, OrderId, OrderLimits, OrderShape, PoolId, PoolValuation, PositionEntry,
-    PrivilegedOrigin, ReferenceQuote, RejectReason, RiskContext, RiskError, RiskVerdict, ScopeKey,
-    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId,
+    InstrumentKind, IsolatedFill, IsolatedMargin, IsolatedSettlement, KillSwitchActionFilter,
+    KillSwitchMode, MarginBucket, MarginMode, NewOrderInput, OptionBuybackPolicy, OrderCheckInput,
+    OrderId, OrderLimits, OrderShape, PoolId, PoolValuation, PositionEntry, PrivilegedOrigin,
+    ReferenceQuote, RejectReason, RiskContext, RiskError, RiskVerdict, ScopeKey, SellFeeBound,
+    Side, StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId,
 };
