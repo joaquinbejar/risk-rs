@@ -1641,6 +1641,117 @@ static void test_reduce_only_causes_and_exposure_query(void) {
     risk_admission_gate_destroy(gate);
 }
 
+typedef struct liquidation_host_t {
+    risk_liquidation_answer_t answer;
+    uint64_t price;
+    int calls;
+    risk_liquidation_query_t seen;
+    risk_position_entry_t target;
+    risk_resting_order_t resting;
+} liquidation_host_t;
+
+static risk_liquidation_answer_t host_liquidation_price(void *user_data,
+                                                        const risk_liquidation_query_t *query,
+                                                        risk_u128_t *out_price_ticks) {
+    liquidation_host_t *host = (liquidation_host_t *)user_data;
+    assert(query->struct_size == sizeof(risk_liquidation_query_t));
+    assert(query->target < query->positions_len);
+    host->calls += 1;
+    host->seen = *query;
+    host->target = query->positions[query->target];
+    if (query->resting_orders_len > 0) {
+        host->resting = query->resting_orders[query->resting_orders_len - 1];
+    }
+    *out_price_ticks = u128_from_u64(host->price);
+    return host->answer;
+}
+
+static void test_liquidation_distance(void) {
+    assert(strcmp(risk_reject_reason_str(61), "LIQUIDATION_TOO_CLOSE") == 0);
+    assert(strcmp(risk_reject_reason_str(62), "LIQUIDATION_PRICE_UNKNOWN") == 0);
+    assert(strcmp(risk_reject_reason_str(63), "BEYOND_LIQUIDATION_PRICE") == 0);
+
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 4;
+    cfg.lines_capacity = 4;
+    cfg.orders_capacity = 4;
+    cfg.pending_holds_capacity = 4;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+    risk_scope_limits_t limits;
+    memset(&limits, 0, sizeof(limits));
+    limits.struct_size = (uint32_t)sizeof(limits);
+    limits.min_liquidation_distance_bps = 1000;
+    limits.has_min_liquidation_distance_bps = 2;
+    const risk_scope_key_t global = {RISK_SCOPE_GLOBAL, 0, 0};
+    assert(risk_admission_gate_set_scope_limits(gate, global, &limits) ==
+           RISK_STATUS_INVALID_ENUM);
+    limits.has_min_liquidation_distance_bps = 1;
+    assert(risk_admission_gate_set_scope_limits(gate, global, &limits) == RISK_STATUS_OK);
+
+    liquidation_host_t host;
+    memset(&host, 0, sizeof(host));
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.cash_quanta = i128_from_i64(10000);
+    snap.collateral_quanta = i128_from_i64(10000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+    risk_context_t ctx = make_ctx(1, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 10, 110, 100);
+
+    /* Without a source the price is unknown. */
+    risk_hold_result_t res = init_hold_result();
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN);
+
+    snap.liquidation_price = host_liquidation_price;
+    snap.liquidation_user_data = &host;
+    const struct {
+        risk_liquidation_answer_t answer;
+        uint64_t price;
+        risk_reject_reason_t reason;
+    } cases[] = {
+        {RISK_LIQUIDATION_AT_PRICE, 90, RISK_REJECT_NONE},
+        {RISK_LIQUIDATION_AT_PRICE, 91, RISK_REJECT_LIQUIDATION_TOO_CLOSE},
+        {RISK_LIQUIDATION_AT_PRICE, 101, RISK_REJECT_BEYOND_LIQUIDATION_PRICE},
+        {RISK_LIQUIDATION_NOT_LIQUIDATABLE, 0, RISK_REJECT_NONE},
+        {RISK_LIQUIDATION_UNKNOWN, 0, RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN},
+        {RISK_LIQUIDATION_ERROR, 0, RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN},
+        {99, 90, RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        host.answer = cases[i].answer;
+        host.price = cases[i].price;
+        host.calls = 0;
+        res = init_hold_result();
+        assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1,
+                                           &res) == RISK_STATUS_OK);
+        assert(res.approved == (cases[i].reason == RISK_REJECT_NONE));
+        assert(res.reject_reason == cases[i].reason);
+        assert(host.calls == 1);
+        if (res.approved == 1) {
+            assert(risk_admission_gate_rollback(gate, res.hold_token) == RISK_STATUS_OK);
+        }
+    }
+    assert(host.seen.bucket_kind == RISK_MARGIN_BUCKET_POOL && host.seen.bucket_id == 0);
+    assert(host.seen.account_id == 1 && host.seen.leverages == NULL);
+    assert(i128_eq(host.seen.collateral_quanta, i128_from_i64(9900)));
+    assert(i128_eq(host.seen.order_cost_quanta, i128_from_i64(100)));
+    assert(host.target.position_lots == 10);
+    assert(host.seen.resting_orders_len == 1 && host.resting.qty_lots == 10);
+    assert(u128_eq(host.resting.limit_price_ticks, u128_from_u64(110)));
+    risk_admission_gate_destroy(gate);
+}
+
 static void test_isolated_margin(void) {
     assert(strcmp(risk_reject_reason_str(57), "MARGIN_MODE_IN_USE") == 0);
     assert(strcmp(risk_reject_reason_str(58), "MARGIN_MODE_UNSUPPORTED") == 0);
@@ -1826,6 +1937,7 @@ int main(void) {
     test_open_order_limit();
     test_reduce_only_causes_and_exposure_query();
     test_isolated_margin();
+    test_liquidation_distance();
     printf("test_abi: all C11 ABI checks passed\n");
     return 0;
 }

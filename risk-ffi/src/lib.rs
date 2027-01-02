@@ -20,6 +20,7 @@ pub mod hierarchical;
 pub mod isolated;
 pub mod leverage;
 pub mod limits;
+pub mod liquidation;
 pub mod market;
 pub mod monitor;
 pub mod monitor_session;
@@ -40,6 +41,7 @@ pub use hierarchical::*;
 pub use isolated::*;
 pub use leverage::*;
 pub use limits::*;
+pub use liquidation::*;
 pub use market::*;
 pub use monitor::*;
 pub use monitor_session::*;
@@ -256,6 +258,8 @@ mod tests {
             pool_id: 0,
             isolated: core::ptr::null(),
             isolated_len: 0,
+            liquidation_price: None,
+            liquidation_user_data: core::ptr::null_mut(),
         };
         let fee = risk_fee_model_config_t {
             struct_size: size_of::<risk_fee_model_config_t>() as u32,

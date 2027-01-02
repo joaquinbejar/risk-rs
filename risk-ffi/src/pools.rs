@@ -380,6 +380,7 @@ mod tests {
             positions: &[],
             pool: ALT,
             isolated: &[],
+            prices: None,
         };
         let scopes = SnapshotScopeView { entries: &[] };
         gate.reserve(

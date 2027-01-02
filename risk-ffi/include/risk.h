@@ -536,6 +536,19 @@ typedef struct risk_scope_limits_t {
      Separate limits against the oracle and mark prices.
      */
     struct risk_reference_price_limits_t reference_prices;
+    /*
+     Minimum distance from the mark to the liquidation price, in basis points of the mark. Only
+     `risk_admission_gate_*` can check it, with `liquidation_price` of the account snapshot.
+     */
+    uint32_t min_liquidation_distance_bps;
+    /*
+     `1` if `min_liquidation_distance_bps` is set.
+     */
+    uint8_t has_min_liquidation_distance_bps;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad3[3];
 } risk_scope_limits_t;
 
 /*
@@ -729,6 +742,180 @@ typedef struct risk_isolated_margin_t {
 } risk_isolated_margin_t;
 
 /*
+ Answer of a `risk_liquidation_price_fn`: `RISK_LIQUIDATION_*`. Any other value is an error.
+ */
+typedef uint32_t risk_liquidation_answer_t;
+
+/*
+ What backs a position: `RISK_MARGIN_BUCKET_*`.
+ */
+typedef uint32_t risk_margin_bucket_t;
+
+/*
+ Array element: an order or a hold in `risk_liquidation_query_t`.
+ */
+typedef struct risk_resting_order_t {
+    /*
+     Instrument identifier.
+     */
+    uint64_t instrument_id;
+    /*
+     Instrument kind (`RISK_INSTRUMENT_*`).
+     */
+    risk_instrument_kind_t kind;
+    /*
+     Side (`RISK_SIDE_*`).
+     */
+    risk_side_t side;
+    /*
+     Lots not filled yet.
+     */
+    uint64_t qty_lots;
+    /*
+     Limit price in ticks.
+     */
+    struct risk_u128_t limit_price_ticks;
+    /*
+     Mark price in ticks.
+     */
+    struct risk_u128_t mark_price_ticks;
+    /*
+     Underlying index price in ticks.
+     */
+    struct risk_u128_t index_price_ticks;
+} risk_resting_order_t;
+
+/*
+ Leverage as an exact fraction `num / den` of at least `1`, so `2.5` is `5 / 2`.
+ */
+typedef struct risk_leverage_t {
+    /*
+     Numerator.
+     */
+    uint64_t num;
+    /*
+     Denominator.
+     */
+    uint64_t den;
+} risk_leverage_t;
+
+/*
+ Leverage that one account chose for one instrument.
+ */
+typedef struct risk_account_leverage_t {
+    /*
+     Account that chose the leverage.
+     */
+    uint64_t account_id;
+    /*
+     Instrument it applies to.
+     */
+    uint64_t instrument_id;
+    /*
+     Chosen leverage.
+     */
+    struct risk_leverage_t leverage;
+} risk_account_leverage_t;
+
+/*
+ State whose liquidation price is asked for: one bucket and one of its positions.
+
+ Every position is valued at its own mark. `collateral_quanta` is the equity at those marks, so
+ it includes the unrealized result, and `basis_quanta` is zero in every position. Every pointer
+ is valid only during the call.
+ */
+typedef struct risk_liquidation_query_t {
+    /*
+     `sizeof(risk_liquidation_query_t)`, set by the library.
+     */
+    uint32_t struct_size;
+    /*
+     What backs the positions: `RISK_MARGIN_BUCKET_*`.
+     */
+    risk_margin_bucket_t bucket_kind;
+    /*
+     Pool or isolated instrument, by `bucket_kind`.
+     */
+    uint64_t bucket_id;
+    /*
+     Target account.
+     */
+    uint64_t account_id;
+    /*
+     Pool of the bucket.
+     */
+    uint64_t pool_id;
+    /*
+     Settlement asset of the pool.
+     */
+    uint64_t asset_id;
+    /*
+     Cash quantum of the pool.
+     */
+    struct risk_u128_t cash_quantum;
+    /*
+     Equity of the bucket in this state. `order_cost_quanta` and, for an isolated position,
+     the margin of the opened lots are already applied.
+     */
+    struct risk_i128_t collateral_quanta;
+    /*
+     Losses against the mark and fees of the fills that this state assumes, already deducted.
+     */
+    struct risk_i128_t order_cost_quanta;
+    /*
+     Fee treatment of the gate (`RISK_FEE_TREATMENT_*`).
+     */
+    risk_fee_treatment_t fee_treatment;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Positions of the bucket after the fills that this state assumes.
+     */
+    const struct risk_position_entry_t *positions;
+    /*
+     Number of elements in `positions`.
+     */
+    uintptr_t positions_len;
+    /*
+     Index in `positions` of the position whose price is asked for. Only its price moves.
+     */
+    uintptr_t target;
+    /*
+     Orders and holds of the bucket, for reference (`NULL` iff `resting_orders_len == 0`). The
+     fills that matter are already in `positions` and `collateral_quanta`.
+     */
+    const struct risk_resting_order_t *resting_orders;
+    /*
+     Number of elements in `resting_orders`.
+     */
+    uintptr_t resting_orders_len;
+    /*
+     Chosen leverages, sorted by instrument (`NULL` iff `leverages_len == 0`).
+     */
+    const struct risk_account_leverage_t *leverages;
+    /*
+     Number of elements in `leverages`.
+     */
+    uintptr_t leverages_len;
+} risk_liquidation_query_t;
+
+/*
+ Computes the liquidation price of `query->positions[query->target]`.
+
+ It returns `RISK_LIQUIDATION_*` and writes `out_price_ticks` only for
+ `RISK_LIQUIDATION_AT_PRICE`, rounded toward the mark. The maintenance margin has to add one
+ amount per position that depends on its size and whose rate does not go down with size; a
+ margin with offsets has to answer for their worst case.
+
+ It must not call any function on the gate that is evaluating, nor unwind or jump out.
+ */
+typedef risk_liquidation_answer_t (*risk_liquidation_price_fn)(void *user_data,
+                                                               const struct risk_liquidation_query_t *query,
+                                                               struct risk_u128_t *out_price_ticks);
+
+/*
  Host account exposure snapshot passed to `risk_admission_gate_*`.
  */
 typedef struct risk_account_snapshot_t {
@@ -783,6 +970,15 @@ typedef struct risk_account_snapshot_t {
      Number of elements in `isolated`.
      */
     uintptr_t isolated_len;
+    /*
+     Source of liquidation prices, called only with `min_liquidation_distance_bps`. With that
+     limit and `NULL` here, every price is unknown.
+     */
+    risk_liquidation_price_fn liquidation_price;
+    /*
+     First argument of `liquidation_price` (may be `NULL`).
+     */
+    void *liquidation_user_data;
 } risk_account_snapshot_t;
 
 /*
@@ -1207,11 +1403,6 @@ typedef struct risk_account_margin_mode_t {
 } risk_account_margin_mode_t;
 
 /*
- What backs a position: `RISK_MARGIN_BUCKET_*`.
- */
-typedef uint32_t risk_margin_bucket_t;
-
-/*
  Fixed-layout array element: collateral and margin of one bucket, in cash quanta of its pool.
  */
 typedef struct risk_bucket_margin_t {
@@ -1355,38 +1546,6 @@ typedef struct risk_isolated_settlement_t {
      */
     struct risk_i128_t shortfall_quanta;
 } risk_isolated_settlement_t;
-
-/*
- Leverage as an exact fraction `num / den` of at least `1`, so `2.5` is `5 / 2`.
- */
-typedef struct risk_leverage_t {
-    /*
-     Numerator.
-     */
-    uint64_t num;
-    /*
-     Denominator.
-     */
-    uint64_t den;
-} risk_leverage_t;
-
-/*
- Leverage that one account chose for one instrument.
- */
-typedef struct risk_account_leverage_t {
-    /*
-     Account that chose the leverage.
-     */
-    uint64_t account_id;
-    /*
-     Instrument it applies to.
-     */
-    uint64_t instrument_id;
-    /*
-     Chosen leverage.
-     */
-    struct risk_leverage_t leverage;
-} risk_account_leverage_t;
 
 /*
  Bit of one reduce-only cause, or the OR of several (`uint32_t`).
@@ -2062,6 +2221,26 @@ typedef struct risk_action_quota_status_t {
 #define RISK_MARGIN_BUCKET_ISOLATED 1
 
 /*
+ The host does not know the price now.
+ */
+#define RISK_LIQUIDATION_UNKNOWN 0
+
+/*
+ The price is in `out_price_ticks`.
+ */
+#define RISK_LIQUIDATION_AT_PRICE 1
+
+/*
+ No price of the target liquidates the position.
+ */
+#define RISK_LIQUIDATION_NOT_LIQUIDATABLE 2
+
+/*
+ The price could not be computed. The gate treats it like `RISK_LIQUIDATION_UNKNOWN`.
+ */
+#define RISK_LIQUIDATION_ERROR 3
+
+/*
  The trading session of the market is closed (`ReduceOnlyCause::SessionClosed`).
  */
 #define RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED 1
@@ -2595,6 +2774,21 @@ typedef struct risk_action_quota_status_t {
  `RejectReason::IsolatedMarginInsufficient`.
  */
 #define RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT 60
+
+/*
+ `RejectReason::LiquidationTooClose`.
+ */
+#define RISK_REJECT_LIQUIDATION_TOO_CLOSE 61
+
+/*
+ `RejectReason::LiquidationPriceUnknown`.
+ */
+#define RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN 62
+
+/*
+ `RejectReason::BeyondLiquidationPrice`.
+ */
+#define RISK_REJECT_BEYOND_LIQUIDATION_PRICE 63
 
 /*
  Order that can add risk (`QuotaActionClass::Ordinary`).
