@@ -66,6 +66,13 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 
 ### Fixed
 - Python: `ZeroFeeModel.sell_fee_bound` takes `instrument_id` as a keyword, as the stub and the other fee models do. It was `_instrument_id`, which is no longer accepted. The parameters of `Hold.__exit__` and `__deepcopy__` also lose their underscore, and the stub shows that those of `Hold.__exit__` are optional. A test now compares every signature with the stub (`#288`).
+- `BorrowTracker::check_short_locate` counts `resting_short_sells` also when the position stays long or flat after the sale, as documented. It approved those sales without looking at the borrow. Hosts must pass only the resting orders marked as short, not every resting sell (`#282`).
+- `RevalPortfolio::scenario_loss`, `RevalPortfolio::position_losses`, and `parametric_var_es` return `NonFiniteResult` when a figure overflows. They returned `Ok` with an infinite value (`#283`).
+- `ledoit_wolf_constant_correlation` and `ledoit_wolf_scaled_identity` give the same shrinkage intensity at any scale of the returns. Very large or very small returns overflowed or vanished in the fourth powers, which gave full shrinkage or an error. Results for ordinary returns keep every bit (`#284`).
+- `PortfolioGreeks::evaluate_with_underlying_limits` rejects with `InvalidState` when a limit of the underlying is negative. It approved every order that reduced the Greek (`#285`).
+- `PortfolioGreeks::evaluate_with_greeks` does the same for the portfolio limits and the limits of the bucket of the order, in Rust and in Python (`#285`).
+- `historical_full_reval_var_es` no longer fails when the sum of the tail losses overflows but their mean does not. Other results do not change (`#286`).
+- The README installs the Go module at `v0.6.0`, the latest version with a `risk-go/` tag. `make go-version-check` compares the documented version with the remote tags as a release step (`#280`).
 
 ## [0.7.0] - 2027-01-01
 

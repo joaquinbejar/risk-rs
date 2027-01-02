@@ -555,6 +555,29 @@ pub fn ewma_covariance(
     CovarianceMatrix::from_flat(n_assets, cov)
 }
 
+/// Power of two that brings the largest standard deviation into `[0.5, 1)`.
+///
+/// The shrinkage intensity is a ratio of fourth powers of the returns, which overflow or vanish
+/// long before the covariance does. Multiplying by a power of two is exact, so the intensity of
+/// ordinary returns keeps every bit.
+fn unit_vol_scale(sample: &CovarianceMatrix) -> f64 {
+    let max_var = (0..sample.dim)
+        .map(|i| sample.get(i, i))
+        .fold(0.0_f64, f64::max);
+    let (_, exponent) = libm::frexp(libm::sqrt(max_var));
+    libm::ldexp(1.0, -exponent)
+}
+
+fn checked_intensity(kappa_over_t: f64, gamma_hat: f64) -> Result<f64, AnalyticsError> {
+    let intensity = kappa_over_t / gamma_hat;
+    if !gamma_hat.is_finite() || !intensity.is_finite() {
+        return Err(AnalyticsError::NonFiniteResult(
+            "shrinkage intensity is non-finite",
+        ));
+    }
+    Ok(intensity.clamp(0.0, 1.0))
+}
+
 /// Ledoit-Wolf shrinkage toward scaled identity target `mu * I` (guaranteed PD when `mu > 0`
 /// and shrinkage intensity `delta > 0`).
 ///
@@ -584,13 +607,18 @@ pub fn ledoit_wolf_scaled_identity(
         ));
     }
 
+    // The estimators below use returns in units of `1 / scale`.
+    let scale = unit_vol_scale(&sample_mle);
+    let scaled_cov = |i: usize, j: usize| sample_mle.get(i, j) * scale * scale;
+    let scaled_mu = mu * scale * scale;
+
     // Frobenius squared distance ||S - mu I||_F^2 using symmetric upper triangle.
     let mut gamma_hat = 0.0_f64;
     for i in 0..n_assets {
-        let diag = sample_mle.get(i, i) - mu;
+        let diag = scaled_cov(i, i) - scaled_mu;
         gamma_hat += diag * diag;
         for j in (i + 1)..n_assets {
-            let off = sample_mle.get(i, j);
+            let off = scaled_cov(i, j);
             gamma_hat += 2.0 * (off * off);
         }
     }
@@ -600,24 +628,23 @@ pub fn ledoit_wolf_scaled_identity(
     for obs in 0..t_obs {
         let row = &returns_row_major[obs * n_assets..(obs + 1) * n_assets];
         for i in 0..n_assets {
-            let di = row[i] - means[i];
-            let d_diag = di * di - sample_mle.get(i, i);
+            let di = (row[i] - means[i]) * scale;
+            let d_diag = di * di - scaled_cov(i, i);
             pi_sum += d_diag * d_diag;
             for j in (i + 1)..n_assets {
-                let dj = row[j] - means[j];
-                let d_off = di * dj - sample_mle.get(i, j);
+                let dj = (row[j] - means[j]) * scale;
+                let d_off = di * dj - scaled_cov(i, j);
                 pi_sum += 2.0 * (d_off * d_off);
             }
         }
     }
     let pi_hat = pi_sum / (t * t);
 
-    let raw_delta = if gamma_hat <= 0.0 {
+    let delta = if gamma_hat <= 0.0 {
         1.0
     } else {
-        pi_hat / gamma_hat
+        checked_intensity(pi_hat, gamma_hat)?
     };
-    let delta = raw_delta.clamp(0.0, 1.0);
 
     let mut shrunk = vec![0.0_f64; n_assets * n_assets];
     for i in 0..n_assets {
@@ -689,12 +716,16 @@ pub fn ledoit_wolf_constant_correlation(
         }
     }
 
+    // The estimators below use returns in units of `1 / scale`.
+    let scale = unit_vol_scale(&sample_mle);
+    let scaled_cov = |i: usize, j: usize| sample_mle.get(i, j) * scale * scale;
+    let scaled_vols: Vec<f64> = vols.iter().map(|v| v * scale).collect();
+
     let mut gamma_hat = 0.0_f64;
     for i in 0..n_assets {
-        let diag = sample_mle.get(i, i) - target[i * n_assets + i];
-        gamma_hat += diag * diag;
+        // The target keeps the sample variances, so its diagonal adds nothing.
         for j in (i + 1)..n_assets {
-            let d = sample_mle.get(i, j) - target[i * n_assets + j];
+            let d = scaled_cov(i, j) - target[i * n_assets + j] * scale * scale;
             gamma_hat += 2.0 * (d * d);
         }
     }
@@ -713,17 +744,18 @@ pub fn ledoit_wolf_constant_correlation(
     for obs in 0..t_obs {
         let row = &returns_row_major[obs * n_assets..(obs + 1) * n_assets];
         for i in 0..n_assets {
-            let di = row[i] - means[i];
-            let s_ii = sample_mle.get(i, i);
+            let di = (row[i] - means[i]) * scale;
+            let s_ii = scaled_cov(i, i);
             dev[i] = di;
             rel_var_dev[i] = (di * di - s_ii) / s_ii;
         }
         for i in 0..n_assets {
             for j in (i + 1)..n_assets {
-                let d_off = dev[i] * dev[j] - sample_mle.get(i, j);
+                let d_off = dev[i] * dev[j] - scaled_cov(i, j);
                 pi_off_sum += 2.0 * (d_off * d_off);
                 // Uses sqrt(s_jj / s_ii) == vol_i * vol_j / s_ii.
-                rho_off_sum += vols[i] * vols[j] * d_off * (rel_var_dev[i] + rel_var_dev[j]);
+                rho_off_sum +=
+                    scaled_vols[i] * scaled_vols[j] * d_off * (rel_var_dev[i] + rel_var_dev[j]);
             }
         }
     }
@@ -734,14 +766,14 @@ pub fn ledoit_wolf_constant_correlation(
     let mut sample_sq = 0.0_f64;
     for i in 0..n_assets {
         for j in 0..n_assets {
-            let s_ij = sample_mle.get(i, j);
+            let s_ij = scaled_cov(i, j);
             sample_sq += s_ij * s_ij;
         }
     }
     let delta = if gamma_hat <= 1.0e-24 * sample_sq {
         1.0
     } else {
-        (kappa_over_t / gamma_hat).clamp(0.0, 1.0)
+        checked_intensity(kappa_over_t, gamma_hat)?
     };
 
     let mut shrunk = vec![0.0_f64; n_assets * n_assets];

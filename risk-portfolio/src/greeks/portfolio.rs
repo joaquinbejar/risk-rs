@@ -59,6 +59,9 @@ pub(super) mod map_as_vec {
 }
 
 /// Absolute limits checked on portfolio-wide and expiry-bucketed Greeks.
+///
+/// A negative limit is invalid: every order that it applies to is rejected with
+/// [`RejectReason::InvalidState`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GreeksLimits {
@@ -79,6 +82,28 @@ pub struct GreeksLimits {
     /// Per-bucket `(|gamma|, |vega|)` ceilings.
     #[cfg_attr(feature = "serde", serde(with = "map_as_vec"))]
     pub bucket_limits: BTreeMap<ExpiryBucket, (Option<Decimal>, Option<Decimal>)>,
+}
+
+impl GreeksLimits {
+    /// Checks the portfolio limits and the limits of `bucket`.
+    fn has_negative_limit(&self, bucket: ExpiryBucket) -> bool {
+        let (bucket_gamma, bucket_vega) =
+            self.bucket_limits.get(&bucket).copied().unwrap_or_default();
+        [
+            self.max_abs_delta,
+            self.max_abs_dollar_delta,
+            self.max_abs_beta_dollar_delta,
+            self.max_abs_gamma,
+            self.max_abs_dollar_gamma,
+            self.max_abs_vega,
+            self.max_abs_theta,
+            bucket_gamma,
+            bucket_vega,
+        ]
+        .iter()
+        .flatten()
+        .any(|max| *max < Decimal::ZERO)
+    }
 }
 
 /// Deterministic portfolio Greeks aggregator with O(1) incremental pre-trade gating.
@@ -166,8 +191,8 @@ impl PortfolioGreeks {
     /// (every breached Greek magnitude shrinks strictly, ADR 0005 §1).
     ///
     /// # Errors
-    /// Returns [`RejectReason::InvalidState`], [`RejectReason::ArithmeticOverflow`], or
-    /// [`RejectReason::GreeksLimitExceeded`].
+    /// Returns [`RejectReason::InvalidState`] (also when a limit that applies is negative),
+    /// [`RejectReason::ArithmeticOverflow`], or [`RejectReason::GreeksLimitExceeded`].
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_with_greeks(
         &self,
@@ -185,6 +210,7 @@ impl PortfolioGreeks {
         if qty_contracts <= Decimal::ZERO
             || multiplier <= Decimal::ZERO
             || underlying_price <= Decimal::ZERO
+            || limits.has_negative_limit(bucket)
         {
             return Err(RejectReason::InvalidState);
         }

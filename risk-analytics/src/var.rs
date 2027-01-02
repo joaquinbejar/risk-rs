@@ -137,8 +137,8 @@ pub fn norm_inv_cdf(p: f64) -> Result<f64, AnalyticsError> {
 /// and Incremental VaR (`sum(component_var) == var`).
 ///
 /// # Errors
-/// Returns [`AnalyticsError`] when `alpha` is not in `(0.5, 1.0)`, dimensions mismatch, or
-/// portfolio variance is non-positive.
+/// Returns [`AnalyticsError`] when `alpha` is not in `(0.5, 1.0)`, dimensions mismatch,
+/// portfolio variance is non-positive, or a figure of the report overflows.
 pub fn parametric_var_es(
     mean_returns: &[f64],
     cov: &CovarianceMatrix,
@@ -216,6 +216,17 @@ pub fn parametric_var_es(
         let sub_vol = if sub_v > 0.0 { sub_v.sqrt() } else { 0.0 };
         let sub_var = -sub_mean + z * sub_vol;
         incremental_var.push(var - sub_var);
+    }
+    if [var, expected_shortfall, portfolio_mean, portfolio_vol]
+        .iter()
+        .chain(&marginal_var)
+        .chain(&component_var)
+        .chain(&incremental_var)
+        .any(|x| !x.is_finite())
+    {
+        return Err(AnalyticsError::NonFiniteResult(
+            "parametric VaR/ES produced non-finite value",
+        ));
     }
 
     Ok(ParametricVarReport {
