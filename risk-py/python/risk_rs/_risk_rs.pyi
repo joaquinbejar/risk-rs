@@ -3,7 +3,18 @@
 from decimal import Decimal
 from enum import IntEnum
 from types import TracebackType
-from typing import Any, Callable, ClassVar, Mapping, NoReturn, Optional, Sequence, Union
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Literal,
+    Mapping,
+    NoReturn,
+    Optional,
+    Protocol,
+    Sequence,
+    Union,
+)
 
 __version__: str
 HAS_MARGIN_ORACLE: bool
@@ -630,6 +641,14 @@ class RiskMonitor:
     def on_reject(self, now: int) -> list[RiskAction]: ...
     def on_heartbeat(self, now: int) -> None: ...
     def check_deadman(self, now: int) -> list[RiskAction]: ...
+    def start_session(self, equity: int) -> None:
+        """Start a session at `equity`. The mode is kept until `rearm`."""
+
+    def rearm(self) -> Optional[RiskAction]:
+        """Return to `Active`. The result is `None` if the monitor was already active."""
+
+    def apply_cash_flow(self, amount: int) -> None:
+        """Record a deposit (`amount > 0`) or a withdrawal (`amount < 0`)."""
 
 class ScaledTokenBucket:
     def __init__(
@@ -1057,6 +1076,56 @@ class PortfolioGreeks:
         beta: Decimal,
         unit_greeks: UnitGreeks,
     ) -> RiskVerdict: ...
+    def underlying_totals(self, underlying_id: int) -> GreeksTotals: ...
+    def evaluate_with_underlying_limits(
+        self,
+        limits: GreeksLimits,
+        underlying_limits: PerUnderlyingGreeksLimits,
+        underlying_id: int,
+        bucket: ExpiryBucket,
+        side: Side,
+        qty_contracts: Decimal,
+        multiplier: Decimal,
+        underlying_price: Decimal,
+        beta: Decimal,
+        unit_greeks: UnitGreeks,
+    ) -> RiskVerdict: ...
+    def __eq__(self, other: object) -> bool: ...
+
+class UnderlyingGreeksLimits:
+    max_abs_delta: Optional[Decimal]
+    max_abs_dollar_delta: Optional[Decimal]
+    max_abs_gamma: Optional[Decimal]
+    max_abs_dollar_gamma: Optional[Decimal]
+    max_abs_vega: Optional[Decimal]
+    max_abs_theta: Optional[Decimal]
+    max_short_gamma: Optional[Decimal]
+    max_short_dollar_gamma: Optional[Decimal]
+    max_short_vega: Optional[Decimal]
+    def __init__(
+        self,
+        max_abs_delta: Optional[Decimal] = None,
+        max_abs_dollar_delta: Optional[Decimal] = None,
+        max_abs_gamma: Optional[Decimal] = None,
+        max_abs_dollar_gamma: Optional[Decimal] = None,
+        max_abs_vega: Optional[Decimal] = None,
+        max_abs_theta: Optional[Decimal] = None,
+        max_short_gamma: Optional[Decimal] = None,
+        max_short_dollar_gamma: Optional[Decimal] = None,
+        max_short_vega: Optional[Decimal] = None,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class PerUnderlyingGreeksLimits:
+    default_limits: Optional[UnderlyingGreeksLimits]
+    by_underlying: dict[int, UnderlyingGreeksLimits]
+    def __init__(
+        self,
+        default_limits: Optional[UnderlyingGreeksLimits] = None,
+        by_underlying: Optional[Mapping[int, UnderlyingGreeksLimits]] = None,
+    ) -> None: ...
+    def limits_for(self, underlying_id: int) -> Optional[UnderlyingGreeksLimits]: ...
     def __eq__(self, other: object) -> bool: ...
 
 class UnderlyingShock:
@@ -1070,12 +1139,21 @@ class UnderlyingShock:
 
 class StressScenario:
     scenario_id: int
+    underlying_shocks: dict[int, UnderlyingShock]
+    full_repriced_values: dict[int, Decimal]
     def __init__(
         self,
         scenario_id: int,
         underlying_shocks: Optional[Mapping[int, UnderlyingShock]] = None,
         full_repriced_values: Optional[Mapping[int, Decimal]] = None,
     ) -> None: ...
+    @staticmethod
+    def joint_spot_vol_grid(
+        first_scenario_id: int,
+        underlyings: Sequence[int],
+        spot_returns: Sequence[Decimal],
+        vol_point_shifts: Sequence[Decimal],
+    ) -> list[StressScenario]: ...
     def __eq__(self, other: object) -> bool: ...
 
 class StressPosition:
@@ -1099,12 +1177,85 @@ class StressReport:
     worst_scenario_by_underlying: dict[int, Decimal]
     def __eq__(self, other: object) -> bool: ...
 
+class StressMode(IntEnum):
+    Permissive = 0
+    RequireShocks = 1
+    Strict = 2
+
+class MissingStressInput:
+    kind: Literal["Shock", "RepricedValue"]
+    scenario_id: int
+    underlying_id: Optional[int]
+    instrument_id: Optional[int]
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class StressBudgetApproval:
+    report: StressReport
+    reduced_from: Optional[Decimal]
+    def __eq__(self, other: object) -> bool: ...
+
 class StressEngine:
+    mode: StressMode
     def __init__(self, scenarios: Sequence[StressScenario]) -> None: ...
     def evaluate(self, positions: Sequence[StressPosition]) -> StressReport: ...
     def check_stress_budget(
         self, positions_with_candidate: Sequence[StressPosition], stress_budget: Decimal
     ) -> tuple[RiskVerdict, Optional[StressReport]]: ...
+    def with_mode(self, mode: StressMode) -> StressEngine:
+        """Return a copy of the engine that evaluates under `mode`."""
+
+    def missing_inputs(
+        self, positions: Sequence[StressPosition]
+    ) -> list[MissingStressInput]: ...
+    def check_stress_budget_allowing_reduction(
+        self,
+        current_positions: Sequence[StressPosition],
+        positions_with_candidate: Sequence[StressPosition],
+        stress_budget: Decimal,
+    ) -> tuple[RiskVerdict, Optional[StressBudgetApproval]]: ...
+
+class QuantityGrid:
+    min: Decimal
+    step: Decimal
+    max: Decimal
+    def __init__(self, min: Decimal, step: Decimal, max: Decimal) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class SizingBudget:
+    name: str
+    limit: Decimal
+    def __init__(
+        self, name: str, limit: Decimal, usage: Callable[[Decimal], Decimal]
+    ) -> None: ...
+
+class BudgetUsage:
+    index: int
+    name: str
+    usage: Decimal
+    limit: Decimal
+    def __eq__(self, other: object) -> bool: ...
+
+class SizingBinding:
+    kind: Literal["MaxQuantity", "BelowMinQuantity", "Budgets"]
+    at_quantity: Optional[Decimal]
+    exceeded: list[BudgetUsage]
+    def __eq__(self, other: object) -> bool: ...
+
+class SizingDecision:
+    quantity: Decimal
+    usages: list[BudgetUsage]
+    binding: SizingBinding
+    def __eq__(self, other: object) -> bool: ...
+
+def largest_tradable_quantity(
+    grid: QuantityGrid, budgets: Sequence[SizingBudget], max_candidates: int
+) -> SizingDecision:
+    """Largest quantity at which every budget holds.
+
+    An exception raised by a `usage` callable is propagated unchanged.
+    """
 
 class VenueExposure:
     venue: int
@@ -1257,6 +1408,93 @@ def filtered_historical_var_es(
     t_obs: Optional[int] = None,
     n_assets: Optional[int] = None,
 ) -> EmpiricalTailReport: ...
+
+def filtered_historical_returns(
+    returns: ReturnsPanel,
+    decay_lambda: float,
+    warmup_obs: int,
+    *,
+    t_obs: Optional[int] = None,
+    n_assets: Optional[int] = None,
+) -> list[list[float]]:
+    """Filtered rows after the first `warmup_obs`, usable as `returns` elsewhere."""
+
+def filtered_historical_var_es_with_warmup(
+    returns: ReturnsPanel,
+    weights: Sequence[float],
+    alpha: float,
+    decay_lambda: float,
+    warmup_obs: int,
+    fd_eps: float = 1e-4,
+    *,
+    t_obs: Optional[int] = None,
+    n_assets: Optional[int] = None,
+) -> EmpiricalTailReport: ...
+
+class RevalPosition:
+    quantity: float
+    multiplier: float
+    current_value: float
+    value_floor: Optional[float]
+    def __init__(
+        self,
+        quantity: float,
+        multiplier: float,
+        current_value: float,
+        value_floor: Optional[float] = None,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+
+class RevalPortfolio:
+    """Positions repriced by `unit_value(position_index, returns)`.
+
+    An exception raised by `unit_value` is propagated unchanged.
+    """
+
+    positions: list[RevalPosition]
+    def __init__(
+        self,
+        positions: Sequence[RevalPosition],
+        unit_value: Callable[[int, list[float]], float],
+    ) -> None: ...
+    def position_losses(self, returns: Sequence[float]) -> list[float]: ...
+    def scenario_loss(self, returns: Sequence[float]) -> float: ...
+
+class FullRevalTailReport:
+    var: float
+    expected_shortfall: float
+    component_es: list[float]
+    tail_rows: list[int]
+    def __eq__(self, other: object) -> bool: ...
+
+class _ScenarioPricer(Protocol):
+    def scenario_loss(self, returns: list[float], /) -> float: ...
+
+_RevalPricer = Union[RevalPortfolio, Callable[[list[float]], float], _ScenarioPricer]
+
+def historical_full_reval_var_es(
+    returns: ReturnsPanel,
+    pricer: _RevalPricer,
+    alpha: float,
+    *,
+    t_obs: Optional[int] = None,
+    n_factors: Optional[int] = None,
+) -> FullRevalTailReport:
+    """Full-repricing VaR, ES, and component ES.
+
+    A callable or an object with `scenario_loss` is treated as one position.
+    """
+
+def filtered_historical_full_reval_var_es(
+    returns: ReturnsPanel,
+    pricer: _RevalPricer,
+    alpha: float,
+    decay_lambda: float,
+    warmup_obs: int,
+    *,
+    t_obs: Optional[int] = None,
+    n_factors: Optional[int] = None,
+) -> FullRevalTailReport: ...
 
 def monte_carlo_var_es(
     mean_returns: Sequence[float],

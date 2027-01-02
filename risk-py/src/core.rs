@@ -3356,6 +3356,18 @@ impl PyRiskMonitor {
         let count = self.inner.check_deadman_into(TimestampNs(now), &mut out);
         collect_monitor_actions(&out, count)
     }
+
+    fn start_session(&mut self, equity: i128) {
+        self.inner.start_session(equity);
+    }
+
+    fn rearm(&mut self) -> Option<PyRiskAction> {
+        self.inner.rearm().map(|inner| PyRiskAction { inner })
+    }
+
+    fn apply_cash_flow(&mut self, amount: i128) -> PyResult<()> {
+        self.inner.apply_cash_flow(amount).map_err(risk_error_to_py)
+    }
 }
 
 // ---------------------------------------------------------------------------

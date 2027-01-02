@@ -26,6 +26,8 @@ use crate::core::{
 };
 use crate::core::{PyRiskVerdict, PySide};
 use crate::errors::risk_error_to_py;
+use crate::stress_mode::{PyMissingStressInput, PyStressBudgetApproval, PyStressMode};
+use crate::underlying_limits::PyPerUnderlyingGreeksLimits;
 
 static DECIMAL_CLS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
@@ -86,11 +88,11 @@ pub(crate) fn decimal_to_py<'py>(py: Python<'py>, val: Decimal) -> PyResult<Boun
     decimal_cls(py)?.call1((val.to_string(),))
 }
 
-fn opt_py_to_decimal(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Decimal>> {
+pub(crate) fn opt_py_to_decimal(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Decimal>> {
     obj.map(py_to_decimal).transpose()
 }
 
-fn opt_decimal_to_py<'py>(
+pub(crate) fn opt_decimal_to_py<'py>(
     py: Python<'py>,
     val: Option<Decimal>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -562,6 +564,42 @@ impl PyPortfolioGreeks {
         );
         Ok(res.into())
     }
+
+    fn underlying_totals(&self, underlying_id: u64) -> PyResult<PyGreeksTotals> {
+        self.inner
+            .underlying_totals(UnderlyingId(underlying_id))
+            .map(|inner| PyGreeksTotals { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_underlying_limits(
+        &self,
+        limits: &PyGreeksLimits,
+        underlying_limits: &PyPerUnderlyingGreeksLimits,
+        underlying_id: u64,
+        bucket: PyExpiryBucket,
+        side: PySide,
+        qty_contracts: &Bound<'_, PyAny>,
+        multiplier: &Bound<'_, PyAny>,
+        underlying_price: &Bound<'_, PyAny>,
+        beta: &Bound<'_, PyAny>,
+        unit_greeks: &PyUnitGreeks,
+    ) -> PyResult<PyRiskVerdict> {
+        let res = self.inner.evaluate_with_underlying_limits(
+            &limits.inner,
+            &underlying_limits.inner,
+            UnderlyingId(underlying_id),
+            bucket.into(),
+            side.into(),
+            py_to_decimal(qty_contracts)?,
+            py_to_decimal(multiplier)?,
+            py_to_decimal(underlying_price)?,
+            py_to_decimal(beta)?,
+            &unit_greeks.inner,
+        );
+        Ok(res.into())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -654,6 +692,45 @@ impl PyStressScenario {
     #[getter]
     fn scenario_id(&self) -> u64 {
         self.inner.scenario_id
+    }
+
+    #[getter]
+    fn underlying_shocks(&self) -> BTreeMap<u64, PyUnderlyingShock> {
+        self.inner
+            .underlying_shocks
+            .iter()
+            .map(|(uid, &inner)| (uid.0, PyUnderlyingShock { inner }))
+            .collect()
+    }
+
+    #[getter]
+    fn full_repriced_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (iid, value) in &self.inner.full_repriced_values {
+            d.set_item(iid.0, decimal_to_py(py, *value)?)?;
+        }
+        Ok(d)
+    }
+
+    #[staticmethod]
+    fn joint_spot_vol_grid(
+        first_scenario_id: u64,
+        underlyings: Vec<u64>,
+        spot_returns: Vec<Bound<'_, PyAny>>,
+        vol_point_shifts: Vec<Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<Self>> {
+        let ids: Vec<UnderlyingId> = underlyings.into_iter().map(UnderlyingId).collect();
+        let spots: Vec<Decimal> = spot_returns
+            .iter()
+            .map(py_to_decimal)
+            .collect::<PyResult<_>>()?;
+        let vols: Vec<Decimal> = vol_point_shifts
+            .iter()
+            .map(py_to_decimal)
+            .collect::<PyResult<_>>()?;
+        StressScenario::joint_spot_vol_grid(first_scenario_id, &ids, &spots, &vols)
+            .map(|grid| grid.into_iter().map(|inner| Self { inner }).collect())
+            .map_err(risk_error_to_py)
     }
 }
 
@@ -794,6 +871,56 @@ impl PyStressEngine {
             Ok(report) => Ok((
                 PyRiskVerdict::from(Ok(())),
                 Some(PyStressReport { inner: report }),
+            )),
+            Err(reason) => Ok((PyRiskVerdict::from(Err(reason)), None)),
+        }
+    }
+
+    /// Returns a copy of the engine that evaluates under `mode`.
+    fn with_mode(&self, mode: PyStressMode) -> Self {
+        Self {
+            inner: self.inner.clone().with_mode(mode.into()),
+        }
+    }
+
+    #[getter]
+    fn mode(&self) -> PyStressMode {
+        self.inner.mode().into()
+    }
+
+    fn missing_inputs(
+        &self,
+        py: Python<'_>,
+        positions: Vec<PyStressPosition>,
+    ) -> Vec<PyMissingStressInput> {
+        let raw: Vec<StressPosition> = positions.into_iter().map(|p| p.inner).collect();
+        let engine = &self.inner;
+        py.detach(|| engine.missing_inputs(&raw))
+            .into_iter()
+            .map(|inner| PyMissingStressInput { inner })
+            .collect()
+    }
+
+    fn check_stress_budget_allowing_reduction(
+        &self,
+        py: Python<'_>,
+        current_positions: Vec<PyStressPosition>,
+        positions_with_candidate: Vec<PyStressPosition>,
+        stress_budget: &Bound<'_, PyAny>,
+    ) -> PyResult<(PyRiskVerdict, Option<PyStressBudgetApproval>)> {
+        let current: Vec<StressPosition> = current_positions.into_iter().map(|p| p.inner).collect();
+        let candidate: Vec<StressPosition> = positions_with_candidate
+            .into_iter()
+            .map(|p| p.inner)
+            .collect();
+        let budget = py_to_decimal(stress_budget)?;
+        let engine = &self.inner;
+        let res = py
+            .detach(|| engine.check_stress_budget_allowing_reduction(&current, &candidate, budget));
+        match res {
+            Ok(inner) => Ok((
+                PyRiskVerdict::from(Ok(())),
+                Some(PyStressBudgetApproval { inner }),
             )),
             Err(reason) => Ok((PyRiskVerdict::from(Err(reason)), None)),
         }
