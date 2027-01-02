@@ -265,6 +265,7 @@ impl HierarchicalGate {
                 otr: None,
                 restricted: false,
                 reference_prices: ReferencePriceLimits::default(),
+                min_liquidation_distance_bps: None,
             },
             dense_venues: Vec::new(),
             dense_accounts: Vec::new(),
@@ -786,6 +787,7 @@ impl HierarchicalGate {
         now: TimestampNs,
         replaces_existing: bool,
         replaced: Option<(Side, u64, u128)>,
+        checks_liquidation: bool,
     ) -> RiskVerdict {
         if ctx.instrument != order.instrument_id {
             return RiskVerdict::Rejected(RejectReason::InvalidState);
@@ -842,6 +844,9 @@ impl HierarchicalGate {
             }
         }
 
+        if !checks_liquidation && !is_reducing && scalar.min_liquidation_distance_bps.is_some() {
+            return RiskVerdict::Rejected(RejectReason::LiquidationPriceUnknown);
+        }
         RiskVerdict::Approved
     }
 
@@ -859,6 +864,7 @@ impl HierarchicalGate {
         now: TimestampNs,
         replaces_existing: bool,
         replaced: Option<(Side, u64, u128)>,
+        checks_liquidation: bool,
     ) -> RiskVerdict {
         if ctx.instrument != order.instrument_id {
             return RiskVerdict::Rejected(RejectReason::InvalidState);
@@ -881,6 +887,7 @@ impl HierarchicalGate {
                 now,
                 replaces_existing,
                 replaced,
+                checks_liquidation,
             );
         }
 
@@ -913,6 +920,10 @@ impl HierarchicalGate {
             }
         }
 
+        if !checks_liquidation && !is_reducing && rule.scalar.min_liquidation_distance_bps.is_some()
+        {
+            return RiskVerdict::Rejected(RejectReason::LiquidationPriceUnknown);
+        }
         RiskVerdict::Approved
     }
 
@@ -922,6 +933,8 @@ impl HierarchicalGate {
     /// If `rule.epoch != self.config_epoch()`, automatically refreshes from `self` so
     /// stale cached rules never bypass updated limits. Set `replaces_existing` to `true`
     /// for order replacements/resizes so `max_open_orders` is not rejected at the cap.
+    ///
+    /// See [`Self::evaluate`] about `min_liquidation_distance_bps`.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn evaluate_compiled(
@@ -949,6 +962,7 @@ impl HierarchicalGate {
             now,
             replaces_existing,
             None,
+            false,
         )
     }
 
@@ -956,6 +970,10 @@ impl HierarchicalGate {
     /// netting out an existing live order `(old_side, old_lots, old_notional)` during an
     /// in-place replace/resize so resting lots/notional and open-order counts are not
     /// double-counted against aggregate scope caps (**I10**, #8).
+    ///
+    /// It leaves `min_liquidation_distance_bps` to the caller, as [`AdmissionGate`] does.
+    ///
+    /// [`AdmissionGate`]: crate::AdmissionGate
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn evaluate_compiled_with_replaced(
@@ -983,10 +1001,15 @@ impl HierarchicalGate {
             now,
             replaced.is_some(),
             replaced,
+            true,
         )
     }
 
     /// Evaluates a hierarchical order check with zero heap allocations on hot path (**I10**).
+    ///
+    /// This gate has no liquidation prices: with `min_liquidation_distance_bps`, it rejects every
+    /// order that is not risk-reducing with [`RejectReason::LiquidationPriceUnknown`]. Use
+    /// [`AdmissionGate`](crate::AdmissionGate) for that limit.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn evaluate(
@@ -1011,6 +1034,7 @@ impl HierarchicalGate {
             now,
             false,
             None,
+            false,
         )
     }
 }

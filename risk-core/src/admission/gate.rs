@@ -10,6 +10,7 @@ use super::config::{
 use super::engine::AdmissionEngine;
 use super::isolated::IsolatedBook;
 use super::leverage::LeverageBook;
+use super::liquidation::LiquidationScratch;
 use super::open_interest::OpenInterestBook;
 use super::pending_ledger::PendingScopeLedger;
 use super::pools::{DEFAULT_POOL_IDX, PoolRegistry};
@@ -85,6 +86,7 @@ pub struct AdmissionGate {
     pub(super) leverages: LeverageBook,
     pub(super) open_interest: OpenInterestBook,
     pub(super) isolated: IsolatedBook,
+    pub(super) liquidation: LiquidationScratch,
 }
 
 /// Plain [`Clone::clone`] assigns a fresh `gate_id` and yields a gate **without** privileged
@@ -138,6 +140,7 @@ impl Clone for AdmissionGate {
             leverages: self.leverages.clone(),
             open_interest: self.open_interest.clone(),
             isolated: self.isolated.clone(),
+            liquidation: LiquidationScratch::with_capacity(self.liquidation.capacity()),
         };
         for acct in &mut cloned.accounts {
             acct.pending_reserved_cash = 0;
@@ -268,6 +271,7 @@ impl AdmissionGate {
             leverages: LeverageBook::default(),
             open_interest: OpenInterestBook::default(),
             isolated: IsolatedBook::default(),
+            liquidation: LiquidationScratch::with_capacity(cap_lines.min(256)),
         };
         Ok((gate, cap))
     }

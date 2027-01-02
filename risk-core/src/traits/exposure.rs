@@ -1,5 +1,6 @@
 //! Read-only host exposure and market-data interfaces.
 
+use super::liquidation::LiquidationPriceSource;
 use crate::types::{
     AccountId, InstrumentId, IsolatedMargin, PoolId, PositionEntry, ReferenceQuote, RiskError,
     ScopeKey,
@@ -83,6 +84,14 @@ pub trait AccountExposureView {
     ) -> Result<IsolatedMargin, RiskError> {
         let _ = (account, instrument);
         Err(ISOLATED_UNSUPPORTED)
+    }
+
+    /// Source of the liquidation prices for `ScopeLimits::min_liquidation_distance_bps`.
+    ///
+    /// With that limit and without a source, every price is unknown. Without the limit this is
+    /// not called.
+    fn liquidation_prices(&self) -> Option<&dyn LiquidationPriceSource> {
+        None
     }
 }
 

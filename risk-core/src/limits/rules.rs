@@ -31,6 +31,13 @@ pub struct ScopeLimits {
     /// Separate limits against the oracle and mark prices (each one `min`-composed).
     #[cfg_attr(feature = "serde", serde(default))]
     pub reference_prices: ReferencePriceLimits,
+    /// Minimum distance, in basis points of the mark, between the mark and the liquidation price
+    /// of every position that backs or shares collateral with the order (the largest one of the
+    /// hierarchy applies). `Some(0)` only asks that no position ends beyond its liquidation
+    /// price. It needs [`AdmissionGate`](crate::AdmissionGate) and a
+    /// [`LiquidationPriceSource`](crate::LiquidationPriceSource).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub min_liquidation_distance_bps: Option<u32>,
 }
 
 impl ScopeLimits {
@@ -117,6 +124,9 @@ pub struct EffectiveOrderRule {
     /// Reduce-only causes and rule expiry of the instrument.
     #[cfg_attr(feature = "serde", serde(default))]
     pub market: MarketState,
+    /// Largest `min_liquidation_distance_bps`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub min_liquidation_distance_bps: Option<u32>,
 }
 
 #[inline]
@@ -146,6 +156,15 @@ pub(super) const fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     }
 }
 
+#[inline]
+const fn max_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x > y { x } else { y }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 impl EffectiveOrderRule {
     /// Merges a scope's scalar controls into `self` using `min` / `stricter` (**I6**).
     #[inline]
@@ -157,6 +176,10 @@ impl EffectiveOrderRule {
         self.max_md_age_ns = min_opt_u64(self.max_md_age_ns, scope.max_md_age_ns);
         self.restricted |= scope.restricted;
         self.reference_prices = self.reference_prices.stricter(scope.reference_prices);
+        self.min_liquidation_distance_bps = max_opt_u32(
+            self.min_liquidation_distance_bps,
+            scope.min_liquidation_distance_bps,
+        );
     }
 
     /// Mode in force at `now`: the stricter of the kill switch and the market causes.

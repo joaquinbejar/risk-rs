@@ -44,9 +44,9 @@ pub use rate_limit::{
     ReportedCredit, RingSlidingWindow, ScaledTokenBucket, check_otr,
 };
 pub use traits::{
-    AccountExposureView, FeeModel, FeeScheduleIdentity, MarginOracle, MarginQuery, MarginResult,
-    PriceSource, ProportionalFeeModel, RestingOrderExposure, ScopeExposureView,
-    UnderlyingCappedFeeModel, ZeroFeeModel,
+    AccountExposureView, FeeModel, FeeScheduleIdentity, LiquidationPrice, LiquidationPriceSource,
+    LiquidationQuery, MarginOracle, MarginQuery, MarginResult, PriceSource, ProportionalFeeModel,
+    RestingOrderExposure, ScopeExposureView, UnderlyingCappedFeeModel, ZeroFeeModel,
 };
 pub use types::{
     AccountId, AssetId, CollateralPool, FeeTreatment, FillSubsetSemantics, InstrumentId,
