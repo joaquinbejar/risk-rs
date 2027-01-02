@@ -292,6 +292,12 @@ pub const RISK_REJECT_FEE_UNCERTIFIED: risk_reject_reason_t = 24;
 pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 /// `RejectReason::InstrumentRestricted`.
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
+/// `RejectReason::OpenInterestCapExceeded`.
+pub const RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED: risk_reject_reason_t = 54;
+/// `RejectReason::OpenInterestDataUnavailable`.
+pub const RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE: risk_reject_reason_t = 55;
+/// `RejectReason::OpenInterestDataFromFuture`.
+pub const RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE: risk_reject_reason_t = 56;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -1203,7 +1209,7 @@ impl ScopeExposureView for SnapshotScopeView<'_> {
     }
 }
 
-/// Maps all 26 [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
+/// Maps all [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
 #[inline]
 #[must_use]
 pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_reason_t {
@@ -1234,6 +1240,9 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::FeeUncertified => RISK_REJECT_FEE_UNCERTIFIED,
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
+        RejectReason::OpenInterestCapExceeded => RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED,
+        RejectReason::OpenInterestDataUnavailable => RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE,
+        RejectReason::OpenInterestDataFromFuture => RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE,
     }
 }
 
@@ -1303,6 +1312,9 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_FEE_UNCERTIFIED => b"FEE_UNCERTIFIED\0",
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
+        RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED => b"OPEN_INTEREST_CAP_EXCEEDED\0",
+        RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE => b"OPEN_INTEREST_DATA_UNAVAILABLE\0",
+        RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE => b"OPEN_INTEREST_DATA_FROM_FUTURE\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

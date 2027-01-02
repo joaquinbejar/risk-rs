@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Open interest limit per instrument in `AdmissionGate`, as a conservative estimate (`#279`): `OpenInterestConfig` (unit and source), `OpenInterestData`, `AccountOpenInterestCapacity`, `set_open_interest_limit`, `update_open_interest`, `update_account_open_interest_capacity`, `clear_open_interest_data`, `open_interest_usage`, and `open_interest` / `restore_open_interest` to save the state. Off by default. Available in C, C++, Go and Python, except for saving the state.
+- `AdmissionEngine::on_fill_at`: a fill with its time. With an open interest limit, a fill reported through `on_fill` keeps its capacity until `acknowledge_untimed_open_interest_fills`.
+- `RejectReason::{OpenInterestCapExceeded, OpenInterestDataUnavailable, OpenInterestDataFromFuture}` (C codes 54 to 56). Code that matches `RejectReason` without a wildcard needs the new variants.
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).

@@ -280,6 +280,8 @@ pub(super) struct AcctLineState {
     pub(super) next_dirty_line: Option<usize>,
     pub(super) pre_registered: bool,
     pub(super) active: bool,
+    /// Host position at the last admission of the line, advanced by its fills.
+    pub(super) tracked_position: Option<i128>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

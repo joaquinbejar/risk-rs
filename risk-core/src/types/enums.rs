@@ -202,6 +202,12 @@ pub enum RejectReason {
     InvalidState,
     /// Restricted instrument or allowlist violation.
     InstrumentRestricted,
+    /// Estimated open interest after the order exceeds the cap or the capacity of the account.
+    OpenInterestCapExceeded,
+    /// Open interest data is missing or older than its maximum age.
+    OpenInterestDataUnavailable,
+    /// Open interest data has a timestamp ahead of logical `now`.
+    OpenInterestDataFromFuture,
 }
 
 impl fmt::Display for RejectReason {

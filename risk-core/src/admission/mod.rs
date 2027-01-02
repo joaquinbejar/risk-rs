@@ -12,6 +12,7 @@ mod engine;
 mod gate;
 mod gate_eval;
 mod gate_lifecycle;
+mod open_interest;
 mod pending_ledger;
 mod slot_table;
 mod tokens;
@@ -23,4 +24,8 @@ pub use config::AdmissionGateConfig;
 pub use engine::AdmissionEngine;
 pub use gate::AdmissionGate;
 pub use gate_lifecycle::CommitOutcome;
+pub use open_interest::{
+    AccountOpenInterestCapacity, OpenInterestBook, OpenInterestConfig, OpenInterestData,
+    OpenInterestSource, OpenInterestUnit, OpenInterestUsage,
+};
 pub use tokens::{AdmissionHold, HoldToken, PrivilegedCap, ReplayToken};
