@@ -17,6 +17,7 @@ mod gate_lifecycle;
 mod gate_pools;
 mod isolated;
 mod leverage;
+mod liquidation;
 mod open_interest;
 mod open_order_class;
 mod pending_ledger;

@@ -39,6 +39,8 @@ pub(super) struct IsolatedFunding {
     pub(super) pool_free: i128,
     balance: i128,
     may_flip: bool,
+    /// Equity of the pool less the margin reserved for its other isolated instruments.
+    pool_equity: i128,
 }
 
 impl IsolatedFunding {
@@ -59,6 +61,19 @@ impl IsolatedFunding {
         available
             .checked_add(position_im)
             .ok_or(RejectReason::ArithmeticOverflow)
+    }
+
+    /// Equity left in the pool when the orders of this bucket, which need `required` in total,
+    /// and the separate `fee` of the candidate take their part.
+    pub(super) fn pool_equity_after(
+        &self,
+        required: i128,
+        position_im: i128,
+        fee: i128,
+    ) -> Result<i128, RejectReason> {
+        let held = if self.may_flip { 0 } else { position_im };
+        let taken = sub(required, held)?.max(0);
+        sub(sub(self.pool_equity, taken)?, fee)
     }
 }
 
@@ -680,7 +695,16 @@ impl AdmissionGate {
         let (buys, sells) = buys.zip(sells).ok_or(RejectReason::ArithmeticOverflow)?;
         let (account, pool_idx) = (self.accounts[slot].account, self.accounts[slot].pool_idx);
         let pool = self.evaluate_pool(account, pool_idx, Some(slot), view, fee_model, oracle)?;
+        let spot = self
+            .get_account_slot(account, pool_idx)
+            .map_or(Ok(0), |s| {
+                add(
+                    self.accounts[s].spot_res_cash,
+                    self.accounts[s].pending_spot_res_cash,
+                )
+            })?;
         Ok(IsolatedFunding {
+            pool_equity: sub(pool.collateral_quanta, sub(pool.reserved_quanta, spot)?)?,
             pool_free: pool.free_quanta,
             balance: host.collateral_quanta,
             may_flip: order_effect(host.position_lots(), buys, sells).1,

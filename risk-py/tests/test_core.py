@@ -76,6 +76,9 @@ def test_enums_completeness_and_hashability() -> None:
         "MarginModeUnsupported",
         "IsolatedWithdrawalNotAllowed",
         "IsolatedMarginInsufficient",
+        "LiquidationTooClose",
+        "LiquidationPriceUnknown",
+        "BeyondLiquidationPrice",
         "FundingRateExceeded",
         "FundingPaidExceeded",
         "StaleFundingRate",
@@ -110,6 +113,9 @@ def test_enums_completeness_and_hashability() -> None:
     assert risk.RejectReason.MarginModeUnsupported == 58
     assert risk.RejectReason.IsolatedWithdrawalNotAllowed == 59
     assert risk.RejectReason.IsolatedMarginInsufficient == 60
+    assert risk.RejectReason.LiquidationTooClose == 61
+    assert risk.RejectReason.LiquidationPriceUnknown == 62
+    assert risk.RejectReason.BeyondLiquidationPrice == 63
     assert risk.RejectReason.FundingRateExceeded == 64
     assert risk.RejectReason.FundingPaidExceeded == 65
     assert risk.RejectReason.StaleFundingRate == 66

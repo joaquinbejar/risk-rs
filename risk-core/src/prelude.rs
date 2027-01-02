@@ -1,5 +1,9 @@
 //! Minimal prelude for `risk-core`.
 
+pub use crate::adl::{
+    AdlAlert, AdlExposure, AdlFormula, AdlIndex, AdlIndicator, AdlMonitor, AdlMonitorConfig,
+    AdlRaisedPosition, AdlThreshold, AdlThresholds, AdlUpdate, adl_indicator,
+};
 pub use crate::admission::{
     AccountOpenInterestCapacity, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
     AdmissionHold, BucketMargin, CommitOutcome, ExposureAddingOrder, FundingBook, HoldToken,
@@ -31,9 +35,9 @@ pub use crate::rate_limit::{
     ReportedCredit, RingSlidingWindow, ScaledTokenBucket, check_otr,
 };
 pub use crate::traits::{
-    AccountExposureView, FeeModel, FeeScheduleIdentity, MarginOracle, MarginQuery, MarginResult,
-    PriceSource, ProportionalFeeModel, RestingOrderExposure, ScopeExposureView,
-    UnderlyingCappedFeeModel, ZeroFeeModel,
+    AccountExposureView, FeeModel, FeeScheduleIdentity, LiquidationPrice, LiquidationPriceSource,
+    LiquidationQuery, MarginOracle, MarginQuery, MarginResult, PriceSource, ProportionalFeeModel,
+    RestingOrderExposure, ScopeExposureView, UnderlyingCappedFeeModel, ZeroFeeModel,
 };
 pub use crate::types::{
     AccountId, AssetId, CollateralPool, FeeTreatment, FillSubsetSemantics, FundingConfig,

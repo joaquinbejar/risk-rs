@@ -156,6 +156,9 @@ class RejectReason(IntEnum):
     MarginModeUnsupported = 58
     IsolatedWithdrawalNotAllowed = 59
     IsolatedMarginInsufficient = 60
+    LiquidationTooClose = 61
+    LiquidationPriceUnknown = 62
+    BeyondLiquidationPrice = 63
     FundingRateExceeded = 64
     FundingPaidExceeded = 65
     StaleFundingRate = 66
@@ -460,6 +463,13 @@ class ReferencePriceLimits:
     def __hash__(self) -> int: ...
 
 class ScopeLimits:
+    """Limits of one scope.
+
+    ``min_liquidation_distance_bps`` is the minimum distance from the mark to the liquidation
+    price. Only ``AdmissionGate`` can check it, with the ``liquidation_price`` of the account
+    exposure; without one, orders that add risk are rejected.
+    """
+
     def __init__(
         self,
         kill_switch: KillSwitchMode = KillSwitchMode.Active,
@@ -471,6 +481,7 @@ class ScopeLimits:
         otr: Optional[OtrConfig] = None,
         restricted: bool = False,
         reference_prices: Optional[ReferencePriceLimits] = None,
+        min_liquidation_distance_bps: Optional[int] = None,
     ) -> None: ...
     def validate(self) -> None: ...
     def has_aggregates(self) -> bool: ...
@@ -513,6 +524,47 @@ class IsolatedMargin:
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
+
+class LiquidationPrice:
+    """Answer about the liquidation price of a position."""
+
+    price_ticks: Optional[int]
+    is_not_liquidatable: bool
+    is_unknown: bool
+    @staticmethod
+    def at(price_ticks: int) -> LiquidationPrice:
+        """The position is liquidated at this price, rounded toward the mark."""
+        ...
+    @staticmethod
+    def not_liquidatable() -> LiquidationPrice:
+        """No price of the instrument liquidates the position."""
+        ...
+    @staticmethod
+    def unknown() -> LiquidationPrice:
+        """The host does not know the price now."""
+        ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class LiquidationQuery:
+    """State whose liquidation price is asked for: one bucket and one of its positions.
+
+    ``collateral_quanta`` is the equity at the marks of ``positions``, after the fills that the
+    state assumes and their cost, ``order_cost_quanta``. ``basis_quanta`` is zero in every
+    position. Only the price of ``target_position`` moves.
+    """
+
+    account: int
+    bucket: MarginBucket
+    pool: CollateralPool
+    collateral_quanta: int
+    order_cost_quanta: int
+    fee_treatment: FeeTreatment
+    positions: list[PositionEntry]
+    target: int
+    target_position: PositionEntry
+    resting_orders: list[RestingOrderExposure]
+    leverages: list[tuple[int, Leverage]]
 
 class BucketMargin:
     """Collateral and margin of one bucket, in cash quanta of its pool."""
@@ -563,6 +615,10 @@ class AccountSnapshot:
 
     ``isolated`` maps every instrument in an isolated margin mode to its own figures, which the
     others must not include.
+
+    ``liquidation_price`` answers for ``min_liquidation_distance_bps``. An exception in it goes to
+    ``sys.unraisablehook`` and counts as an unknown price. A callback account exposure can have a
+    method with the same name.
     """
 
     cash_quanta: int
@@ -576,11 +632,15 @@ class AccountSnapshot:
         base_balances: Optional[Mapping[int, int]] = None,
         pool_id: int = 0,
         isolated: Optional[Mapping[int, IsolatedMargin]] = None,
+        liquidation_price: Optional[Callable[[LiquidationQuery], LiquidationPrice]] = None,
     ) -> None: ...
     def set_base_balance(self, asset_id: int, amount: int) -> None: ...
     def set_positions(self, positions: Sequence[PositionEntry]) -> None: ...
     def set_isolated_margin(
         self, instrument_id: int, margin: Optional[IsolatedMargin]
+    ) -> None: ...
+    def set_liquidation_price(
+        self, callable: Optional[Callable[[LiquidationQuery], LiquidationPrice]]
     ) -> None: ...
 
 class ScopeExposureSnapshot:
@@ -686,7 +746,12 @@ class UnderlyingCappedFeeModel:
 
 class RestingOrderExposure:
     instrument_id: int
+    kind: InstrumentKind
+    side: Side
     qty_lots: int
+    limit_price_ticks: int
+    mark_price_ticks: int
+    index_price_ticks: int
     def __init__(
         self,
         instrument_id: int,
@@ -952,6 +1017,75 @@ class ActionQuota:
     ) -> bool: ...
     def remaining(self, action_class: QuotaActionClass) -> int: ...
     def status(self) -> ActionQuotaStatus: ...
+
+class AdlFormula(IntEnum):
+    MarkToEntry = 0
+    ProfitToEntry = 1
+
+class AdlIndicatorKind(IntEnum):
+    Flat = 0
+    ZeroEntryPrice = 1
+    NotDefined = 2
+    NotInProfit = 3
+    NonPositiveAccountValue = 4
+    Index = 5
+
+class AdlIndicator:
+    kind: AdlIndicatorKind
+    price_factor: Optional[tuple[int, int]]
+    leverage_factor: Optional[tuple[int, int]]
+    def to_fraction(self) -> Optional[tuple[int, int]]: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlThresholds:
+    raise_at: tuple[int, int]
+    clear_at: tuple[int, int]
+    def __init__(
+        self, raise_at: tuple[int, int], clear_at: tuple[int, int]
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlRaisedPosition:
+    account: int
+    instrument: int
+    side: Side
+    pool: int
+    def __init__(
+        self, account: int, instrument: int, side: Side, pool: int = 0
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlUpdate:
+    indicator: AdlIndicator
+    raised: bool
+    alert: Optional[AdlRaisedPosition]
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlMonitor:
+    def __init__(
+        self, formula: AdlFormula, thresholds: AdlThresholds, max_raised: int
+    ) -> None: ...
+    def observe(
+        self,
+        account: int,
+        position: PositionEntry,
+        account_value: int,
+        *,
+        pool: int = 0,
+        thresholds: Optional[AdlThresholds] = None,
+    ) -> AdlUpdate: ...
+    def is_raised(self, account: int, instrument: int, pool: int = 0) -> bool: ...
+    def reset(self, account: int, instrument: int, pool: int = 0) -> bool: ...
+    def raised(self) -> list[AdlRaisedPosition]: ...
+    def restore(self, position: AdlRaisedPosition) -> None: ...
+
+def adl_indicator(
+    formula: AdlFormula, position: PositionEntry, account_value: int
+) -> AdlIndicator: ...
 
 class BorrowTracker:
     def __init__(self) -> None: ...

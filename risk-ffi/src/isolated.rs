@@ -146,7 +146,7 @@ const fn encode_mode(mode: MarginMode) -> risk_margin_mode_t {
     }
 }
 
-const fn encode_bucket(bucket: MarginBucket) -> (risk_margin_bucket_t, u64) {
+pub(crate) const fn encode_bucket(bucket: MarginBucket) -> (risk_margin_bucket_t, u64) {
     match bucket {
         MarginBucket::Pool(pool) => (RISK_MARGIN_BUCKET_POOL, pool.0),
         MarginBucket::Isolated(instrument) => (RISK_MARGIN_BUCKET_ISOLATED, instrument.0),

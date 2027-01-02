@@ -5,6 +5,8 @@
 
 #![allow(non_camel_case_types)]
 
+use core::ffi::c_void;
+
 use risk_core::prelude::*;
 
 use crate::error::{
@@ -12,6 +14,7 @@ use crate::error::{
     RISK_STATUS_NULL_POINTER, risk_status_t, set_last_error_msg,
 };
 use crate::guard::{check_struct_size, decode_slice};
+use crate::liquidation::risk_liquidation_price_fn;
 
 /// C ABI major version (`0` for pre-1.0 ABI `0.2`).
 pub const RISK_ABI_MAJOR: u32 = 0;
@@ -346,6 +349,12 @@ pub const RISK_REJECT_MARGIN_MODE_UNSUPPORTED: risk_reject_reason_t = 58;
 pub const RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED: risk_reject_reason_t = 59;
 /// `RejectReason::IsolatedMarginInsufficient`.
 pub const RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT: risk_reject_reason_t = 60;
+/// `RejectReason::LiquidationTooClose`.
+pub const RISK_REJECT_LIQUIDATION_TOO_CLOSE: risk_reject_reason_t = 61;
+/// `RejectReason::LiquidationPriceUnknown`.
+pub const RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN: risk_reject_reason_t = 62;
+/// `RejectReason::BeyondLiquidationPrice`.
+pub const RISK_REJECT_BEYOND_LIQUIDATION_PRICE: risk_reject_reason_t = 63;
 /// `RejectReason::FundingRateExceeded`.
 pub const RISK_REJECT_FUNDING_RATE_EXCEEDED: risk_reject_reason_t = 64;
 /// `RejectReason::FundingPaidExceeded`.
@@ -586,6 +595,13 @@ pub struct risk_scope_limits_t {
     pub aggregates: risk_scope_aggregate_thresholds_t,
     /// Separate limits against the oracle and mark prices.
     pub reference_prices: risk_reference_price_limits_t,
+    /// Minimum distance from the mark to the liquidation price, in basis points of the mark. Only
+    /// `risk_admission_gate_*` can check it, with `liquidation_price` of the account snapshot.
+    pub min_liquidation_distance_bps: u32,
+    /// `1` if `min_liquidation_distance_bps` is set.
+    pub has_min_liquidation_distance_bps: u8,
+    /// Explicit zero padding.
+    pub _pad3: [u8; 3],
 }
 
 /// Incoming new order evaluated by `HierarchicalGate` and `AdmissionGate`.
@@ -769,6 +785,11 @@ pub struct risk_account_snapshot_t {
     pub isolated: *const risk_isolated_margin_t,
     /// Number of elements in `isolated`.
     pub isolated_len: usize,
+    /// Source of liquidation prices, called only with `min_liquidation_distance_bps`. With that
+    /// limit and `NULL` here, every price is unknown.
+    pub liquidation_price: risk_liquidation_price_fn,
+    /// First argument of `liquidation_price` (may be `NULL`).
+    pub liquidation_user_data: *mut c_void,
 }
 
 /// Fixed-layout array element: balance and position of an instrument in an isolated margin mode.
@@ -1418,6 +1439,11 @@ pub(crate) fn decode_scope_limits(l: &risk_scope_limits_t) -> Result<ScopeLimits
         otr,
         restricted,
         reference_prices: decode_reference_price_limits(&l.reference_prices)?,
+        min_liquidation_distance_bps: if decode_bool(l.has_min_liquidation_distance_bps)? {
+            Some(l.min_liquidation_distance_bps)
+        } else {
+            None
+        },
     })
 }
 
@@ -1567,6 +1593,9 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::MarginModeUnsupported => RISK_REJECT_MARGIN_MODE_UNSUPPORTED,
         RejectReason::IsolatedWithdrawalNotAllowed => RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED,
         RejectReason::IsolatedMarginInsufficient => RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT,
+        RejectReason::LiquidationTooClose => RISK_REJECT_LIQUIDATION_TOO_CLOSE,
+        RejectReason::LiquidationPriceUnknown => RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN,
+        RejectReason::BeyondLiquidationPrice => RISK_REJECT_BEYOND_LIQUIDATION_PRICE,
         RejectReason::FundingRateExceeded => RISK_REJECT_FUNDING_RATE_EXCEEDED,
         RejectReason::FundingPaidExceeded => RISK_REJECT_FUNDING_PAID_EXCEEDED,
         RejectReason::StaleFundingRate => RISK_REJECT_STALE_FUNDING_RATE,
@@ -1667,6 +1696,9 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_MARGIN_MODE_UNSUPPORTED => b"MARGIN_MODE_UNSUPPORTED\0",
         RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED => b"ISOLATED_WITHDRAWAL_NOT_ALLOWED\0",
         RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT => b"ISOLATED_MARGIN_INSUFFICIENT\0",
+        RISK_REJECT_LIQUIDATION_TOO_CLOSE => b"LIQUIDATION_TOO_CLOSE\0",
+        RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN => b"LIQUIDATION_PRICE_UNKNOWN\0",
+        RISK_REJECT_BEYOND_LIQUIDATION_PRICE => b"BEYOND_LIQUIDATION_PRICE\0",
         RISK_REJECT_FUNDING_RATE_EXCEEDED => b"FUNDING_RATE_EXCEEDED\0",
         RISK_REJECT_FUNDING_PAID_EXCEEDED => b"FUNDING_PAID_EXCEEDED\0",
         RISK_REJECT_STALE_FUNDING_RATE => b"STALE_FUNDING_RATE\0",
