@@ -33,9 +33,9 @@ use crate::types::{
     encode_reject_reason, risk_account_snapshot_t, risk_admission_gate_config_t,
     risk_commit_outcome_t, risk_context_t, risk_fee_model_config_t, risk_hold_result_t,
     risk_hold_token_t, risk_i128_t, risk_kill_switch_mode_t, risk_linear_tier_t,
-    risk_new_order_input_t, risk_order_shape_t, risk_privileged_origin_t, risk_rational_tier_t,
-    risk_reference_quote_t, risk_replay_token_t, risk_scope_exposure_t, risk_scope_key_t,
-    risk_scope_limits_t, risk_scope_order_count_t, risk_u128_t,
+    risk_new_order_input_t, risk_order_shape_t, risk_position_entry_t, risk_privileged_origin_t,
+    risk_rational_tier_t, risk_reference_quote_t, risk_replay_token_t, risk_scope_exposure_t,
+    risk_scope_key_t, risk_scope_limits_t, risk_scope_order_count_t, risk_u128_t,
 };
 
 const MAX_TABLE_CAPACITY: usize = 10_000_000;
@@ -50,6 +50,7 @@ pub struct risk_admission_gate_t {
     pub(crate) active_holds: usize,
     pub(crate) scope_shadow: BTreeMap<ScopeKey, ScopeLimits>,
     pub(crate) scratch_positions: Vec<PositionEntry>,
+    pub(crate) scratch_isolated: Vec<(InstrumentId, IsolatedMargin)>,
     pub(crate) scratch_scopes: Vec<SnapshotScopeExposure>,
     pub(crate) scratch_reconcile: Vec<(ScopeKey, u32)>,
     pub(crate) poisoned: bool,
@@ -178,9 +179,23 @@ pub(crate) struct SnapshotAccountView<'a> {
     pub(crate) base_quanta: i128,
     pub(crate) positions: &'a [PositionEntry],
     pub(crate) pool: PoolId,
+    pub(crate) isolated: &'a [(InstrumentId, IsolatedMargin)],
 }
 
 impl SnapshotAccountView<'_> {
+    fn position(&self, instrument: InstrumentId) -> Option<&PositionEntry> {
+        let isolated = self
+            .isolated
+            .iter()
+            .filter(|(id, _)| *id == instrument)
+            .filter_map(|(_, m)| m.position.as_ref());
+        self.positions
+            .iter()
+            .filter(|p| p.instrument_id == instrument)
+            .chain(isolated)
+            .next()
+    }
+
     /// The snapshot carries one pool: figures of any other are an error.
     fn for_pool<T>(&self, pool: PoolId, value: T) -> Result<T, RiskError> {
         if pool == self.pool {
@@ -211,11 +226,7 @@ impl AccountExposureView for SnapshotAccountView<'_> {
         _account: AccountId,
         instrument: InstrumentId,
     ) -> Result<i64, RiskError> {
-        Ok(self
-            .positions
-            .iter()
-            .find(|p| p.instrument_id == instrument)
-            .map_or(0, |p| p.position_lots))
+        Ok(self.position(instrument).map_or(0, |p| p.position_lots))
     }
 
     fn basis_quanta(
@@ -223,11 +234,7 @@ impl AccountExposureView for SnapshotAccountView<'_> {
         _account: AccountId,
         instrument: InstrumentId,
     ) -> Result<i128, RiskError> {
-        Ok(self
-            .positions
-            .iter()
-            .find(|p| p.instrument_id == instrument)
-            .map_or(0, |p| p.basis_quanta))
+        Ok(self.position(instrument).map_or(0, |p| p.basis_quanta))
     }
 
     fn open_positions(&self, _account: AccountId) -> Result<&[PositionEntry], RiskError> {
@@ -248,6 +255,20 @@ impl AccountExposureView for SnapshotAccountView<'_> {
         pool: PoolId,
     ) -> Result<&[PositionEntry], RiskError> {
         self.for_pool(pool, self.positions)
+    }
+
+    fn isolated_margin(
+        &self,
+        _account: AccountId,
+        instrument: InstrumentId,
+    ) -> Result<IsolatedMargin, RiskError> {
+        let mut rows = self.isolated.iter().filter(|(id, _)| *id == instrument);
+        match (rows.next(), rows.next()) {
+            (Some((_, margin)), None) => Ok(*margin),
+            _ => Err(RiskError::InvalidInput(
+                "account snapshot needs one row for the isolated instrument",
+            )),
+        }
     }
 }
 
@@ -310,44 +331,76 @@ pub(crate) fn decode_fee_model(
     }
 }
 
-/// Decodes `risk_account_snapshot_t` element-by-element into `out_positions`.
+fn decode_position(p: &risk_position_entry_t) -> Result<PositionEntry, risk_status_t> {
+    Ok(PositionEntry {
+        instrument_id: InstrumentId(p.instrument_id),
+        kind: decode_instrument_kind(p.kind)?,
+        position_lots: p.position_lots,
+        basis_quanta: p.basis_quanta.to_i128(),
+        mark_price_ticks: p.mark_price_ticks.to_u128(),
+        index_price_ticks: p.index_price_ticks.to_u128(),
+        lot_size: p.lot_size.to_u128(),
+        contract_num: p.contract_num.to_u128(),
+        contract_den: p.contract_den.to_u128(),
+        tick_size: p.tick_size.to_u128(),
+    })
+}
+
+/// Decodes `snap` into a view over the scratch buffers and its optional positions version.
 ///
 /// # Safety
-/// `snap` and `snap.positions` (when `positions_len > 0`) must be valid for reads.
-pub(crate) unsafe fn decode_account_snapshot_into(
-    snap: &risk_account_snapshot_t,
-    out_positions: &mut Vec<PositionEntry>,
-) -> Result<(i128, i128, i128, Option<u64>), risk_status_t> {
+/// `snap` must be null or valid for reads, and its `positions` and `isolated` slices valid for
+/// their lengths.
+pub(crate) unsafe fn decode_account_snapshot<'a>(
+    snap: *const risk_account_snapshot_t,
+    positions: &'a mut Vec<PositionEntry>,
+    isolated: &'a mut Vec<(InstrumentId, IsolatedMargin)>,
+) -> Result<(SnapshotAccountView<'a>, Option<u64>), risk_status_t> {
+    if snap.is_null() {
+        return Err(RISK_STATUS_NULL_POINTER);
+    }
+    // SAFETY: `snap` is non-null; caller guarantees it is valid for reads.
+    let snap = unsafe { &*snap };
     check_struct_size::<risk_account_snapshot_t>(snap.struct_size)?;
     let positions_version = if decode_bool(snap.has_positions_version)? {
         Some(snap.positions_version)
     } else {
         None
     };
-    out_positions.clear();
+    positions.clear();
     // SAFETY: Caller guarantees `snap.positions` is valid for `snap.positions_len` reads.
     let raw_pos = unsafe { decode_slice(snap.positions, snap.positions_len)? };
-    out_positions.reserve(raw_pos.len());
+    positions.reserve(raw_pos.len());
     for p in raw_pos {
-        out_positions.push(PositionEntry {
-            instrument_id: InstrumentId(p.instrument_id),
-            kind: decode_instrument_kind(p.kind)?,
-            position_lots: p.position_lots,
-            basis_quanta: p.basis_quanta.to_i128(),
-            mark_price_ticks: p.mark_price_ticks.to_u128(),
-            index_price_ticks: p.index_price_ticks.to_u128(),
-            lot_size: p.lot_size.to_u128(),
-            contract_num: p.contract_num.to_u128(),
-            contract_den: p.contract_den.to_u128(),
-            tick_size: p.tick_size.to_u128(),
-        });
+        positions.push(decode_position(p)?);
     }
-    Ok((
-        snap.cash_quanta.to_i128(),
-        snap.collateral_quanta.to_i128(),
-        snap.base_quanta.to_i128(),
-        positions_version,
-    ))
+    isolated.clear();
+    // SAFETY: Caller guarantees `snap.isolated` is valid for `snap.isolated_len` reads.
+    let raw_isolated = unsafe { decode_slice(snap.isolated, snap.isolated_len)? };
+    isolated.reserve(raw_isolated.len());
+    for row in raw_isolated {
+        let position = if decode_bool(row.has_position)? {
+            Some(decode_position(&row.position)?)
+        } else {
+            None
+        };
+        isolated.push((
+            InstrumentId(row.instrument_id),
+            IsolatedMargin {
+                collateral_quanta: row.collateral_quanta.to_i128(),
+                position,
+            },
+        ));
+    }
+    let view = SnapshotAccountView {
+        cash_quanta: snap.cash_quanta.to_i128(),
+        collateral_quanta: snap.collateral_quanta.to_i128(),
+        base_quanta: snap.base_quanta.to_i128(),
+        positions,
+        pool: PoolId(snap.pool_id),
+        isolated,
+    };
+    Ok((view, positions_version))
 }
 
 fn decode_gate_config(
@@ -659,6 +712,7 @@ unsafe fn create_gate(
             active_holds: 0,
             scope_shadow: BTreeMap::new(),
             scratch_positions: Vec::with_capacity(16),
+            scratch_isolated: Vec::with_capacity(4),
             scratch_scopes: Vec::with_capacity(6),
             scratch_reconcile: Vec::with_capacity(8),
             poisoned: false,
@@ -921,11 +975,14 @@ pub unsafe extern "C" fn risk_admission_gate_reserve(
             // SAFETY: `quote_opt` is non-null and valid for reads.
             Some(decode_reference_quote(unsafe { &*quote_opt })?)
         };
-        // SAFETY: `account_snapshot` is non-null and its `positions` slice is valid.
-        let (cash, collateral, base, pos_ver) =
-            unsafe { decode_account_snapshot_into(&*account_snapshot, &mut g.scratch_positions)? };
-        // SAFETY: `account_snapshot` is non-null and valid for reads.
-        let pool = PoolId(unsafe { (*account_snapshot).pool_id });
+        // SAFETY: `account_snapshot` is non-null and its slices are valid.
+        let (acct_view, pos_ver) = unsafe {
+            decode_account_snapshot(
+                account_snapshot,
+                &mut g.scratch_positions,
+                &mut g.scratch_isolated,
+            )?
+        };
         // SAFETY: `scope_exposures` is valid for `scope_exposures_len` elements.
         unsafe {
             decode_scope_exposures_into(
@@ -939,13 +996,6 @@ pub unsafe extern "C" fn risk_admission_gate_reserve(
             return Err(RISK_STATUS_HOLD_TABLE_FULL);
         }
 
-        let acct_view = SnapshotAccountView {
-            cash_quanta: cash,
-            collateral_quanta: collateral,
-            base_quanta: base,
-            positions: &g.scratch_positions,
-            pool,
-        };
         let scope_view = SnapshotScopeView {
             entries: &g.scratch_scopes,
         };
@@ -1048,11 +1098,14 @@ pub unsafe extern "C" fn risk_admission_gate_resize(
             // SAFETY: `quote_opt` is non-null and valid for reads.
             Some(decode_reference_quote(unsafe { &*quote_opt })?)
         };
-        // SAFETY: `account_snapshot` is non-null and its `positions` slice is valid.
-        let (cash, collateral, base, pos_ver) =
-            unsafe { decode_account_snapshot_into(&*account_snapshot, &mut g.scratch_positions)? };
-        // SAFETY: `account_snapshot` is non-null and valid for reads.
-        let pool = PoolId(unsafe { (*account_snapshot).pool_id });
+        // SAFETY: `account_snapshot` is non-null and its slices are valid.
+        let (acct_view, pos_ver) = unsafe {
+            decode_account_snapshot(
+                account_snapshot,
+                &mut g.scratch_positions,
+                &mut g.scratch_isolated,
+            )?
+        };
         // SAFETY: `scope_exposures` is valid for `scope_exposures_len` elements.
         unsafe {
             decode_scope_exposures_into(
@@ -1066,13 +1119,6 @@ pub unsafe extern "C" fn risk_admission_gate_resize(
             return Err(RISK_STATUS_HOLD_TABLE_FULL);
         }
 
-        let acct_view = SnapshotAccountView {
-            cash_quanta: cash,
-            collateral_quanta: collateral,
-            base_quanta: base,
-            positions: &g.scratch_positions,
-            pool,
-        };
         let scope_view = SnapshotScopeView {
             entries: &g.scratch_scopes,
         };
@@ -1466,11 +1512,14 @@ pub unsafe extern "C" fn risk_admission_gate_evaluate_privileged(
         let core_order = decode_new_order(unsafe { &*order })?;
         // SAFETY: `fee_model` is non-null and valid for reads.
         let core_fee = decode_fee_model(unsafe { &*fee_model })?;
-        // SAFETY: `account_snapshot` is non-null and its `positions` slice is valid.
-        let (cash, collateral, base, _) =
-            unsafe { decode_account_snapshot_into(&*account_snapshot, &mut g.scratch_positions)? };
-        // SAFETY: `account_snapshot` is non-null and valid for reads.
-        let pool = PoolId(unsafe { (*account_snapshot).pool_id });
+        // SAFETY: `account_snapshot` is non-null and its slices are valid.
+        let (acct_view, _) = unsafe {
+            decode_account_snapshot(
+                account_snapshot,
+                &mut g.scratch_positions,
+                &mut g.scratch_isolated,
+            )?
+        };
 
         if cap_ref.gate_id != g.inner.gate_id() {
             return Err(RISK_STATUS_PRIVILEGED_CAP_INVALID);
@@ -1478,14 +1527,6 @@ pub unsafe extern "C" fn risk_admission_gate_evaluate_privileged(
         if g.active_holds >= g.max_pending_holds {
             return Err(RISK_STATUS_HOLD_TABLE_FULL);
         }
-
-        let acct_view = SnapshotAccountView {
-            cash_quanta: cash,
-            collateral_quanta: collateral,
-            base_quanta: base,
-            positions: &g.scratch_positions,
-            pool,
-        };
 
         match g.inner.evaluate_privileged(
             &cap_ref.inner,

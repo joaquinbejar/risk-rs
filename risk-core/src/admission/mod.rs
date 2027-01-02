@@ -14,6 +14,7 @@ mod gate;
 mod gate_eval;
 mod gate_lifecycle;
 mod gate_pools;
+mod isolated;
 mod leverage;
 mod open_interest;
 mod open_order_class;
@@ -30,6 +31,7 @@ pub use engine::AdmissionEngine;
 pub use exposure_query::ExposureAddingOrder;
 pub use gate::AdmissionGate;
 pub use gate_lifecycle::CommitOutcome;
+pub use isolated::BucketMargin;
 pub use open_interest::{
     AccountOpenInterestCapacity, OpenInterestBook, OpenInterestConfig, OpenInterestData,
     OpenInterestSource, OpenInterestUnit, OpenInterestUsage,

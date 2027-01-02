@@ -72,6 +72,10 @@ def test_enums_completeness_and_hashability() -> None:
         "OpenInterestCapExceeded",
         "OpenInterestDataUnavailable",
         "OpenInterestDataFromFuture",
+        "MarginModeInUse",
+        "MarginModeUnsupported",
+        "IsolatedWithdrawalNotAllowed",
+        "IsolatedMarginInsufficient",
     ]
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
     assert len(reasons) == len(reject_names)
@@ -98,6 +102,10 @@ def test_enums_completeness_and_hashability() -> None:
     assert risk.RejectReason.OpenInterestCapExceeded == 54
     assert risk.RejectReason.OpenInterestDataUnavailable == 55
     assert risk.RejectReason.OpenInterestDataFromFuture == 56
+    assert risk.RejectReason.MarginModeInUse == 57
+    assert risk.RejectReason.MarginModeUnsupported == 58
+    assert risk.RejectReason.IsolatedWithdrawalNotAllowed == 59
+    assert risk.RejectReason.IsolatedMarginInsufficient == 60
 
     commit_names = [
         "Committed",

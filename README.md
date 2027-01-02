@@ -103,6 +103,7 @@ Several independent reasons can put one market in reduce-only. Each one is set a
 | **`OptionBuybackPolicy`** | `CollateralDelta` *(default)*, `StrictCash(StrictCashDefaultPolicy)`, `PerInstrumentExemption` | Controls short-option buyback eligibility when cash is low or negative (`AllowPrivilegedOnly`, `AllowInReduceOnly`, `DenyAlways`). |
 | **Margin Tiers (`LinearTierTable`)** | `new(Vec<LinearMarginTier>, ..)`, `from_rational(Vec<RationalMarginTier>, ..)` | Progressive tiers in basis points or as exact fractions. `RationalMarginTier::from_max_leverage` turns a maximum leverage of `15` and a maintenance fraction of `1/2` into `1/15` and `1/30`; the requirement is rounded up once, at the end. |
 | **Chosen Leverage** | `set_leverage(account, instrument, Option<Leverage>, ..)`, `leverage`, `leverages`, `restore_leverage` | Initial margin becomes the whole notional divided by the leverage, for positions, resting orders, and the candidate; maintenance stays on the tiers. Above the maximum of the resulting tier, orders that add exposure are rejected with `LeverageAboveMaximum` and reductions pass. A change that raises the requirement needs the collateral for it; a rejected change has no effect. |
+| **Margin Mode** | `set_margin_mode(account, instrument, MarginMode, ..)`, `margin_mode`, `margin_modes`, `restore_margin_mode`, `bucket_margin`, `account_margins` | `Cross` shares the collateral of the pool. `Isolated` and `IsolatedNoWithdrawal` give the position its own collateral and margin result. The mode changes only while the instrument is not in use. |
 | **Overflow Immunity (`2^126`)** | `IncrementalAccountCache` -> `MarginOracle` | Quantities/exposure terms reaching `ABS >= 2^126` transparently fall back to full-precision `MarginOracle::evaluate_margin` rather than overflowing `i128`. |
 
 ### Deterministic Rate Limiters (`rate_limit`)
@@ -483,6 +484,36 @@ fn pools(gate: &mut AdmissionGate) -> Result<(), RiskError> {
 - Pools also take exact fractional rates such as `1/15`: `LinearTierTable::from_rational` in Rust and Python, `risk_admission_gate_register_pool_rational` in C, `register_pool_rational` in C++, and `RegisterPoolRational` in Go.
 - `MarginRsOracle::new_for_pool` and `IncrementalAccountCache::with_pool` build the oracle and the cache of one pool.
 - To restore a gate, save `collateral_pools()`, `instrument_pools()`, and the tiers, apply them to a new gate, and replay.
+
+#### Isolated margin
+
+A position can have its own collateral, apart from the pool of its instrument:
+
+```rust
+use risk_rs::prelude::*;
+
+fn isolate(
+    gate: &mut AdmissionGate,
+    account: AccountId,
+    instrument: InstrumentId,
+    host: &dyn AccountExposureView,
+) -> Result<BucketMargin, RejectReason> {
+    gate.set_margin_mode(account, instrument, MarginMode::Isolated, host)?;
+    // The bucket that backs the instrument: now its own collateral, before the pool.
+    let bucket = gate
+        .margin_bucket(account, instrument)
+        .ok_or(RejectReason::InstrumentPoolUnassigned)?;
+    gate.bucket_margin(account, bucket, host, &ZeroFeeModel, None)
+}
+```
+
+- The host keeps the balance of each isolated position and serves it, with its unrealized profit and loss, through `AccountExposureView::isolated_margin`. The figures and positions of the pool must not include it. Without that method the orders of the instrument are rejected.
+- Orders of an isolated instrument reserve from the free collateral of the pool what they may move to the position: margin, fees, and adverse distance to the mark. A flip reserves the whole new side.
+- A loss of an isolated position never changes the margin of the pool or of another isolated position, and its profit is not free collateral of the pool.
+- An order that increases the position is rejected with `IsolatedMarginInsufficient` while the balance is below the initial margin of the position. Add margin first: `check_isolated_deposit` says if the pool has it. Reductions always pass.
+- `check_isolated_withdrawal` leaves in the position the greater of its initial margin and the transfer requirement of the venue, which the host supplies. `IsolatedNoWithdrawal` rejects every manual withdrawal; reducing or closing the position still releases margin.
+- `settle_isolated_fill` computes the transfers of a fill. Reductions release margin in proportion and the last one releases everything. A loss beyond the margin is reported as `shortfall_quanta` and is not charged to the pool. The host applies the result, updates the position, and calls `on_fill` as one step.
+- To restore a gate, apply `margin_modes()` with `restore_margin_mode` after the pools and before the leverages and the orders.
 
 ## Polyglot Bindings (C11, C++20, Go, Python)
 

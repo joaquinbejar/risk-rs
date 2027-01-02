@@ -18,7 +18,7 @@ pub mod types;
 
 pub use admission::{
     AccountOpenInterestCapacity, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    AdmissionHold, CommitOutcome, ExposureAddingOrder, HoldToken, OpenInterestBook,
+    AdmissionHold, BucketMargin, CommitOutcome, ExposureAddingOrder, HoldToken, OpenInterestBook,
     OpenInterestConfig, OpenInterestData, OpenInterestSource, OpenInterestUnit, OpenInterestUsage,
     PrivilegedCap, ReplayToken,
 };
@@ -50,9 +50,9 @@ pub use traits::{
 };
 pub use types::{
     AccountId, AssetId, CollateralPool, FeeTreatment, FillSubsetSemantics, InstrumentId,
-    InstrumentKind, KillSwitchActionFilter, KillSwitchMode, NewOrderInput, OptionBuybackPolicy,
-    OrderCheckInput, OrderId, OrderLimits, OrderShape, PoolId, PoolValuation, PositionEntry,
-    PrivilegedOrigin, ReferenceQuote, RejectReason, RiskContext, RiskError, RiskVerdict, ScopeKey,
-    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimedPrice, TimestampNs, UnderlyingId,
-    VenueId,
+    InstrumentKind, IsolatedFill, IsolatedMargin, IsolatedSettlement, KillSwitchActionFilter,
+    KillSwitchMode, MarginBucket, MarginMode, NewOrderInput, OptionBuybackPolicy, OrderCheckInput,
+    OrderId, OrderLimits, OrderShape, PoolId, PoolValuation, PositionEntry, PrivilegedOrigin,
+    ReferenceQuote, RejectReason, RiskContext, RiskError, RiskVerdict, ScopeKey, SellFeeBound,
+    Side, StrategyId, StrictCashDefaultPolicy, TimedPrice, TimestampNs, UnderlyingId, VenueId,
 };

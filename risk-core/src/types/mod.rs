@@ -4,6 +4,7 @@
 mod enums;
 mod error;
 mod ids;
+mod margin_mode;
 mod orders;
 mod pool;
 
@@ -17,6 +18,7 @@ pub use ids::{
     AccountId, AssetId, InstrumentId, OrderId, ScopeKey, StrategyId, TimestampNs, UnderlyingId,
     VenueId,
 };
+pub use margin_mode::{IsolatedFill, IsolatedMargin, IsolatedSettlement, MarginBucket, MarginMode};
 pub use orders::{
     NewOrderInput, OrderCheckInput, OrderLimits, OrderShape, PositionEntry, ReferenceQuote,
     RiskContext, TimedPrice,

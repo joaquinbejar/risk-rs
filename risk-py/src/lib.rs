@@ -6,6 +6,7 @@ mod action_quota;
 mod analytics;
 mod core;
 mod errors;
+mod isolated;
 mod market;
 mod open_interest;
 mod portfolio;
@@ -24,6 +25,7 @@ fn _risk_rs(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     action_quota::register(m)?;
     market::register(m)?;
     open_interest::register(m)?;
+    isolated::register(m)?;
     portfolio::register(m)?;
     stress_mode::register(m)?;
     underlying_limits::register(m)?;

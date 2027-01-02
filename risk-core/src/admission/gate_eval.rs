@@ -748,13 +748,14 @@ impl AdmissionGate {
         acct_slot: usize,
         account: AccountId,
         positions: &[PositionEntry],
-        cand_inst: InstrumentId,
+        cand_inst: impl Into<Option<InstrumentId>>,
         cand_line_slot_opt: Option<usize>,
         cand_mark: u128,
         cand_index: u128,
         cand_mark_seq: u64,
         fee_model: &dyn FeeModel,
     ) -> Result<(), RejectReason> {
+        let cand_inst = cand_inst.into();
         let eval_gen = self.accounts[acct_slot].eval_gen.wrapping_add(1);
         self.accounts[acct_slot].eval_gen = eval_gen;
         let mut visited_non_zero = 0_usize;
@@ -771,7 +772,7 @@ impl AdmissionGate {
             {
                 return Err(RejectReason::InvalidState);
             }
-            let line_slot = if pos.instrument_id == cand_inst {
+            let line_slot = if Some(pos.instrument_id) == cand_inst {
                 if let Some(ls) = cand_line_slot_opt {
                     ls
                 } else {
@@ -837,7 +838,7 @@ impl AdmissionGate {
                 visited_non_zero += 1;
             }
 
-            let (eff_mark, eff_index, eff_seq) = if pos.instrument_id == cand_inst {
+            let (eff_mark, eff_index, eff_seq) = if Some(pos.instrument_id) == cand_inst {
                 (cand_mark, cand_index, cand_mark_seq)
             } else if pos.mark_price_ticks != prev_host_mark
                 || pos.index_price_ticks != prev_host_index
@@ -944,19 +945,20 @@ impl AdmissionGate {
         &mut self,
         acct_slot: usize,
         positions: &[PositionEntry],
-        cand_inst: InstrumentId,
+        cand_inst: impl Into<Option<InstrumentId>>,
         cand_mark: u128,
         cand_index: u128,
         cand_mark_seq: u64,
         skip_order: Option<OrderId>,
         fee_model: &dyn FeeModel,
     ) -> Result<(), RejectReason> {
+        let cand_inst = cand_inst.into();
         self.resting_scratch.clear();
 
         // Ensure marks from positions are reflected in dense/sparse marks for non-cand instruments.
         let account = self.accounts[acct_slot].account;
         for pos in positions {
-            if pos.instrument_id != cand_inst {
+            if Some(pos.instrument_id) != cand_inst {
                 let line_opt = self.get_line_slot(account, pos.instrument_id);
                 let host_changed = line_opt.is_none_or(|ls| {
                     let l = &self.acct_lines[ls];
@@ -996,7 +998,7 @@ impl AdmissionGate {
             if !line_active {
                 continue;
             }
-            let (eff_mark, eff_index, eff_seq) = if line_inst == cand_inst {
+            let (eff_mark, eff_index, eff_seq) = if Some(line_inst) == cand_inst {
                 (cand_mark, cand_index, cand_mark_seq)
             } else if let Some(me) = self.get_mark_copy(line_inst) {
                 if me.seq >= line_seq {
@@ -1360,13 +1362,27 @@ impl AdmissionGate {
         let pool_idx = self.pools.resolve(order.instrument_id)?;
         let pool = self.pools.entries[pool_idx].pool;
         let cash_quantum = pool.cash_quantum;
-        let existing_acct_slot = self.get_account_slot(ctx.account, pool_idx);
-        let can_skip_positions_read = oracle.is_none()
+        let isolated = match self.isolated_slot(ctx.account, order.instrument_id) {
+            Some(_) if order.kind == InstrumentKind::Spot => {
+                return Err(RejectReason::MarginModeUnsupported);
+            }
+            Some(_) => Some(Self::isolated_figures(
+                account_exposure,
+                ctx.account,
+                order.instrument_id,
+            )?),
+            None => None,
+        };
+        let existing_acct_slot = self.bucket_slot(ctx.account, order.instrument_id, pool_idx);
+        let can_skip_positions_read = isolated.is_none()
+            && oracle.is_none()
             && positions_version.is_some_and(|ver| {
                 existing_acct_slot
                     .is_some_and(|s| self.accounts[s].last_positions_version == Some(ver))
             });
-        let positions_opt = if can_skip_positions_read {
+        let positions_opt = if let Some(host) = &isolated {
+            Some(host.position.as_slice())
+        } else if can_skip_positions_read {
             None
         } else if let Some(prefetched) = prefetched_positions {
             Some(prefetched)
@@ -1377,18 +1393,43 @@ impl AdmissionGate {
                     .map_err(|_| RejectReason::InvalidState)?,
             )
         };
-        if let Some(positions) = positions_opt {
-            self.check_positions_pool(positions, pool_idx)?;
-        }
-        let collateral = account_exposure
-            .pool_collateral_quanta(ctx.account, pool.id)
-            .map_err(|_| RejectReason::InvalidState)?;
-        let cash = account_exposure
-            .pool_cash_quanta(ctx.account, pool.id)
-            .map_err(|_| RejectReason::InvalidState)?;
-        let cur_pos = account_exposure
-            .position_lots(ctx.account, order.instrument_id)
-            .map_err(|_| RejectReason::InvalidState)?;
+        let (collateral, cash, cur_pos) = if let Some(host) = &isolated {
+            // The position pays from its own balance; the pool backs only what orders open.
+            (
+                host.collateral_quanta,
+                host.collateral_quanta,
+                host.position_lots(),
+            )
+        } else {
+            if let Some(positions) = positions_opt {
+                self.check_positions_pool(ctx.account, positions, pool_idx)?;
+            }
+            let collateral = account_exposure
+                .pool_collateral_quanta(ctx.account, pool.id)
+                .map_err(|_| RejectReason::InvalidState)?;
+            let cash = account_exposure
+                .pool_cash_quanta(ctx.account, pool.id)
+                .map_err(|_| RejectReason::InvalidState)?;
+            let cur_pos = account_exposure
+                .position_lots(ctx.account, order.instrument_id)
+                .map_err(|_| RejectReason::InvalidState)?;
+            let reserved = self.isolated_order_reserves(
+                ctx.account,
+                pool_idx,
+                None,
+                account_exposure,
+                fee_model,
+                oracle,
+            )?;
+            (
+                collateral
+                    .checked_sub(reserved)
+                    .ok_or(RejectReason::ArithmeticOverflow)?,
+                cash.checked_sub(reserved)
+                    .ok_or(RejectReason::ArithmeticOverflow)?,
+                cur_pos,
+            )
+        };
 
         let cand_mark_seq = self.record_mark(
             order.instrument_id,
@@ -1397,7 +1438,7 @@ impl AdmissionGate {
         );
         let acct_slot = match existing_acct_slot {
             Some(s) => s,
-            None => self.get_or_create_account_slot(ctx.account, pool_idx),
+            None => self.get_or_create_bucket_slot(ctx.account, order.instrument_id, pool_idx),
         };
 
         let old_slot_opt = if let Some(old_id) = replaces_order {
@@ -1780,7 +1821,20 @@ impl AdmissionGate {
                 FeeTreatment::RestingFeesIncluded => 0,
                 FeeTreatment::Adr0014 => cand_fee_term,
             };
-            let free_collateral = collateral
+            let funding = match &isolated {
+                Some(host) if !is_privileged && !is_reducing_inst => Some(self.isolated_funding(
+                    acct_slot,
+                    host,
+                    order,
+                    (line_buys_with_pending, line_sells_with_pending),
+                    account_exposure,
+                    fee_model,
+                    oracle,
+                )?),
+                _ => None,
+            };
+            let free_collateral = funding
+                .map_or(collateral, |f| f.pool_free)
                 .checked_sub(existing_res)
                 .ok_or(RejectReason::ArithmeticOverflow)?;
             let avail_after_res = free_collateral
@@ -1833,6 +1887,13 @@ impl AdmissionGate {
                     .map_err(|_| RejectReason::InvalidState)?;
                 self.resting_scratch.pop();
 
+                let avail_after_res = match &funding {
+                    Some(f) => f.with_position_margin(
+                        avail_after_res,
+                        res_after.initial_margin_positions_only,
+                    )?,
+                    None => avail_after_res,
+                };
                 let req_delta_free = avail_after_res >= res_after.required_with_orders;
                 if !req_delta_free {
                     if is_privileged {
@@ -1934,6 +1995,13 @@ impl AdmissionGate {
                         old_slot_opt,
                         fee_model,
                     )?;
+                    let avail_after_res = match &funding {
+                        Some(f) => f.with_position_margin(
+                            avail_after_res,
+                            self.position_margin_at(acct_slot, order, cur_pos)?,
+                        )?,
+                        None => avail_after_res,
+                    };
                     if avail_after_res < cand_req_total {
                         return Err(RejectReason::InsufficientCollateral);
                     }

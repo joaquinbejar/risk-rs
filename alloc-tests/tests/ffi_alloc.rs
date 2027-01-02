@@ -294,6 +294,8 @@ fn ffi_admission_reserve_commit_release_and_dense_scenario_zero_allocs() {
         positions: positions.as_ptr(),
         positions_len: positions.len(),
         pool_id: 0,
+        isolated: std::ptr::null(),
+        isolated_len: 0,
     };
     let scope_exps = [
         risk_scope_exposure_t {

@@ -249,6 +249,14 @@ pub enum RejectReason {
     OpenInterestDataUnavailable,
     /// Open interest data has a timestamp ahead of logical `now`.
     OpenInterestDataFromFuture,
+    /// Margin mode cannot change: the instrument has a position, a balance, an order or a hold.
+    MarginModeInUse,
+    /// Operation does not exist in the margin mode of the instrument.
+    MarginModeUnsupported,
+    /// Margin of this isolated position cannot be withdrawn.
+    IsolatedWithdrawalNotAllowed,
+    /// Balance of the isolated position does not cover the requirement of the position.
+    IsolatedMarginInsufficient,
 }
 
 impl fmt::Display for RejectReason {

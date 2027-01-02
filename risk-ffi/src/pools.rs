@@ -379,6 +379,7 @@ mod tests {
             base_quanta: 0,
             positions: &[],
             pool: ALT,
+            isolated: &[],
         };
         let scopes = SnapshotScopeView { entries: &[] };
         gate.reserve(
@@ -446,6 +447,7 @@ mod tests {
             active_holds: 0,
             scope_shadow: BTreeMap::new(),
             scratch_positions: Vec::new(),
+            scratch_isolated: Vec::new(),
             scratch_scopes: Vec::new(),
             scratch_reconcile: Vec::new(),
             poisoned: false,

@@ -152,12 +152,21 @@ class RejectReason(IntEnum):
     OpenInterestCapExceeded = 54
     OpenInterestDataUnavailable = 55
     OpenInterestDataFromFuture = 56
+    MarginModeInUse = 57
+    MarginModeUnsupported = 58
+    IsolatedWithdrawalNotAllowed = 59
+    IsolatedMarginInsufficient = 60
 
 class ReduceOnlyCause(IntEnum):
     SessionClosed = 1
     VenueNotice = 2
     RulesExpired = 4
     HostDefined = 8
+
+class MarginMode(IntEnum):
+    Cross = 0
+    Isolated = 1
+    IsolatedNoWithdrawal = 2
 
 class CommitOutcome(IntEnum):
     Committed = 0
@@ -478,8 +487,79 @@ class CollateralPool:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class MarginBucket:
+    """What backs a position: the cross margin of a pool or its own isolated collateral."""
+
+    is_isolated: bool
+    id: int
+    @staticmethod
+    def pool(pool_id: int) -> MarginBucket: ...
+    @staticmethod
+    def isolated(instrument_id: int) -> MarginBucket: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class IsolatedMargin:
+    """Balance of an isolated position, with its unrealized profit and loss, and the position."""
+
+    collateral_quanta: int
+    position: Optional[PositionEntry]
+    def __init__(
+        self, collateral_quanta: int = 0, position: Optional[PositionEntry] = None
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class BucketMargin:
+    """Collateral and margin of one bucket, in cash quanta of its pool."""
+
+    bucket: MarginBucket
+    pool_id: int
+    collateral_quanta: int
+    reserved_quanta: int
+    free_quanta: int
+    margin: MarginResult
+    def __eq__(self, other: object) -> bool: ...
+
+class IsolatedFill:
+    """A fill on an isolated instrument, with the host figures from just before it."""
+
+    def __init__(
+        self,
+        instrument_id: int,
+        side: Side,
+        qty_lots: int,
+        price_ticks: int,
+        mark_price_ticks: int,
+        position_lots: int = 0,
+        margin_quanta: int = 0,
+        realized_pnl_quanta: int = 0,
+        fee_quanta: int = 0,
+        lot_size: int = 1,
+        contract_num: int = 1,
+        contract_den: int = 1,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class IsolatedSettlement:
+    """Transfers that a fill causes between an isolated position and its pool."""
+
+    closed_lots: int
+    opened_lots: int
+    from_pool_quanta: int
+    to_pool_quanta: int
+    margin_quanta: int
+    shortfall_quanta: int
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class AccountSnapshot:
-    """Figures and positions of one collateral pool of the account, ``pool_id``."""
+    """Figures and positions of one collateral pool of the account, ``pool_id``.
+
+    ``isolated`` maps every instrument in an isolated margin mode to its own figures, which the
+    others must not include.
+    """
 
     cash_quanta: int
     collateral_quanta: int
@@ -491,9 +571,13 @@ class AccountSnapshot:
         positions: Optional[Sequence[PositionEntry]] = None,
         base_balances: Optional[Mapping[int, int]] = None,
         pool_id: int = 0,
+        isolated: Optional[Mapping[int, IsolatedMargin]] = None,
     ) -> None: ...
     def set_base_balance(self, asset_id: int, amount: int) -> None: ...
     def set_positions(self, positions: Sequence[PositionEntry]) -> None: ...
+    def set_isolated_margin(
+        self, instrument_id: int, margin: Optional[IsolatedMargin]
+    ) -> None: ...
 
 class ScopeExposureSnapshot:
     def __init__(
@@ -1329,6 +1413,66 @@ class AdmissionGate:
     def instrument_pool(self, instrument_id: int) -> Optional[int]: ...
     def order_pool(self, order_id: int) -> Optional[int]: ...
     def pool_reserved(self, account: int, pool_id: int) -> tuple[int, int]: ...
+    def set_margin_mode(
+        self, account: int, instrument_id: int, mode: MarginMode, account_exposure: Any
+    ) -> RiskVerdict:
+        """Change the margin mode of an instrument that is not in use.
+
+        A callback ``account_exposure`` needs ``isolated_margin(account, instrument)``, which
+        returns an ``IsolatedMargin``, for every instrument in an isolated mode.
+        """
+        ...
+    def restore_margin_mode(
+        self, account: int, instrument_id: int, mode: MarginMode
+    ) -> RiskVerdict:
+        """Set a margin mode without the host figures, only to restore saved state or replay."""
+        ...
+    def margin_mode(self, account: int, instrument_id: int) -> MarginMode: ...
+    def margin_modes(self) -> list[tuple[int, int, MarginMode]]: ...
+    def margin_bucket(self, account: int, instrument_id: int) -> Optional[MarginBucket]: ...
+    def isolated_reserved(self, account: int, instrument_id: int) -> tuple[int, int]: ...
+    def bucket_margin(
+        self,
+        account: int,
+        bucket: MarginBucket,
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> Union[BucketMargin, RiskVerdict]: ...
+    def account_margins(
+        self,
+        account: int,
+        pool_id: int,
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> Union[list[BucketMargin], RiskVerdict]:
+        """Margins of the isolated instruments of the pool and, last, of its cross bucket."""
+        ...
+    def check_isolated_deposit(
+        self,
+        account: int,
+        instrument_id: int,
+        amount_quanta: int,
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> RiskVerdict: ...
+    def check_isolated_withdrawal(
+        self,
+        account: int,
+        instrument_id: int,
+        amount_quanta: int,
+        transfer_requirement_quanta: int,
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> RiskVerdict: ...
+    def settle_isolated_fill(
+        self, account: int, fill: IsolatedFill
+    ) -> Union[IsolatedSettlement, RiskVerdict]:
+        """Transfers of a fill. The host applies them, updates the position and calls ``on_fill``."""
+        ...
     def order_booking_stats(
         self, order_id: int
     ) -> Optional[tuple[int, int, int, int]]: ...

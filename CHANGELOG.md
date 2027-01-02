@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This version breaks source compatibility in Rust, the C ABI, and data saved in positional binary formats. Results do not change while the new features are not used.
 
 ### Breaking in Rust
-- `RejectReason` has 23 new variants: `LeverageAboveMaximum` (`#269`), `InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (`#270`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded` and `ProtectiveOrderLimitExceeded` (`#273`), nine for the oracle and mark prices (`#276`), four for the reduce-only causes (`#277`), and three for the open interest limit (`#279`). An exhaustive `match` needs them.
+- `RejectReason` has 27 new variants: `LeverageAboveMaximum` (`#269`), `InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (`#270`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded` and `ProtectiveOrderLimitExceeded` (`#273`), nine for the oracle and mark prices (`#276`), four for the reduce-only causes (`#277`), three for the open interest limit (`#279`), and four for the margin modes (`#271`). An exhaustive `match` needs them.
 - `NewOrderInput` and `OrderShape` have two new fields, `reduce_only` and `trigger`, and `ScopeAggregateThresholds` has `open_order_limit` (`#273`).
 - `ReferenceQuote` has two new fields, `oracle_price` and `mark_price`, and now implements `Default`, so a literal can end in `..ReferenceQuote::default()`. `ScopeLimits` has `reference_prices` (`#276`), and `EffectiveOrderRule` has `reference_prices` (`#276`) and `market` (`#277`).
 - `MarginQuery` has a new `leverages` field. Code that builds one needs `leverages: &[]`; a custom `MarginOracle` must apply these leverages to agree with the gate. A Python oracle receives the `leverages` keyword once an account has chosen one (`#269`).
@@ -20,7 +20,7 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 
 ### Breaking in C, C++, and Go
 - The C ABI is now `0.2`: the library is `librisk_ffi.so.0.2` (`librisk_ffi.0.2.dylib` on macOS) and the Go package requires it. Programs built for `0.1` must be compiled again.
-- `risk_account_snapshot_t` ends with a new field `pool_id`, `0` for the default pool (`#270`).
+- `risk_account_snapshot_t` ends with a new field `pool_id`, `0` for the default pool (`#270`), and then `isolated` and `isolated_len`, `NULL` and `0` without isolated positions (`#271`).
 - `risk_order_shape_t`, `risk_scope_aggregate_thresholds_t`, and `risk_scope_limits_t` are larger. `risk_new_order_input_t` keeps its size: `reduce_only` and `trigger` use bytes that were padding, so they must be set (`#273`).
 - `risk_scope_limits_t` also has `reference_prices` at the end, and `risk_reference_quote_t` is larger, with `oracle_price` and `mark_price` at the end (`#276`).
 
@@ -60,6 +60,12 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - Python: `StressMode`, `MissingStressInput`, `StressEngine.with_mode`, `mode`, `missing_inputs`, and `check_stress_budget_allowing_reduction`, `StressScenario.joint_spot_vol_grid`, and the `StressScenario` properties `underlying_shocks` and `full_repriced_values` (`#281`).
 - Python: `UnderlyingGreeksLimits`, `PerUnderlyingGreeksLimits`, `PortfolioGreeks.underlying_totals`, and `PortfolioGreeks.evaluate_with_underlying_limits` (`#281`).
 - Python: `largest_tradable_quantity` with `QuantityGrid`, `SizingBudget`, `SizingDecision`, `SizingBinding`, and `BudgetUsage` (`#281`).
+- Margin mode per account and instrument (`#271`): `MarginMode::{Cross, Isolated, IsolatedNoWithdrawal}`, set with `AdmissionGate::set_margin_mode` and read with `margin_mode`, `margin_modes`, and `restore_margin_mode`. An isolated position has its own collateral and its own margin result, and its orders reserve from the pool what they may move to it. An account in cross mode decides as before.
+- `AdmissionGate::margin_bucket`, `bucket_margin`, `account_margins`, and `isolated_reserved`: what backs an instrument, and the collateral, reserve, and margin of each bucket (`#271`).
+- `AdmissionGate::check_isolated_deposit`, `check_isolated_withdrawal`, and `settle_isolated_fill`: checks of manual transfers and the transfers that a fill causes, with proportional release and no residue after a full close. The host keeps the balances (`#271`).
+- `AccountExposureView::isolated_margin`, which returns an `IsolatedMargin`. By default it is an error, so a view without it cannot back an isolated instrument (`#271`).
+- `RejectReason::MarginModeInUse` (C code `57`), `MarginModeUnsupported` (`58`), `IsolatedWithdrawalNotAllowed` (`59`), and `IsolatedMarginInsufficient` (`60`) (`#271`).
+- C `risk_isolated_margin_t`, `risk_bucket_margin_t`, `risk_isolated_fill_t`, `risk_isolated_settlement_t`, `risk_account_margin_mode_t`, and the `risk_admission_gate_*` functions of the methods above, with their C++, Go, and Python equivalents (`#271`).
 
 ### Changed
 - `StrictCashDefaultPolicy::AllowInReduceOnly` also applies while a reduce-only cause is active (`#277`).

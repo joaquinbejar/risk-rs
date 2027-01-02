@@ -338,6 +338,14 @@ pub const RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED: risk_reject_reason_t = 54;
 pub const RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE: risk_reject_reason_t = 55;
 /// `RejectReason::OpenInterestDataFromFuture`.
 pub const RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE: risk_reject_reason_t = 56;
+/// `RejectReason::MarginModeInUse`.
+pub const RISK_REJECT_MARGIN_MODE_IN_USE: risk_reject_reason_t = 57;
+/// `RejectReason::MarginModeUnsupported`.
+pub const RISK_REJECT_MARGIN_MODE_UNSUPPORTED: risk_reject_reason_t = 58;
+/// `RejectReason::IsolatedWithdrawalNotAllowed`.
+pub const RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED: risk_reject_reason_t = 59;
+/// `RejectReason::IsolatedMarginInsufficient`.
+pub const RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT: risk_reject_reason_t = 60;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -747,6 +755,28 @@ pub struct risk_account_snapshot_t {
     /// Collateral pool of these figures and positions (`0` is the default pool). An order on an
     /// instrument of another pool is rejected.
     pub pool_id: u64,
+    /// Instruments in an isolated margin mode (may be `NULL` iff `isolated_len == 0`). The
+    /// figures and `positions` above must not include them. Without the row of an isolated
+    /// instrument, its orders are rejected.
+    pub isolated: *const risk_isolated_margin_t,
+    /// Number of elements in `isolated`.
+    pub isolated_len: usize,
+}
+
+/// Fixed-layout array element: balance and position of an instrument in an isolated margin mode.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_isolated_margin_t {
+    /// Instrument identifier.
+    pub instrument_id: u64,
+    /// `1` if `position` is present, `0` without an open position.
+    pub has_position: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 7],
+    /// Assigned margin plus unrealized profit and loss, in cash quanta of the pool.
+    pub collateral_quanta: risk_i128_t,
+    /// Open position on `instrument_id`.
+    pub position: risk_position_entry_t,
 }
 
 /// Collateral pool registered with `risk_admission_gate_register_pool`.
@@ -1525,6 +1555,10 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::OpenInterestCapExceeded => RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED,
         RejectReason::OpenInterestDataUnavailable => RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE,
         RejectReason::OpenInterestDataFromFuture => RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE,
+        RejectReason::MarginModeInUse => RISK_REJECT_MARGIN_MODE_IN_USE,
+        RejectReason::MarginModeUnsupported => RISK_REJECT_MARGIN_MODE_UNSUPPORTED,
+        RejectReason::IsolatedWithdrawalNotAllowed => RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED,
+        RejectReason::IsolatedMarginInsufficient => RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT,
     }
 }
 
@@ -1617,6 +1651,10 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED => b"OPEN_INTEREST_CAP_EXCEEDED\0",
         RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE => b"OPEN_INTEREST_DATA_UNAVAILABLE\0",
         RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE => b"OPEN_INTEREST_DATA_FROM_FUTURE\0",
+        RISK_REJECT_MARGIN_MODE_IN_USE => b"MARGIN_MODE_IN_USE\0",
+        RISK_REJECT_MARGIN_MODE_UNSUPPORTED => b"MARGIN_MODE_UNSUPPORTED\0",
+        RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED => b"ISOLATED_WITHDRAWAL_NOT_ALLOWED\0",
+        RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT => b"ISOLATED_MARGIN_INSUFFICIENT\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

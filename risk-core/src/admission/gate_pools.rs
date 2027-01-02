@@ -130,6 +130,15 @@ impl AdmissionGate {
                 "instrument pool cannot change while the instrument is in use",
             ));
         }
+        if idx != self.pools.effective(instrument)
+            && self
+                .margin_modes()
+                .any(|(_, isolated, _)| isolated == instrument)
+        {
+            return Err(RiskError::InvalidConfig(
+                "assign the instrument pool before an isolated margin mode",
+            ));
+        }
         self.move_instrument(instrument, idx);
         Ok(())
     }
@@ -158,14 +167,11 @@ impl AdmissionGate {
         let in_use = RiskError::InvalidConfig(
             "instrument pool cannot change while the instrument is in use",
         );
-        if self.acct_lines.iter().any(|l| {
-            l.active
-                && l.instrument_id == instrument
-                && (l.live_order_count != 0
-                    || l.pending_order_count != 0
-                    || l.committed_base != 0
-                    || l.pending_base != 0)
-        }) {
+        if self
+            .acct_lines
+            .iter()
+            .any(|l| l.active && l.instrument_id == instrument && Self::line_has_orders(l))
+        {
             return Err(in_use);
         }
         let known = self.accounts.iter().map(|a| a.account);
@@ -173,6 +179,9 @@ impl AdmissionGate {
             if view.position_lots(account, instrument)? != 0 {
                 return Err(in_use);
             }
+        }
+        if !self.check_isolated_idle(instrument, view)? {
+            return Err(in_use);
         }
         self.move_instrument(instrument, idx);
         Ok(())
@@ -185,34 +194,15 @@ impl AdmissionGate {
         let mut pre_registered: Vec<AccountId> = Vec::new();
         if changes_pool {
             for line_slot in 0..self.acct_lines.len() {
-                let (matches, acct_slot, account, was_pre, had_position) = {
+                let (matches, account) = {
                     let l = &self.acct_lines[line_slot];
-                    (
-                        l.active && l.instrument_id == instrument,
-                        l.acct_slot,
-                        l.account,
-                        l.pre_registered,
-                        l.pos_lots != 0,
-                    )
+                    (l.active && l.instrument_id == instrument, l.account)
                 };
-                if !matches {
-                    continue;
-                }
-                if was_pre {
+                if matches && self.retire_line(line_slot) {
                     pre_registered.push(account);
                 }
-                let acct = &mut self.accounts[acct_slot];
-                acct.cached_total_valid = false;
-                if had_position {
-                    acct.non_zero_pos_count = acct.non_zero_pos_count.saturating_sub(1);
-                }
-                let l = &mut self.acct_lines[line_slot];
-                l.pos_lots = 0;
-                l.pos_only_req_valid = false;
-                l.cached_req_valid = false;
-                l.pre_registered = false;
-                self.maybe_free_line(acct_slot, line_slot);
             }
+            self.move_isolated_pool(instrument, pool_idx);
             self.move_leverages(instrument, self.pools.effective(instrument), pool_idx);
             // The host slices of both pools change, even if the host keeps its version number.
             for acct in &mut self.accounts {
@@ -224,6 +214,24 @@ impl AdmissionGate {
         for account in pre_registered {
             self.pre_register_account_line(account, instrument);
         }
+    }
+
+    /// Frees the line of an instrument without orders nor holds, which is about to change bucket.
+    /// Returns whether the line was pre-registered.
+    pub(super) fn retire_line(&mut self, line_slot: usize) -> bool {
+        let l = &mut self.acct_lines[line_slot];
+        let (acct_slot, had_position) = (l.acct_slot, l.pos_lots != 0);
+        let was_pre_registered = core::mem::take(&mut l.pre_registered);
+        l.pos_lots = 0;
+        l.pos_only_req_valid = false;
+        l.cached_req_valid = false;
+        let acct = &mut self.accounts[acct_slot];
+        acct.cached_total_valid = false;
+        if had_position {
+            acct.non_zero_pos_count = acct.non_zero_pos_count.saturating_sub(1);
+        }
+        self.maybe_free_line(acct_slot, line_slot);
+        was_pre_registered
     }
 
     fn pool_index(&self, pool: PoolId) -> Result<usize, RiskError> {
@@ -313,14 +321,22 @@ impl AdmissionGate {
         Ok(())
     }
 
-    /// Rejects a host slice that mixes entries of other pools into `pool_idx`, zero lots included:
-    /// syncing them would overwrite the line of the other pool.
+    /// Rejects a host slice that mixes entries of other pools or of isolated positions into
+    /// `pool_idx`, zero lots included: syncing them would overwrite the line of the other bucket.
     #[inline]
     pub(super) fn check_positions_pool(
         &self,
+        account: AccountId,
         positions: &[PositionEntry],
         pool_idx: usize,
     ) -> Result<(), RejectReason> {
+        if self.has_isolated()
+            && positions
+                .iter()
+                .any(|pos| self.isolated_slot(account, pos.instrument_id).is_some())
+        {
+            return Err(RejectReason::CollateralPoolMismatch);
+        }
         if !self.pools.strict {
             return Ok(());
         }

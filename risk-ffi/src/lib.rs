@@ -17,6 +17,7 @@ pub mod admission;
 pub mod error;
 pub mod guard;
 pub mod hierarchical;
+pub mod isolated;
 pub mod leverage;
 pub mod limits;
 pub mod market;
@@ -36,6 +37,7 @@ pub use action_quota::*;
 pub use admission::*;
 pub use error::*;
 pub use hierarchical::*;
+pub use isolated::*;
 pub use leverage::*;
 pub use limits::*;
 pub use market::*;
@@ -252,6 +254,8 @@ mod tests {
             positions: core::ptr::null(),
             positions_len: 0,
             pool_id: 0,
+            isolated: core::ptr::null(),
+            isolated_len: 0,
         };
         let fee = risk_fee_model_config_t {
             struct_size: size_of::<risk_fee_model_config_t>() as u32,

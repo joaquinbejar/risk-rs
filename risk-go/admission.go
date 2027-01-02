@@ -21,6 +21,8 @@ type admissionScratchState struct {
 	positionsCap int
 	scopes       *C.risk_scope_exposure_t
 	scopesCap    int
+	isolated     *C.risk_isolated_margin_t
+	isolatedCap  int
 	closed       bool
 }
 
@@ -93,6 +95,11 @@ func (s *AdmissionScratch) Close() error {
 	if s.state.scopes != nil {
 		C.free(unsafe.Pointer(s.state.scopes))
 	}
+	if s.state.isolated != nil {
+		C.free(unsafe.Pointer(s.state.isolated))
+	}
+	s.state.isolated = nil
+	s.state.isolatedCap = 0
 	s.state.snapshot = nil
 	s.state.positions = nil
 	s.state.positionsCap = 0
@@ -183,21 +190,13 @@ func (st *admissionScratchState) stageSnapshot(snap AccountSnapshot) (*C.risk_ac
 		}
 		dst := unsafe.Slice(st.positions, n)
 		for i := 0; i < n; i++ {
-			p := snap.Positions[i]
-			dst[i] = C.risk_position_entry_t{
-				instrument_id:     C.uint64_t(p.InstrumentID),
-				kind:              C.risk_instrument_kind_t(p.Kind),
-				position_lots:     C.int64_t(p.PositionLots),
-				basis_quanta:      toCI128(p.BasisQuanta),
-				mark_price_ticks:  toCU128(p.MarkPriceTicks),
-				index_price_ticks: toCU128(p.IndexPriceTicks),
-				lot_size:          toCU128(p.LotSize),
-				contract_num:      toCU128(p.ContractNum),
-				contract_den:      toCU128(p.ContractDen),
-				tick_size:         toCU128(p.TickSize),
-			}
+			dst[i] = toCPositionEntry(&snap.Positions[i])
 		}
 		posPtr = st.positions
+	}
+	isolatedPtr, err := st.stageIsolated(snap.Isolated)
+	if err != nil {
+		return nil, err
 	}
 	*st.snapshot = C.risk_account_snapshot_t{
 		struct_size:           C.uint32_t(C.sizeof_risk_account_snapshot_t),
@@ -209,6 +208,8 @@ func (st *admissionScratchState) stageSnapshot(snap AccountSnapshot) (*C.risk_ac
 		positions:             posPtr,
 		positions_len:         C.uintptr_t(n),
 		pool_id:               C.uint64_t(snap.PoolID),
+		isolated:              isolatedPtr,
+		isolated_len:          C.uintptr_t(len(snap.Isolated)),
 	}
 	return st.snapshot, nil
 }
