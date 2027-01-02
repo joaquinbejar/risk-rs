@@ -202,6 +202,8 @@ pub enum RejectReason {
     InvalidState,
     /// Restricted instrument or allowlist violation.
     InstrumentRestricted,
+    /// Cumulative action quota left for this class of action is not enough.
+    ActionQuotaExceeded,
 }
 
 impl fmt::Display for RejectReason {

@@ -30,7 +30,8 @@ pub use risk_portfolio::margin_adapter;
 pub use risk_portfolio::{greeks, sizing, stress};
 
 pub use risk_core::{
-    AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
+    ACTION_QUOTA_TRACKED_EVENTS, AccountExposureView, AccountId, ActionQuota, ActionQuotaConfig,
+    ActionQuotaReport, ActionQuotaStatus, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
     AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow, CacheStats, CommitOutcome,
     CompiledScopeRule, DenseScenarioCache, DenseScenarioConfig, EffectiveOrderRule, FeeModel,
     FeeScheduleIdentity, FeeTreatment, FillSubsetSemantics, HierarchicalGate, HoldToken,
@@ -38,14 +39,14 @@ pub use risk_core::{
     LinearMarginTier, LinearTierTable, LuldBreaker, MarginOracle, MarginQuery, MarginResult,
     NewOrderInput, OptionBuybackPolicy, OrderCheckInput, OrderId, OrderLimits, OrderShape,
     OtrConfig, PositionEntry, PreTradeGate, PriceSource, PrivilegedCap, PrivilegedOrigin,
-    ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS, ReferenceQuote, RejectReason, ReplayToken,
-    RestingOrderExposure, RingSlidingWindow, RiskAction, RiskContext, RiskError, RiskMonitor,
-    RiskMonitorConfig, RiskVerdict, ScaledTokenBucket, ScopeAggregateThresholds, ScopeExposureView,
-    ScopeKey, ScopeLimits, ScopeOrderLedger, ScopeThresholdList, SellFeeBound, Side, StrategyId,
-    StrictCashDefaultPolicy, TimestampNs, UnderlyingCappedFeeModel, UnderlyingId, VenueId,
-    ZeroFeeModel, check_account_position_limit, check_otr, check_price_band_and_freshness,
-    compute_order_notional, compute_order_risk_terms, is_per_instrument_reducing,
-    is_risk_reducing_input, per_lot_mark_delta_and_principal,
+    ProportionalFeeModel, QuotaAction, QuotaActionClass, RISK_MONITOR_MAX_ACTIONS, ReferenceQuote,
+    RejectReason, ReplayToken, ReportedCredit, RestingOrderExposure, RingSlidingWindow, RiskAction,
+    RiskContext, RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
+    ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
+    ScopeThresholdList, SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimestampNs,
+    UnderlyingCappedFeeModel, UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit,
+    check_otr, check_price_band_and_freshness, compute_order_notional, compute_order_risk_terms,
+    is_per_instrument_reducing, is_risk_reducing_input, per_lot_mark_delta_and_principal,
 };
 
 #[cfg(feature = "decimal")]

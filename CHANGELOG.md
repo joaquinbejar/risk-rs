@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ActionQuota`: a cumulative action quota that grows with traded volume, with a separate ceiling for cancels, a reserve for orders that reduce risk, batches with weights, resynchronization with the usage reported by the venue, and optional recovery with time. Available in Rust, C, C++, Go, and Python. New reject reason `ActionQuotaExceeded` (C code `35`) (`#272`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).
