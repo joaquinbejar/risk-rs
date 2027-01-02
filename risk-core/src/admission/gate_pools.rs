@@ -299,8 +299,8 @@ impl AdmissionGate {
             })
     }
 
-    /// Margin, adverse order loss and funding reserve required by `account` in `pool`, as of the last evaluation
-    /// without an oracle. `None` if the account never used the pool or the figure is stale.
+    /// Margin, adverse order loss and funding reserve required by `account` in `pool`, as of the
+    /// last evaluation without an oracle. `None` if the account never used the pool or the figure is stale.
     #[must_use]
     pub fn pool_requirement(&self, account: AccountId, pool: PoolId) -> Option<i128> {
         let idx = self.pools.index_of(pool)?;

@@ -921,7 +921,8 @@ impl AdmissionGate {
         Ok(out)
     }
 
-    /// Initial margin and funding reserve that `opened` lots add, plus their adverse distance to the mark.
+    /// Initial margin and funding reserve that `opened` lots add, plus their adverse distance to
+    /// the mark.
     fn opening_margin(
         &self,
         slot: usize,
