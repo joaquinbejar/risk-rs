@@ -424,6 +424,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+#### Collateral pools
+
+Some venues split an account into pools that do not share margin. Each pool has its own asset, cash quantum, and margin tiers:
+
+```rust
+use risk_rs::prelude::*;
+
+fn pools(gate: &mut AdmissionGate) -> Result<(), RiskError> {
+    let alt = CollateralPool {
+        id: PoolId(7),
+        asset: AssetId(2),
+        cash_quantum: 1,
+    };
+    gate.register_collateral_pool(alt, LinearTierTable::flat(2_000, 1_000, 1)?)?;
+    gate.assign_instrument_pool(InstrumentId(1), PoolId::DEFAULT)?;
+    gate.assign_instrument_pool(InstrumentId(50), alt.id)?;
+    // One unit of the pool is worth 1.5 units of the default pool: the rate comes from the host.
+    gate.set_pool_valuation(
+        alt.id,
+        Some(PoolValuation {
+            numerator: 3,
+            denominator: 2,
+        }),
+    )
+}
+```
+
+- An order is checked against the collateral of its own pool and reserves from it only. The host serves the figures of each pool through `AccountExposureView::pool_cash_quanta`, `pool_collateral_quanta`, and `pool_open_positions`. A view without them covers only the default pool, and orders of other pools fail.
+- After the first registration or assignment, an instrument without a pool is rejected with `InstrumentPoolUnassigned`.
+- Order counts and lots add across pools. Monetary scope limits are in the asset and quantum of the default pool; an order of a pool with another unit and no valuation is rejected with `PoolValuationMissing` wherever such a limit applies, reductions included. Notionals and equity returned by `ScopeExposureView` must be in that unit too.
+- `change_instrument_pool` fails while the instrument has a position, an order, a cancel not yet confirmed, a hold, or a replacement in progress.
+- `MarginRsOracle::new_for_pool` and `IncrementalAccountCache::with_pool` build the oracle and the cache of one pool.
+- To restore a gate, save `collateral_pools()`, `instrument_pools()`, and the tiers, apply them to a new gate, and replay.
+
 ## Polyglot Bindings (C11, C++20, Go, Python)
 
 `risk-rs` provides first-class bindings for C, C++, Go, and Python backed directly by the Rust workspace:

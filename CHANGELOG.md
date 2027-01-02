@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Independent collateral pools per account (`#270`): `PoolId`, `CollateralPool`, `PoolValuation`, and on `AdmissionGate` `register_collateral_pool`, `set_default_pool_asset`, `assign_instrument_pool`, `change_instrument_pool`, `set_pool_valuation`, `pre_register_account_pool`, `collateral_pools`, `instrument_pools`, `instrument_pool`, `order_pool`, `pool_reserved`, and `pool_requirement`. A gate without pools decides as before.
+- `AccountExposureView::pool_cash_quanta`, `pool_collateral_quanta`, and `pool_open_positions`, with defaults that serve the default pool and fail for any other (`#270`).
+- `MarginRsOracle::new_for_pool`, `MarginRsOracle::pool`, `IncrementalAccountCache::with_pool`, `IncrementalAccountCache::pool`, `AdmissionHold::pool`, `ScopeAggregateThresholds::has_monetary_limit`, and `Default` for `MarginQuery` (`#270`).
+- `RejectReason::InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (C codes 29, 30, and 31) (`#270`).
+- The same pool operations in C (`risk_admission_gate_*_pool*`), C++, Go, and Python (`#270`).
+
+### Changed
+- `MarginQuery` has a new field `pool`: code that builds it with a literal adds `pool: CollateralPool::default()` or `..MarginQuery::default()` (`#270`).
+- `risk_account_snapshot_t` ends with a new field `pool_id` (`0` for the default pool). C and C++ callers must be rebuilt against the new header (`#270`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).
