@@ -118,6 +118,9 @@ class RejectReason(IntEnum):
     FeeUncertified = 24
     InvalidState = 25
     InstrumentRestricted = 26
+    InstrumentPoolUnassigned = 29
+    PoolValuationMissing = 30
+    CollateralPoolMismatch = 31
 
 class CommitOutcome(IntEnum):
     Committed = 0
@@ -348,15 +351,29 @@ class CompiledScopeRule:
     epoch: int
     def __eq__(self, other: object) -> bool: ...
 
+class CollateralPool:
+    """Independent margin bucket of every account. Pool ``0`` is the default pool."""
+
+    pool_id: int
+    asset_id: int
+    cash_quantum: int
+    def __init__(self, pool_id: int, asset_id: int = 0, cash_quantum: int = 1) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class AccountSnapshot:
+    """Figures and positions of one collateral pool of the account, ``pool_id``."""
+
     cash_quanta: int
     collateral_quanta: int
+    pool_id: int
     def __init__(
         self,
         cash_quanta: int = 0,
         collateral_quanta: int = 0,
         positions: Optional[Sequence[PositionEntry]] = None,
         base_balances: Optional[Mapping[int, int]] = None,
+        pool_id: int = 0,
     ) -> None: ...
     def set_base_balance(self, asset_id: int, amount: int) -> None: ...
     def set_positions(self, positions: Sequence[PositionEntry]) -> None: ...
@@ -815,6 +832,7 @@ class Hold:
     raw_token: int
     gate_id: int
     instrument_id: int
+    pool_id: int
     reserved_cash: int
     reserved_base: int
     is_resize: bool
@@ -932,6 +950,31 @@ class AdmissionGate:
         self, host_counts: Sequence[tuple[ScopeKey, int]]
     ) -> None: ...
     def account_reserved(self, account: int) -> tuple[int, int]: ...
+    def register_collateral_pool(
+        self, pool: CollateralPool, tier_table: LinearTierTable
+    ) -> None:
+        """Register a pool. From then on, every instrument needs a pool."""
+        ...
+    def set_default_pool_asset(self, asset_id: int) -> None: ...
+    def assign_instrument_pool(self, instrument_id: int, pool_id: int) -> None: ...
+    def change_instrument_pool(
+        self, instrument_id: int, pool_id: int, positions: Mapping[int, int]
+    ) -> None:
+        """Move an instrument that is not in use. ``positions`` maps every account to its lots."""
+        ...
+    def set_pool_valuation(
+        self, pool_id: int, numerator: int, denominator: int
+    ) -> None:
+        """Value of one cash unit of the pool in cash units of the default pool."""
+        ...
+    def clear_pool_valuation(self, pool_id: int) -> None: ...
+    def collateral_pools(
+        self,
+    ) -> list[tuple[CollateralPool, Optional[tuple[int, int]]]]: ...
+    def instrument_pools(self) -> dict[int, int]: ...
+    def instrument_pool(self, instrument_id: int) -> Optional[int]: ...
+    def order_pool(self, order_id: int) -> Optional[int]: ...
+    def pool_reserved(self, account: int, pool_id: int) -> tuple[int, int]: ...
     def order_booking_stats(
         self, order_id: int
     ) -> Optional[tuple[int, int, int, int]]: ...
@@ -1141,7 +1184,10 @@ class MarginRsOracle:
         cash_dp: int = 0,
         semantics: FillSubsetSemantics = FillSubsetSemantics.WorstCaseFillSubset,
         cash_quantum: Optional[int] = None,
+        pool: Optional[CollateralPool] = None,
+        asset_code: str = "USDC",
     ) -> None: ...
+    pool: CollateralPool
     def fill_subset_semantics(self) -> FillSubsetSemantics: ...
     def evaluate_margin(
         self,
@@ -1151,6 +1197,7 @@ class MarginRsOracle:
         positions: Sequence[PositionEntry],
         resting_orders: Sequence[RestingOrderExposure],
         candidate: Optional[NewOrderInput] = None,
+        pool: Optional[CollateralPool] = None,
     ) -> MarginResult: ...
 
 def check_oi_concentration(
