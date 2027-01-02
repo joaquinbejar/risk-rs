@@ -757,6 +757,70 @@ static void test_rational_tiers(void) {
     assert(gate == NULL);
 }
 
+/* The margin of a pool with rates 1/15 and 1/30 is the one of the Rust table: 66667 for a notional
+ * of 1000000, where basis points would give 66700. */
+static void test_rational_collateral_pool(void) {
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.fill_subset_semantics = RISK_FILL_SUBSET_WORST_CASE;
+    cfg.fee_treatment = RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED;
+    cfg.option_buyback_policy = RISK_OPTION_BUYBACK_COLLATERAL_DELTA;
+    cfg.strict_cash_default_policy = RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY;
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 2;
+    cfg.lines_capacity = 2;
+    cfg.orders_capacity = 2;
+    cfg.pending_holds_capacity = 2;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+
+    risk_collateral_pool_t pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.struct_size = (uint32_t)sizeof(pool);
+    pool.pool_id = 7;
+    pool.asset_id = 9;
+    pool.cash_quantum = u128_from_u64(1);
+    risk_rational_tier_t exact = {u128_from_u64(0), 1, 15, 1, 30};
+    risk_rational_tier_t invalid = exact;
+    invalid.im_den = 0;
+    assert(risk_admission_gate_register_pool_rational(NULL, &pool, &exact, 1) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_register_pool_rational(gate, NULL, &exact, 1) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_register_pool_rational(gate, &pool, NULL, 1) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_register_pool_rational(gate, &pool, &invalid, 1) ==
+           RISK_STATUS_INVALID_CONFIG);
+    assert(risk_admission_gate_register_pool_rational(gate, &pool, &exact, 1) == RISK_STATUS_OK);
+    assert(risk_admission_gate_assign_instrument_pool(gate, 1, 7) == RISK_STATUS_OK);
+
+    risk_context_t ctx = make_ctx(7, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 1000, 1000, 1000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.pool_id = 7;
+    risk_hold_result_t res = init_hold_result();
+    snap.cash_quanta = i128_from_i64(66666);
+    snap.collateral_quanta = snap.cash_quanta;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_INSUFFICIENT_COLLATERAL);
+    snap.cash_quanta = i128_from_i64(66667);
+    snap.collateral_quanta = snap.cash_quanta;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 2, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    assert(risk_admission_gate_rollback(gate, res.hold_token) == RISK_STATUS_OK);
+    risk_admission_gate_destroy(gate);
+}
+
 static void test_position_leverage(void) {
     risk_admission_gate_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1586,6 +1650,7 @@ int main(void) {
     test_action_quota();
     test_risk_monitor();
     test_rational_tiers();
+    test_rational_collateral_pool();
     test_position_leverage();
     test_risk_monitor_session();
     test_admission_gate_lifecycle_and_replay();

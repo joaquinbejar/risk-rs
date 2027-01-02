@@ -231,6 +231,30 @@ int main() {
     assert(gate.set_open_interest_limit(1, nullptr).is_ok());
     assert(!gate.open_interest_usage(1).has_value());
 
+    // Pool with exact rates 1/15 and 1/30: 66667 for a notional of 1000000, as in Rust
+    {
+        auto exact_gate_res = risk::AdmissionGate::create(acfg, &tier, 1);
+        assert(exact_gate_res.has_value());
+        auto exact_gate = std::move(exact_gate_res.value().gate);
+        assert(exact_gate.register_pool_rational(alt, &exact_tier.value(), 1).is_ok());
+        assert(!exact_gate.register_pool_rational(alt, &exact_tier.value(), 1).is_ok());
+        assert(exact_gate.assign_instrument_pool(1, 7).is_ok());
+        auto big = order;
+        big.qty_lots = 1000;
+        big.limit_price_ticks = risk::U128::from_u64(1000).raw();
+        auto funds = snap;
+        funds.cash_quanta = risk::I128::from_i64(66666).raw();
+        funds.collateral_quanta = funds.cash_quanta;
+        const auto below = exact_gate.reserve(ctx, big, funds, nullptr, 0, fee, nullptr, 100);
+        assert(below.has_value() && below.value().approved == 0);
+        assert(below.value().reject_reason == RISK_REJECT_INSUFFICIENT_COLLATERAL);
+        funds.cash_quanta = risk::I128::from_i64(66667).raw();
+        funds.collateral_quanta = funds.cash_quanta;
+        const auto enough = exact_gate.reserve(ctx, big, funds, nullptr, 0, fee, nullptr, 100);
+        assert(enough.has_value() && enough.value().approved == 1);
+        assert(exact_gate.rollback(enough.value().hold_token).is_ok());
+    }
+
     // Error Result path & typed error detail
     auto missing_st = gate.mark_pending_cancel(999999);
     assert(!missing_st.is_ok() && missing_st.code() == RISK_STATUS_ORDER_NOT_FOUND);

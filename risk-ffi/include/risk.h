@@ -3302,6 +3302,21 @@ risk_status_t risk_admission_gate_register_pool(struct risk_admission_gate_t *ga
                                                 uintptr_t tiers_len);
 
 /*
+ Registers a collateral pool like [`risk_admission_gate_register_pool`], from tiers with exact
+ fractional rates such as `1/15` and `1/30`.
+
+ Returns `RISK_STATUS_INVALID_CONFIG` if a rate is outside `(0, 1]`, if a tier invariant fails,
+ or if the common denominator of the rates exceeds `10^12`.
+
+ # Safety
+ Same contract as [`risk_admission_gate_register_pool`].
+ */
+risk_status_t risk_admission_gate_register_pool_rational(struct risk_admission_gate_t *gate,
+                                                         const struct risk_collateral_pool_t *pool,
+                                                         const struct risk_rational_tier_t *tiers,
+                                                         uintptr_t tiers_len);
+
+/*
  Sets the collateral asset of the default pool (`0` until this call), the unit of monetary scope
  limits. Fails while the gate has state.
 
