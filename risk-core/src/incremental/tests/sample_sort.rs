@@ -2289,7 +2289,16 @@ fn sort_test_gen_shape(shape: &str, n: usize) -> Vec<(u128, u128)> {
         .collect()
 }
 
+/// Salt of the sampled positions in `sort_test_run_sample_sort`. With the random salt of
+/// `MaterializeSortScratch::default` some samples miss the feature a counter pins: 91 of 4,000
+/// salts miss the mark-tie nudge on pair_skew30, and 3 of 4,000 the pair splitters on pair64w.
+const SORT_TEST_SALT: u64 = 1;
+
 fn sort_test_run_sample_sort(pairs: &[(u128, u128)]) -> SampleSortTestStats {
+    sort_test_run_sample_sort_salted(pairs, SORT_TEST_SALT)
+}
+
+fn sort_test_run_sample_sort_salted(pairs: &[(u128, u128)], salt: u64) -> SampleSortTestStats {
     let (mut arena, mut buf) = sort_test_make_arena_and_buf(pairs);
     let init_buf = buf.clone();
     let mm = pairs.iter().map(|p| p.0).min().unwrap();
@@ -2297,7 +2306,10 @@ fn sort_test_run_sample_sort(pairs: &[(u128, u128)]) -> SampleSortTestStats {
     let mi = pairs.iter().map(|p| p.1).min().unwrap();
     let xi = pairs.iter().map(|p| p.1).max().unwrap();
     let all_eq = pairs.iter().all(|&(m, i)| m == i);
-    let mut scratch = MaterializeSortScratch::default();
+    let mut scratch = MaterializeSortScratch {
+        seed_salt: IncrementalAccountCache::sample_sort_mix64(salt),
+        ..MaterializeSortScratch::default()
+    };
     scratch.ensure_full_reserved();
     let stats = IncrementalAccountCache::sample_sort_mark_pairs_with_stats(
         &mut arena,
@@ -2782,19 +2794,19 @@ fn issue181_r21_structural_pins_and_feature_counters() {
             "#232 mutEY: {shape} n={n} must hit eytzinger_u128"
         );
     }
-    {
-        let stats = run_sample_sort(&gen_shape("pair64w", 100_000));
+    // The two sampled features below are pinned on several salts, so that one lucky sample is not
+    // enough to hit them.
+    for salt in 1..=8 {
+        let stats = sort_test_run_sample_sort_salted(&gen_shape("pair64w", 100_000), salt);
         assert!(
             stats.eytzinger_u128_pair_hits > 0,
-            "#232 mutEY: pair64w n=100000 must hit eytzinger_u128_pair"
+            "#232 mutEY: pair64w n=100000 salt={salt} must hit eytzinger_u128_pair"
         );
-    }
-    // 5) mutNG (splitter mark-tie nudge)
-    {
-        let stats = run_sample_sort(&gen_shape("pair_skew30", 24_000));
+        // 5) mutNG (splitter mark-tie nudge)
+        let stats = sort_test_run_sample_sort_salted(&gen_shape("pair_skew30", 24_000), salt);
         assert!(
             stats.mark_tie_nudge_hits > 0,
-            "#232 mutNG: pair_skew30 n=24000 must hit mark_tie_nudge"
+            "#232 mutNG: pair_skew30 n=24000 salt={salt} must hit mark_tie_nudge"
         );
     }
 }
@@ -2802,6 +2814,11 @@ fn issue181_r21_structural_pins_and_feature_counters() {
 #[cfg(not(debug_assertions))]
 #[test]
 fn issue181_r21_bucket_pins_and_sort_guards() {
+    TimingGuards::run(sort_guards_round);
+}
+
+#[cfg(not(debug_assertions))]
+fn sort_guards_round(guards: &TimingGuards) {
     let make_arena_and_buf = sort_test_make_arena_and_buf;
     let gen_shape = sort_test_gen_shape;
     let run_sample_sort = sort_test_run_sample_sort;
@@ -2870,10 +2887,12 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
             for (r_idx, label) in [(0_usize, "u44"), (1, "u46"), (2, "u48")] {
                 ratios[r_idx].sort_unstable();
                 let med = ratios[r_idx][MED];
-                assert!(
+                guards.check(
                     med < 1_350,
-                    "R21-01/R22-T01 sort guard: {label} n={n} paired_med={:.3}x >= 1.350x u40",
-                    med as f64 / 1_000.0
+                    format_args!(
+                        "R21-01/R22-T01 sort guard: {label} n={n} paired_med={:.3}x >= 1.350x u40",
+                        med as f64 / 1_000.0
+                    ),
                 );
             }
         }
@@ -2934,29 +2953,36 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                     med_iso as f64 / 1_000.0,
                     med_u40 as f64 / 1_000.0
                 );
-                assert!(
+                guards.check(
                     med_u40 < max_u40,
-                    "R21-P02/R22-T01/R23-01 sort parity {shape} n=8193 paired_med={:.3}x >= {:.3}x u40",
-                    med_u40 as f64 / 1_000.0,
-                    max_u40 as f64 / 1_000.0
+                    format_args!(
+                        "R21-P02/R22-T01/R23-01 sort parity {shape} n=8193 paired_med={:.3}x >= {:.3}x u40",
+                        med_u40 as f64 / 1_000.0,
+                        max_u40 as f64 / 1_000.0
+                    ),
                 );
-                assert!(
+                guards.check(
                     med_iso < 1_350,
-                    "R21-P02/R22-T01/R24-04 isolated sort boundary {shape} 8192->8193 paired_med={:.3}x >= 1.350x",
-                    med_iso as f64 / 1_000.0
+                    format_args!(
+                        "R21-P02/R22-T01/R24-04 isolated sort boundary {shape} 8192->8193 paired_med={:.3}x >= 1.350x",
+                        med_iso as f64 / 1_000.0
+                    ),
                 );
             }
 
-            // R24-04 (#210): 8,192 -> 8,193 per-key step must stay <= 1.200x for pair64/pair65
-            // and <= 1.350x for pair64w/clu48; also log 12,288 -> 12,289 for pair64/pair65.
-            let mut r24_04_results: Vec<(&'static str, u128, u128)> = Vec::new();
-            for &(shape, max_iso) in &[
-                ("pair64", 1_200_u128),
-                ("pair65", 1_200_u128),
-                ("pair64w", 1_350_u128),
-                ("clu48", 1_350_u128),
+            // R24-04 (#210): per-key cost at n = 8,193 must stay <= 1.200x of n = 8,192 for
+            // pair64/pair65 and <= 1.350x for clu48; also log 12,288 -> 12,289 for pair64/pair65.
+            // pair64w is compared with n = 12,289, which takes the same multibucket path, and the
+            // step from 8,192 to 12,289 has its own check below. Its 8,192 case is a single radix
+            // leaf, and leaf against multibucket depends on the CPU: 1.06x..1.64x on Zen 3 (#287).
+            let mut r24_04_results: Vec<(&'static str, usize, u128, u128)> = Vec::new();
+            for &(shape, ref_n, max_iso) in &[
+                ("pair64", 8_192_usize, 1_200_u128),
+                ("pair65", 8_192, 1_200),
+                ("pair64w", 12_289, 1_350),
+                ("clu48", 8_192, 1_350),
             ] {
-                let mut lo_ent = prep_shape(shape, 8_192);
+                let mut lo_ent = prep_shape(shape, ref_n);
                 let mut hi_ent = prep_shape(shape, 8_193);
                 let mut b_lo = lo_ent.1.clone();
                 let mut b_hi = hi_ent.1.clone();
@@ -3043,16 +3069,16 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                         let d0 = t0.elapsed().as_nanos().max(1);
                         (d0, d1)
                     };
-                    let per_key_ratio = (dt_hi * 8_192 * 1_000) / (dt_lo * 8_193);
+                    let per_key_ratio = (dt_hi * ref_n as u128 * 1_000) / (dt_lo * 8_193);
                     ratios.push(per_key_ratio);
                 }
                 ratios.sort_unstable();
                 let med = ratios[MED];
                 eprintln!(
-                    "R24-04 (#210) {shape} 8192->8193 per_key={:.3}x",
+                    "R24-04 (#210) {shape} {ref_n}->8193 per_key={:.3}x",
                     med as f64 / 1_000.0
                 );
-                r24_04_results.push((shape, med, max_iso));
+                r24_04_results.push((shape, ref_n, med, max_iso));
             }
 
             // R24-04 (#210, #236): 12,288 -> 12,289 per-key step must stay <= 1.200x for every
@@ -3159,10 +3185,12 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 step_12288_results.push((shape, med));
             }
             for (shape, med) in step_12288_results {
-                assert!(
+                guards.check(
                     med <= 1_200,
-                    "R24-04 (#210) {shape} 12288->12289 per_key={:.3}x > 1.200x",
-                    med as f64 / 1_000.0
+                    format_args!(
+                        "R24-04 (#210) {shape} 12288->12289 per_key={:.3}x > 1.200x",
+                        med as f64 / 1_000.0
+                    ),
                 );
             }
 
@@ -3264,10 +3292,12 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                     "R24-04 (#210) pair64w 8192->12289 per_key={:.3}x",
                     med as f64 / 1_000.0
                 );
-                assert!(
+                guards.check(
                     med <= 1_350,
-                    "R24-04 (#210) pair64w 8192->12289 per_key={:.3}x > 1.350x",
-                    med as f64 / 1_000.0
+                    format_args!(
+                        "R24-04 (#210) pair64w 8192->12289 per_key={:.3}x > 1.350x",
+                        med as f64 / 1_000.0
+                    ),
                 );
             }
 
@@ -3422,165 +3452,33 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                         med_lo as f64 / 1_000.0,
                         med_hi as f64 / 1_000.0
                     );
-                    assert!(
+                    guards.check(
                         med_lo <= 1_500,
-                        "#226 {shape} n={n_mid}: per_key vs 8192 = {:.3}x > 1.500x",
-                        med_lo as f64 / 1_000.0
+                        format_args!(
+                            "#226 {shape} n={n_mid}: per_key vs 8192 = {:.3}x > 1.500x",
+                            med_lo as f64 / 1_000.0
+                        ),
                     );
-                    assert!(
+                    guards.check(
                         med_hi <= 1_350,
-                        "#226 {shape} n={n_mid}: per_key vs 12289 = {:.3}x > 1.350x",
-                        med_hi as f64 / 1_000.0
+                        format_args!(
+                            "#226 {shape} n={n_mid}: per_key vs 12289 = {:.3}x > 1.350x",
+                            med_hi as f64 / 1_000.0
+                        ),
                     );
                 }
             }
 
-            for (shape, med, max_iso) in r24_04_results {
-                assert!(
+            for (shape, ref_n, med, max_iso) in r24_04_results {
+                guards.check(
                     med <= max_iso,
-                    "R24-04 (#210) {shape} 8192->8193 per_key={:.3}x > {:.3}x",
-                    med as f64 / 1_000.0,
-                    max_iso as f64 / 1_000.0
+                    format_args!(
+                        "R24-04 (#210) {shape} {ref_n}->8193 per_key={:.3}x > {:.3}x",
+                        med as f64 / 1_000.0,
+                        max_iso as f64 / 1_000.0
+                    ),
                 );
             }
-        }
-
-        for &n in &[16_385_usize, 65_537, 100_000] {
-            const U128_ITERS: usize = 21;
-            const U128_MED: usize = U128_ITERS / 2;
-            let pairs = gen_shape("u128wide", n);
-            let (mut arena, mut buf) = make_arena_and_buf(&pairs);
-            let init_buf = buf.clone();
-            let mm = pairs.iter().map(|p| p.0).min().unwrap();
-            let xm = pairs.iter().map(|p| p.0).max().unwrap();
-            let mut scratch = MaterializeSortScratch::default();
-            scratch.ensure_full_reserved();
-            let mut leaf_buf = vec![(0_u64, 0_u32); n];
-            // 1 untimed warmup pass of all 3 routines before timing.
-            buf.copy_from_slice(&init_buf);
-            IncrementalAccountCache::sample_sort_mark_pairs(
-                &mut arena,
-                &mut buf,
-                &mut scratch,
-                mm,
-                xm,
-                mm,
-                xm,
-                true,
-            );
-            buf.copy_from_slice(&init_buf);
-            IncrementalAccountCache::sort_leaf_u64(
-                &arena,
-                &mut buf,
-                &mut leaf_buf,
-                mm,
-                xm,
-                mm,
-                xm,
-                true,
-            );
-            buf.copy_from_slice(&init_buf);
-            IncrementalAccountCache::sort_small_mark_pairs_slice(&arena, &mut buf);
-
-            let mut r_leaf = Vec::with_capacity(U128_ITERS);
-            let mut r_ind = Vec::with_capacity(U128_ITERS);
-            for iter in 0..U128_ITERS {
-                let (t_ss, t_leaf, t_ind) = if (iter & 1) == 0 {
-                    buf.copy_from_slice(&init_buf);
-                    let t0 = std::time::Instant::now();
-                    IncrementalAccountCache::sample_sort_mark_pairs(
-                        &mut arena,
-                        &mut buf,
-                        &mut scratch,
-                        mm,
-                        xm,
-                        mm,
-                        xm,
-                        true,
-                    );
-                    let dt_ss = t0.elapsed().as_nanos();
-
-                    buf.copy_from_slice(&init_buf);
-                    let t1 = std::time::Instant::now();
-                    IncrementalAccountCache::sort_leaf_u64(
-                        &arena,
-                        &mut buf,
-                        &mut leaf_buf,
-                        mm,
-                        xm,
-                        mm,
-                        xm,
-                        true,
-                    );
-                    let dt_leaf = t1.elapsed().as_nanos();
-
-                    buf.copy_from_slice(&init_buf);
-                    let t2 = std::time::Instant::now();
-                    IncrementalAccountCache::sort_small_mark_pairs_slice(&arena, &mut buf);
-                    let dt_ind = t2.elapsed().as_nanos();
-
-                    (dt_ss, dt_leaf, dt_ind)
-                } else {
-                    buf.copy_from_slice(&init_buf);
-                    let t2 = std::time::Instant::now();
-                    IncrementalAccountCache::sort_small_mark_pairs_slice(&arena, &mut buf);
-                    let dt_ind = t2.elapsed().as_nanos();
-
-                    buf.copy_from_slice(&init_buf);
-                    let t1 = std::time::Instant::now();
-                    IncrementalAccountCache::sort_leaf_u64(
-                        &arena,
-                        &mut buf,
-                        &mut leaf_buf,
-                        mm,
-                        xm,
-                        mm,
-                        xm,
-                        true,
-                    );
-                    let dt_leaf = t1.elapsed().as_nanos();
-
-                    buf.copy_from_slice(&init_buf);
-                    let t0 = std::time::Instant::now();
-                    IncrementalAccountCache::sample_sort_mark_pairs(
-                        &mut arena,
-                        &mut buf,
-                        &mut scratch,
-                        mm,
-                        xm,
-                        mm,
-                        xm,
-                        true,
-                    );
-                    let dt_ss = t0.elapsed().as_nanos();
-
-                    (dt_ss, dt_leaf, dt_ind)
-                };
-
-                r_leaf.push((t_ss * 1_000) / t_leaf.max(1));
-                r_ind.push((t_ss * 1_000) / t_ind.max(1));
-            }
-            r_leaf.sort_unstable();
-            r_ind.sort_unstable();
-            let med_leaf = r_leaf[U128_MED];
-            let med_ind = r_ind[U128_MED];
-            eprintln!(
-                "R21-P02/R22-T01/R23-01 u128wide n={n}: vs_leaf={:.3}x, vs_ind={:.3}x",
-                med_leaf as f64 / 1_000.0,
-                med_ind as f64 / 1_000.0
-            );
-            // Restored <= 1.150x limit (#236) stabilized via warmup + 21 alternating paired
-            // rounds; measured release medians: n=16,385 0.863x, n=65,537 0.726x, n=100,000 0.718x.
-            assert!(
-                med_leaf <= 1_150,
-                "R21-P02/R22-T01/R23-01 u128wide n={n}: paired_med vs sort_leaf_u64 = {:.3}x > 1.150x",
-                med_leaf as f64 / 1_000.0
-            );
-            assert!(
-                med_ind < 800,
-                "R21-P02/R22-T01 u128wide n={n}: paired_med vs indirect = {:.3}x >= 0.800x",
-                med_ind as f64 / 1_000.0
-            );
         }
 
         // pair64 and pair64w at n = 100,000 must beat indirect sort (< 0.80x), and pair64w
@@ -3618,10 +3516,12 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
             }
             r_ind.sort_unstable();
             let med_ind = r_ind[MED];
-            assert!(
+            guards.check(
                 med_ind < 800,
-                "R21-N01/R23-12 {shape} 100k: paired_med vs indirect = {:.3}x >= 0.800x",
-                med_ind as f64 / 1_000.0
+                format_args!(
+                    "R21-N01/R23-12 {shape} 100k: paired_med vs indirect = {:.3}x >= 0.800x",
+                    med_ind as f64 / 1_000.0
+                ),
             );
         }
         {
@@ -3727,11 +3627,13 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 med_fwd as f64 / 1_000.0,
                 med_rev as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med_fwd < 1_250 && med_rev < 1_250,
-                "R23-12 sort pair64w 65536->65537 cliff: fwd={:.3}x, inv={:.3}x",
-                med_fwd as f64 / 1_000.0,
-                med_rev as f64 / 1_000.0
+                format_args!(
+                    "R23-12 sort pair64w 65536->65537 cliff: fwd={:.3}x, inv={:.3}x",
+                    med_fwd as f64 / 1_000.0,
+                    med_rev as f64 / 1_000.0
+                ),
             );
         }
 
@@ -3802,139 +3704,21 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                     med_u40 as f64 / 1_000.0,
                     med_ind as f64 / 1_000.0,
                 );
-                assert!(
+                guards.check(
                     med_u40 < u40_pct * 10,
-                    "R22-05 {shape} n={n}: paired_med vs u40 = {:.3}x >= {}%",
-                    med_u40 as f64 / 1_000.0,
-                    u40_pct
+                    format_args!(
+                        "R22-05 {shape} n={n}: paired_med vs u40 = {:.3}x >= {}%",
+                        med_u40 as f64 / 1_000.0,
+                        u40_pct
+                    ),
                 );
-                assert!(
+                guards.check(
                     med_ind < ind_pct * 10,
-                    "R22-05 {shape} n={n}: paired_med vs indirect = {:.3}x >= {}%",
-                    med_ind as f64 / 1_000.0,
-                    ind_pct
-                );
-            }
-        }
-
-        // R22-P03/R23-03/R23-01: comparison-leaf guards (<= 1.400x at 4,097; <= 1.200x at 8,192 and 100,000)
-        // using warmup + alternating paired medians.
-        // Measured release distributions vs comparison leaf:
-        // - arm64: n=4,097 0.819x..1.001x, n=8,192 0.813x..1.030x, n=100,000 0.715x..0.911x
-        // - x86_64 (R26-03): clu48p n=4,097 reached 1.255x under parallel load against old 1.250x.
-        for &n in &[4_097_usize, 8_192, 100_000] {
-            let max_ratio = if n == 4_097 { 1_400 } else { 1_200 };
-            let mut leaf_buf = vec![(0_u64, 0_u32); n];
-            for shape in [
-                "clu48",
-                "clu65",
-                "pairg65",
-                "clu48p",
-                "clu65p",
-                "pairg65p",
-                "outlier",
-                "outlier60",
-            ] {
-                let (mut arena, init_buf, mm, xm, mi, xi, all_eq) = prep_shape(shape, n);
-                let mut buf = init_buf.clone();
-                // 1 untimed warmup of both paths.
-                buf.copy_from_slice(&init_buf);
-                IncrementalAccountCache::sample_sort_mark_pairs(
-                    &mut arena,
-                    &mut buf,
-                    &mut scratch,
-                    mm,
-                    xm,
-                    mi,
-                    xi,
-                    all_eq,
-                );
-                buf.copy_from_slice(&init_buf);
-                IncrementalAccountCache::sort_leaf_u64(
-                    &arena,
-                    &mut buf,
-                    &mut leaf_buf,
-                    mm,
-                    xm,
-                    mi,
-                    xi,
-                    all_eq,
-                );
-                let mut r_leaf = Vec::with_capacity(ITERS);
-                for iter in 0..ITERS {
-                    let (t_ss, t_leaf) = if (iter & 1) == 0 {
-                        buf.copy_from_slice(&init_buf);
-                        let t0 = std::time::Instant::now();
-                        IncrementalAccountCache::sample_sort_mark_pairs(
-                            &mut arena,
-                            &mut buf,
-                            &mut scratch,
-                            mm,
-                            xm,
-                            mi,
-                            xi,
-                            all_eq,
-                        );
-                        let dt_ss = t0.elapsed().as_nanos();
-
-                        buf.copy_from_slice(&init_buf);
-                        let t1 = std::time::Instant::now();
-                        IncrementalAccountCache::sort_leaf_u64(
-                            &arena,
-                            &mut buf,
-                            &mut leaf_buf,
-                            mm,
-                            xm,
-                            mi,
-                            xi,
-                            all_eq,
-                        );
-                        let dt_leaf = t1.elapsed().as_nanos().max(1);
-                        (dt_ss, dt_leaf)
-                    } else {
-                        buf.copy_from_slice(&init_buf);
-                        let t1 = std::time::Instant::now();
-                        IncrementalAccountCache::sort_leaf_u64(
-                            &arena,
-                            &mut buf,
-                            &mut leaf_buf,
-                            mm,
-                            xm,
-                            mi,
-                            xi,
-                            all_eq,
-                        );
-                        let dt_leaf = t1.elapsed().as_nanos().max(1);
-
-                        buf.copy_from_slice(&init_buf);
-                        let t0 = std::time::Instant::now();
-                        IncrementalAccountCache::sample_sort_mark_pairs(
-                            &mut arena,
-                            &mut buf,
-                            &mut scratch,
-                            mm,
-                            xm,
-                            mi,
-                            xi,
-                            all_eq,
-                        );
-                        let dt_ss = t0.elapsed().as_nanos();
-                        (dt_ss, dt_leaf)
-                    };
-
-                    r_leaf.push((t_ss * 1_000) / t_leaf);
-                }
-                r_leaf.sort_unstable();
-                let med_leaf = r_leaf[MED];
-                eprintln!(
-                    "R22-P03 {shape} n={n}: vs_cmp_leaf={:.3}x",
-                    med_leaf as f64 / 1_000.0
-                );
-                assert!(
-                    med_leaf <= max_ratio,
-                    "R22-P03 {shape} n={n}: paired_med vs comparison leaf = {:.3}x > {:.3}x",
-                    med_leaf as f64 / 1_000.0,
-                    max_ratio as f64 / 1_000.0
+                    format_args!(
+                        "R22-05 {shape} n={n}: paired_med vs indirect = {:.3}x >= {}%",
+                        med_ind as f64 / 1_000.0,
+                        ind_pct
+                    ),
                 );
             }
         }
@@ -4071,20 +3855,26 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 med_scr_m1e6 as f64 / 1_000.0,
                 med_m1e6 as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med_shl6 <= 1_150,
-                "R24-05 (#217) u40_shl6 n={n}: paired_med vs u40 = {:.3}x > 1.150x",
-                med_shl6 as f64 / 1_000.0
+                format_args!(
+                    "R24-05 (#217) u40_shl6 n={n}: paired_med vs u40 = {:.3}x > 1.150x",
+                    med_shl6 as f64 / 1_000.0
+                ),
             );
-            assert!(
+            guards.check(
                 med_scr_m1e6 <= 1_150,
-                "R24-05 (#217) scrambled_m1e6 n={n}: paired_med vs u40 = {:.3}x > 1.150x",
-                med_scr_m1e6 as f64 / 1_000.0
+                format_args!(
+                    "R24-05 (#217) scrambled_m1e6 n={n}: paired_med vs u40 = {:.3}x > 1.150x",
+                    med_scr_m1e6 as f64 / 1_000.0
+                ),
             );
-            assert!(
+            guards.check(
                 med_m1e6 <= 1_150,
-                "R24-05 (#217) u40_m1e6 n={n}: paired_med vs u40_m1e6_odd = {:.3}x > 1.150x",
-                med_m1e6 as f64 / 1_000.0
+                format_args!(
+                    "R24-05 (#217) u40_m1e6 n={n}: paired_med vs u40_m1e6_odd = {:.3}x > 1.150x",
+                    med_m1e6 as f64 / 1_000.0
+                ),
             );
         }
 
@@ -4173,10 +3963,12 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 "R25-06/11 (#230) m1e6_u24 n={n}: vs_u40={:.3}x",
                 med as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med <= 1_250,
-                "R25-06/11 (#230) m1e6_u24 n={n}: vs_u40={:.3}x > 1.250x",
-                med as f64 / 1_000.0
+                format_args!(
+                    "R25-06/11 (#230) m1e6_u24 n={n}: vs_u40={:.3}x > 1.250x",
+                    med as f64 / 1_000.0
+                ),
             );
         }
         for &n in &[41_212_usize, 88_000] {
@@ -4187,14 +3979,18 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 "R25-11 (#230) outl30 n={n}: vs_u40={:.3}x",
                 med as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med <= 1_250,
-                "R25-11 (#230) outl30 n={n}: vs_u40={:.3}x > 1.250x",
-                med as f64 / 1_000.0
+                format_args!(
+                    "R25-11 (#230) outl30 n={n}: vs_u40={:.3}x > 1.250x",
+                    med as f64 / 1_000.0
+                ),
             );
         }
 
-        // R25-10 (#231): dense teeth64 & teethc64c2 per-key n = 10_000 vs 8_192 (<= 1.150x).
+        // R25-10 (#231): dense teeth64 & teethc64c2 per-key n = 10_000 vs 12_289 (<= 1.150x). Both
+        // sizes take the dense shift pass. The earlier reference, n = 8_192, is a single radix leaf,
+        // and the cost of one against the other depends on the CPU: 0.72x..1.20x (#287).
         let gen_dense_teeth = |t: usize, n: usize, c2: bool, var_idx: bool| -> Vec<(u128, u128)> {
             let per = n / t;
             let mut pairs = Vec::with_capacity(n);
@@ -4222,7 +4018,7 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
             ("dense_teethc64c2_eq", true, false),
             ("dense_teethc64c2_var", true, true),
         ] {
-            let lo_p = gen_dense_teeth(64, 8_192, c2, var_idx);
+            let lo_p = gen_dense_teeth(64, 12_289, c2, var_idx);
             let hi_p = gen_dense_teeth(64, 10_000, c2, var_idx);
             let (mut a_lo, i_lo) = make_arena_and_buf(&lo_p);
             let (mut a_hi, i_hi) = make_arena_and_buf(&hi_p);
@@ -4298,19 +4094,21 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                     (d0, d1)
                 };
                 if iter > 0 {
-                    ratios.push((dt_hi * 8_192 * 1_000) / (dt_lo * 10_000));
+                    ratios.push((dt_hi * 12_289 * 1_000) / (dt_lo * 10_000));
                 }
             }
             ratios.sort_unstable();
             let med = ratios[MED];
             eprintln!(
-                "R25-10 (#231) {label} 8192->10000 per_key={:.3}x",
+                "R25-10 (#231) {label} 12289->10000 per_key={:.3}x",
                 med as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med <= 1_150,
-                "R25-10 (#231) {label} 8192->10000 per_key={:.3}x > 1.150x",
-                med as f64 / 1_000.0
+                format_args!(
+                    "R25-10 (#231) {label} 12289->10000 per_key={:.3}x > 1.150x",
+                    med as f64 / 1_000.0
+                ),
             );
         }
 
@@ -4336,10 +4134,12 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 "R25-12 (#232) m1e6_u24 n={n}: vs_u40={:.3}x",
                 med_m1e6 as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med_m1e6 <= 1_250,
-                "R25-12 (#232) m1e6_u24 n={n}: vs_u40={:.3}x > 1.250x",
-                med_m1e6 as f64 / 1_000.0
+                format_args!(
+                    "R25-12 (#232) m1e6_u24 n={n}: vs_u40={:.3}x > 1.250x",
+                    med_m1e6 as f64 / 1_000.0
+                ),
             );
             for &(shape, limit) in &[
                 ("clu65", clu65_lim),
@@ -4353,11 +4153,13 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                     "R25-12 (#232) {shape} n={n}: vs_u40={:.3}x",
                     med as f64 / 1_000.0
                 );
-                assert!(
+                guards.check(
                     med <= limit,
-                    "R25-12 (#232) {shape} n={n}: vs_u40={:.3}x > {:.3}x",
-                    med as f64 / 1_000.0,
-                    limit as f64 / 1_000.0
+                    format_args!(
+                        "R25-12 (#232) {shape} n={n}: vs_u40={:.3}x > {:.3}x",
+                        med as f64 / 1_000.0,
+                        limit as f64 / 1_000.0
+                    ),
                 );
             }
         }
@@ -4370,11 +4172,13 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                     "R25-12 (#232) {shape} n=5000: vs_u40={:.3}x",
                     med as f64 / 1_000.0
                 );
-                assert!(
+                guards.check(
                     med <= limit,
-                    "R25-12 (#232) {shape} n=5000: vs_u40={:.3}x > {:.3}x",
-                    med as f64 / 1_000.0,
-                    limit as f64 / 1_000.0
+                    format_args!(
+                        "R25-12 (#232) {shape} n=5000: vs_u40={:.3}x > {:.3}x",
+                        med as f64 / 1_000.0,
+                        limit as f64 / 1_000.0
+                    ),
                 );
             }
         }
@@ -4434,14 +4238,72 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 pairs.len(),
                 med as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med <= max_ratio,
-                "#232 {label} n={}: ss/indirect paired_med={:.3}x > {:.3}x",
-                pairs.len(),
-                med as f64 / 1_000.0,
-                max_ratio as f64 / 1_000.0
+                format_args!(
+                    "#232 {label} n={}: ss/indirect paired_med={:.3}x > {:.3}x",
+                    pairs.len(),
+                    med as f64 / 1_000.0,
+                    max_ratio as f64 / 1_000.0
+                ),
             );
         };
+        // #287: wide, clustered, and outlier shapes against u40 of the same size. Both sides run the
+        // sample sort, so both move together with the CPU. The earlier reference, one pdqsort over
+        // the whole input (`sort_leaf_u64`), did not: with unchanged code the ratio for u128wide
+        // n=65,537 was 0.70x on arm64, 0.80x on Alder Lake P-cores, 1.0x..1.2x on its E-cores, and
+        // 0.97x on an idle Zen 3, rising to 1.37x and more while other jobs ran.
+        for (n, limits) in [
+            (
+                4_097_usize,
+                [1_450_u128, 1_850, 1_850, 1_500, 1_950, 1_950, 2_050, 1_650],
+            ),
+            (
+                8_192,
+                [1_450, 1_950, 1_950, 1_550, 2_200, 2_200, 2_100, 1_750],
+            ),
+            (
+                100_000,
+                [1_250, 1_400, 1_500, 1_250, 1_850, 2_000, 1_400, 1_250],
+            ),
+        ] {
+            let u40 = gen_shape("u40", n);
+            let shapes = [
+                "clu48",
+                "clu65",
+                "pairg65",
+                "clu48p",
+                "clu65p",
+                "pairg65p",
+                "outlier",
+                "outlier60",
+            ];
+            for (shape, limit) in shapes.into_iter().zip(limits) {
+                let med = run_paired_vs_u40(&gen_shape(shape, n), &u40, &mut scratch);
+                eprintln!("#287 {shape} n={n}: vs_u40={:.3}x", med as f64 / 1_000.0);
+                guards.check(
+                    med <= limit,
+                    format_args!(
+                        "#287 {shape} n={n}: vs_u40={:.3}x > {:.3}x",
+                        med as f64 / 1_000.0,
+                        limit as f64 / 1_000.0
+                    ),
+                );
+            }
+        }
+        for n in [16_385_usize, 65_537, 100_000] {
+            let wide = gen_shape("u128wide", n);
+            let med = run_paired_vs_u40(&wide, &gen_shape("u40", n), &mut scratch);
+            eprintln!("#287 u128wide n={n}: vs_u40={:.3}x", med as f64 / 1_000.0);
+            guards.check(
+                med <= 1_250,
+                format_args!(
+                    "#287 u128wide n={n}: vs_u40={:.3}x > 1.250x",
+                    med as f64 / 1_000.0
+                ),
+            );
+            run_paired_vs_ind("R21-P02 u128wide", &wide, 800, &mut scratch);
+        }
         // mutLB: m1e6_u22 n=24,000 & clu48_shl8 n=40,804 vs u40 (<= 1.250x; mutLB costs 1.89x..3.14x).
         for &(shape, n) in &[("m1e6_u22", 24_000_usize), ("clu48_shl8", 40_804)] {
             let u40 = gen_shape("u40", n);
@@ -4451,10 +4313,12 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 "#232 mutLB {shape} n={n}: vs_u40={:.3}x",
                 med as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med <= 1_250,
-                "#232 mutLB {shape} n={n}: vs_u40={:.3}x > 1.250x",
-                med as f64 / 1_000.0
+                format_args!(
+                    "#232 mutLB {shape} n={n}: vs_u40={:.3}x > 1.250x",
+                    med as f64 / 1_000.0
+                ),
             );
         }
         // mutNG: pair_skew30 n=24,000 vs u40 (<= 2.000x; arm64 ~1.63x) and vs indirect (<= 0.900x).
@@ -4466,10 +4330,12 @@ fn issue181_r21_bucket_pins_and_sort_guards() {
                 "#232 mutNG pair_skew30 n=24000: vs_u40={:.3}x",
                 med as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med <= 2_000,
-                "#232 mutNG pair_skew30 n=24000: vs_u40={:.3}x > 2.000x",
-                med as f64 / 1_000.0
+                format_args!(
+                    "#232 mutNG pair_skew30 n=24000: vs_u40={:.3}x > 2.000x",
+                    med as f64 / 1_000.0
+                ),
             );
             run_paired_vs_ind("mutNG pair_skew30", &pairs, 900, &mut scratch);
         }
