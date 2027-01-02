@@ -14,6 +14,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+mod common;
+#[cfg(not(debug_assertions))]
+use common::TimingGuards;
+
 static PERF_TEST_RWLOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 #[cfg(not(debug_assertions))]
@@ -3349,126 +3353,140 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
     let sem = FillSubsetSemantics::WorstCaseFillSubset;
     let ft = FeeTreatment::RestingFeesIncluded;
 
-    let mut base_n1_ns = 0.0_f64;
-    let mut base_n1b_ns = 0.0_f64;
-    let mut base_n2_ns = 0.0_f64;
-    #[cfg(not(debug_assertions))]
-    let _perf_guard = perf_write_guard();
-    for k in [100_usize, 1_000_usize, 10_000_usize] {
-        // N1: K buys at marks 100..100+K-1, remove+apply of the unique max-mark order.
-        let orders: Vec<RestingOrderExposure> = (0..k)
-            .map(|i| make_resting(0, Side::Buy, 1, 90, 100 + (i as u128), ft, &ZeroFeeModel))
-            .collect();
-        let top_ord = *orders.last().unwrap();
-        let mut c_n1 = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
-        c_n1.rebuild(&[], &orders, 1);
+    // Fastest of 5 batches after one untimed call. The first `remove_order` after `rebuild` builds
+    // the whole mark tree: timed, that single O(K) build was most of the N1 figure at K=10000.
+    let fastest_batch_ns = |op: &mut dyn FnMut()| -> f64 {
+        const BATCHES: usize = 5;
+        const CALLS: usize = 100;
+        op();
+        let mut best_ns = f64::INFINITY;
+        for _ in 0..BATCHES {
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                op();
+            }
+            best_ns = best_ns.min(start.elapsed().as_nanos() as f64 / (CALLS as f64));
+        }
+        best_ns
+    };
+    let measure = |check: &dyn Fn(bool, std::fmt::Arguments<'_>)| {
+        let mut base_n1_ns = 0.0_f64;
+        let mut base_n1b_ns = 0.0_f64;
+        let mut base_n2_ns = 0.0_f64;
+        #[cfg(not(debug_assertions))]
+        let _perf_guard = perf_write_guard();
+        for k in [100_usize, 1_000_usize, 10_000_usize] {
+            // N1: K buys at marks 100..100+K-1, remove+apply of the unique max-mark order.
+            let orders: Vec<RestingOrderExposure> = (0..k)
+                .map(|i| make_resting(0, Side::Buy, 1, 90, 100 + (i as u128), ft, &ZeroFeeModel))
+                .collect();
+            let top_ord = *orders.last().unwrap();
+            let mut c_n1 =
+                IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+            c_n1.rebuild(&[], &orders, 1);
 
-        let iters = 500_usize;
-        let n1_ns = {
-            let t_n1 = Instant::now();
-            for _ in 0..iters {
+            let n1_ns = fastest_batch_ns(&mut || {
                 c_n1.remove_order(&top_ord).unwrap();
                 c_n1.apply_order(&top_ord).unwrap();
-            }
-            t_n1.elapsed().as_nanos() as f64 / (iters as f64)
-        };
+            });
 
-        // Remove top two orders -> must drop max mark down to 100+K-3, matching fresh rebuild.
-        c_n1.remove_order(&top_ord).unwrap();
-        c_n1.remove_order(&orders[k - 2]).unwrap();
-        let mut fresh_n1 =
-            IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
-        fresh_n1.rebuild(&[], &orders[..(k - 2)], 1);
-        let cand = perp_cand(
-            0,
-            Side::Buy,
-            1,
-            100 + (k as u128) - 3,
-            100 + (k as u128) - 3,
-        );
-        assert_eq!(
-            c_n1.evaluate_cached(10_000_000, &cand, &ZeroFeeModel)
-                .unwrap(),
-            fresh_n1
-                .evaluate_cached(10_000_000, &cand, &ZeroFeeModel)
-                .unwrap()
-        );
+            // Remove top two orders -> must drop max mark down to 100+K-3, matching fresh rebuild.
+            c_n1.remove_order(&top_ord).unwrap();
+            c_n1.remove_order(&orders[k - 2]).unwrap();
+            let mut fresh_n1 =
+                IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+            fresh_n1.rebuild(&[], &orders[..(k - 2)], 1);
+            let cand = perp_cand(
+                0,
+                Side::Buy,
+                1,
+                100 + (k as u128) - 3,
+                100 + (k as u128) - 3,
+            );
+            assert_eq!(
+                c_n1.evaluate_cached(10_000_000, &cand, &ZeroFeeModel)
+                    .unwrap(),
+                fresh_n1
+                    .evaluate_cached(10_000_000, &cand, &ZeroFeeModel)
+                    .unwrap()
+            );
 
-        // N1b: K buys at mark 100, one quote placed at mark 101 and cancelled per tick.
-        let base_100 = make_resting(0, Side::Buy, 1, 90, 100, ft, &ZeroFeeModel);
-        let q_101 = make_resting(0, Side::Buy, 1, 90, 101, ft, &ZeroFeeModel);
-        let base_orders = vec![base_100; k];
-        let mut c_n1b = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
-        c_n1b.rebuild(&[], &base_orders, 1);
-        let n1b_ns = {
-            let t_n1b = Instant::now();
-            for _ in 0..iters {
+            // N1b: K buys at mark 100, one quote placed at mark 101 and cancelled per tick.
+            let base_100 = make_resting(0, Side::Buy, 1, 90, 100, ft, &ZeroFeeModel);
+            let q_101 = make_resting(0, Side::Buy, 1, 90, 101, ft, &ZeroFeeModel);
+            let base_orders = vec![base_100; k];
+            let mut c_n1b =
+                IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+            c_n1b.rebuild(&[], &base_orders, 1);
+            let n1b_ns = fastest_batch_ns(&mut || {
                 c_n1b.apply_order(&q_101).unwrap();
                 c_n1b.remove_order(&q_101).unwrap();
-            }
-            t_n1b.elapsed().as_nanos() as f64 / (iters as f64)
-        };
+            });
 
-        // N2: K Spot sells at mark 100; apply X@100, on_fill(X, Some(X'@101), 1), remove X'.
-        let spot_100 = RestingOrderExposure {
-            instrument_id: InstrumentId(0),
-            kind: InstrumentKind::Spot,
-            side: Side::Sell,
-            qty_lots: 2,
-            limit_price_ticks: 90,
-            mark_price_ticks: 100,
-            index_price_ticks: 100,
-            lot_size: 1,
-            contract_num: 1,
-            contract_den: 1,
-            tick_size: 1,
-            frag_loss_quanta: 0,
-            raw_loss_quanta: 0,
-            res_excluded: false,
-            res_quanta: 0,
-        };
-        let spot_x_prime = RestingOrderExposure {
-            qty_lots: 1,
-            mark_price_ticks: 101,
-            index_price_ticks: 101,
-            ..spot_100
-        };
-        let spot_orders = vec![spot_100; k];
-        let mut c_n2 = IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
-        c_n2.rebuild(&[], &spot_orders, 1);
-        let n2_ns = {
-            let t_n2 = Instant::now();
-            for _ in 0..iters {
+            // N2: K Spot sells at mark 100; apply X@100, on_fill(X, Some(X'@101), 1), remove X'.
+            let spot_100 = RestingOrderExposure {
+                instrument_id: InstrumentId(0),
+                kind: InstrumentKind::Spot,
+                side: Side::Sell,
+                qty_lots: 2,
+                limit_price_ticks: 90,
+                mark_price_ticks: 100,
+                index_price_ticks: 100,
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                tick_size: 1,
+                frag_loss_quanta: 0,
+                raw_loss_quanta: 0,
+                res_excluded: false,
+                res_quanta: 0,
+            };
+            let spot_x_prime = RestingOrderExposure {
+                qty_lots: 1,
+                mark_price_ticks: 101,
+                index_price_ticks: 101,
+                ..spot_100
+            };
+            let spot_orders = vec![spot_100; k];
+            let mut c_n2 =
+                IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
+            c_n2.rebuild(&[], &spot_orders, 1);
+            let n2_ns = fastest_batch_ns(&mut || {
                 c_n2.apply_order(&spot_100).unwrap();
                 c_n2.on_fill(&spot_100, Some(&spot_x_prime), 1).unwrap();
                 c_n2.remove_order(&spot_x_prime).unwrap();
-            }
-            t_n2.elapsed().as_nanos() as f64 / (iters as f64)
-        };
+            });
 
-        eprintln!("N10-02 K={k}: N1={n1_ns:.1} ns, N1b={n1b_ns:.1} ns, N2={n2_ns:.1} ns");
-        if k == 100 {
-            base_n1_ns = n1_ns;
-            base_n1b_ns = n1b_ns;
-            base_n2_ns = n2_ns;
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            assert!(
+            eprintln!("N10-02 K={k}: N1={n1_ns:.1} ns, N1b={n1b_ns:.1} ns, N2={n2_ns:.1} ns");
+            if k == 100 {
+                base_n1_ns = n1_ns;
+                base_n1b_ns = n1b_ns;
+                base_n2_ns = n2_ns;
+            }
+            check(
                 n1_ns < 25_000.0 && (k < 1_000 || n1_ns < base_n1_ns.max(1.0) * 5.0),
-                "N10-02 N1 at K={k} took {n1_ns:.1} ns (K=100 base={base_n1_ns:.1} ns, expected < 5x and < 25000 ns)"
+                format_args!(
+                    "N10-02 N1 at K={k} took {n1_ns:.1} ns (K=100 base={base_n1_ns:.1} ns, expected < 5x and < 25000 ns)"
+                ),
             );
-            assert!(
+            check(
                 n1b_ns < 25_000.0 && (k < 1_000 || n1b_ns < base_n1b_ns.max(1.0) * 5.0),
-                "N10-02 N1b at K={k} took {n1b_ns:.1} ns (K=100 base={base_n1b_ns:.1} ns, expected < 5x and < 25000 ns)"
+                format_args!(
+                    "N10-02 N1b at K={k} took {n1b_ns:.1} ns (K=100 base={base_n1b_ns:.1} ns, expected < 5x and < 25000 ns)"
+                ),
             );
-            assert!(
+            check(
                 n2_ns < 25_000.0 && (k < 1_000 || n2_ns < base_n2_ns.max(1.0) * 5.0),
-                "N10-02 N2 at K={k} took {n2_ns:.1} ns (K=100 base={base_n2_ns:.1} ns, expected < 5x and < 25000 ns)"
+                format_args!(
+                    "N10-02 N2 at K={k} took {n2_ns:.1} ns (K=100 base={base_n2_ns:.1} ns, expected < 5x and < 25000 ns)"
+                ),
             );
         }
-        let _ = (base_n1_ns, base_n1b_ns, base_n2_ns);
-    }
+    };
+    #[cfg(not(debug_assertions))]
+    TimingGuards::run(|guards| measure(&|ok, message| guards.check(ok, message)));
+    #[cfg(debug_assertions)]
+    measure(&|_, _| {});
 
     // Randomized Spot mixed-mark apply/on_fill/remove parity across 100 seeds.
     let mut rng = 0xDEAD_BEEF_1390_0001_u64;
@@ -4916,7 +4934,6 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
         fresh_truth.reserve_resting_capacity(k + 8);
         let mut ver = 1_u64;
         const NUM_PATTERNS: usize = 21;
-        let mut mins_ns = [u128::MAX; NUM_PATTERNS];
 
         let gen_randruns_marks = |runs_k: usize, seed: u64| -> Vec<u128> {
             let mut runs = vec![Vec::new(); runs_k];
@@ -5174,177 +5191,198 @@ fn issue159_n14_02_bottomup_materialize_asc_desc_scrambled_parity() {
 
         // Round-robin 7 timed samples across all patterns so all share the same noise floor;
         // take min per pattern to eliminate OS scheduling jitter.
-        let _perf_guard = perf_write_guard();
-        for _sample in 0..7_usize {
-            for (pattern, (orders, top_ord)) in pattern_data.iter().enumerate() {
-                ver = ver.wrapping_add(1);
-                perf_cache.rebuild(&[], orders, ver);
-                let t0 = Instant::now();
-                perf_cache.remove_order(top_ord).unwrap();
-                let dt = t0.elapsed().as_nanos();
-                mins_ns[pattern] = mins_ns[pattern].min(dt);
+        TimingGuards::run(|guards| {
+            let mut mins_ns = [u128::MAX; NUM_PATTERNS];
+            let _perf_guard = perf_write_guard();
+            for _sample in 0..7_usize {
+                for (pattern, (orders, top_ord)) in pattern_data.iter().enumerate() {
+                    ver = ver.wrapping_add(1);
+                    perf_cache.rebuild(&[], orders, ver);
+                    let t0 = Instant::now();
+                    perf_cache.remove_order(top_ord).unwrap();
+                    let dt = t0.elapsed().as_nanos();
+                    mins_ns[pattern] = mins_ns[pattern].min(dt);
+                }
             }
-        }
 
-        eprintln!(
-            "N15-02/R16-03/R17-P03/R18-02/R19-P02/R20-04/#193/R22 100k first-top-cancel mins (ns): rw55_distinct={rw55_distinct}, asc={}, desc={}, scrambled={}, random_wide={}, hi43_outlier={}, rw55={}, sawtooth={}, ladder2048={}, near_asc_tail={}, teeth_t2={}, blocks2={}, lowtail65={}, teeth8={}, teeth16={}, long16short48={}, blocksov8={}, long1short32x9={}, disp4={}, randruns_8={}, randruns_16={}, lateabort_74_16={}",
-            mins_ns[0],
-            mins_ns[1],
-            mins_ns[2],
-            mins_ns[3],
-            mins_ns[4],
-            mins_ns[5],
-            mins_ns[6],
-            mins_ns[7],
-            mins_ns[8],
-            mins_ns[9],
-            mins_ns[10],
-            mins_ns[11],
-            mins_ns[12],
-            mins_ns[13],
-            mins_ns[14],
-            mins_ns[15],
-            mins_ns[16],
-            mins_ns[17],
-            mins_ns[18],
-            mins_ns[19],
-            mins_ns[20]
-        );
-        // Loose host-safe absolute ceiling on monotonic `asc` (< 25 ms).
-        assert!(
-            mins_ns[0] < 25_000_000,
-            "asc 100k first-top-cancel exceeded 25 ms ceiling: {} ns",
-            mins_ns[0]
-        );
-        // Host-independent min-of-samples ratio guards against `asc`:
-        // - desc/asc < 1.35: verifies `buf.reverse()` + linear AVL build stays near `asc`.
-        assert!(
-            mins_ns[1].saturating_mul(100) < mins_ns[0].saturating_mul(135),
-            "R19-P02 ratio guard: desc/asc = {} / {} >= 1.35x",
-            mins_ns[1],
-            mins_ns[0]
-        );
-        // - scrambled/asc < 1.70: midway between head (1.42–1.53x) and 29cc7ed indirect sort (2.04–2.20x).
-        assert!(
-            mins_ns[2].saturating_mul(100) < mins_ns[0].saturating_mul(170),
-            "R20-01 ratio guard: scrambled/asc = {} / {} >= 1.70x",
-            mins_ns[2],
-            mins_ns[0]
-        );
-        // - random_wide/asc < 2.20 and random_wide/scrambled < 1.55: keeps 40-bit sparse keys near
-        //   asc and scrambled (29cc7ed is caught reliably by scrambled/asc < 1.70).
-        assert!(
-            mins_ns[3].saturating_mul(100) < mins_ns[0].saturating_mul(220),
-            "R20-01 ratio guard: random_wide/asc = {} / {} >= 2.20x",
-            mins_ns[3],
-            mins_ns[0]
-        );
-        assert!(
-            mins_ns[3].saturating_mul(100) < mins_ns[2].saturating_mul(155),
-            "R20-01 ratio guard: random_wide/scrambled = {} / {} >= 1.55x",
-            mins_ns[3],
-            mins_ns[2]
-        );
-        // - hi43_outlier/asc < 1.80: rejects 29cc7ed and outlier degradation
-        //   (3219be1 is reliably rejected 3/3 by rw55/scrambled < 1.45).
-        assert!(
-            mins_ns[4].saturating_mul(100) < mins_ns[0].saturating_mul(180),
-            "R17-P03/R20-05 ratio guard: hi43_outlier/asc = {} / {} >= 1.80x",
-            mins_ns[4],
-            mins_ns[0]
-        );
-        // - rw55/asc < 1.95 (and rw55/scrambled < 1.45): rejects indirect/quadratic regressions on D=100_000 drifted +/-1 walks (reliably catches 3219be1 3/3).
-        assert!(
-            mins_ns[5].saturating_mul(100) < mins_ns[0].saturating_mul(195),
-            "R19-02 ratio guard: rw55/asc = {} / {} >= 1.95x",
-            mins_ns[5],
-            mins_ns[0]
-        );
-        assert!(
-            mins_ns[5].saturating_mul(100) < mins_ns[2].saturating_mul(145),
-            "R19-02 ratio guard: rw55/scrambled = {} / {} >= 1.45x",
-            mins_ns[5],
-            mins_ns[2]
-        );
-        // - sawtooth/asc < 1.55: rejects 29cc7ed indirect sort (1.87–2.51x) and unbucketed multi-run sorts.
-        assert!(
-            mins_ns[6].saturating_mul(100) < mins_ns[0].saturating_mul(155),
-            "R17-P03 ratio guard: sawtooth/asc = {} / {} >= 1.55x",
-            mins_ns[6],
-            mins_ns[0]
-        );
-        // - ladder2048/asc < 1.55: rejects 29cc7ed indirect sort.
-        assert!(
-            mins_ns[7].saturating_mul(100) < mins_ns[0].saturating_mul(155),
-            "R17-P03 ratio guard: ladder2048/asc = {} / {} >= 1.55x",
-            mins_ns[7],
-            mins_ns[0]
-        );
-        // - near_asc_tail/asc < 1.30: catches #180 (PR #178 indirect sort at ~1.48x) and 29cc7ed (~1.48x).
-        assert!(
-            mins_ns[8].saturating_mul(100) < mins_ns[0].saturating_mul(130),
-            "R18-02/R18-05 ratio guard: near_asc_tail/asc = {} / {} >= 1.30x",
-            mins_ns[8],
-            mins_ns[0]
-        );
-        // - teeth_t2/asc < 1.30: verifies N19-P01 2-way streaming run-merge into AVL beats sample sort.
-        assert!(
-            mins_ns[9].saturating_mul(100) < mins_ns[0].saturating_mul(130),
-            "N19-P01 ratio guard: teeth_t2/asc = {} / {} >= 1.30x",
-            mins_ns[9],
-            mins_ns[0]
-        );
-        // - blocks2/asc < 1.25 (rotate fast path is pinned deterministically in unit tests via rotate_fast_path_hits == 1).
-        assert!(
-            mins_ns[10].saturating_mul(100) < mins_ns[0].saturating_mul(125),
-            "N19-P01 ratio guard: blocks2/asc = {} / {} >= 1.25x",
-            mins_ns[10],
-            mins_ns[0]
-        );
-        // - #193 guards: near-disjoint overlapping blocks, long1+short32x9 (> 256 short keys), and disp4 stay on k-way (< 1.25x asc).
-        for (idx, label) in [
-            (15_usize, "blocksov8"),
-            (16_usize, "long1short32x9"),
-            (17_usize, "disp4"),
-        ] {
-            assert!(
-                mins_ns[idx].saturating_mul(100) < mins_ns[0].saturating_mul(125),
-                "#193 ratio guard: {label}/asc = {} / {} >= 1.25x",
-                mins_ns[idx],
-                mins_ns[0]
+            eprintln!(
+                "N15-02/R16-03/R17-P03/R18-02/R19-P02/R20-04/#193/R22 100k first-top-cancel mins (ns): rw55_distinct={rw55_distinct}, asc={}, desc={}, scrambled={}, random_wide={}, hi43_outlier={}, rw55={}, sawtooth={}, ladder2048={}, near_asc_tail={}, teeth_t2={}, blocks2={}, lowtail65={}, teeth8={}, teeth16={}, long16short48={}, blocksov8={}, long1short32x9={}, disp4={}, randruns_8={}, randruns_16={}, lateabort_74_16={}",
+                mins_ns[0],
+                mins_ns[1],
+                mins_ns[2],
+                mins_ns[3],
+                mins_ns[4],
+                mins_ns[5],
+                mins_ns[6],
+                mins_ns[7],
+                mins_ns[8],
+                mins_ns[9],
+                mins_ns[10],
+                mins_ns[11],
+                mins_ns[12],
+                mins_ns[13],
+                mins_ns[14],
+                mins_ns[15],
+                mins_ns[16],
+                mins_ns[17],
+                mins_ns[18],
+                mins_ns[19],
+                mins_ns[20]
             );
-        }
-        // - lowtail65/asc < 1.30: verifies N19-P01 k-way streaming run-merge into AVL.
-        assert!(
-            mins_ns[11].saturating_mul(100) < mins_ns[0].saturating_mul(130),
-            "N19-P01 ratio guard: lowtail65/asc = {} / {} >= 1.30x",
-            mins_ns[11],
-            mins_ns[0]
-        );
-        // - R20-04: teeth8, teeth16, long16short48 abort k-way early (`kway_merge_aborts == 1`,
-        //   `kway_merge_hits == 0` pinned in `src/incremental.rs` unit tests, catching `mutK17`)
-        //   and stay near scrambled (< 1.15x; on Apple Silicon M4 teeth16/scrambled is ~1.04x-1.05x
-        //   even at baseline with 0 k-way steps).
-        for (idx, label) in [
-            (12_usize, "teeth8"),
-            (13, "teeth16"),
-            (14, "long16short48"),
-            (18, "randruns_8"),
-            (19, "randruns_16"),
-        ] {
-            assert!(
-                mins_ns[idx].saturating_mul(100) < mins_ns[2].saturating_mul(115),
-                "R20-04/R22-01 ratio guard: {label}/scrambled = {} / {} >= 1.15x",
-                mins_ns[idx],
-                mins_ns[2]
+            // Loose host-safe absolute ceiling on monotonic `asc` (< 25 ms).
+            guards.check(
+                mins_ns[0] < 25_000_000,
+                format_args!(
+                    "asc 100k first-top-cancel exceeded 25 ms ceiling: {} ns",
+                    mins_ns[0]
+                ),
             );
-        }
-        assert!(
-            mins_ns[20].saturating_mul(100) < mins_ns[2].saturating_mul(105),
-            "R22-02 ratio guard: lateabort_74_16/scrambled = {} / {} >= 1.05x",
-            mins_ns[20],
-            mins_ns[2]
-        );
+            // Host-independent min-of-samples ratio guards against `asc`:
+            // - desc/asc < 1.35: verifies `buf.reverse()` + linear AVL build stays near `asc`.
+            guards.check(
+                mins_ns[1].saturating_mul(100) < mins_ns[0].saturating_mul(135),
+                format_args!(
+                    "R19-P02 ratio guard: desc/asc = {} / {} >= 1.35x",
+                    mins_ns[1], mins_ns[0]
+                ),
+            );
+            // - scrambled/asc < 1.70: midway between head (1.42–1.53x) and 29cc7ed indirect sort (2.04–2.20x).
+            guards.check(
+                mins_ns[2].saturating_mul(100) < mins_ns[0].saturating_mul(170),
+                format_args!(
+                    "R20-01 ratio guard: scrambled/asc = {} / {} >= 1.70x",
+                    mins_ns[2], mins_ns[0]
+                ),
+            );
+            // - random_wide/asc < 2.20 and random_wide/scrambled < 1.55: keeps 40-bit sparse keys near
+            //   asc and scrambled (29cc7ed is caught reliably by scrambled/asc < 1.70).
+            guards.check(
+                mins_ns[3].saturating_mul(100) < mins_ns[0].saturating_mul(220),
+                format_args!(
+                    "R20-01 ratio guard: random_wide/asc = {} / {} >= 2.20x",
+                    mins_ns[3], mins_ns[0]
+                ),
+            );
+            guards.check(
+                mins_ns[3].saturating_mul(100) < mins_ns[2].saturating_mul(155),
+                format_args!(
+                    "R20-01 ratio guard: random_wide/scrambled = {} / {} >= 1.55x",
+                    mins_ns[3], mins_ns[2]
+                ),
+            );
+            // - hi43_outlier/asc < 1.80: rejects 29cc7ed and outlier degradation
+            //   (3219be1 is reliably rejected 3/3 by rw55/scrambled < 1.45).
+            guards.check(
+                mins_ns[4].saturating_mul(100) < mins_ns[0].saturating_mul(180),
+                format_args!(
+                    "R17-P03/R20-05 ratio guard: hi43_outlier/asc = {} / {} >= 1.80x",
+                    mins_ns[4], mins_ns[0]
+                ),
+            );
+            // - rw55/asc < 1.95 (and rw55/scrambled < 1.45): rejects indirect/quadratic regressions on D=100_000 drifted +/-1 walks (reliably catches 3219be1 3/3).
+            guards.check(
+                mins_ns[5].saturating_mul(100) < mins_ns[0].saturating_mul(195),
+                format_args!(
+                    "R19-02 ratio guard: rw55/asc = {} / {} >= 1.95x",
+                    mins_ns[5], mins_ns[0]
+                ),
+            );
+            guards.check(
+                mins_ns[5].saturating_mul(100) < mins_ns[2].saturating_mul(145),
+                format_args!(
+                    "R19-02 ratio guard: rw55/scrambled = {} / {} >= 1.45x",
+                    mins_ns[5], mins_ns[2]
+                ),
+            );
+            // - sawtooth/asc < 1.55: rejects 29cc7ed indirect sort (1.87–2.51x) and unbucketed multi-run sorts.
+            guards.check(
+                mins_ns[6].saturating_mul(100) < mins_ns[0].saturating_mul(155),
+                format_args!(
+                    "R17-P03 ratio guard: sawtooth/asc = {} / {} >= 1.55x",
+                    mins_ns[6], mins_ns[0]
+                ),
+            );
+            // - ladder2048/asc < 1.55: rejects 29cc7ed indirect sort.
+            guards.check(
+                mins_ns[7].saturating_mul(100) < mins_ns[0].saturating_mul(155),
+                format_args!(
+                    "R17-P03 ratio guard: ladder2048/asc = {} / {} >= 1.55x",
+                    mins_ns[7], mins_ns[0]
+                ),
+            );
+            // - near_asc_tail/asc < 1.30: catches #180 (PR #178 indirect sort at ~1.48x) and 29cc7ed (~1.48x).
+            guards.check(
+                mins_ns[8].saturating_mul(100) < mins_ns[0].saturating_mul(130),
+                format_args!(
+                    "R18-02/R18-05 ratio guard: near_asc_tail/asc = {} / {} >= 1.30x",
+                    mins_ns[8], mins_ns[0]
+                ),
+            );
+            // - teeth_t2/asc < 1.30: verifies N19-P01 2-way streaming run-merge into AVL beats sample sort.
+            guards.check(
+                mins_ns[9].saturating_mul(100) < mins_ns[0].saturating_mul(130),
+                format_args!(
+                    "N19-P01 ratio guard: teeth_t2/asc = {} / {} >= 1.30x",
+                    mins_ns[9], mins_ns[0]
+                ),
+            );
+            // - blocks2/asc < 1.25 (rotate fast path is pinned deterministically in unit tests via rotate_fast_path_hits == 1).
+            guards.check(
+                mins_ns[10].saturating_mul(100) < mins_ns[0].saturating_mul(125),
+                format_args!(
+                    "N19-P01 ratio guard: blocks2/asc = {} / {} >= 1.25x",
+                    mins_ns[10], mins_ns[0]
+                ),
+            );
+            // - #193 guards: near-disjoint overlapping blocks, long1+short32x9 (> 256 short keys), and disp4 stay on k-way (< 1.25x asc).
+            for (idx, label) in [
+                (15_usize, "blocksov8"),
+                (16_usize, "long1short32x9"),
+                (17_usize, "disp4"),
+            ] {
+                guards.check(
+                    mins_ns[idx].saturating_mul(100) < mins_ns[0].saturating_mul(125),
+                    format_args!(
+                        "#193 ratio guard: {label}/asc = {} / {} >= 1.25x",
+                        mins_ns[idx], mins_ns[0]
+                    ),
+                );
+            }
+            // - lowtail65/asc < 1.30: verifies N19-P01 k-way streaming run-merge into AVL.
+            guards.check(
+                mins_ns[11].saturating_mul(100) < mins_ns[0].saturating_mul(130),
+                format_args!(
+                    "N19-P01 ratio guard: lowtail65/asc = {} / {} >= 1.30x",
+                    mins_ns[11], mins_ns[0]
+                ),
+            );
+            // - R20-04: teeth8, teeth16, long16short48 abort k-way early (`kway_merge_aborts == 1`,
+            //   `kway_merge_hits == 0` pinned in `src/incremental.rs` unit tests, catching `mutK17`)
+            //   and stay near scrambled (< 1.15x; on Apple Silicon M4 teeth16/scrambled is ~1.04x-1.05x
+            //   even at baseline with 0 k-way steps).
+            for (idx, label) in [
+                (12_usize, "teeth8"),
+                (13, "teeth16"),
+                (14, "long16short48"),
+                (18, "randruns_8"),
+                (19, "randruns_16"),
+            ] {
+                guards.check(
+                    mins_ns[idx].saturating_mul(100) < mins_ns[2].saturating_mul(115),
+                    format_args!(
+                        "R20-04/R22-01 ratio guard: {label}/scrambled = {} / {} >= 1.15x",
+                        mins_ns[idx], mins_ns[2]
+                    ),
+                );
+            }
+            guards.check(
+                mins_ns[20].saturating_mul(100) < mins_ns[2].saturating_mul(105),
+                format_args!(
+                    "R22-02 ratio guard: lateabort_74_16/scrambled = {} / {} >= 1.05x",
+                    mins_ns[20], mins_ns[2]
+                ),
+            );
+        });
     }
 }
 
@@ -6592,96 +6630,111 @@ fn issue181_n18_p03_target_buckets_boundary_wide_u128_parity() {
             IncrementalAccountCache::new(AccountId(183), sem, ft, tiers.clone()).unwrap();
         perf_cache.reserve_resting_capacity(65_537 + 8);
         let mut ver = 1_u64;
-        const SAMPLES: usize = 15;
-        let mut samples_ns = vec![Vec::with_capacity(SAMPLES); timing_data.len()];
-        let mut pair64_samples = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
-        let mut pair64w_samples = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
-        let _perf_guard = perf_write_guard();
-        for _sample in 0..SAMPLES {
-            for (idx, (_, _, orders, top_ord)) in timing_data.iter().enumerate() {
-                ver = ver.wrapping_add(1);
-                perf_cache.rebuild(&[], orders, ver);
-                let t0 = Instant::now();
-                perf_cache.remove_order(top_ord).unwrap();
-                samples_ns[idx].push(t0.elapsed().as_nanos());
+        TimingGuards::run(|guards| {
+            const SAMPLES: usize = 15;
+            let mut samples_ns = vec![Vec::with_capacity(SAMPLES); timing_data.len()];
+            let mut pair64_samples = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
+            let mut pair64w_samples = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
+            // Only the second of two identical cancels is timed. Otherwise n=8,192 always ran right
+            // after a 65,537-order book had emptied the CPU caches, and n=8,193 right after n=8,192:
+            // on Zen 3 that order alone made 8,192 look up to 1.5x slower.
+            let mut first_cancel_ns =
+                |orders: &[RestingOrderExposure], top_ord: &RestingOrderExposure| -> u128 {
+                    let mut elapsed_ns = 0;
+                    for _ in 0..2 {
+                        ver = ver.wrapping_add(1);
+                        perf_cache.rebuild(&[], orders, ver);
+                        let start = Instant::now();
+                        perf_cache.remove_order(top_ord).unwrap();
+                        elapsed_ns = start.elapsed().as_nanos();
+                    }
+                    elapsed_ns
+                };
+            let _perf_guard = perf_write_guard();
+            for _sample in 0..SAMPLES {
+                for (idx, (_, _, orders, top_ord)) in timing_data.iter().enumerate() {
+                    samples_ns[idx].push(first_cancel_ns(orders, top_ord));
+                }
+                for (p_idx, (_, orders, top_ord)) in pair64_boundary_data.iter().enumerate() {
+                    pair64_samples[p_idx].push(first_cancel_ns(orders, top_ord));
+                }
+                for (p_idx, (_, orders, top_ord)) in pair64w_boundary_data.iter().enumerate() {
+                    pair64w_samples[p_idx].push(first_cancel_ns(orders, top_ord));
+                }
             }
-            for (p_idx, (_, orders, top_ord)) in pair64_boundary_data.iter().enumerate() {
-                ver = ver.wrapping_add(1);
-                perf_cache.rebuild(&[], orders, ver);
-                let t_p64 = Instant::now();
-                perf_cache.remove_order(top_ord).unwrap();
-                pair64_samples[p_idx].push(t_p64.elapsed().as_nanos());
-            }
-            for (p_idx, (_, orders, top_ord)) in pair64w_boundary_data.iter().enumerate() {
-                ver = ver.wrapping_add(1);
-                perf_cache.rebuild(&[], orders, ver);
-                let t_p64w = Instant::now();
-                perf_cache.remove_order(top_ord).unwrap();
-                pair64w_samples[p_idx].push(t_p64w.elapsed().as_nanos());
-            }
-        }
-        drop(_perf_guard);
-        let medians_ns: Vec<u128> = samples_ns
-            .into_iter()
-            .map(|mut v| {
-                v.sort_unstable();
-                v[SAMPLES / 2]
-            })
-            .collect();
-        pair64_samples[0].sort_unstable();
-        pair64_samples[1].sort_unstable();
-        let p64_lo = pair64_samples[0][SAMPLES / 2];
-        let p64_hi = pair64_samples[1][SAMPLES / 2];
-        pair64w_samples[0].sort_unstable();
-        pair64w_samples[1].sort_unstable();
-        let p64w_lo = pair64w_samples[0][SAMPLES / 2];
-        let p64w_hi = pair64w_samples[1][SAMPLES / 2];
+            drop(_perf_guard);
+            let medians_ns: Vec<u128> = samples_ns
+                .into_iter()
+                .map(|mut v| {
+                    v.sort_unstable();
+                    v[SAMPLES / 2]
+                })
+                .collect();
+            pair64_samples[0].sort_unstable();
+            pair64_samples[1].sort_unstable();
+            let p64_lo = pair64_samples[0][SAMPLES / 2];
+            let p64_hi = pair64_samples[1][SAMPLES / 2];
+            pair64w_samples[0].sort_unstable();
+            pair64w_samples[1].sort_unstable();
+            let p64w_lo = pair64w_samples[0][SAMPLES / 2];
+            let p64w_hi = pair64w_samples[1][SAMPLES / 2];
 
-        for pair_idx in 0..(timing_data.len() / 2) {
-            let i0 = pair_idx * 2;
-            let i1 = i0 + 1;
-            let (shape, n_lo, _, _) = timing_data[i0];
-            let (_, n_hi, _, _) = timing_data[i1];
-            let t_lo = medians_ns[i0];
-            let t_hi = medians_ns[i1];
-            let fwd_pct = (t_hi * 1000) / t_lo.max(1);
-            let rev_pct = (t_lo * 1000) / t_hi.max(1);
+            for pair_idx in 0..(timing_data.len() / 2) {
+                let i0 = pair_idx * 2;
+                let i1 = i0 + 1;
+                let (shape, n_lo, _, _) = timing_data[i0];
+                let (_, n_hi, _, _) = timing_data[i1];
+                let t_lo = medians_ns[i0];
+                let t_hi = medians_ns[i1];
+                let fwd_pct = (t_hi * 1000) / t_lo.max(1);
+                let rev_pct = (t_lo * 1000) / t_hi.max(1);
+                eprintln!(
+                    "R20-02/R20-03/R21-04 boundary shape={shape} {n_lo}->{n_hi}: med_lo={t_lo} ns, med_hi={t_hi} ns, fwd={:.3}x, inv={:.3}x",
+                    fwd_pct as f64 / 1000.0,
+                    rev_pct as f64 / 1000.0
+                );
+                guards.check(
+                    t_hi.saturating_mul(100) < t_lo.saturating_mul(125),
+                    format_args!(
+                        "R20-02/R20-03 forward cliff at shape={shape} {n_lo}->{n_hi}: t({n_hi})={t_hi} ns vs t({n_lo})={t_lo} ns"
+                    ),
+                );
+                guards.check(
+                    t_lo.saturating_mul(100) < t_hi.saturating_mul(125),
+                    format_args!(
+                        "R20-03/R21-04 inverted cliff at shape={shape} {n_lo}->{n_hi}: t({n_lo})={t_lo} ns vs t({n_hi})={t_hi} ns"
+                    ),
+                );
+            }
             eprintln!(
-                "R20-02/R20-03/R21-04 boundary shape={shape} {n_lo}->{n_hi}: med_lo={t_lo} ns, med_hi={t_hi} ns, fwd={:.3}x, inv={:.3}x",
-                fwd_pct as f64 / 1000.0,
-                rev_pct as f64 / 1000.0
+                "R21-N01 boundary shape=pair64 65536->65537: med_lo={p64_lo} ns, med_hi={p64_hi} ns, fwd={:.3}x, inv={:.3}x",
+                ((p64_hi * 1000) / p64_lo.max(1)) as f64 / 1000.0,
+                ((p64_lo * 1000) / p64_hi.max(1)) as f64 / 1000.0
             );
-            assert!(
-                t_hi.saturating_mul(100) < t_lo.saturating_mul(125),
-                "R20-02/R20-03 forward cliff at shape={shape} {n_lo}->{n_hi}: t({n_hi})={t_hi} ns vs t({n_lo})={t_lo} ns"
+            guards.check(
+                p64_hi.saturating_mul(100) < p64_lo.saturating_mul(115),
+                format_args!(
+                    "R21-N01 forward cliff at shape=pair64 65536->65537: t(65537)={p64_hi} ns vs t(65536)={p64_lo} ns"
+                ),
             );
-            assert!(
-                t_lo.saturating_mul(100) < t_hi.saturating_mul(125),
-                "R20-03/R21-04 inverted cliff at shape={shape} {n_lo}->{n_hi}: t({n_lo})={t_lo} ns vs t({n_hi})={t_hi} ns"
+            guards.check(
+                p64_lo.saturating_mul(100) < p64_hi.saturating_mul(125),
+                format_args!(
+                    "R21-N01 inverted cliff at shape=pair64 65536->65537: t(65536)={p64_lo} ns vs t(65537)={p64_hi} ns"
+                ),
             );
-        }
-        eprintln!(
-            "R21-N01 boundary shape=pair64 65536->65537: med_lo={p64_lo} ns, med_hi={p64_hi} ns, fwd={:.3}x, inv={:.3}x",
-            ((p64_hi * 1000) / p64_lo.max(1)) as f64 / 1000.0,
-            ((p64_lo * 1000) / p64_hi.max(1)) as f64 / 1000.0
-        );
-        assert!(
-            p64_hi.saturating_mul(100) < p64_lo.saturating_mul(115),
-            "R21-N01 forward cliff at shape=pair64 65536->65537: t(65537)={p64_hi} ns vs t(65536)={p64_lo} ns"
-        );
-        assert!(
-            p64_lo.saturating_mul(100) < p64_hi.saturating_mul(125),
-            "R21-N01 inverted cliff at shape=pair64 65536->65537: t(65536)={p64_lo} ns vs t(65537)={p64_hi} ns"
-        );
-        eprintln!(
-            "R22-P04 boundary shape=pair64w 65536->65537: med_lo={p64w_lo} ns, med_hi={p64w_hi} ns, fwd={:.3}x, inv={:.3}x",
-            ((p64w_hi * 1000) / p64w_lo.max(1)) as f64 / 1000.0,
-            ((p64w_lo * 1000) / p64w_hi.max(1)) as f64 / 1000.0
-        );
-        assert!(
-            p64w_hi.saturating_mul(100) < p64w_lo.saturating_mul(125),
-            "R22-P04 forward cliff at shape=pair64w 65536->65537: t(65537)={p64w_hi} ns vs t(65536)={p64w_lo} ns"
-        );
+            eprintln!(
+                "R22-P04 boundary shape=pair64w 65536->65537: med_lo={p64w_lo} ns, med_hi={p64w_hi} ns, fwd={:.3}x, inv={:.3}x",
+                ((p64w_hi * 1000) / p64w_lo.max(1)) as f64 / 1000.0,
+                ((p64w_lo * 1000) / p64w_hi.max(1)) as f64 / 1000.0
+            );
+            guards.check(
+                p64w_hi.saturating_mul(100) < p64w_lo.saturating_mul(125),
+                format_args!(
+                    "R22-P04 forward cliff at shape=pair64w 65536->65537: t(65537)={p64w_hi} ns vs t(65536)={p64w_lo} ns"
+                ),
+            );
+        });
     }
     #[cfg(debug_assertions)]
     {

@@ -7,6 +7,10 @@
 
 use std::time::Instant;
 
+mod common;
+#[cfg(not(debug_assertions))]
+use common::TimingGuards;
+
 use risk_rs::{
     AccountId, FeeTreatment, FillSubsetSemantics, IncrementalAccountCache, InstrumentId,
     InstrumentKind, LinearMarginTier, LinearTierTable, MarginOracle, MarginQuery, MarginRsOracle,
@@ -733,28 +737,38 @@ fn issue79_and_80_zero_alloc_warm_calls_and_perf_delta() {
         (min_t, min_o)
     };
 
-    let (t_u128, o_u128) = bench_pair(1_000_000_000, &q_u128);
-    let (t_split, o_split) = bench_pair(10_000_000_000, &q_split);
-    let (t_wide, o_wide) = bench_pair(1_000_000_000_000, &q_wide);
+    let measure = || {
+        let times = [
+            ("u128", bench_pair(1_000_000_000, &q_u128)),
+            ("split", bench_pair(10_000_000_000, &q_split)),
+            ("wide", bench_pair(1_000_000_000_000, &q_wide)),
+        ];
+        for (path, (table_ns, oracle_ns)) in times {
+            eprintln!("[#79] {path}: LinearTierTable={table_ns:.1}ns, Oracle={oracle_ns:.1}ns");
+        }
+        times
+    };
 
-    eprintln!(
-        "[#79] u128: LinearTierTable={t_u128:.1}ns, Oracle={o_u128:.1}ns | split: Table={t_split:.1}ns, Oracle={o_split:.1}ns | wide: Table={t_wide:.1}ns, Oracle={o_wide:.1}ns"
-    );
-
+    // Before #79 the split and wide paths took 29x to 42x the table (~2.7 us). The table does the
+    // same wide division on the same CPU, so the ratio moves little between CPUs: 2.1x..2.3x,
+    // 1.5x..1.8x, and 2.8x..5.9x on arm64, Alder Lake, and Zen 3. The absolute ceiling covers a
+    // slowdown that both share.
     #[cfg(not(debug_assertions))]
-    {
-        // In release mode, oracle wide/split must no longer be 29x-42x slower (~2.7us).
-        assert!(
-            o_u128 < 400.0,
-            "u128 path too slow in release: {o_u128:.1}ns"
-        );
-        assert!(
-            o_split < 600.0,
-            "split path too slow in release: {o_split:.1}ns"
-        );
-        assert!(
-            o_wide < 800.0,
-            "wide path too slow in release: {o_wide:.1}ns"
-        );
-    }
+    TimingGuards::run(|guards| {
+        for ((path, (table_ns, oracle_ns)), max_ratio) in measure().into_iter().zip([4.0, 4.0, 8.0])
+        {
+            guards.check(
+                oracle_ns < max_ratio * table_ns,
+                format_args!(
+                    "{path}: oracle {oracle_ns:.1} ns >= {max_ratio}x table {table_ns:.1} ns"
+                ),
+            );
+            guards.check(
+                oracle_ns < 2_000.0,
+                format_args!("{path}: oracle {oracle_ns:.1} ns >= 2000 ns"),
+            );
+        }
+    });
+    #[cfg(debug_assertions)]
+    measure();
 }
