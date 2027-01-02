@@ -9,10 +9,17 @@
 
 mod config;
 mod engine;
+mod exposure_query;
 mod gate;
 mod gate_eval;
 mod gate_lifecycle;
+mod gate_pools;
+mod isolated;
+mod leverage;
+mod open_interest;
+mod open_order_class;
 mod pending_ledger;
+mod pools;
 mod slot_table;
 mod tokens;
 
@@ -21,6 +28,12 @@ mod tests;
 
 pub use config::AdmissionGateConfig;
 pub use engine::AdmissionEngine;
+pub use exposure_query::ExposureAddingOrder;
 pub use gate::AdmissionGate;
 pub use gate_lifecycle::CommitOutcome;
+pub use isolated::BucketMargin;
+pub use open_interest::{
+    AccountOpenInterestCapacity, OpenInterestBook, OpenInterestConfig, OpenInterestData,
+    OpenInterestSource, OpenInterestUnit, OpenInterestUsage,
+};
 pub use tokens::{AdmissionHold, HoldToken, PrivilegedCap, ReplayToken};

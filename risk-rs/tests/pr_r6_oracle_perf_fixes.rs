@@ -291,6 +291,7 @@ fn issue79_r4p03_exact_parity_with_linear_tier_table_and_wide_multilimb() {
                     positions: &pos,
                     resting_orders: &[],
                     candidate: None,
+                    ..MarginQuery::default()
                 })
                 .unwrap();
             assert_eq!(
@@ -368,6 +369,7 @@ fn issue79_r4p03_exact_parity_with_linear_tier_table_and_wide_multilimb() {
                 positions: &pos,
                 resting_orders: &[],
                 candidate: None,
+                ..MarginQuery::default()
             })
             .unwrap();
         assert_eq!(
@@ -397,6 +399,7 @@ fn issue79_r4p03_exact_parity_with_linear_tier_table_and_wide_multilimb() {
                 positions: &overflow_pos,
                 resting_orders: &[],
                 candidate: None,
+                ..MarginQuery::default()
             })
             .unwrap_err(),
         RiskError::ArithmeticOverflow
@@ -430,6 +433,8 @@ fn issue79_r4p03_exact_parity_with_linear_tier_table_and_wide_multilimb() {
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     let (_, _, req_cache) = cache
         .evaluate_candidate(
@@ -467,6 +472,7 @@ fn issue79_r4p03_exact_parity_with_linear_tier_table_and_wide_multilimb() {
             positions: &p_wide,
             resting_orders: &[cand_rest],
             candidate: Some(&cand),
+            ..MarginQuery::default()
         })
         .unwrap();
     assert_eq!(req_cache, oracle_res.required_with_orders);
@@ -493,6 +499,7 @@ fn issue80_r4p04_slot_map_o1_clear_after_50k_positions_and_no_stale_collisions()
         positions: &base_17,
         resting_orders: &[],
         candidate: None,
+        ..MarginQuery::default()
     };
 
     // Warm up baseline.
@@ -519,6 +526,7 @@ fn issue80_r4p04_slot_map_o1_clear_after_50k_positions_and_no_stale_collisions()
             positions: &big_50k,
             resting_orders: &[],
             candidate: None,
+            ..MarginQuery::default()
         })
         .unwrap();
     let fresh_big_res = fresh_oracle
@@ -529,6 +537,7 @@ fn issue80_r4p04_slot_map_o1_clear_after_50k_positions_and_no_stale_collisions()
             positions: &big_50k,
             resting_orders: &[],
             candidate: None,
+            ..MarginQuery::default()
         })
         .unwrap();
     assert_eq!(big_res, fresh_big_res);
@@ -597,6 +606,7 @@ fn issue80_r4p04_slot_map_o1_clear_after_50k_positions_and_no_stale_collisions()
             positions: &positions,
             resting_orders: &orders,
             candidate: None,
+            ..MarginQuery::default()
         };
         assert_eq!(
             oracle.evaluate_margin(&q).unwrap(),
@@ -645,6 +655,7 @@ fn issue79_and_80_zero_alloc_warm_calls_and_perf_delta() {
         positions: &p_u128,
         resting_orders: &[],
         candidate: None,
+        ..MarginQuery::default()
     };
     let q_split = MarginQuery {
         positions: &p_split,

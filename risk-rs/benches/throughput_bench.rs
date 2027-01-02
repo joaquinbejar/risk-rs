@@ -224,6 +224,8 @@ fn perp_order(inst: u64, side: Side, qty: u64, px: u128) -> NewOrderInput {
         index_price_ticks: px,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -709,6 +711,7 @@ fn build_realistic_hierarchy() -> (HierarchicalGate, ScopeOrderLedger) {
             max_gross_notional: Some(10_u128.pow(15)),
             max_net_notional: Some(10_u128.pow(15)),
             max_leverage_bps: None,
+            open_order_limit: None,
         },
         ..ScopeLimits::default()
     };
@@ -1799,6 +1802,7 @@ fn main() {
                         max_gross_notional: Some(10_u128.pow(15)),
                         max_net_notional: Some(10_u128.pow(15)),
                         max_leverage_bps: Some(100_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -1814,6 +1818,7 @@ fn main() {
                         max_gross_notional: Some(10_u128.pow(12)),
                         max_net_notional: Some(10_u128.pow(12)),
                         max_leverage_bps: Some(50_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -1954,6 +1959,7 @@ fn main() {
                 max_gross_notional: Some(10_u128.pow(15)),
                 max_net_notional: Some(10_u128.pow(15)),
                 max_leverage_bps: None,
+                open_order_limit: None,
             },
             ..ScopeLimits::default()
         };
@@ -2440,6 +2446,7 @@ fn main() {
             positions: &positions,
             resting_orders: &resting,
             candidate: None,
+            ..MarginQuery::default()
         };
         rows.push(measure_custom(
             "margin_rs_oracle_wide_64p_64r_5tier_18dp",

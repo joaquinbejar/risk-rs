@@ -10,7 +10,7 @@ readme = "../README.md"
 documentation = "https://docs.rs/risk-ffi"
 keywords.workspace = true
 categories.workspace = true
-description = "Stable C11 ABI (0.1) bindings for risk-core deterministic integer risk engine"
+description = "Stable C11 ABI (0.2) bindings for risk-core deterministic integer risk engine"
 
 [lib]
 name = "risk_ffi"

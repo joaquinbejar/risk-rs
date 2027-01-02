@@ -1,4 +1,4 @@
-//! C11 ABI (`0.1`) `#[repr(C)]` POD types, discriminant constants, and explicit converters.
+//! C11 ABI (`0.2`) `#[repr(C)]` POD types, discriminant constants, and explicit converters.
 //!
 //! No `risk-core` structs are reinterpreted zero-copy; every struct here has an explicit
 //! C11-compatible layout with zero implicit padding and validated discriminants.
@@ -13,13 +13,13 @@ use crate::error::{
 };
 use crate::guard::{check_struct_size, decode_slice};
 
-/// C ABI major version (`0` for pre-1.0 ABI `0.1`).
+/// C ABI major version (`0` for pre-1.0 ABI `0.2`).
 pub const RISK_ABI_MAJOR: u32 = 0;
 
-/// C ABI minor version (`1` for pre-1.0 ABI `0.1`).
-pub const RISK_ABI_MINOR: u32 = 1;
+/// C ABI minor version (`2` for pre-1.0 ABI `0.2`).
+pub const RISK_ABI_MINOR: u32 = 2;
 
-/// C ABI patch version (`0` for `0.1.0`).
+/// C ABI patch version (`0` for `0.2.0`).
 pub const RISK_ABI_PATCH: u32 = 0;
 
 /// Maximum number of actions emitted by a single `risk_monitor_*` call.
@@ -37,7 +37,7 @@ pub struct risk_abi_version_t {
     pub minor: u32,
     /// ABI patch version.
     pub patch: u32,
-    /// Reserved capability bitmask (`0` in ABI `0.1`).
+    /// Reserved capability bitmask (`0` in ABI `0.2`).
     pub feature_flags: u32,
 }
 
@@ -236,7 +236,7 @@ pub const RISK_ALERT_REJECT_BURST: risk_alert_code_t = 4;
 /// Heartbeat deadman timeout breached (`"DEADMAN_TIMEOUT"`).
 pub const RISK_ALERT_DEADMAN_TIMEOUT: risk_alert_code_t = 5;
 
-/// Domain rejection reason (`0 = NONE`, `1..=26` mapping 1:1 to `RejectReason`).
+/// Domain rejection reason (`0 = NONE`, any other value maps 1:1 to `RejectReason`).
 pub type risk_reject_reason_t = u32;
 /// Order approved (no rejection).
 pub const RISK_REJECT_NONE: risk_reject_reason_t = 0;
@@ -292,6 +292,60 @@ pub const RISK_REJECT_FEE_UNCERTIFIED: risk_reject_reason_t = 24;
 pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 /// `RejectReason::InstrumentRestricted`.
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
+/// `RejectReason::LeverageAboveMaximum`.
+pub const RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM: risk_reject_reason_t = 27;
+/// `RejectReason::InstrumentPoolUnassigned`.
+pub const RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED: risk_reject_reason_t = 29;
+/// `RejectReason::PoolValuationMissing`.
+pub const RISK_REJECT_POOL_VALUATION_MISSING: risk_reject_reason_t = 30;
+/// `RejectReason::CollateralPoolMismatch`.
+pub const RISK_REJECT_COLLATERAL_POOL_MISMATCH: risk_reject_reason_t = 31;
+/// `RejectReason::ActionQuotaExceeded`.
+pub const RISK_REJECT_ACTION_QUOTA_EXCEEDED: risk_reject_reason_t = 35;
+/// `RejectReason::OpenOrderLimitExceeded`.
+pub const RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED: risk_reject_reason_t = 36;
+/// `RejectReason::ProtectiveOrderLimitExceeded`.
+pub const RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED: risk_reject_reason_t = 37;
+/// `RejectReason::OraclePriceMissing`.
+pub const RISK_REJECT_ORACLE_PRICE_MISSING: risk_reject_reason_t = 38;
+/// `RejectReason::MarkPriceMissing`.
+pub const RISK_REJECT_MARK_PRICE_MISSING: risk_reject_reason_t = 39;
+/// `RejectReason::LookAheadOraclePrice`.
+pub const RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE: risk_reject_reason_t = 40;
+/// `RejectReason::LookAheadMarkPrice`.
+pub const RISK_REJECT_LOOK_AHEAD_MARK_PRICE: risk_reject_reason_t = 41;
+/// `RejectReason::StaleOraclePrice`.
+pub const RISK_REJECT_STALE_ORACLE_PRICE: risk_reject_reason_t = 42;
+/// `RejectReason::StaleMarkPrice`.
+pub const RISK_REJECT_STALE_MARK_PRICE: risk_reject_reason_t = 43;
+/// `RejectReason::MarkOracleBandExceeded`.
+pub const RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED: risk_reject_reason_t = 44;
+/// `RejectReason::OracleBandExceeded`.
+pub const RISK_REJECT_ORACLE_BAND_EXCEEDED: risk_reject_reason_t = 45;
+/// `RejectReason::MarkBandExceeded`.
+pub const RISK_REJECT_MARK_BAND_EXCEEDED: risk_reject_reason_t = 46;
+/// `RejectReason::ReduceOnlySessionClosed`.
+pub const RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED: risk_reject_reason_t = 48;
+/// `RejectReason::ReduceOnlyVenueNotice`.
+pub const RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE: risk_reject_reason_t = 49;
+/// `RejectReason::ReduceOnlyRulesExpired`.
+pub const RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED: risk_reject_reason_t = 50;
+/// `RejectReason::ReduceOnlyHostDefined`.
+pub const RISK_REJECT_REDUCE_ONLY_HOST_DEFINED: risk_reject_reason_t = 51;
+/// `RejectReason::OpenInterestCapExceeded`.
+pub const RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED: risk_reject_reason_t = 54;
+/// `RejectReason::OpenInterestDataUnavailable`.
+pub const RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE: risk_reject_reason_t = 55;
+/// `RejectReason::OpenInterestDataFromFuture`.
+pub const RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE: risk_reject_reason_t = 56;
+/// `RejectReason::MarginModeInUse`.
+pub const RISK_REJECT_MARGIN_MODE_IN_USE: risk_reject_reason_t = 57;
+/// `RejectReason::MarginModeUnsupported`.
+pub const RISK_REJECT_MARGIN_MODE_UNSUPPORTED: risk_reject_reason_t = 58;
+/// `RejectReason::IsolatedWithdrawalNotAllowed`.
+pub const RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED: risk_reject_reason_t = 59;
+/// `RejectReason::IsolatedMarginInsufficient`.
+pub const RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT: risk_reject_reason_t = 60;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -427,6 +481,59 @@ pub struct risk_scope_aggregate_thresholds_t {
     pub max_gross_notional: risk_u128_t,
     /// Maximum absolute net notional across all positions in this scope.
     pub max_net_notional: risk_u128_t,
+    /// `1` if the `open_order_limit` group is set.
+    pub has_open_order_limit: u8,
+    /// `1` if `protective_order_threshold` is set (requires `has_open_order_limit`).
+    pub has_protective_order_threshold: u8,
+    /// Explicit zero padding.
+    pub _pad2: [u8; 2],
+    /// Open order limit, usually from `risk_open_order_limit_at`.
+    pub open_order_limit: u32,
+    /// Number of open orders from which reduce-only and trigger orders are rejected.
+    pub protective_order_threshold: u32,
+    /// Slots kept free for reduce-only and trigger orders (`0` turns this off).
+    pub reserved_protective_slots: u32,
+}
+
+/// Limits on the oracle and mark prices inside `risk_scope_limits_t`.
+///
+/// Bands are in basis points (`< 10_000`). The adverse side is a buy above the reference or a
+/// sell below it; the passive side is the opposite. A zeroed struct sets no limit.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_reference_price_limits_t {
+    /// `1` if `oracle_adverse_bps` is set.
+    pub has_oracle_adverse_bps: u8,
+    /// `1` if `oracle_passive_bps` is set.
+    pub has_oracle_passive_bps: u8,
+    /// `1` if `mark_adverse_bps` is set.
+    pub has_mark_adverse_bps: u8,
+    /// `1` if `mark_passive_bps` is set.
+    pub has_mark_passive_bps: u8,
+    /// `1` if `mark_oracle_band_bps` is set.
+    pub has_mark_oracle_band_bps: u8,
+    /// `1` if `max_oracle_age_ns` is set.
+    pub has_max_oracle_age_ns: u8,
+    /// `1` if `max_mark_age_ns` is set.
+    pub has_max_mark_age_ns: u8,
+    /// Explicit zero padding.
+    pub _pad: u8,
+    /// Order against oracle, adverse side.
+    pub oracle_adverse_bps: u32,
+    /// Order against oracle, passive side.
+    pub oracle_passive_bps: u32,
+    /// Order against mark, adverse side.
+    pub mark_adverse_bps: u32,
+    /// Order against mark, passive side.
+    pub mark_passive_bps: u32,
+    /// Mark against oracle, measured on the oracle price.
+    pub mark_oracle_band_bps: u32,
+    /// Explicit zero padding.
+    pub _pad2: u32,
+    /// Maximum age of the oracle price in nanoseconds.
+    pub max_oracle_age_ns: u64,
+    /// Maximum age of the mark price in nanoseconds.
+    pub max_mark_age_ns: u64,
 }
 
 /// Per-scope limits assignable to any level of `HierarchicalGate` or `AdmissionGate`.
@@ -469,6 +576,8 @@ pub struct risk_scope_limits_t {
     pub max_order_notional: risk_u128_t,
     /// Scope-aggregated thresholds.
     pub aggregates: risk_scope_aggregate_thresholds_t,
+    /// Separate limits against the oracle and mark prices.
+    pub reference_prices: risk_reference_price_limits_t,
 }
 
 /// Incoming new order evaluated by `HierarchicalGate` and `AdmissionGate`.
@@ -483,8 +592,12 @@ pub struct risk_new_order_input_t {
     pub side: risk_side_t,
     /// `1` if cancelling an existing resting order, `0` otherwise.
     pub is_cancel: u8,
+    /// `1` if the order carries the reduce-only flag of the venue.
+    pub reduce_only: u8,
+    /// `1` if the order is a trigger (stop or take profit) order.
+    pub trigger: u8,
     /// Explicit zero padding.
-    pub _pad: [u8; 3],
+    pub _pad: u8,
     /// Target instrument identifier.
     pub instrument_id: u64,
     /// Order quantity in integer lots.
@@ -517,6 +630,26 @@ pub struct risk_order_shape_t {
     pub qty_lots: u64,
     /// Limit price in ticks.
     pub limit_price_ticks: risk_u128_t,
+    /// `1` if the order carries the reduce-only flag of the venue.
+    pub reduce_only: u8,
+    /// `1` if the order is a trigger (stop or take profit) order.
+    pub trigger: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 6],
+}
+
+/// Price with its own timestamp, optional inside `risk_reference_quote_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_timed_price_t {
+    /// `1` if the price is present. `0` means no price, and the other fields are ignored.
+    pub is_present: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 7],
+    /// Time of the price in nanoseconds.
+    pub timestamp_ns: u64,
+    /// Price in ticks.
+    pub price_ticks: risk_u128_t,
 }
 
 /// Freshness-tagged market reference quote.
@@ -541,8 +674,12 @@ pub struct risk_reference_quote_t {
     pub best_bid_ticks: risk_u128_t,
     /// Optional best ask in ticks.
     pub best_ask_ticks: risk_u128_t,
-    /// Quote timestamp in nanoseconds.
+    /// Timestamp in nanoseconds of the index, mark, bid, and ask fields above.
     pub timestamp_ns: u64,
+    /// Oracle price with its own timestamp, used only by `reference_prices` limits.
+    pub oracle_price: risk_timed_price_t,
+    /// Mark price with its own timestamp, used only by `reference_prices` limits.
+    pub mark_price: risk_timed_price_t,
 }
 
 /// Fixed-layout array element representing one scope's host exposure snapshot.
@@ -615,6 +752,58 @@ pub struct risk_account_snapshot_t {
     pub positions: *const risk_position_entry_t,
     /// Number of elements in `positions`.
     pub positions_len: usize,
+    /// Collateral pool of these figures and positions (`0` is the default pool). An order on an
+    /// instrument of another pool is rejected.
+    pub pool_id: u64,
+    /// Instruments in an isolated margin mode (may be `NULL` iff `isolated_len == 0`). The
+    /// figures and `positions` above must not include them. Without the row of an isolated
+    /// instrument, its orders are rejected.
+    pub isolated: *const risk_isolated_margin_t,
+    /// Number of elements in `isolated`.
+    pub isolated_len: usize,
+}
+
+/// Fixed-layout array element: balance and position of an instrument in an isolated margin mode.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_isolated_margin_t {
+    /// Instrument identifier.
+    pub instrument_id: u64,
+    /// `1` if `position` is present, `0` without an open position.
+    pub has_position: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 7],
+    /// Assigned margin plus unrealized profit and loss, in cash quanta of the pool.
+    pub collateral_quanta: risk_i128_t,
+    /// Open position on `instrument_id`.
+    pub position: risk_position_entry_t,
+}
+
+/// Collateral pool registered with `risk_admission_gate_register_pool`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_collateral_pool_t {
+    /// Caller-populated `sizeof(risk_collateral_pool_t)`.
+    pub struct_size: u32,
+    /// Explicit zero padding.
+    pub _pad: u32,
+    /// Pool identifier (not `0`, the default pool).
+    pub pool_id: u64,
+    /// Collateral asset of the pool.
+    pub asset_id: u64,
+    /// Cash quantum of the pool (`>= 1`).
+    pub cash_quantum: risk_u128_t,
+}
+
+/// Fixed-layout array element: position of one account on the instrument of
+/// `risk_admission_gate_change_instrument_pool` or `risk_admission_gate_exposure_adding_orders`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_account_position_t {
+    /// Account identifier.
+    pub account_id: u64,
+    /// Signed position in lots.
+    pub position_lots: i64,
 }
 
 /// Fixed-layout array element representing one progressive linear margin tier.
@@ -627,6 +816,46 @@ pub struct risk_linear_tier_t {
     pub im_bps: u32,
     /// Maintenance margin rate in basis points (`<= im_bps`).
     pub mm_bps: u32,
+}
+
+/// Fixed-layout array element representing one progressive margin tier with exact rates.
+///
+/// Each rate is a fraction with `0 < num <= den`; it does not need to be in lowest terms.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_rational_tier_t {
+    /// Lower notional bound in cash quanta (`tiers[0].floor_notional` must be `0`).
+    pub floor_notional: risk_u128_t,
+    /// Numerator of the initial margin rate.
+    pub im_num: u64,
+    /// Denominator of the initial margin rate.
+    pub im_den: u64,
+    /// Numerator of the maintenance margin rate.
+    pub mm_num: u64,
+    /// Denominator of the maintenance margin rate.
+    pub mm_den: u64,
+}
+
+/// Leverage as an exact fraction `num / den` of at least `1`, so `2.5` is `5 / 2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_leverage_t {
+    /// Numerator.
+    pub num: u64,
+    /// Denominator.
+    pub den: u64,
+}
+
+/// Leverage that one account chose for one instrument.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_account_leverage_t {
+    /// Account that chose the leverage.
+    pub account_id: u64,
+    /// Instrument it applies to.
+    pub instrument_id: u64,
+    /// Chosen leverage.
+    pub leverage: risk_leverage_t,
 }
 
 /// Concrete fee schedule configuration for `risk_admission_gate_*`.
@@ -1007,6 +1236,71 @@ pub(crate) fn decode_new_order(o: &risk_new_order_input_t) -> Result<NewOrderInp
         index_price_ticks: o.index_price_ticks.to_u128(),
         tick_size: o.tick_size.to_u128(),
         is_cancel: decode_bool(o.is_cancel)?,
+        reduce_only: decode_bool(o.reduce_only)?,
+        trigger: decode_bool(o.trigger)?,
+    })
+}
+
+/// Decodes `risk_order_shape_t` into [`OrderShape`].
+#[inline]
+pub(crate) fn decode_order_shape(s: &risk_order_shape_t) -> Result<OrderShape, risk_status_t> {
+    check_struct_size::<risk_order_shape_t>(s.struct_size)?;
+    Ok(OrderShape {
+        side: decode_side(s.side)?,
+        qty_lots: s.qty_lots,
+        limit_price_ticks: s.limit_price_ticks.to_u128(),
+        reduce_only: decode_bool(s.reduce_only)?,
+        trigger: decode_bool(s.trigger)?,
+    })
+}
+
+/// Decodes the open order limit group, refusing a threshold or reserve without its limit.
+fn decode_open_order_limit(
+    agg: &risk_scope_aggregate_thresholds_t,
+) -> Result<Option<OpenOrderLimit>, risk_status_t> {
+    let has_threshold = decode_bool(agg.has_protective_order_threshold)?;
+    if !decode_bool(agg.has_open_order_limit)? {
+        if has_threshold || agg.reserved_protective_slots != 0 {
+            return Err(set_last_error_msg(
+                RISK_STATUS_INVALID_INPUT,
+                "protective order threshold and reserved slots need has_open_order_limit",
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(OpenOrderLimit {
+        limit: agg.open_order_limit,
+        protective_threshold: has_threshold.then_some(agg.protective_order_threshold),
+        reserved_slots: agg.reserved_protective_slots,
+    }))
+}
+
+/// Decodes `risk_timed_price_t` into an optional [`TimedPrice`].
+#[inline]
+fn decode_timed_price(p: &risk_timed_price_t) -> Result<Option<TimedPrice>, risk_status_t> {
+    Ok(decode_bool(p.is_present)?.then(|| TimedPrice {
+        price_ticks: p.price_ticks.to_u128(),
+        timestamp: TimestampNs(p.timestamp_ns),
+    }))
+}
+
+/// Decodes `risk_reference_price_limits_t` into [`ReferencePriceLimits`].
+fn decode_reference_price_limits(
+    l: &risk_reference_price_limits_t,
+) -> Result<ReferencePriceLimits, risk_status_t> {
+    Ok(ReferencePriceLimits {
+        oracle_band: PriceBand {
+            adverse_bps: decode_bool(l.has_oracle_adverse_bps)?.then_some(l.oracle_adverse_bps),
+            passive_bps: decode_bool(l.has_oracle_passive_bps)?.then_some(l.oracle_passive_bps),
+        },
+        mark_band: PriceBand {
+            adverse_bps: decode_bool(l.has_mark_adverse_bps)?.then_some(l.mark_adverse_bps),
+            passive_bps: decode_bool(l.has_mark_passive_bps)?.then_some(l.mark_passive_bps),
+        },
+        mark_oracle_band_bps: decode_bool(l.has_mark_oracle_band_bps)?
+            .then_some(l.mark_oracle_band_bps),
+        max_oracle_age_ns: decode_bool(l.has_max_oracle_age_ns)?.then_some(l.max_oracle_age_ns),
+        max_mark_age_ns: decode_bool(l.has_max_mark_age_ns)?.then_some(l.max_mark_age_ns),
     })
 }
 
@@ -1037,6 +1331,8 @@ pub(crate) fn decode_reference_quote(
         best_bid_ticks,
         best_ask_ticks,
         timestamp: TimestampNs(q.timestamp_ns),
+        oracle_price: decode_timed_price(&q.oracle_price)?,
+        mark_price: decode_timed_price(&q.mark_price)?,
     })
 }
 
@@ -1102,6 +1398,7 @@ pub(crate) fn decode_scope_limits(l: &risk_scope_limits_t) -> Result<ScopeLimits
         } else {
             None
         },
+        open_order_limit: decode_open_order_limit(agg)?,
     };
     Ok(ScopeLimits {
         kill_switch,
@@ -1112,6 +1409,7 @@ pub(crate) fn decode_scope_limits(l: &risk_scope_limits_t) -> Result<ScopeLimits
         aggregates,
         otr,
         restricted,
+        reference_prices: decode_reference_price_limits(&l.reference_prices)?,
     })
 }
 
@@ -1203,7 +1501,7 @@ impl ScopeExposureView for SnapshotScopeView<'_> {
     }
 }
 
-/// Maps all 26 [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
+/// Maps all [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
 #[inline]
 #[must_use]
 pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_reason_t {
@@ -1234,6 +1532,33 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::FeeUncertified => RISK_REJECT_FEE_UNCERTIFIED,
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
+        RejectReason::LeverageAboveMaximum => RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM,
+        RejectReason::InstrumentPoolUnassigned => RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED,
+        RejectReason::PoolValuationMissing => RISK_REJECT_POOL_VALUATION_MISSING,
+        RejectReason::CollateralPoolMismatch => RISK_REJECT_COLLATERAL_POOL_MISMATCH,
+        RejectReason::ActionQuotaExceeded => RISK_REJECT_ACTION_QUOTA_EXCEEDED,
+        RejectReason::OpenOrderLimitExceeded => RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED,
+        RejectReason::ProtectiveOrderLimitExceeded => RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED,
+        RejectReason::OraclePriceMissing => RISK_REJECT_ORACLE_PRICE_MISSING,
+        RejectReason::MarkPriceMissing => RISK_REJECT_MARK_PRICE_MISSING,
+        RejectReason::LookAheadOraclePrice => RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE,
+        RejectReason::LookAheadMarkPrice => RISK_REJECT_LOOK_AHEAD_MARK_PRICE,
+        RejectReason::StaleOraclePrice => RISK_REJECT_STALE_ORACLE_PRICE,
+        RejectReason::StaleMarkPrice => RISK_REJECT_STALE_MARK_PRICE,
+        RejectReason::MarkOracleBandExceeded => RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED,
+        RejectReason::OracleBandExceeded => RISK_REJECT_ORACLE_BAND_EXCEEDED,
+        RejectReason::MarkBandExceeded => RISK_REJECT_MARK_BAND_EXCEEDED,
+        RejectReason::ReduceOnlySessionClosed => RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED,
+        RejectReason::ReduceOnlyVenueNotice => RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE,
+        RejectReason::ReduceOnlyRulesExpired => RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED,
+        RejectReason::ReduceOnlyHostDefined => RISK_REJECT_REDUCE_ONLY_HOST_DEFINED,
+        RejectReason::OpenInterestCapExceeded => RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED,
+        RejectReason::OpenInterestDataUnavailable => RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE,
+        RejectReason::OpenInterestDataFromFuture => RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE,
+        RejectReason::MarginModeInUse => RISK_REJECT_MARGIN_MODE_IN_USE,
+        RejectReason::MarginModeUnsupported => RISK_REJECT_MARGIN_MODE_UNSUPPORTED,
+        RejectReason::IsolatedWithdrawalNotAllowed => RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED,
+        RejectReason::IsolatedMarginInsufficient => RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT,
     }
 }
 
@@ -1303,6 +1628,33 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_FEE_UNCERTIFIED => b"FEE_UNCERTIFIED\0",
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
+        RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM => b"LEVERAGE_ABOVE_MAXIMUM\0",
+        RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED => b"INSTRUMENT_POOL_UNASSIGNED\0",
+        RISK_REJECT_POOL_VALUATION_MISSING => b"POOL_VALUATION_MISSING\0",
+        RISK_REJECT_COLLATERAL_POOL_MISMATCH => b"COLLATERAL_POOL_MISMATCH\0",
+        RISK_REJECT_ACTION_QUOTA_EXCEEDED => b"ACTION_QUOTA_EXCEEDED\0",
+        RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED => b"OPEN_ORDER_LIMIT_EXCEEDED\0",
+        RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED => b"PROTECTIVE_ORDER_LIMIT_EXCEEDED\0",
+        RISK_REJECT_ORACLE_PRICE_MISSING => b"ORACLE_PRICE_MISSING\0",
+        RISK_REJECT_MARK_PRICE_MISSING => b"MARK_PRICE_MISSING\0",
+        RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE => b"LOOK_AHEAD_ORACLE_PRICE\0",
+        RISK_REJECT_LOOK_AHEAD_MARK_PRICE => b"LOOK_AHEAD_MARK_PRICE\0",
+        RISK_REJECT_STALE_ORACLE_PRICE => b"STALE_ORACLE_PRICE\0",
+        RISK_REJECT_STALE_MARK_PRICE => b"STALE_MARK_PRICE\0",
+        RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED => b"MARK_ORACLE_BAND_EXCEEDED\0",
+        RISK_REJECT_ORACLE_BAND_EXCEEDED => b"ORACLE_BAND_EXCEEDED\0",
+        RISK_REJECT_MARK_BAND_EXCEEDED => b"MARK_BAND_EXCEEDED\0",
+        RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED => b"REDUCE_ONLY_SESSION_CLOSED\0",
+        RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE => b"REDUCE_ONLY_VENUE_NOTICE\0",
+        RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED => b"REDUCE_ONLY_RULES_EXPIRED\0",
+        RISK_REJECT_REDUCE_ONLY_HOST_DEFINED => b"REDUCE_ONLY_HOST_DEFINED\0",
+        RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED => b"OPEN_INTEREST_CAP_EXCEEDED\0",
+        RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE => b"OPEN_INTEREST_DATA_UNAVAILABLE\0",
+        RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE => b"OPEN_INTEREST_DATA_FROM_FUTURE\0",
+        RISK_REJECT_MARGIN_MODE_IN_USE => b"MARGIN_MODE_IN_USE\0",
+        RISK_REJECT_MARGIN_MODE_UNSUPPORTED => b"MARGIN_MODE_UNSUPPORTED\0",
+        RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED => b"ISOLATED_WITHDRAWAL_NOT_ALLOWED\0",
+        RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT => b"ISOLATED_MARGIN_INSUFFICIENT\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

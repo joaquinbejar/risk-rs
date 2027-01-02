@@ -40,6 +40,9 @@ impl BorrowTracker {
     /// Verifies that a short sell stays within allocated borrow including existing short
     /// exposure and resting short sell orders (`(-new_pos).max(0) + resting_short_sells <= borrow`).
     ///
+    /// `resting_short_sells` counts only resting orders that were marked as short. They need
+    /// borrow on their own, also while `new_pos` stays long or flat.
+    ///
     /// # Errors
     /// Returns [`RejectReason::ShortLocateInsufficient`] or [`RejectReason::ArithmeticOverflow`].
     pub fn check_short_locate(
@@ -54,10 +57,8 @@ impl BorrowTracker {
         let next_pos = current_position
             .checked_sub(i128::from(sell_qty))
             .ok_or(RejectReason::ArithmeticOverflow)?;
-        if next_pos >= 0 {
-            return Ok(());
-        }
         let short_needed = next_pos
+            .min(0)
             .unsigned_abs()
             .checked_add(u128::from(resting_short_sells))
             .ok_or(RejectReason::ArithmeticOverflow)?;

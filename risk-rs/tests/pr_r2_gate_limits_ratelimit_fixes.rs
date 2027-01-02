@@ -65,6 +65,8 @@ fn perp(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOrderInp
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -419,6 +421,7 @@ fn pr_r2_issue29_realistic_population_parity_and_pre_sizing() {
             max_gross_notional: Some(10_u128.pow(15)),
             max_net_notional: Some(10_u128.pow(15)),
             max_leverage_bps: None,
+            open_order_limit: None,
         },
         ..ScopeLimits::default()
     };

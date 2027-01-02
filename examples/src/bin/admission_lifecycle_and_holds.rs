@@ -55,11 +55,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         side: Side::Buy,
         qty_lots: 10,
         limit_price_ticks: 1_000,
+        reduce_only: false,
+        trigger: false,
     };
     let new_shape = OrderShape {
         side: Side::Buy,
         qty_lots: 15,
         limit_price_ticks: 1_000,
+        reduce_only: false,
+        trigger: false,
     };
     let hold_resize = gate
         .resize_with_positions_version(

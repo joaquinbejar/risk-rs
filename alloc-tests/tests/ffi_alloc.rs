@@ -42,7 +42,10 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 #[test]
 fn ffi_pre_trade_evaluate_and_monitor_on_reject_trip_zero_allocs() {
     let mut pre: *mut risk_pre_trade_gate_t = core::ptr::null_mut();
-    assert_eq!(unsafe { risk_pre_trade_gate_create(&mut pre) }, RISK_STATUS_OK);
+    assert_eq!(
+        unsafe { risk_pre_trade_gate_create(&mut pre) },
+        RISK_STATUS_OK
+    );
 
     let limits = risk_order_limits_t {
         struct_size: core::mem::size_of::<risk_order_limits_t>() as u32,
@@ -228,7 +231,10 @@ fn ffi_admission_reserve_commit_release_and_dense_scenario_zero_allocs() {
         underlying_id: 100,
         instrument_id: 1,
     };
-    assert_eq!(unsafe { risk_admission_gate_pre_register(gate, &ctx) }, RISK_STATUS_OK);
+    assert_eq!(
+        unsafe { risk_admission_gate_pre_register(gate, &ctx) },
+        RISK_STATUS_OK
+    );
 
     let acct_scope = risk_scope_key_t {
         kind: RISK_SCOPE_ACCOUNT,
@@ -287,6 +293,9 @@ fn ffi_admission_reserve_commit_release_and_dense_scenario_zero_allocs() {
         base_quanta: risk_i128_t::from_i128(0),
         positions: positions.as_ptr(),
         positions_len: positions.len(),
+        pool_id: 0,
+        isolated: std::ptr::null(),
+        isolated_len: 0,
     };
     let scope_exps = [
         risk_scope_exposure_t {
@@ -317,7 +326,9 @@ fn ffi_admission_reserve_commit_release_and_dense_scenario_zero_allocs() {
         kind: RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP,
         side: RISK_SIDE_BUY,
         is_cancel: 0,
-        _pad: [0; 3],
+        reduce_only: 0,
+        trigger: 0,
+        _pad: 0,
         instrument_id: 1,
         qty_lots: 10,
         limit_price_ticks: risk_u128_t::from_u128(1_000),
@@ -372,7 +383,10 @@ fn ffi_admission_reserve_commit_release_and_dense_scenario_zero_allocs() {
         RISK_STATUS_OK
     );
     assert_eq!(outcome, RISK_COMMIT_COMMITTED);
-    assert_eq!(unsafe { risk_admission_gate_release(gate, 1) }, RISK_STATUS_OK);
+    assert_eq!(
+        unsafe { risk_admission_gate_release(gate, 1) },
+        RISK_STATUS_OK
+    );
 
     // Warm up DenseScenarioCache as well.
     let grid = [-1000_i32, 0, 1000];
@@ -437,7 +451,10 @@ fn ffi_admission_reserve_commit_release_and_dense_scenario_zero_allocs() {
             RISK_STATUS_OK
         );
         assert_eq!(outcome, RISK_COMMIT_COMMITTED);
-        assert_eq!(unsafe { risk_admission_gate_release(gate, i) }, RISK_STATUS_OK);
+        assert_eq!(
+            unsafe { risk_admission_gate_release(gate, i) },
+            RISK_STATUS_OK
+        );
 
         assert_eq!(
             unsafe {

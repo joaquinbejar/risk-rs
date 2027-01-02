@@ -49,10 +49,63 @@ def test_enums_completeness_and_hashability() -> None:
         "FeeUncertified",
         "InvalidState",
         "InstrumentRestricted",
+        "LeverageAboveMaximum",
+        "InstrumentPoolUnassigned",
+        "PoolValuationMissing",
+        "CollateralPoolMismatch",
+        "ActionQuotaExceeded",
+        "OpenOrderLimitExceeded",
+        "ProtectiveOrderLimitExceeded",
+        "OraclePriceMissing",
+        "MarkPriceMissing",
+        "LookAheadOraclePrice",
+        "LookAheadMarkPrice",
+        "StaleOraclePrice",
+        "StaleMarkPrice",
+        "MarkOracleBandExceeded",
+        "OracleBandExceeded",
+        "MarkBandExceeded",
+        "ReduceOnlySessionClosed",
+        "ReduceOnlyVenueNotice",
+        "ReduceOnlyRulesExpired",
+        "ReduceOnlyHostDefined",
+        "OpenInterestCapExceeded",
+        "OpenInterestDataUnavailable",
+        "OpenInterestDataFromFuture",
+        "MarginModeInUse",
+        "MarginModeUnsupported",
+        "IsolatedWithdrawalNotAllowed",
+        "IsolatedMarginInsufficient",
     ]
-    assert len(reject_names) == 26
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
-    assert len(reasons) == 26
+    assert len(reasons) == len(reject_names)
+    assert risk.RejectReason.LeverageAboveMaximum == 27
+    assert risk.RejectReason.InstrumentPoolUnassigned == 29
+    assert risk.RejectReason.PoolValuationMissing == 30
+    assert risk.RejectReason.CollateralPoolMismatch == 31
+    assert risk.RejectReason.ActionQuotaExceeded == 35
+    assert risk.RejectReason.OpenOrderLimitExceeded == 36
+    assert risk.RejectReason.ProtectiveOrderLimitExceeded == 37
+    assert risk.RejectReason.OraclePriceMissing == 38
+    assert risk.RejectReason.MarkPriceMissing == 39
+    assert risk.RejectReason.LookAheadOraclePrice == 40
+    assert risk.RejectReason.LookAheadMarkPrice == 41
+    assert risk.RejectReason.StaleOraclePrice == 42
+    assert risk.RejectReason.StaleMarkPrice == 43
+    assert risk.RejectReason.MarkOracleBandExceeded == 44
+    assert risk.RejectReason.OracleBandExceeded == 45
+    assert risk.RejectReason.MarkBandExceeded == 46
+    assert risk.RejectReason.ReduceOnlySessionClosed == 48
+    assert risk.RejectReason.ReduceOnlyVenueNotice == 49
+    assert risk.RejectReason.ReduceOnlyRulesExpired == 50
+    assert risk.RejectReason.ReduceOnlyHostDefined == 51
+    assert risk.RejectReason.OpenInterestCapExceeded == 54
+    assert risk.RejectReason.OpenInterestDataUnavailable == 55
+    assert risk.RejectReason.OpenInterestDataFromFuture == 56
+    assert risk.RejectReason.MarginModeInUse == 57
+    assert risk.RejectReason.MarginModeUnsupported == 58
+    assert risk.RejectReason.IsolatedWithdrawalNotAllowed == 59
+    assert risk.RejectReason.IsolatedMarginInsufficient == 60
 
     commit_names = [
         "Committed",

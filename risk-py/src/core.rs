@@ -9,26 +9,35 @@ use pyo3::exceptions::{PyResourceWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PySequence, PyString};
 use risk_core::{
-    AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow, CommitOutcome, CompiledScopeRule,
-    FeeModel, FeeTreatment, FillSubsetSemantics, HierarchicalGate, HoldToken, InstrumentId,
-    InstrumentKind, KillSwitchActionFilter, KillSwitchMode, LinearMarginTier, LinearTierTable,
-    LuldBreaker, MarginOracle, MarginQuery, MarginResult, NewOrderInput, OptionBuybackPolicy,
-    OrderCheckInput, OrderId, OrderLimits, OrderShape, OtrConfig, PositionEntry, PreTradeGate,
-    PriceSource, PrivilegedCap, PrivilegedOrigin, ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS,
-    ReferenceQuote, RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction,
-    RiskContext, RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
+    AccountExposureView, AccountId, AccountOpenInterestCapacity, AdmissionEngine, AdmissionGate,
+    AdmissionGateConfig, AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow,
+    CollateralPool, CommitOutcome, CompiledScopeRule, FeeModel, FeeTreatment, FillSubsetSemantics,
+    HierarchicalGate, HoldToken, InstrumentId, InstrumentKind, IsolatedMargin,
+    KillSwitchActionFilter, KillSwitchMode, Leverage, LinearMarginTier, LinearTierTable,
+    LuldBreaker, MarginBucket, MarginOracle, MarginQuery, MarginRate, MarginResult, NewOrderInput,
+    OpenInterestData, OpenOrderLimit, OpenOrderSchedule, OptionBuybackPolicy, OrderCheckInput,
+    OrderId, OrderLimits, OrderShape, OtrConfig, PoolId, PoolValuation, PositionEntry,
+    PreTradeGate, PriceBand, PriceSource, PrivilegedCap, PrivilegedOrigin, ProportionalFeeModel,
+    RISK_MONITOR_MAX_ACTIONS, RationalMarginTier, ReferencePriceLimits, ReferenceQuote,
+    RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction, RiskContext,
+    RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
     ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
-    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingCappedFeeModel,
-    UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit, check_otr,
-    check_price_band_and_freshness, compute_order_notional, is_per_instrument_reducing,
-    is_risk_reducing_input,
+    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimedPrice, TimestampNs,
+    UnderlyingCappedFeeModel, UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit,
+    check_otr, check_price_band_and_freshness, check_reference_prices, compute_order_notional,
+    is_per_instrument_reducing, is_risk_reducing_input,
 };
 
 use crate::errors::{
     FeeModelError, HoldError, HoldTableFullError, HostViewError, InvalidInputError,
     MarginOracleError, PrivilegedCapError, risk_error_to_py,
 };
+use crate::isolated::{
+    PyBucketMargin, PyIsolatedFill, PyIsolatedMargin, PyIsolatedSettlement, PyMarginBucket,
+    PyMarginMode, or_verdict, verdict,
+};
+use crate::market::{self, PyExposureAddingOrder, PyReduceOnlyCause};
+use crate::open_interest::{PyOpenInterestConfig, PyOpenInterestUsage};
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -585,6 +594,33 @@ pub(crate) enum PyRejectReason {
     FeeUncertified = 24,
     InvalidState = 25,
     InstrumentRestricted = 26,
+    LeverageAboveMaximum = 27,
+    InstrumentPoolUnassigned = 29,
+    PoolValuationMissing = 30,
+    CollateralPoolMismatch = 31,
+    ActionQuotaExceeded = 35,
+    OpenOrderLimitExceeded = 36,
+    ProtectiveOrderLimitExceeded = 37,
+    OraclePriceMissing = 38,
+    MarkPriceMissing = 39,
+    LookAheadOraclePrice = 40,
+    LookAheadMarkPrice = 41,
+    StaleOraclePrice = 42,
+    StaleMarkPrice = 43,
+    MarkOracleBandExceeded = 44,
+    OracleBandExceeded = 45,
+    MarkBandExceeded = 46,
+    ReduceOnlySessionClosed = 48,
+    ReduceOnlyVenueNotice = 49,
+    ReduceOnlyRulesExpired = 50,
+    ReduceOnlyHostDefined = 51,
+    OpenInterestCapExceeded = 54,
+    OpenInterestDataUnavailable = 55,
+    OpenInterestDataFromFuture = 56,
+    MarginModeInUse = 57,
+    MarginModeUnsupported = 58,
+    IsolatedWithdrawalNotAllowed = 59,
+    IsolatedMarginInsufficient = 60,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -616,6 +652,33 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::FeeUncertified => Self::FeeUncertified,
             RejectReason::InvalidState => Self::InvalidState,
             RejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            RejectReason::LeverageAboveMaximum => Self::LeverageAboveMaximum,
+            RejectReason::InstrumentPoolUnassigned => Self::InstrumentPoolUnassigned,
+            RejectReason::PoolValuationMissing => Self::PoolValuationMissing,
+            RejectReason::CollateralPoolMismatch => Self::CollateralPoolMismatch,
+            RejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
+            RejectReason::OpenOrderLimitExceeded => Self::OpenOrderLimitExceeded,
+            RejectReason::ProtectiveOrderLimitExceeded => Self::ProtectiveOrderLimitExceeded,
+            RejectReason::OraclePriceMissing => Self::OraclePriceMissing,
+            RejectReason::MarkPriceMissing => Self::MarkPriceMissing,
+            RejectReason::LookAheadOraclePrice => Self::LookAheadOraclePrice,
+            RejectReason::LookAheadMarkPrice => Self::LookAheadMarkPrice,
+            RejectReason::StaleOraclePrice => Self::StaleOraclePrice,
+            RejectReason::StaleMarkPrice => Self::StaleMarkPrice,
+            RejectReason::MarkOracleBandExceeded => Self::MarkOracleBandExceeded,
+            RejectReason::OracleBandExceeded => Self::OracleBandExceeded,
+            RejectReason::MarkBandExceeded => Self::MarkBandExceeded,
+            RejectReason::ReduceOnlySessionClosed => Self::ReduceOnlySessionClosed,
+            RejectReason::ReduceOnlyVenueNotice => Self::ReduceOnlyVenueNotice,
+            RejectReason::ReduceOnlyRulesExpired => Self::ReduceOnlyRulesExpired,
+            RejectReason::ReduceOnlyHostDefined => Self::ReduceOnlyHostDefined,
+            RejectReason::OpenInterestCapExceeded => Self::OpenInterestCapExceeded,
+            RejectReason::OpenInterestDataUnavailable => Self::OpenInterestDataUnavailable,
+            RejectReason::OpenInterestDataFromFuture => Self::OpenInterestDataFromFuture,
+            RejectReason::MarginModeInUse => Self::MarginModeInUse,
+            RejectReason::MarginModeUnsupported => Self::MarginModeUnsupported,
+            RejectReason::IsolatedWithdrawalNotAllowed => Self::IsolatedWithdrawalNotAllowed,
+            RejectReason::IsolatedMarginInsufficient => Self::IsolatedMarginInsufficient,
         }
     }
 }
@@ -649,6 +712,33 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::FeeUncertified => Self::FeeUncertified,
             PyRejectReason::InvalidState => Self::InvalidState,
             PyRejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            PyRejectReason::LeverageAboveMaximum => Self::LeverageAboveMaximum,
+            PyRejectReason::InstrumentPoolUnassigned => Self::InstrumentPoolUnassigned,
+            PyRejectReason::PoolValuationMissing => Self::PoolValuationMissing,
+            PyRejectReason::CollateralPoolMismatch => Self::CollateralPoolMismatch,
+            PyRejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
+            PyRejectReason::OpenOrderLimitExceeded => Self::OpenOrderLimitExceeded,
+            PyRejectReason::ProtectiveOrderLimitExceeded => Self::ProtectiveOrderLimitExceeded,
+            PyRejectReason::OraclePriceMissing => Self::OraclePriceMissing,
+            PyRejectReason::MarkPriceMissing => Self::MarkPriceMissing,
+            PyRejectReason::LookAheadOraclePrice => Self::LookAheadOraclePrice,
+            PyRejectReason::LookAheadMarkPrice => Self::LookAheadMarkPrice,
+            PyRejectReason::StaleOraclePrice => Self::StaleOraclePrice,
+            PyRejectReason::StaleMarkPrice => Self::StaleMarkPrice,
+            PyRejectReason::MarkOracleBandExceeded => Self::MarkOracleBandExceeded,
+            PyRejectReason::OracleBandExceeded => Self::OracleBandExceeded,
+            PyRejectReason::MarkBandExceeded => Self::MarkBandExceeded,
+            PyRejectReason::ReduceOnlySessionClosed => Self::ReduceOnlySessionClosed,
+            PyRejectReason::ReduceOnlyVenueNotice => Self::ReduceOnlyVenueNotice,
+            PyRejectReason::ReduceOnlyRulesExpired => Self::ReduceOnlyRulesExpired,
+            PyRejectReason::ReduceOnlyHostDefined => Self::ReduceOnlyHostDefined,
+            PyRejectReason::OpenInterestCapExceeded => Self::OpenInterestCapExceeded,
+            PyRejectReason::OpenInterestDataUnavailable => Self::OpenInterestDataUnavailable,
+            PyRejectReason::OpenInterestDataFromFuture => Self::OpenInterestDataFromFuture,
+            PyRejectReason::MarginModeInUse => Self::MarginModeInUse,
+            PyRejectReason::MarginModeUnsupported => Self::MarginModeUnsupported,
+            PyRejectReason::IsolatedWithdrawalNotAllowed => Self::IsolatedWithdrawalNotAllowed,
+            PyRejectReason::IsolatedMarginInsufficient => Self::IsolatedMarginInsufficient,
         }
     }
 }
@@ -1141,12 +1231,21 @@ pub(crate) struct PyOrderShape {
 #[pymethods]
 impl PyOrderShape {
     #[new]
-    fn new(side: PySide, qty_lots: u64, limit_price_ticks: u128) -> Self {
+    #[pyo3(signature = (side, qty_lots, limit_price_ticks, reduce_only = false, trigger = false))]
+    fn new(
+        side: PySide,
+        qty_lots: u64,
+        limit_price_ticks: u128,
+        reduce_only: bool,
+        trigger: bool,
+    ) -> Self {
         Self {
             inner: OrderShape {
                 side: side.into(),
                 qty_lots,
                 limit_price_ticks,
+                reduce_only,
+                trigger,
             },
         }
     }
@@ -1164,6 +1263,16 @@ impl PyOrderShape {
     #[getter]
     fn limit_price_ticks(&self) -> u128 {
         self.inner.limit_price_ticks
+    }
+
+    #[getter]
+    fn reduce_only(&self) -> bool {
+        self.inner.reduce_only
+    }
+
+    #[getter]
+    fn trigger(&self) -> bool {
+        self.inner.trigger
     }
 }
 
@@ -1196,6 +1305,8 @@ impl PyNewOrderInput {
         index_price_ticks = 0,
         tick_size = 1,
         is_cancel = false,
+        reduce_only = false,
+        trigger = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1211,6 +1322,8 @@ impl PyNewOrderInput {
         index_price_ticks: u128,
         tick_size: u128,
         is_cancel: bool,
+        reduce_only: bool,
+        trigger: bool,
     ) -> Self {
         Self {
             inner: NewOrderInput {
@@ -1226,6 +1339,8 @@ impl PyNewOrderInput {
                 index_price_ticks,
                 tick_size,
                 is_cancel,
+                reduce_only,
+                trigger,
             },
         }
     }
@@ -1288,6 +1403,21 @@ impl PyNewOrderInput {
     #[getter]
     fn is_cancel(&self) -> bool {
         self.inner.is_cancel
+    }
+
+    #[getter]
+    fn reduce_only(&self) -> bool {
+        self.inner.reduce_only
+    }
+
+    #[getter]
+    fn trigger(&self) -> bool {
+        self.inner.trigger
+    }
+
+    #[getter]
+    fn is_protective(&self) -> bool {
+        self.inner.is_protective()
     }
 }
 
@@ -1400,6 +1530,42 @@ impl PyPositionEntry {
 }
 
 #[pyclass(
+    name = "TimedPrice",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyTimedPrice {
+    pub(crate) inner: TimedPrice,
+}
+
+#[pymethods]
+impl PyTimedPrice {
+    #[new]
+    fn new(price_ticks: u128, timestamp: u64) -> Self {
+        Self {
+            inner: TimedPrice {
+                price_ticks,
+                timestamp: TimestampNs(timestamp),
+            },
+        }
+    }
+
+    #[getter]
+    fn price_ticks(&self) -> u128 {
+        self.inner.price_ticks
+    }
+
+    #[getter]
+    fn timestamp(&self) -> u64 {
+        self.inner.timestamp.0
+    }
+}
+
+#[pyclass(
     name = "ReferenceQuote",
     module = "risk_rs._risk_rs",
     eq,
@@ -1421,13 +1587,18 @@ impl PyReferenceQuote {
         mark_ticks = None,
         best_bid_ticks = None,
         best_ask_ticks = None,
+        oracle_price = None,
+        mark_price = None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         index_ticks: u128,
         timestamp: u64,
         mark_ticks: Option<u128>,
         best_bid_ticks: Option<u128>,
         best_ask_ticks: Option<u128>,
+        oracle_price: Option<PyTimedPrice>,
+        mark_price: Option<PyTimedPrice>,
     ) -> Self {
         Self {
             inner: ReferenceQuote {
@@ -1436,6 +1607,8 @@ impl PyReferenceQuote {
                 best_bid_ticks,
                 best_ask_ticks,
                 timestamp: TimestampNs(timestamp),
+                oracle_price: oracle_price.map(|p| p.inner),
+                mark_price: mark_price.map(|p| p.inner),
             },
         }
     }
@@ -1463,6 +1636,16 @@ impl PyReferenceQuote {
     #[getter]
     fn timestamp(&self) -> u64 {
         self.inner.timestamp.0
+    }
+
+    #[getter]
+    fn oracle_price(&self) -> Option<PyTimedPrice> {
+        self.inner.oracle_price.map(|inner| PyTimedPrice { inner })
+    }
+
+    #[getter]
+    fn mark_price(&self) -> Option<PyTimedPrice> {
+        self.inner.mark_price.map(|inner| PyTimedPrice { inner })
     }
 }
 
@@ -1510,6 +1693,103 @@ impl PyOtrConfig {
 }
 
 #[pyclass(
+    name = "OpenOrderSchedule",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyOpenOrderSchedule {
+    pub(crate) inner: OpenOrderSchedule,
+}
+
+#[pymethods]
+impl PyOpenOrderSchedule {
+    #[new]
+    fn new(base: u32, volume_step: u128, cap: u32) -> Self {
+        Self {
+            inner: OpenOrderSchedule {
+                base,
+                volume_step,
+                cap,
+            },
+        }
+    }
+
+    #[getter]
+    fn base(&self) -> u32 {
+        self.inner.base
+    }
+
+    #[getter]
+    fn volume_step(&self) -> u128 {
+        self.inner.volume_step
+    }
+
+    #[getter]
+    fn cap(&self) -> u32 {
+        self.inner.cap
+    }
+
+    fn limit_at(&self, traded_volume: u128) -> PyResult<u32> {
+        self.inner.limit_at(traded_volume).map_err(risk_error_to_py)
+    }
+}
+
+#[pyclass(
+    name = "OpenOrderLimit",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyOpenOrderLimit {
+    pub(crate) inner: OpenOrderLimit,
+}
+
+#[pymethods]
+impl PyOpenOrderLimit {
+    #[new]
+    #[pyo3(signature = (limit, protective_threshold = None, reserved_slots = 0))]
+    fn new(limit: u32, protective_threshold: Option<u32>, reserved_slots: u32) -> Self {
+        Self {
+            inner: OpenOrderLimit {
+                limit,
+                protective_threshold,
+                reserved_slots,
+            },
+        }
+    }
+
+    #[getter]
+    fn limit(&self) -> u32 {
+        self.inner.limit
+    }
+
+    #[getter]
+    fn protective_threshold(&self) -> Option<u32> {
+        self.inner.protective_threshold
+    }
+
+    #[getter]
+    fn reserved_slots(&self) -> u32 {
+        self.inner.reserved_slots
+    }
+
+    fn ordinary_limit(&self) -> u32 {
+        self.inner.ordinary_limit()
+    }
+
+    fn protective_limit(&self) -> u32 {
+        self.inner.protective_limit()
+    }
+}
+
+#[pyclass(
     name = "ScopeAggregateThresholds",
     module = "risk_rs._risk_rs",
     eq,
@@ -1531,6 +1811,7 @@ impl PyScopeAggregateThresholds {
         max_gross_notional = None,
         max_net_notional = None,
         max_leverage_bps = None,
+        open_order_limit = None,
     ))]
     fn new(
         max_open_orders: Option<u32>,
@@ -1538,6 +1819,7 @@ impl PyScopeAggregateThresholds {
         max_gross_notional: Option<u128>,
         max_net_notional: Option<u128>,
         max_leverage_bps: Option<u32>,
+        open_order_limit: Option<PyOpenOrderLimit>,
     ) -> Self {
         Self {
             inner: ScopeAggregateThresholds {
@@ -1546,6 +1828,7 @@ impl PyScopeAggregateThresholds {
                 max_gross_notional,
                 max_net_notional,
                 max_leverage_bps,
+                open_order_limit: open_order_limit.map(|l| l.inner),
             },
         }
     }
@@ -1574,6 +1857,129 @@ impl PyScopeAggregateThresholds {
     fn max_leverage_bps(&self) -> Option<u32> {
         self.inner.max_leverage_bps
     }
+
+    #[getter]
+    fn open_order_limit(&self) -> Option<PyOpenOrderLimit> {
+        self.inner
+            .open_order_limit
+            .map(|inner| PyOpenOrderLimit { inner })
+    }
+}
+
+#[pyclass(
+    name = "PriceBand",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyPriceBand {
+    pub(crate) inner: PriceBand,
+}
+
+#[pymethods]
+impl PyPriceBand {
+    #[new]
+    #[pyo3(signature = (adverse_bps = None, passive_bps = None))]
+    fn new(adverse_bps: Option<u32>, passive_bps: Option<u32>) -> Self {
+        Self {
+            inner: PriceBand {
+                adverse_bps,
+                passive_bps,
+            },
+        }
+    }
+
+    #[getter]
+    fn adverse_bps(&self) -> Option<u32> {
+        self.inner.adverse_bps
+    }
+
+    #[getter]
+    fn passive_bps(&self) -> Option<u32> {
+        self.inner.passive_bps
+    }
+}
+
+#[pyclass(
+    name = "ReferencePriceLimits",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyReferencePriceLimits {
+    pub(crate) inner: ReferencePriceLimits,
+}
+
+#[pymethods]
+impl PyReferencePriceLimits {
+    #[new]
+    #[pyo3(signature = (
+        oracle_band = None,
+        mark_band = None,
+        mark_oracle_band_bps = None,
+        max_oracle_age_ns = None,
+        max_mark_age_ns = None,
+    ))]
+    fn new(
+        oracle_band: Option<PyPriceBand>,
+        mark_band: Option<PyPriceBand>,
+        mark_oracle_band_bps: Option<u32>,
+        max_oracle_age_ns: Option<u64>,
+        max_mark_age_ns: Option<u64>,
+    ) -> Self {
+        Self {
+            inner: ReferencePriceLimits {
+                oracle_band: oracle_band.map_or_else(PriceBand::default, |b| b.inner),
+                mark_band: mark_band.map_or_else(PriceBand::default, |b| b.inner),
+                mark_oracle_band_bps,
+                max_oracle_age_ns,
+                max_mark_age_ns,
+            },
+        }
+    }
+
+    #[getter]
+    fn oracle_band(&self) -> PyPriceBand {
+        PyPriceBand {
+            inner: self.inner.oracle_band,
+        }
+    }
+
+    #[getter]
+    fn mark_band(&self) -> PyPriceBand {
+        PyPriceBand {
+            inner: self.inner.mark_band,
+        }
+    }
+
+    #[getter]
+    fn mark_oracle_band_bps(&self) -> Option<u32> {
+        self.inner.mark_oracle_band_bps
+    }
+
+    #[getter]
+    fn max_oracle_age_ns(&self) -> Option<u64> {
+        self.inner.max_oracle_age_ns
+    }
+
+    #[getter]
+    fn max_mark_age_ns(&self) -> Option<u64> {
+        self.inner.max_mark_age_ns
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    fn validate(&self) -> PyResult<()> {
+        self.inner.validate().map_err(risk_error_to_py)
+    }
 }
 
 #[pyclass(
@@ -1601,6 +2007,7 @@ impl PyScopeLimits {
         aggregates = None,
         otr = None,
         restricted = false,
+        reference_prices = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1612,6 +2019,7 @@ impl PyScopeLimits {
         aggregates: Option<PyScopeAggregateThresholds>,
         otr: Option<PyOtrConfig>,
         restricted: bool,
+        reference_prices: Option<PyReferencePriceLimits>,
     ) -> Self {
         Self {
             inner: ScopeLimits {
@@ -1623,6 +2031,8 @@ impl PyScopeLimits {
                 aggregates: aggregates.map_or_else(ScopeAggregateThresholds::default, |a| a.inner),
                 otr: otr.map(|o| o.inner),
                 restricted,
+                reference_prices: reference_prices
+                    .map_or_else(ReferencePriceLimits::default, |r| r.inner),
             },
         }
     }
@@ -1659,6 +2069,88 @@ impl PyCompiledScopeRule {
 // Host View / FeeModel / PriceSource / MarginOracle Snapshots & Adapters
 // ---------------------------------------------------------------------------
 
+#[pyclass(
+    name = "CollateralPool",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyCollateralPool {
+    pub(crate) inner: CollateralPool,
+}
+
+#[pymethods]
+impl PyCollateralPool {
+    #[new]
+    #[pyo3(signature = (pool_id, asset_id = 0, cash_quantum = 1))]
+    fn new(pool_id: u64, asset_id: u64, cash_quantum: u128) -> Self {
+        Self {
+            inner: CollateralPool {
+                id: PoolId(pool_id),
+                asset: AssetId(asset_id),
+                cash_quantum,
+            },
+        }
+    }
+
+    #[getter]
+    fn pool_id(&self) -> u64 {
+        self.inner.id.0
+    }
+
+    #[getter]
+    fn asset_id(&self) -> u64 {
+        self.inner.asset.0
+    }
+
+    #[getter]
+    fn cash_quantum(&self) -> u128 {
+        self.inner.cash_quantum
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CollateralPool(pool_id={}, asset_id={}, cash_quantum={})",
+            self.inner.id.0, self.inner.asset.0, self.inner.cash_quantum
+        )
+    }
+}
+
+/// A pool and its valuation as `(numerator, denominator)`.
+type PoolRow = (PyCollateralPool, Option<(u128, u128)>);
+
+/// Positions of one instrument by account. An account that the caller did not list is an error.
+struct PyPositionsByAccount<'a>(&'a BTreeMap<u64, i64>);
+
+impl PyPositionsByAccount<'_> {
+    const MISSING: RiskError =
+        RiskError::InvalidInput("position of an account known to the gate is missing");
+}
+
+impl AccountExposureView for PyPositionsByAccount<'_> {
+    fn cash_quanta(&self, _: AccountId) -> Result<i128, RiskError> {
+        Err(Self::MISSING)
+    }
+    fn collateral_quanta(&self, _: AccountId) -> Result<i128, RiskError> {
+        Err(Self::MISSING)
+    }
+    fn base_quanta(&self, _: AccountId, _: u64) -> Result<i128, RiskError> {
+        Err(Self::MISSING)
+    }
+    fn position_lots(&self, account: AccountId, _: InstrumentId) -> Result<i64, RiskError> {
+        self.0.get(&account.0).copied().ok_or(Self::MISSING)
+    }
+    fn basis_quanta(&self, _: AccountId, _: InstrumentId) -> Result<i128, RiskError> {
+        Err(Self::MISSING)
+    }
+    fn open_positions(&self, _: AccountId) -> Result<&[PositionEntry], RiskError> {
+        Err(Self::MISSING)
+    }
+}
+
 #[pyclass(name = "AccountSnapshot", module = "risk_rs._risk_rs", from_py_object)]
 #[derive(Debug, Clone)]
 pub(crate) struct PyAccountSnapshot {
@@ -1666,17 +2158,41 @@ pub(crate) struct PyAccountSnapshot {
     pub(crate) collateral_quanta: i128,
     pub(crate) positions: Vec<PositionEntry>,
     pub(crate) base_balances: BTreeMap<u64, i128>,
+    pub(crate) pool: PoolId,
+    pub(crate) isolated: BTreeMap<u64, IsolatedMargin>,
+}
+
+impl PyAccountSnapshot {
+    /// The snapshot carries one pool: figures of any other are an error.
+    fn for_pool<T>(&self, pool: PoolId, value: T) -> Result<T, RiskError> {
+        if pool == self.pool {
+            Ok(value)
+        } else {
+            Err(RiskError::InvalidInput(
+                "account snapshot is for another collateral pool",
+            ))
+        }
+    }
+
+    fn position(&self, instrument: InstrumentId) -> Option<&PositionEntry> {
+        self.positions
+            .iter()
+            .find(|p| p.instrument_id == instrument)
+            .or_else(|| self.isolated.get(&instrument.0)?.position.as_ref())
+    }
 }
 
 #[pymethods]
 impl PyAccountSnapshot {
     #[new]
-    #[pyo3(signature = (cash_quanta = 0, collateral_quanta = 0, positions = None, base_balances = None))]
+    #[pyo3(signature = (cash_quanta = 0, collateral_quanta = 0, positions = None, base_balances = None, pool_id = 0, isolated = None))]
     fn new(
         cash_quanta: i128,
         collateral_quanta: i128,
         positions: Option<&Bound<'_, PyAny>>,
         base_balances: Option<BTreeMap<u64, i128>>,
+        pool_id: u64,
+        isolated: Option<BTreeMap<u64, PyIsolatedMargin>>,
     ) -> PyResult<Self> {
         let mut pos_vec = Vec::new();
         if let Some(seq_obj) = positions {
@@ -1693,6 +2209,12 @@ impl PyAccountSnapshot {
             collateral_quanta,
             positions: pos_vec,
             base_balances: base_balances.unwrap_or_default(),
+            pool: PoolId(pool_id),
+            isolated: isolated
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(instrument, margin)| (instrument, margin.inner))
+                .collect(),
         })
     }
 
@@ -1716,12 +2238,29 @@ impl PyAccountSnapshot {
         self.collateral_quanta = value;
     }
 
+    #[getter]
+    fn pool_id(&self) -> u64 {
+        self.pool.0
+    }
+
+    #[setter]
+    fn set_pool_id(&mut self, value: u64) {
+        self.pool = PoolId(value);
+    }
+
     fn set_base_balance(&mut self, asset_id: u64, amount: i128) {
         self.base_balances.insert(asset_id, amount);
     }
 
     fn set_positions(&mut self, positions: Vec<PyPositionEntry>) {
         self.positions = positions.into_iter().map(|p| p.inner).collect();
+    }
+
+    fn set_isolated_margin(&mut self, instrument_id: u64, margin: Option<PyIsolatedMargin>) {
+        match margin {
+            Some(margin) => self.isolated.insert(instrument_id, margin.inner),
+            None => self.isolated.remove(&instrument_id),
+        };
     }
 }
 
@@ -1743,11 +2282,7 @@ impl AccountExposureView for PyAccountSnapshot {
         _account: AccountId,
         instrument: InstrumentId,
     ) -> Result<i64, RiskError> {
-        Ok(self
-            .positions
-            .iter()
-            .find(|p| p.instrument_id == instrument)
-            .map_or(0, |p| p.position_lots))
+        Ok(self.position(instrument).map_or(0, |p| p.position_lots))
     }
 
     fn basis_quanta(
@@ -1755,29 +2290,61 @@ impl AccountExposureView for PyAccountSnapshot {
         _account: AccountId,
         instrument: InstrumentId,
     ) -> Result<i128, RiskError> {
-        Ok(self
-            .positions
-            .iter()
-            .find(|p| p.instrument_id == instrument)
-            .map_or(0, |p| p.basis_quanta))
+        Ok(self.position(instrument).map_or(0, |p| p.basis_quanta))
     }
 
     fn open_positions(&self, _account: AccountId) -> Result<&[PositionEntry], RiskError> {
         Ok(&self.positions)
+    }
+
+    fn pool_cash_quanta(&self, _account: AccountId, pool: PoolId) -> Result<i128, RiskError> {
+        self.for_pool(pool, self.cash_quanta)
+    }
+
+    fn pool_collateral_quanta(&self, _account: AccountId, pool: PoolId) -> Result<i128, RiskError> {
+        self.for_pool(pool, self.collateral_quanta)
+    }
+
+    fn pool_open_positions(
+        &self,
+        _account: AccountId,
+        pool: PoolId,
+    ) -> Result<&[PositionEntry], RiskError> {
+        self.for_pool(pool, self.positions.as_slice())
+    }
+
+    fn isolated_margin(
+        &self,
+        _account: AccountId,
+        instrument: InstrumentId,
+    ) -> Result<IsolatedMargin, RiskError> {
+        self.isolated
+            .get(&instrument.0)
+            .copied()
+            .ok_or(RiskError::InvalidInput(
+                "account snapshot has no figures for the isolated instrument",
+            ))
     }
 }
 
 struct PyAccountCallbackView<'py> {
     obj: Bound<'py, PyAny>,
     cached_positions: Vec<PositionEntry>,
+    /// Pool of `cached_positions`.
+    pool: PoolId,
     last_err: RefCell<Option<PyErr>>,
 }
 
 impl<'py> PyAccountCallbackView<'py> {
-    fn new(obj: Bound<'py, PyAny>, account: AccountId) -> PyResult<Self> {
+    fn new(obj: Bound<'py, PyAny>, account: AccountId, pool: PoolId) -> PyResult<Self> {
         let mut cached_positions = Vec::new();
-        if obj.hasattr("open_positions")? {
-            let res = obj.call_method1("open_positions", (account.0,))?;
+        // Other pools need the `pool_*` methods: without them the call raises.
+        if !pool.is_default() || obj.hasattr("open_positions")? {
+            let res = if pool.is_default() {
+                obj.call_method1("open_positions", (account.0,))?
+            } else {
+                obj.call_method1("pool_open_positions", (account.0, pool.0))?
+            };
             let seq = res.cast::<PySequence>()?;
             for i in 0..seq.len()? {
                 let item = seq.get_item(i)?.extract::<PyPositionEntry>()?;
@@ -1787,6 +2354,7 @@ impl<'py> PyAccountCallbackView<'py> {
         Ok(Self {
             obj,
             cached_positions,
+            pool,
             last_err: RefCell::new(None),
         })
     }
@@ -1856,6 +2424,51 @@ impl AccountExposureView for PyAccountCallbackView<'_> {
     fn open_positions(&self, _account: AccountId) -> Result<&[PositionEntry], RiskError> {
         Ok(&self.cached_positions)
     }
+
+    fn pool_cash_quanta(&self, account: AccountId, pool: PoolId) -> Result<i128, RiskError> {
+        if pool.is_default() {
+            return self.cash_quanta(account);
+        }
+        self.obj
+            .call_method1("pool_cash_quanta", (account.0, pool.0))
+            .and_then(|v| v.extract::<i128>())
+            .map_err(|e| self.record_err(e))
+    }
+
+    fn pool_collateral_quanta(&self, account: AccountId, pool: PoolId) -> Result<i128, RiskError> {
+        if pool.is_default() {
+            return self.collateral_quanta(account);
+        }
+        self.obj
+            .call_method1("pool_collateral_quanta", (account.0, pool.0))
+            .and_then(|v| v.extract::<i128>())
+            .map_err(|e| self.record_err(e))
+    }
+
+    fn pool_open_positions(
+        &self,
+        _account: AccountId,
+        pool: PoolId,
+    ) -> Result<&[PositionEntry], RiskError> {
+        if pool == self.pool {
+            Ok(&self.cached_positions)
+        } else {
+            Err(RiskError::InvalidInput(
+                "positions were read for another collateral pool",
+            ))
+        }
+    }
+
+    fn isolated_margin(
+        &self,
+        account: AccountId,
+        instrument: InstrumentId,
+    ) -> Result<IsolatedMargin, RiskError> {
+        self.obj
+            .call_method1("isolated_margin", (account.0, instrument.0))
+            .and_then(|v| Ok(v.extract::<PyIsolatedMargin>()?.inner))
+            .map_err(|e| self.record_err(e))
+    }
 }
 
 enum AccountViewHandle<'py> {
@@ -1864,13 +2477,14 @@ enum AccountViewHandle<'py> {
 }
 
 impl<'py> AccountViewHandle<'py> {
-    fn from_py(obj: &Bound<'py, PyAny>, account: AccountId) -> PyResult<Self> {
+    fn from_py(obj: &Bound<'py, PyAny>, account: AccountId, pool: PoolId) -> PyResult<Self> {
         if let Ok(snap) = obj.extract::<PyAccountSnapshot>() {
             Ok(Self::Snapshot(snap))
         } else {
             Ok(Self::Callback(PyAccountCallbackView::new(
                 obj.clone(),
                 account,
+                pool,
             )?))
         }
     }
@@ -2199,8 +2813,10 @@ impl PyZeroFeeModel {
             .map_err(risk_error_to_py)
     }
 
-    fn sell_fee_bound(&self, _instrument_id: u64) -> PySellFeeBound {
-        PySellFeeBound::NonIncreasing
+    fn sell_fee_bound(&self, instrument_id: u64) -> PySellFeeBound {
+        ZeroFeeModel
+            .sell_fee_bound(InstrumentId(instrument_id))
+            .into()
     }
 }
 
@@ -2782,8 +3398,31 @@ impl MarginOracle for PyMarginOracleCallback<'_> {
             .candidate
             .copied()
             .map(|inner| PyNewOrderInput { inner });
+        // A callback gets `leverages` once a leverage is chosen and `pool` for other pools. One that
+        // does not take the keyword raises, and the order fails closed.
+        let kwargs = if query.leverages.is_empty() && query.pool.id.is_default() {
+            None
+        } else {
+            let kwargs = PyDict::new(self.obj.py());
+            if !query.leverages.is_empty() {
+                let leverages: Vec<(u64, PyLeverage)> = query
+                    .leverages
+                    .iter()
+                    .map(|e| (e.instrument_id.0, PyLeverage { inner: e.leverage }))
+                    .collect();
+                kwargs
+                    .set_item("leverages", leverages)
+                    .map_err(|e| self.record_err(e))?;
+            }
+            if !query.pool.id.is_default() {
+                kwargs
+                    .set_item("pool", PyCollateralPool { inner: query.pool })
+                    .map_err(|e| self.record_err(e))?;
+            }
+            Some(kwargs)
+        };
         self.obj
-            .call_method1(
+            .call_method(
                 "evaluate_margin",
                 (
                     query.account.0,
@@ -2793,6 +3432,7 @@ impl MarginOracle for PyMarginOracleCallback<'_> {
                     resting,
                     candidate,
                 ),
+                kwargs.as_ref(),
             )
             .and_then(|v| Ok(v.extract::<PyMarginResult>()?))
             .map(|r| r.inner)
@@ -3057,6 +3697,34 @@ impl PyHierarchicalGate {
         self.inner
             .set_scope_limits(scope.inner, limits.inner)
             .map_err(risk_error_to_py)
+    }
+
+    /// Activate one reduce-only cause of a market; returns `True` if it was not active.
+    fn set_reduce_only_cause(
+        &mut self,
+        instrument_id: u64,
+        cause: PyReduceOnlyCause,
+    ) -> PyResult<bool> {
+        market::set_cause(&mut self.inner, instrument_id, cause, true)
+    }
+
+    /// Clear one reduce-only cause of a market; returns `True` if it was active.
+    fn clear_reduce_only_cause(
+        &mut self,
+        instrument_id: u64,
+        cause: PyReduceOnlyCause,
+    ) -> PyResult<bool> {
+        market::set_cause(&mut self.inner, instrument_id, cause, false)
+    }
+
+    /// Set when the rules of a market expire, or remove the expiry with `None`.
+    fn set_market_rules_expiry(&mut self, instrument_id: u64, expires_at: Option<u64>) -> bool {
+        market::set_expiry(&mut self.inner, instrument_id, expires_at)
+    }
+
+    /// Every cause active on a market at `now`, in reporting order.
+    fn reduce_only_causes(&self, instrument_id: u64, now: u64) -> Vec<PyReduceOnlyCause> {
+        market::causes(&self.inner, instrument_id, now)
     }
 
     fn compile_rule(&self, ctx: &PyRiskContext) -> PyCompiledScopeRule {
@@ -3356,6 +4024,18 @@ impl PyRiskMonitor {
         let count = self.inner.check_deadman_into(TimestampNs(now), &mut out);
         collect_monitor_actions(&out, count)
     }
+
+    fn start_session(&mut self, equity: i128) {
+        self.inner.start_session(equity);
+    }
+
+    fn rearm(&mut self) -> Option<PyRiskAction> {
+        self.inner.rearm().map(|inner| PyRiskAction { inner })
+    }
+
+    fn apply_cash_flow(&mut self, amount: i128) -> PyResult<()> {
+        self.inner.apply_cash_flow(amount).map_err(risk_error_to_py)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3634,6 +4314,27 @@ fn py_check_price_band_and_freshness(
 }
 
 #[pyfunction]
+#[pyo3(name = "check_reference_prices", signature = (side, limit_price_ticks, quote, now, limits, max_md_age_ns = None))]
+fn py_check_reference_prices(
+    side: PySide,
+    limit_price_ticks: u128,
+    quote: Option<PyReferenceQuote>,
+    now: u64,
+    limits: &PyReferencePriceLimits,
+    max_md_age_ns: Option<u64>,
+) -> PyRiskVerdict {
+    check_reference_prices(
+        side.into(),
+        limit_price_ticks,
+        quote.as_ref().map(|q| &q.inner),
+        TimestampNs(now),
+        &limits.inner,
+        max_md_age_ns,
+    )
+    .into()
+}
+
+#[pyfunction]
 #[pyo3(name = "check_account_position_limit")]
 fn py_check_account_position_limit(
     account_exposure: &Bound<'_, PyAny>,
@@ -3643,7 +4344,8 @@ fn py_check_account_position_limit(
     qty_lots: u64,
     max_position_abs: i128,
 ) -> PyResult<PyRiskVerdict> {
-    let acct_view = AccountViewHandle::from_py(account_exposure, AccountId(account))?;
+    let acct_view =
+        AccountViewHandle::from_py(account_exposure, AccountId(account), PoolId::DEFAULT)?;
     let res = check_account_position_limit(
         acct_view.as_dyn(),
         AccountId(account),
@@ -3705,6 +4407,165 @@ impl PyLinearMarginTier {
 }
 
 #[pyclass(
+    name = "MarginRate",
+    module = "risk_rs._risk_rs",
+    eq,
+    ord,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PyMarginRate {
+    pub(crate) inner: MarginRate,
+}
+
+#[pymethods]
+impl PyMarginRate {
+    #[new]
+    fn new(num: u64, den: u64) -> PyResult<Self> {
+        MarginRate::new(num, den)
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[staticmethod]
+    fn from_bps(bps: u32) -> PyResult<Self> {
+        MarginRate::from_bps(bps)
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[getter]
+    fn num(&self) -> u64 {
+        self.inner.num()
+    }
+
+    #[getter]
+    fn den(&self) -> u64 {
+        self.inner.den()
+    }
+
+    fn as_bps(&self) -> Option<u32> {
+        self.inner.as_bps()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("MarginRate({}, {})", self.inner.num(), self.inner.den())
+    }
+}
+
+#[pyclass(
+    name = "Leverage",
+    module = "risk_rs._risk_rs",
+    eq,
+    ord,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PyLeverage {
+    pub(crate) inner: Leverage,
+}
+
+#[pymethods]
+impl PyLeverage {
+    #[new]
+    #[pyo3(signature = (num, den = 1))]
+    fn new(num: u64, den: u64) -> PyResult<Self> {
+        Leverage::new(num, den)
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[getter]
+    fn num(&self) -> u64 {
+        self.inner.num()
+    }
+
+    #[getter]
+    fn den(&self) -> u64 {
+        self.inner.den()
+    }
+
+    fn initial_rate(&self) -> PyMarginRate {
+        PyMarginRate {
+            inner: self.inner.initial_rate(),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Leverage({}, {})", self.inner.num(), self.inner.den())
+    }
+}
+
+#[pyclass(
+    name = "RationalMarginTier",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyRationalMarginTier {
+    pub(crate) inner: RationalMarginTier,
+}
+
+#[pymethods]
+impl PyRationalMarginTier {
+    #[new]
+    fn new(
+        floor_notional: u128,
+        initial_rate: PyMarginRate,
+        maintenance_rate: PyMarginRate,
+    ) -> Self {
+        Self {
+            inner: RationalMarginTier {
+                floor_notional,
+                initial_rate: initial_rate.inner,
+                maintenance_rate: maintenance_rate.inner,
+            },
+        }
+    }
+
+    #[staticmethod]
+    fn from_max_leverage(
+        floor_notional: u128,
+        max_leverage: PyLeverage,
+        maintenance_fraction: PyMarginRate,
+    ) -> PyResult<Self> {
+        RationalMarginTier::from_max_leverage(
+            floor_notional,
+            max_leverage.inner,
+            maintenance_fraction.inner,
+        )
+        .map(|inner| Self { inner })
+        .map_err(risk_error_to_py)
+    }
+
+    #[getter]
+    fn floor_notional(&self) -> u128 {
+        self.inner.floor_notional
+    }
+
+    #[getter]
+    fn initial_rate(&self) -> PyMarginRate {
+        PyMarginRate {
+            inner: self.inner.initial_rate,
+        }
+    }
+
+    #[getter]
+    fn maintenance_rate(&self) -> PyMarginRate {
+        PyMarginRate {
+            inner: self.inner.maintenance_rate,
+        }
+    }
+}
+
+#[pyclass(
     name = "LinearTierTable",
     module = "risk_rs._risk_rs",
     eq,
@@ -3722,6 +4583,14 @@ impl PyLinearTierTable {
     fn new(tiers: Vec<PyLinearMarginTier>, cash_quantum: u128) -> PyResult<Self> {
         let raw: Vec<LinearMarginTier> = tiers.into_iter().map(|t| t.inner).collect();
         LinearTierTable::new(raw, cash_quantum)
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (tiers, cash_quantum = 1))]
+    fn from_rational(tiers: Vec<PyRationalMarginTier>, cash_quantum: u128) -> PyResult<Self> {
+        LinearTierTable::from_rational(tiers.into_iter().map(|t| t.inner).collect(), cash_quantum)
             .map(|inner| Self { inner })
             .map_err(risk_error_to_py)
     }
@@ -3747,6 +4616,19 @@ impl PyLinearTierTable {
             .collect()
     }
 
+    fn rational_tiers(&self) -> Vec<PyRationalMarginTier> {
+        self.inner
+            .rational_tiers()
+            .iter()
+            .copied()
+            .map(|inner| PyRationalMarginTier { inner })
+            .collect()
+    }
+
+    fn rate_denominator(&self) -> u128 {
+        self.inner.rate_denominator()
+    }
+
     fn margin_for_lots(
         &self,
         lots: i128,
@@ -3757,6 +4639,43 @@ impl PyLinearTierTable {
     ) -> PyResult<(i128, i128)> {
         self.inner
             .margin_for_lots(lots, mark_ticks, lot_size, contract_num, contract_den)
+            .map_err(risk_error_to_py)
+    }
+
+    /// `(initial_margin, maintenance_margin)` under a chosen leverage; maintenance stays tiered.
+    fn margin_for_lots_at(
+        &self,
+        leverage: Option<PyLeverage>,
+        lots: i128,
+        mark_ticks: u128,
+        lot_size: u128,
+        contract_num: u128,
+        contract_den: u128,
+    ) -> PyResult<(i128, i128)> {
+        self.inner
+            .margin_for_lots_at(
+                leverage.map(|l| l.inner),
+                lots,
+                mark_ticks,
+                lot_size,
+                contract_num,
+                contract_den,
+            )
+            .map_err(risk_error_to_py)
+    }
+
+    /// Maximum leverage of the tier that the notional falls in.
+    fn max_leverage_for_lots(
+        &self,
+        lots: i128,
+        mark_ticks: u128,
+        lot_size: u128,
+        contract_num: u128,
+        contract_den: u128,
+    ) -> PyResult<PyLeverage> {
+        self.inner
+            .max_leverage_for_lots(lots, mark_ticks, lot_size, contract_num, contract_den)
+            .map(|inner| PyLeverage { inner })
             .map_err(risk_error_to_py)
     }
 
@@ -3963,7 +4882,8 @@ impl PyPrivilegedCap {
         Err(PyTypeError::new_err("PrivilegedCap cannot be copied"))
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __deepcopy__(&self, memo: &Bound<'_, PyAny>) -> PyResult<()> {
+        let _ = memo;
         Err(PyTypeError::new_err("PrivilegedCap cannot be deep-copied"))
     }
 
@@ -4104,6 +5024,7 @@ pub(crate) struct PyHold {
     reserved_cash: i128,
     reserved_base: u128,
     is_resize: bool,
+    pool_id: u64,
 }
 
 impl PyHold {
@@ -4190,6 +5111,11 @@ impl PyHold {
     #[getter]
     fn instrument_id(&self) -> u64 {
         self.instrument_id
+    }
+
+    #[getter]
+    fn pool_id(&self) -> u64 {
+        self.pool_id
     }
 
     #[getter]
@@ -4304,14 +5230,16 @@ impl PyHold {
         Ok(slf)
     }
 
-    #[pyo3(signature = (_exc_type = None, _exc_val = None, _exc_tb = None))]
+    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
     fn __exit__(
         &mut self,
         py: Python<'_>,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_val: Option<&Bound<'_, PyAny>>,
-        _exc_tb: Option<&Bound<'_, PyAny>>,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        exc_val: Option<&Bound<'_, PyAny>>,
+        exc_tb: Option<&Bound<'_, PyAny>>,
     ) -> bool {
+        // Named without an underscore because Python sees these names.
+        let _ = (exc_type, exc_val, exc_tb);
         if self.settled_flag.swap(true, Ordering::AcqRel) {
             return false;
         }
@@ -4344,7 +5272,8 @@ impl PyHold {
         Err(PyTypeError::new_err("Hold cannot be copied"))
     }
 
-    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __deepcopy__(&self, memo: &Bound<'_, PyAny>) -> PyResult<()> {
+        let _ = memo;
         Err(PyTypeError::new_err("Hold cannot be deep-copied"))
     }
 }
@@ -4370,6 +5299,48 @@ impl PyAdmissionGate {
         Ok(())
     }
 
+    /// Runs `f` with the host objects and raises the first exception of any of them.
+    fn with_host<T>(
+        &mut self,
+        (account, pool): (u64, PoolId),
+        account_exposure: &Bound<'_, PyAny>,
+        fee_model: &Bound<'_, PyAny>,
+        oracle: Option<&Bound<'_, PyAny>>,
+        f: impl FnOnce(
+            &mut AdmissionGate,
+            &dyn AccountExposureView,
+            &dyn FeeModel,
+            Option<&dyn MarginOracle>,
+        ) -> T,
+    ) -> PyResult<T> {
+        let acct_view = AccountViewHandle::from_py(account_exposure, AccountId(account), pool)?;
+        let fee_h = FeeModelHandle::from_py(fee_model);
+        let oracle_h = oracle.map(OracleHandle::from_py);
+        let res = f(
+            &mut self.core.inner,
+            acct_view.as_dyn(),
+            fee_h.as_dyn(),
+            oracle_h.as_ref().map(OracleHandle::as_dyn),
+        );
+        if let Some(err) = acct_view.take_err() {
+            return Err(HostViewError::new_err(err.to_string()));
+        }
+        if let Some(err) = fee_h.take_err() {
+            return Err(FeeModelError::new_err(err.to_string()));
+        }
+        if let Some(err) = oracle_h.as_ref().and_then(OracleHandle::take_err) {
+            return Err(MarginOracleError::new_err(err.to_string()));
+        }
+        Ok(res)
+    }
+
+    fn pool_of(&self, instrument_id: u64) -> PoolId {
+        self.core
+            .inner
+            .instrument_pool(InstrumentId(instrument_id))
+            .unwrap_or_default()
+    }
+
     fn store_hold(
         &mut self,
         py: Python<'_>,
@@ -4384,6 +5355,7 @@ impl PyAdmissionGate {
         let reserved_cash = hold.reserved_cash();
         let reserved_base = hold.reserved_base();
         let is_resize = hold.is_resize();
+        let pool_id = hold.pool().0;
         let settled_flag = Arc::new(AtomicBool::new(false));
         self.core.hold_slots[pslot] = Some(HoldSlotEntry {
             hold,
@@ -4403,6 +5375,7 @@ impl PyAdmissionGate {
             reserved_cash,
             reserved_base,
             is_resize,
+            pool_id,
         }
     }
 }
@@ -4541,6 +5514,65 @@ impl PyAdmissionGate {
             .map_err(risk_error_to_py)
     }
 
+    /// Activate one reduce-only cause of a market; returns `True` if it was not active.
+    fn hierarchy_set_reduce_only_cause(
+        &mut self,
+        instrument_id: u64,
+        cause: PyReduceOnlyCause,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        market::set_cause(self.core.inner.hierarchy_mut(), instrument_id, cause, true)
+    }
+
+    /// Clear one reduce-only cause of a market; returns `True` if it was active.
+    fn hierarchy_clear_reduce_only_cause(
+        &mut self,
+        instrument_id: u64,
+        cause: PyReduceOnlyCause,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        market::set_cause(self.core.inner.hierarchy_mut(), instrument_id, cause, false)
+    }
+
+    /// Set when the rules of a market expire, or remove the expiry with `None`.
+    fn hierarchy_set_market_rules_expiry(
+        &mut self,
+        instrument_id: u64,
+        expires_at: Option<u64>,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        Ok(market::set_expiry(
+            self.core.inner.hierarchy_mut(),
+            instrument_id,
+            expires_at,
+        ))
+    }
+
+    /// Every cause active on a market at `now`, in reporting order.
+    fn hierarchy_reduce_only_causes(
+        &mut self,
+        instrument_id: u64,
+        now: u64,
+    ) -> PyResult<Vec<PyReduceOnlyCause>> {
+        self.ensure_open()?;
+        Ok(market::causes(
+            self.core.inner.hierarchy(),
+            instrument_id,
+            now,
+        ))
+    }
+
+    /// Resting orders of a market that add exposure. `positions` maps each account with resting
+    /// orders in the market to its signed position in lots.
+    fn exposure_adding_orders(
+        &mut self,
+        instrument_id: u64,
+        positions: BTreeMap<u64, i64>,
+    ) -> PyResult<Vec<PyExposureAddingOrder>> {
+        self.ensure_open()?;
+        market::exposure_adding_orders(&self.core.inner, instrument_id, &positions)
+    }
+
     fn pre_register(&mut self, account: u64, scope_chain: Vec<PyScopeKey>) -> PyResult<()> {
         self.ensure_open()?;
         let arr = scope_chain_array(&scope_chain)?;
@@ -4665,7 +5697,12 @@ impl PyAdmissionGate {
                 "AdmissionGate pending_holds table is full",
             ));
         };
-        let acct_view = AccountViewHandle::from_py(account_exposure, ctx.inner.account)?;
+        let pool = guard.core.inner.instrument_pool(ctx.inner.instrument);
+        let acct_view = AccountViewHandle::from_py(
+            account_exposure,
+            ctx.inner.account,
+            pool.unwrap_or_default(),
+        )?;
         let scope_view = ScopeViewHandle::from_py(scope_exposure);
         let fee_h = FeeModelHandle::from_py(fee_model);
         let oracle_h = oracle.map(OracleHandle::from_py);
@@ -4754,7 +5791,12 @@ impl PyAdmissionGate {
                 "AdmissionGate pending_holds table is full",
             ));
         };
-        let acct_view = AccountViewHandle::from_py(account_exposure, ctx.inner.account)?;
+        let pool = guard.core.inner.instrument_pool(ctx.inner.instrument);
+        let acct_view = AccountViewHandle::from_py(
+            account_exposure,
+            ctx.inner.account,
+            pool.unwrap_or_default(),
+        )?;
         let scope_view = ScopeViewHandle::from_py(scope_exposure);
         let fee_h = FeeModelHandle::from_py(fee_model);
         let oracle_h = oracle.map(OracleHandle::from_py);
@@ -4833,7 +5875,12 @@ impl PyAdmissionGate {
                 "AdmissionGate pending_holds table is full",
             ));
         };
-        let acct_view = AccountViewHandle::from_py(account_exposure, ctx.inner.account)?;
+        let pool = guard.core.inner.instrument_pool(ctx.inner.instrument);
+        let acct_view = AccountViewHandle::from_py(
+            account_exposure,
+            ctx.inner.account,
+            pool.unwrap_or_default(),
+        )?;
         let fee_h = FeeModelHandle::from_py(fee_model);
 
         let res = guard.core.inner.evaluate_privileged(
@@ -4937,6 +5984,109 @@ impl PyAdmissionGate {
         Ok(())
     }
 
+    fn on_fill_at(
+        &mut self,
+        order_id: u64,
+        filled_lots: u64,
+        fill_cash_quanta: i128,
+        fee_quanta: i128,
+        fill_time: u64,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core.inner.on_fill_at(
+            OrderId(order_id),
+            filled_lots,
+            fill_cash_quanta,
+            fee_quanta,
+            TimestampNs(fill_time),
+        );
+        Ok(())
+    }
+
+    fn set_open_interest_limit(
+        &mut self,
+        instrument_id: u64,
+        config: Option<PyOpenInterestConfig>,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .set_open_interest_limit(InstrumentId(instrument_id), config.map(|c| c.inner));
+        Ok(())
+    }
+
+    fn update_open_interest(
+        &mut self,
+        instrument_id: u64,
+        open_interest: u128,
+        cap: u128,
+        timestamp: u64,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .update_open_interest(
+                InstrumentId(instrument_id),
+                OpenInterestData {
+                    open_interest,
+                    cap,
+                    timestamp: TimestampNs(timestamp),
+                },
+            )
+            .map_err(risk_error_to_py)
+    }
+
+    fn update_account_open_interest_capacity(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        available: u128,
+        timestamp: u64,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .update_account_open_interest_capacity(
+                AccountId(account),
+                InstrumentId(instrument_id),
+                AccountOpenInterestCapacity {
+                    available,
+                    timestamp: TimestampNs(timestamp),
+                },
+            )
+            .map_err(risk_error_to_py)
+    }
+
+    fn clear_open_interest_data(&mut self, instrument_id: u64) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .clear_open_interest_data(InstrumentId(instrument_id))
+            .map_err(risk_error_to_py)
+    }
+
+    fn acknowledge_untimed_open_interest_fills(&mut self, instrument_id: u64) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .acknowledge_untimed_open_interest_fills(InstrumentId(instrument_id))
+            .map_err(risk_error_to_py)
+    }
+
+    #[pyo3(signature = (instrument_id, account = None))]
+    fn open_interest_usage(
+        &mut self,
+        instrument_id: u64,
+        account: Option<u64>,
+    ) -> PyResult<Option<PyOpenInterestUsage>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .open_interest_usage(InstrumentId(instrument_id), account.map(AccountId))
+            .map(|inner| PyOpenInterestUsage { inner }))
+    }
+
     fn release(&mut self, order_id: u64) -> PyResult<()> {
         self.ensure_open()?;
         self.core.inner.release(OrderId(order_id));
@@ -4952,9 +6102,444 @@ impl PyAdmissionGate {
             .map_err(risk_error_to_py)
     }
 
+    /// Chooses the leverage of `account` on `instrument_id`; `None` returns to the tier table.
+    #[pyo3(signature = (
+        account,
+        instrument_id,
+        leverage,
+        account_exposure,
+        fee_model,
+        oracle = None,
+    ))]
+    fn set_leverage(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        leverage: Option<PyLeverage>,
+        account_exposure: &Bound<'_, PyAny>,
+        fee_model: &Bound<'_, PyAny>,
+        oracle: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        let pool = self
+            .core
+            .inner
+            .instrument_pool(InstrumentId(instrument_id))
+            .unwrap_or_default();
+        let acct_view = AccountViewHandle::from_py(account_exposure, AccountId(account), pool)?;
+        let fee_h = FeeModelHandle::from_py(fee_model);
+        let oracle_h = oracle.map(OracleHandle::from_py);
+        let res = self.core.inner.set_leverage(
+            AccountId(account),
+            InstrumentId(instrument_id),
+            leverage.map(|l| l.inner),
+            acct_view.as_dyn(),
+            fee_h.as_dyn(),
+            oracle_h.as_ref().map(OracleHandle::as_dyn),
+        );
+        if let Some(err) = acct_view.take_err() {
+            return Err(HostViewError::new_err(err.to_string()));
+        }
+        if let Some(err) = fee_h.take_err() {
+            return Err(FeeModelError::new_err(err.to_string()));
+        }
+        if let Some(err) = oracle_h.as_ref().and_then(OracleHandle::take_err) {
+            return Err(MarginOracleError::new_err(err.to_string()));
+        }
+        Ok(PyRiskVerdict {
+            inner: res.map_or_else(RiskVerdict::Rejected, |()| RiskVerdict::Approved),
+        })
+    }
+
+    /// Sets a leverage without checks, only to restore saved state or replay an accepted change.
+    fn restore_leverage(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        leverage: Option<PyLeverage>,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core.inner.restore_leverage(
+            AccountId(account),
+            InstrumentId(instrument_id),
+            leverage.map(|l| l.inner),
+        );
+        Ok(())
+    }
+
+    fn leverage(&mut self, account: u64, instrument_id: u64) -> PyResult<Option<PyLeverage>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .leverage(AccountId(account), InstrumentId(instrument_id))
+            .map(|inner| PyLeverage { inner }))
+    }
+
+    /// Every chosen leverage as `(account, instrument_id, leverage)`.
+    fn leverages(&mut self) -> PyResult<Vec<(u64, u64, PyLeverage)>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .leverages()
+            .map(|(account, e)| {
+                (
+                    account.0,
+                    e.instrument_id.0,
+                    PyLeverage { inner: e.leverage },
+                )
+            })
+            .collect())
+    }
+
     fn account_reserved(&mut self, account: u64) -> PyResult<(i128, u128)> {
         self.ensure_open()?;
         Ok(self.core.inner.account_reserved(AccountId(account)))
+    }
+
+    fn register_collateral_pool(
+        &mut self,
+        pool: PyCollateralPool,
+        tier_table: &PyLinearTierTable,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .register_collateral_pool(pool.inner, tier_table.inner.clone())
+            .map_err(risk_error_to_py)
+    }
+
+    fn set_default_pool_asset(&mut self, asset_id: u64) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .set_default_pool_asset(AssetId(asset_id))
+            .map_err(risk_error_to_py)
+    }
+
+    fn assign_instrument_pool(&mut self, instrument_id: u64, pool_id: u64) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .assign_instrument_pool(InstrumentId(instrument_id), PoolId(pool_id))
+            .map_err(risk_error_to_py)
+    }
+
+    fn change_instrument_pool(
+        &mut self,
+        instrument_id: u64,
+        pool_id: u64,
+        positions: BTreeMap<u64, i64>,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        let accounts: Vec<AccountId> = positions.keys().copied().map(AccountId).collect();
+        self.core
+            .inner
+            .change_instrument_pool(
+                InstrumentId(instrument_id),
+                PoolId(pool_id),
+                &accounts,
+                &PyPositionsByAccount(&positions),
+            )
+            .map_err(risk_error_to_py)
+    }
+
+    fn set_pool_valuation(
+        &mut self,
+        pool_id: u64,
+        numerator: u128,
+        denominator: u128,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        let valuation = PoolValuation {
+            numerator,
+            denominator,
+        };
+        self.core
+            .inner
+            .set_pool_valuation(PoolId(pool_id), Some(valuation))
+            .map_err(risk_error_to_py)
+    }
+
+    fn clear_pool_valuation(&mut self, pool_id: u64) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .set_pool_valuation(PoolId(pool_id), None)
+            .map_err(risk_error_to_py)
+    }
+
+    fn collateral_pools(&mut self) -> PyResult<Vec<PoolRow>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .collateral_pools()
+            .map(|(inner, v)| {
+                (
+                    PyCollateralPool { inner },
+                    v.map(|v| (v.numerator, v.denominator)),
+                )
+            })
+            .collect())
+    }
+
+    fn instrument_pools(&mut self) -> PyResult<BTreeMap<u64, u64>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .instrument_pools()
+            .map(|(inst, pool)| (inst.0, pool.0))
+            .collect())
+    }
+
+    fn instrument_pool(&mut self, instrument_id: u64) -> PyResult<Option<u64>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .instrument_pool(InstrumentId(instrument_id))
+            .map(|p| p.0))
+    }
+
+    fn order_pool(&mut self, order_id: u64) -> PyResult<Option<u64>> {
+        self.ensure_open()?;
+        Ok(self.core.inner.order_pool(OrderId(order_id)).map(|p| p.0))
+    }
+
+    fn pool_reserved(&mut self, account: u64, pool_id: u64) -> PyResult<(i128, u128)> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .pool_reserved(AccountId(account), PoolId(pool_id)))
+    }
+
+    fn set_margin_mode(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        mode: PyMarginMode,
+        account_exposure: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        let pool = self.pool_of(instrument_id);
+        let acct_view = AccountViewHandle::from_py(account_exposure, AccountId(account), pool)?;
+        let res = self.core.inner.set_margin_mode(
+            AccountId(account),
+            InstrumentId(instrument_id),
+            mode.into(),
+            acct_view.as_dyn(),
+        );
+        if let Some(err) = acct_view.take_err() {
+            return Err(HostViewError::new_err(err.to_string()));
+        }
+        Ok(verdict(res))
+    }
+
+    /// Sets a margin mode without the host figures, only to restore saved state or to replay.
+    fn restore_margin_mode(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        mode: PyMarginMode,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        Ok(verdict(self.core.inner.restore_margin_mode(
+            AccountId(account),
+            InstrumentId(instrument_id),
+            mode.into(),
+        )))
+    }
+
+    fn margin_mode(&mut self, account: u64, instrument_id: u64) -> PyResult<PyMarginMode> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .margin_mode(AccountId(account), InstrumentId(instrument_id))
+            .into())
+    }
+
+    /// Every instrument in an isolated mode as `(account, instrument_id, mode)`.
+    fn margin_modes(&mut self) -> PyResult<Vec<(u64, u64, PyMarginMode)>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .margin_modes()
+            .map(|(account, instrument, mode)| (account.0, instrument.0, mode.into()))
+            .collect())
+    }
+
+    fn margin_bucket(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+    ) -> PyResult<Option<PyMarginBucket>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .margin_bucket(AccountId(account), InstrumentId(instrument_id))
+            .map(|inner| PyMarginBucket { inner }))
+    }
+
+    fn isolated_reserved(&mut self, account: u64, instrument_id: u64) -> PyResult<(i128, u128)> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .isolated_reserved(AccountId(account), InstrumentId(instrument_id)))
+    }
+
+    #[pyo3(signature = (account, bucket, account_exposure, fee_model, oracle = None))]
+    fn bucket_margin<'py>(
+        &mut self,
+        py: Python<'py>,
+        account: u64,
+        bucket: PyMarginBucket,
+        account_exposure: &Bound<'py, PyAny>,
+        fee_model: &Bound<'py, PyAny>,
+        oracle: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_open()?;
+        let pool = match bucket.inner {
+            MarginBucket::Pool(pool) => pool,
+            MarginBucket::Isolated(instrument) => self.pool_of(instrument.0),
+        };
+        let res = self.with_host(
+            (account, pool),
+            account_exposure,
+            fee_model,
+            oracle,
+            |gate, view, fee, oracle| {
+                gate.bucket_margin(AccountId(account), bucket.inner, view, fee, oracle)
+            },
+        )?;
+        or_verdict(py, res.map(|inner| PyBucketMargin { inner }))
+    }
+
+    /// Margins of the isolated instruments of the pool and, at the end, of its cross bucket.
+    #[pyo3(signature = (account, pool_id, account_exposure, fee_model, oracle = None))]
+    fn account_margins<'py>(
+        &mut self,
+        py: Python<'py>,
+        account: u64,
+        pool_id: u64,
+        account_exposure: &Bound<'py, PyAny>,
+        fee_model: &Bound<'py, PyAny>,
+        oracle: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_open()?;
+        let pool = PoolId(pool_id);
+        let mut out = Vec::new();
+        let res = self.with_host(
+            (account, pool),
+            account_exposure,
+            fee_model,
+            oracle,
+            |gate, view, fee, oracle| {
+                gate.account_margins(AccountId(account), pool, view, fee, oracle, &mut |m| {
+                    out.push(PyBucketMargin { inner: *m });
+                })
+            },
+        )?;
+        or_verdict(
+            py,
+            res.map(|inner| {
+                out.push(PyBucketMargin { inner });
+                out
+            }),
+        )
+    }
+
+    #[pyo3(signature = (account, instrument_id, amount_quanta, account_exposure, fee_model, oracle = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn check_isolated_deposit(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        amount_quanta: i128,
+        account_exposure: &Bound<'_, PyAny>,
+        fee_model: &Bound<'_, PyAny>,
+        oracle: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        let pool = self.pool_of(instrument_id);
+        self.with_host(
+            (account, pool),
+            account_exposure,
+            fee_model,
+            oracle,
+            |gate, view, fee, oracle| {
+                verdict(gate.check_isolated_deposit(
+                    AccountId(account),
+                    InstrumentId(instrument_id),
+                    amount_quanta,
+                    view,
+                    fee,
+                    oracle,
+                ))
+            },
+        )
+    }
+
+    #[pyo3(signature = (
+        account,
+        instrument_id,
+        amount_quanta,
+        transfer_requirement_quanta,
+        account_exposure,
+        fee_model,
+        oracle = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn check_isolated_withdrawal(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        amount_quanta: i128,
+        transfer_requirement_quanta: i128,
+        account_exposure: &Bound<'_, PyAny>,
+        fee_model: &Bound<'_, PyAny>,
+        oracle: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        let pool = self.pool_of(instrument_id);
+        self.with_host(
+            (account, pool),
+            account_exposure,
+            fee_model,
+            oracle,
+            |gate, view, fee, oracle| {
+                verdict(gate.check_isolated_withdrawal(
+                    AccountId(account),
+                    InstrumentId(instrument_id),
+                    amount_quanta,
+                    transfer_requirement_quanta,
+                    view,
+                    fee,
+                    oracle,
+                ))
+            },
+        )
+    }
+
+    fn settle_isolated_fill<'py>(
+        &mut self,
+        py: Python<'py>,
+        account: u64,
+        fill: &PyIsolatedFill,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_open()?;
+        let res = self
+            .core
+            .inner
+            .settle_isolated_fill(AccountId(account), &fill.inner);
+        or_verdict(py, res.map(|inner| PyIsolatedSettlement { inner }))
     }
 
     fn order_booking_stats(&mut self, order_id: u64) -> PyResult<Option<(u64, i128, i128, i128)>> {
@@ -4974,7 +6559,8 @@ impl PyAdmissionGate {
         account_exposure: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         self.ensure_open()?;
-        let acct_view = AccountViewHandle::from_py(account_exposure, AccountId(account))?;
+        let acct_view =
+            AccountViewHandle::from_py(account_exposure, AccountId(account), PoolId::DEFAULT)?;
         let res =
             self.core
                 .inner
@@ -5234,13 +6820,19 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOrderShape>()?;
     m.add_class::<PyNewOrderInput>()?;
     m.add_class::<PyPositionEntry>()?;
+    m.add_class::<PyTimedPrice>()?;
+    m.add_class::<PyPriceBand>()?;
+    m.add_class::<PyReferencePriceLimits>()?;
     m.add_class::<PyReferenceQuote>()?;
     m.add_class::<PyOtrConfig>()?;
+    m.add_class::<PyOpenOrderSchedule>()?;
+    m.add_class::<PyOpenOrderLimit>()?;
     m.add_class::<PyScopeAggregateThresholds>()?;
     m.add_class::<PyScopeLimits>()?;
     m.add_class::<PyCompiledScopeRule>()?;
 
     m.add_class::<PyAccountSnapshot>()?;
+    m.add_class::<PyCollateralPool>()?;
     m.add_class::<PyScopeExposureSnapshot>()?;
     m.add_class::<PyStaticPriceSource>()?;
     m.add_class::<PyZeroFeeModel>()?;
@@ -5263,6 +6855,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLuldBreaker>()?;
 
     m.add_class::<PyLinearMarginTier>()?;
+    m.add_class::<PyMarginRate>()?;
+    m.add_class::<PyLeverage>()?;
+    m.add_class::<PyRationalMarginTier>()?;
     m.add_class::<PyLinearTierTable>()?;
     m.add_class::<PyAdmissionGateConfig>()?;
     m.add_class::<PyHoldToken>()?;
@@ -5276,6 +6871,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_is_per_instrument_reducing, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_order_notional, m)?)?;
     m.add_function(wrap_pyfunction!(py_check_price_band_and_freshness, m)?)?;
+    m.add_function(wrap_pyfunction!(py_check_reference_prices, m)?)?;
     m.add_function(wrap_pyfunction!(py_check_account_position_limit, m)?)?;
     Ok(())
 }

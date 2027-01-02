@@ -21,7 +21,7 @@ const (
 	// ExpectedABIMajor is the C ABI major version targeted by this package.
 	ExpectedABIMajor uint32 = 0
 	// ExpectedABIMinor is the C ABI minor version targeted by this package.
-	ExpectedABIMinor uint32 = 1
+	ExpectedABIMinor uint32 = 2
 	// MaxMonitorActions is the maximum number of actions emitted per RiskMonitor call.
 	MaxMonitorActions = int(C.RISK_MONITOR_MAX_ACTIONS)
 )
@@ -422,7 +422,7 @@ func (c AlertCode) String() string {
 	return C.GoString(C.risk_alert_code_str(C.risk_alert_code_t(c)))
 }
 
-// RejectReason identifies a domain rejection reason (0 = RejectNone, 1..26).
+// RejectReason identifies a domain rejection reason (0 = RejectNone).
 type RejectReason uint32
 
 const (
@@ -453,6 +453,39 @@ const (
 	RejectFeeUncertified             RejectReason = C.RISK_REJECT_FEE_UNCERTIFIED
 	RejectInvalidState               RejectReason = C.RISK_REJECT_INVALID_STATE
 	RejectInstrumentRestricted       RejectReason = C.RISK_REJECT_INSTRUMENT_RESTRICTED
+	RejectLeverageAboveMaximum       RejectReason = C.RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM
+	RejectInstrumentPoolUnassigned   RejectReason = C.RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED
+	RejectPoolValuationMissing       RejectReason = C.RISK_REJECT_POOL_VALUATION_MISSING
+	RejectCollateralPoolMismatch     RejectReason = C.RISK_REJECT_COLLATERAL_POOL_MISMATCH
+	RejectActionQuotaExceeded        RejectReason = C.RISK_REJECT_ACTION_QUOTA_EXCEEDED
+	// RejectOpenOrderLimitExceeded: the volume dependent open order limit is reached.
+	RejectOpenOrderLimitExceeded RejectReason = C.RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED
+	// RejectProtectiveOrderLimitExceeded: the lower threshold for reduce-only and trigger orders is reached.
+	RejectProtectiveOrderLimitExceeded RejectReason = C.RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED
+	RejectOraclePriceMissing           RejectReason = C.RISK_REJECT_ORACLE_PRICE_MISSING
+	RejectMarkPriceMissing             RejectReason = C.RISK_REJECT_MARK_PRICE_MISSING
+	RejectLookAheadOraclePrice         RejectReason = C.RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE
+	RejectLookAheadMarkPrice           RejectReason = C.RISK_REJECT_LOOK_AHEAD_MARK_PRICE
+	RejectStaleOraclePrice             RejectReason = C.RISK_REJECT_STALE_ORACLE_PRICE
+	RejectStaleMarkPrice               RejectReason = C.RISK_REJECT_STALE_MARK_PRICE
+	RejectMarkOracleBandExceeded       RejectReason = C.RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED
+	RejectOracleBandExceeded           RejectReason = C.RISK_REJECT_ORACLE_BAND_EXCEEDED
+	RejectMarkBandExceeded             RejectReason = C.RISK_REJECT_MARK_BAND_EXCEEDED
+	RejectReduceOnlySessionClosed      RejectReason = C.RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED
+	RejectReduceOnlyVenueNotice        RejectReason = C.RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE
+	RejectReduceOnlyRulesExpired       RejectReason = C.RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED
+	RejectReduceOnlyHostDefined        RejectReason = C.RISK_REJECT_REDUCE_ONLY_HOST_DEFINED
+	RejectOpenInterestCapExceeded      RejectReason = C.RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED
+	RejectOpenInterestDataUnavailable  RejectReason = C.RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE
+	RejectOpenInterestDataFromFuture   RejectReason = C.RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE
+	// RejectMarginModeInUse: the margin mode cannot change while the instrument is in use.
+	RejectMarginModeInUse RejectReason = C.RISK_REJECT_MARGIN_MODE_IN_USE
+	// RejectMarginModeUnsupported: the operation needs another margin mode.
+	RejectMarginModeUnsupported RejectReason = C.RISK_REJECT_MARGIN_MODE_UNSUPPORTED
+	// RejectIsolatedWithdrawalNotAllowed: the margin mode does not allow withdrawals.
+	RejectIsolatedWithdrawalNotAllowed RejectReason = C.RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED
+	// RejectIsolatedMarginInsufficient: the balance of the isolated position does not cover it.
+	RejectIsolatedMarginInsufficient RejectReason = C.RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT
 )
 
 // String returns the canonical static string name of the reject reason.
@@ -560,6 +593,56 @@ type ScopeAggregateThresholds struct {
 	MaxNetNotional      U128
 	HasMaxLeverageBps   bool
 	MaxLeverageBps      uint32
+	// HasOpenOrderLimit enables OpenOrderLimit, usually from OpenOrderSchedule.LimitAt.
+	HasOpenOrderLimit bool
+	OpenOrderLimit    uint32
+	// ProtectiveOrderThreshold is the open order count from which reduce-only and trigger orders are rejected.
+	HasProtectiveOrderThreshold bool
+	ProtectiveOrderThreshold    uint32
+	// ReservedProtectiveSlots keeps slots free for reduce-only and trigger orders (0 turns this off).
+	ReservedProtectiveSlots uint32
+}
+
+// PriceBand limits the distance between an order price and a reference price. The adverse side is
+// a buy above the reference or a sell below it; the passive side is the opposite. Values are in
+// basis points and must be below 10,000.
+type PriceBand struct {
+	HasAdverseBps bool
+	AdverseBps    uint32
+	HasPassiveBps bool
+	PassiveBps    uint32
+}
+
+// ReferencePriceLimits configures separate limits against the oracle and mark prices of a
+// ReferenceQuote. The zero value sets no limit.
+type ReferencePriceLimits struct {
+	OracleBand           PriceBand
+	MarkBand             PriceBand
+	HasMarkOracleBandBps bool
+	MarkOracleBandBps    uint32
+	HasMaxOracleAgeNs    bool
+	MaxOracleAgeNs       uint64
+	HasMaxMarkAgeNs      bool
+	MaxMarkAgeNs         uint64
+}
+
+func toCReferencePriceLimits(l ReferencePriceLimits) C.risk_reference_price_limits_t {
+	return C.risk_reference_price_limits_t{
+		has_oracle_adverse_bps:   boolToU8(l.OracleBand.HasAdverseBps),
+		has_oracle_passive_bps:   boolToU8(l.OracleBand.HasPassiveBps),
+		has_mark_adverse_bps:     boolToU8(l.MarkBand.HasAdverseBps),
+		has_mark_passive_bps:     boolToU8(l.MarkBand.HasPassiveBps),
+		has_mark_oracle_band_bps: boolToU8(l.HasMarkOracleBandBps),
+		has_max_oracle_age_ns:    boolToU8(l.HasMaxOracleAgeNs),
+		has_max_mark_age_ns:      boolToU8(l.HasMaxMarkAgeNs),
+		oracle_adverse_bps:       C.uint32_t(l.OracleBand.AdverseBps),
+		oracle_passive_bps:       C.uint32_t(l.OracleBand.PassiveBps),
+		mark_adverse_bps:         C.uint32_t(l.MarkBand.AdverseBps),
+		mark_passive_bps:         C.uint32_t(l.MarkBand.PassiveBps),
+		mark_oracle_band_bps:     C.uint32_t(l.MarkOracleBandBps),
+		max_oracle_age_ns:        C.uint64_t(l.MaxOracleAgeNs),
+		max_mark_age_ns:          C.uint64_t(l.MaxMarkAgeNs),
+	}
 }
 
 // ScopeLimits configures limits assignable to any scope of HierarchicalGate or AdmissionGate.
@@ -579,6 +662,7 @@ type ScopeLimits struct {
 	OtrMaxRatio         uint64
 	Restricted          bool
 	Aggregates          ScopeAggregateThresholds
+	ReferencePrices     ReferencePriceLimits
 }
 
 func toCScopeLimits(l ScopeLimits) C.risk_scope_limits_t {
@@ -599,17 +683,23 @@ func toCScopeLimits(l ScopeLimits) C.risk_scope_limits_t {
 		otr_max_ratio:          C.uint64_t(l.OtrMaxRatio),
 		max_order_notional:     toCU128(l.MaxOrderNotional),
 		aggregates: C.risk_scope_aggregate_thresholds_t{
-			has_max_open_orders:    boolToU8(l.Aggregates.HasMaxOpenOrders),
-			has_max_position_abs:   boolToU8(l.Aggregates.HasMaxPositionAbs),
-			has_max_gross_notional: boolToU8(l.Aggregates.HasMaxGrossNotional),
-			has_max_net_notional:   boolToU8(l.Aggregates.HasMaxNetNotional),
-			has_max_leverage_bps:   boolToU8(l.Aggregates.HasMaxLeverageBps),
-			max_open_orders:        C.uint32_t(l.Aggregates.MaxOpenOrders),
-			max_leverage_bps:       C.uint32_t(l.Aggregates.MaxLeverageBps),
-			max_position_abs:       toCI128(l.Aggregates.MaxPositionAbs),
-			max_gross_notional:     toCU128(l.Aggregates.MaxGrossNotional),
-			max_net_notional:       toCU128(l.Aggregates.MaxNetNotional),
+			has_max_open_orders:            boolToU8(l.Aggregates.HasMaxOpenOrders),
+			has_max_position_abs:           boolToU8(l.Aggregates.HasMaxPositionAbs),
+			has_max_gross_notional:         boolToU8(l.Aggregates.HasMaxGrossNotional),
+			has_max_net_notional:           boolToU8(l.Aggregates.HasMaxNetNotional),
+			has_max_leverage_bps:           boolToU8(l.Aggregates.HasMaxLeverageBps),
+			max_open_orders:                C.uint32_t(l.Aggregates.MaxOpenOrders),
+			max_leverage_bps:               C.uint32_t(l.Aggregates.MaxLeverageBps),
+			max_position_abs:               toCI128(l.Aggregates.MaxPositionAbs),
+			max_gross_notional:             toCU128(l.Aggregates.MaxGrossNotional),
+			max_net_notional:               toCU128(l.Aggregates.MaxNetNotional),
+			has_open_order_limit:           boolToU8(l.Aggregates.HasOpenOrderLimit),
+			has_protective_order_threshold: boolToU8(l.Aggregates.HasProtectiveOrderThreshold),
+			open_order_limit:               C.uint32_t(l.Aggregates.OpenOrderLimit),
+			protective_order_threshold:     C.uint32_t(l.Aggregates.ProtectiveOrderThreshold),
+			reserved_protective_slots:      C.uint32_t(l.Aggregates.ReservedProtectiveSlots),
 		},
+		reference_prices: toCReferencePriceLimits(l.ReferencePrices),
 	}
 }
 
@@ -637,6 +727,9 @@ type NewOrderInput struct {
 	MarkPriceTicks  U128
 	IndexPriceTicks U128
 	TickSize        U128
+	// ReduceOnly and Trigger are the flags the order carries to the venue.
+	ReduceOnly bool
+	Trigger    bool
 }
 
 func toCNewOrderInput(o NewOrderInput) C.risk_new_order_input_t {
@@ -645,6 +738,8 @@ func toCNewOrderInput(o NewOrderInput) C.risk_new_order_input_t {
 		kind:              C.risk_instrument_kind_t(o.Kind),
 		side:              C.risk_side_t(o.Side),
 		is_cancel:         boolToU8(o.IsCancel),
+		reduce_only:       boolToU8(o.ReduceOnly),
+		trigger:           boolToU8(o.Trigger),
 		instrument_id:     C.uint64_t(o.InstrumentID),
 		qty_lots:          C.uint64_t(o.QtyLots),
 		limit_price_ticks: toCU128(o.LimitPriceTicks),
@@ -657,7 +752,22 @@ func toCNewOrderInput(o NewOrderInput) C.risk_new_order_input_t {
 	}
 }
 
-// ReferenceQuote is a freshness-tagged market reference quote.
+// TimedPrice is a price that always travels with the time it was observed.
+type TimedPrice struct {
+	PriceTicks  U128
+	TimestampNs uint64
+}
+
+func toCTimedPrice(present bool, p TimedPrice) C.risk_timed_price_t {
+	return C.risk_timed_price_t{
+		is_present:   boolToU8(present),
+		timestamp_ns: C.uint64_t(p.TimestampNs),
+		price_ticks:  toCU128(p.PriceTicks),
+	}
+}
+
+// ReferenceQuote is a freshness-tagged market reference quote. OraclePrice and MarkPrice carry
+// their own timestamps and are used only by ReferencePriceLimits.
 type ReferenceQuote struct {
 	HasMarkTicks    bool
 	HasBestBidTicks bool
@@ -667,6 +777,10 @@ type ReferenceQuote struct {
 	BestBidTicks    U128
 	BestAskTicks    U128
 	TimestampNs     uint64
+	HasOraclePrice  bool
+	OraclePrice     TimedPrice
+	HasMarkPrice    bool
+	MarkPrice       TimedPrice
 }
 
 func toCReferenceQuote(q *ReferenceQuote) (C.uint8_t, C.risk_reference_quote_t) {
@@ -683,6 +797,8 @@ func toCReferenceQuote(q *ReferenceQuote) (C.uint8_t, C.risk_reference_quote_t) 
 		best_bid_ticks:     toCU128(q.BestBidTicks),
 		best_ask_ticks:     toCU128(q.BestAskTicks),
 		timestamp_ns:       C.uint64_t(q.TimestampNs),
+		oracle_price:       toCTimedPrice(q.HasOraclePrice, q.OraclePrice),
+		mark_price:         toCTimedPrice(q.HasMarkPrice, q.MarkPrice),
 	}
 }
 
@@ -708,6 +824,11 @@ type AccountSnapshot struct {
 	CollateralQuanta    I128
 	BaseQuanta          I128
 	Positions           []PositionEntry
+	// PoolID is the collateral pool of every figure and position above (0 is the default pool).
+	PoolID uint64
+	// Isolated has one row per instrument in an isolated margin mode. The figures and Positions
+	// above must not include them. Without its row, the orders of an isolated instrument are rejected.
+	Isolated []IsolatedMargin
 }
 
 // LinearTier defines one progressive linear margin tier.
@@ -717,7 +838,17 @@ type LinearTier struct {
 	MmBps         uint32
 }
 
-// AdmissionGateConfig configures NewAdmissionGate.
+// RationalTier defines one progressive margin tier with exact fractional rates,
+// such as 1/15 and 1/30. Each rate must satisfy 0 < num <= den.
+type RationalTier struct {
+	FloorNotional U128
+	ImNum         uint64
+	ImDen         uint64
+	MmNum         uint64
+	MmDen         uint64
+}
+
+// AdmissionGateConfig configures NewAdmissionGate and NewAdmissionGateRational.
 type AdmissionGateConfig struct {
 	FillSubsetSemantics     FillSubsetSemantics
 	FeeTreatment            FeeTreatment
@@ -766,6 +897,8 @@ type OrderShape struct {
 	Side            Side
 	QtyLots         uint64
 	LimitPriceTicks U128
+	ReduceOnly      bool
+	Trigger         bool
 }
 
 func toCOrderShape(s OrderShape) C.risk_order_shape_t {
@@ -774,6 +907,8 @@ func toCOrderShape(s OrderShape) C.risk_order_shape_t {
 		side:              C.risk_side_t(s.Side),
 		qty_lots:          C.uint64_t(s.QtyLots),
 		limit_price_ticks: toCU128(s.LimitPriceTicks),
+		reduce_only:       boolToU8(s.ReduceOnly),
+		trigger:           boolToU8(s.Trigger),
 	}
 }
 

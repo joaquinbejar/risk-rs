@@ -46,6 +46,12 @@ pub struct OrderShape {
     pub qty_lots: u64,
     /// Limit price in price ticks (`>= 0`).
     pub limit_price_ticks: u128,
+    /// Reduce-only flag of the order (see [`NewOrderInput::reduce_only`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reduce_only: bool,
+    /// Trigger flag of the order (see [`NewOrderInput::trigger`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub trigger: bool,
 }
 
 /// Incoming new order evaluated for hierarchical checks and transactional admission.
@@ -76,6 +82,24 @@ pub struct NewOrderInput {
     pub tick_size: u128,
     /// True if cancelling an existing resting order (cancels bypass rate limits by default).
     pub is_cancel: bool,
+    /// True if the order is sent to the venue with its reduce-only flag.
+    ///
+    /// Only `OpenOrderLimit` reads this flag. Kill switches and exposure limits keep inferring
+    /// the reduction from the position.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reduce_only: bool,
+    /// True if the order is a trigger (stop or take profit) order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub trigger: bool,
+}
+
+impl NewOrderInput {
+    /// Returns `true` for reduce-only and trigger orders, by the flags of the order.
+    #[inline]
+    #[must_use]
+    pub const fn is_protective(&self) -> bool {
+        self.reduce_only || self.trigger
+    }
 }
 
 /// Single open position entry returned by [`AccountExposureView`](crate::AccountExposureView).
@@ -104,8 +128,18 @@ pub struct PositionEntry {
     pub tick_size: u128,
 }
 
-/// Freshness-tagged market data quote for price-band and staleness checks.
+/// Price that always travels with the time it was observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TimedPrice {
+    /// Price in ticks.
+    pub price_ticks: u128,
+    /// Time of the price in nanoseconds.
+    pub timestamp: TimestampNs,
+}
+
+/// Freshness-tagged market data quote for price-band and staleness checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReferenceQuote {
     /// Index / fair reference price in ticks.
@@ -116,8 +150,17 @@ pub struct ReferenceQuote {
     pub best_bid_ticks: Option<u128>,
     /// Optional best ask in ticks.
     pub best_ask_ticks: Option<u128>,
-    /// Quote timestamp in nanoseconds.
+    /// Timestamp in nanoseconds of the index, mark, bid, and ask fields above.
     pub timestamp: TimestampNs,
+    /// Oracle price with its own timestamp, read only by
+    /// [`check_reference_prices`](crate::check_reference_prices).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub oracle_price: Option<TimedPrice>,
+    /// Mark price with its own timestamp, read only by
+    /// [`check_reference_prices`](crate::check_reference_prices). It does not replace
+    /// `mark_ticks`, which still sets margin and sell notional.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mark_price: Option<TimedPrice>,
 }
 
 /// Full six-level scope context supplied with every hierarchical check.

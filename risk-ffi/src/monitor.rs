@@ -82,7 +82,7 @@ fn map_alert_code(code: &str) -> risk_alert_code_t {
 
 const RISK_ALERT_INTRADOWN_BREACH_CONST: risk_alert_code_t = RISK_ALERT_INTRADAY_DRAWDOWN_BREACH;
 
-fn write_actions(
+pub(crate) fn write_actions(
     raw: &[Option<RiskAction>; RISK_MONITOR_MAX_ACTIONS],
     count: usize,
     out: &mut risk_monitor_actions_t,

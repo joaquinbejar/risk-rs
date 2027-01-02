@@ -1,6 +1,15 @@
 //! Read-only host exposure and market-data interfaces.
 
-use crate::types::{AccountId, InstrumentId, PositionEntry, ReferenceQuote, RiskError, ScopeKey};
+use crate::types::{
+    AccountId, InstrumentId, IsolatedMargin, PoolId, PositionEntry, ReferenceQuote, RiskError,
+    ScopeKey,
+};
+
+const POOL_UNSUPPORTED: RiskError =
+    RiskError::InvalidInput("account exposure view has no figures for this collateral pool");
+
+const ISOLATED_UNSUPPORTED: RiskError =
+    RiskError::InvalidInput("account exposure view has no figures for isolated positions");
 
 /// Read-only host balance and position interface (ADR 0002, ADR 0003).
 ///
@@ -25,10 +34,63 @@ pub trait AccountExposureView {
 
     /// Active open positions and derivative terms for `account`.
     fn open_positions(&self, account: AccountId) -> Result<&[PositionEntry], RiskError>;
+
+    /// Available cash of `account` in `pool`, in cash quanta of that pool.
+    ///
+    /// By default the single figure of the account belongs to the default pool, and any other
+    /// pool is an error.
+    fn pool_cash_quanta(&self, account: AccountId, pool: PoolId) -> Result<i128, RiskError> {
+        if pool.is_default() {
+            self.cash_quanta(account)
+        } else {
+            Err(POOL_UNSUPPORTED)
+        }
+    }
+
+    /// Collateral of `account` in `pool`, in cash quanta of that pool (see
+    /// [`AccountExposureView::pool_cash_quanta`] for the default).
+    fn pool_collateral_quanta(&self, account: AccountId, pool: PoolId) -> Result<i128, RiskError> {
+        if pool.is_default() {
+            self.collateral_quanta(account)
+        } else {
+            Err(POOL_UNSUPPORTED)
+        }
+    }
+
+    /// Open positions of `account` backed by `pool`, and no others (see
+    /// [`AccountExposureView::pool_cash_quanta`] for the default).
+    fn pool_open_positions(
+        &self,
+        account: AccountId,
+        pool: PoolId,
+    ) -> Result<&[PositionEntry], RiskError> {
+        if pool.is_default() {
+            self.open_positions(account)
+        } else {
+            Err(POOL_UNSUPPORTED)
+        }
+    }
+
+    /// Balance and position of an instrument in an isolated margin mode. By default, an error.
+    ///
+    /// The host keeps these figures apart: the cash, collateral and positions of the pool must
+    /// not include them, neither the assigned margin nor the unrealized profit.
+    /// [`AccountExposureView::position_lots`] does report the position.
+    fn isolated_margin(
+        &self,
+        account: AccountId,
+        instrument: InstrumentId,
+    ) -> Result<IsolatedMargin, RiskError> {
+        let _ = (account, instrument);
+        Err(ISOLATED_UNSUPPORTED)
+    }
 }
 
 /// Read-only host view for strategy-, underlying-, account-, and firm-level positions
 /// and notionals (ADR 0004 §1).
+///
+/// With several collateral pools, monetary figures are in the asset and quantum of the default
+/// pool: a host that adds pools with other units values them before returning the sum.
 pub trait ScopeExposureView {
     /// Signed position in lots attributed to `(scope, instrument)`.
     fn scope_position_lots(

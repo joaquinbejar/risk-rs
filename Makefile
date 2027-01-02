@@ -17,7 +17,7 @@ else
 	FFI_LINK_FLAGS :=
 endif
 
-.PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check \
+.PHONY: fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check go-version-check \
         bench throughput bench-check ffi-header ffi-header-check c-test cpp-test \
         py-fmt py-clippy py-test py-check go-test go-bench pre-push
 
@@ -71,6 +71,10 @@ alloc-test:
 hygiene:
 	./scripts/check_public_hygiene.sh
 
+# Needs network, so it is a release step and not part of pre-push.
+go-version-check:
+	./scripts/check_go_version.sh
+
 package-check:
 	@set -eu; for p in risk-core risk-portfolio risk-analytics risk-rs risk-ffi; do \
 		echo "Checking cargo package --list for $$p..."; \
@@ -99,9 +103,9 @@ c-test:
 		$(FFI_STATIC_LIB) $(FFI_LINK_FLAGS) -o $(C_TEST_BIN)_static
 	$(C_TEST_BIN)_static
 ifeq ($(UNAME_S),Darwin)
-	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.1.dylib
+	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.2.dylib
 else ifeq ($(UNAME_S),Linux)
-	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.1
+	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.2
 endif
 	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-I$(FFI_CRATE)/include \
@@ -120,9 +124,9 @@ cpp-test:
 go-test:
 	$(CARGO) build --locked -p $(FFI_CRATE)
 ifeq ($(UNAME_S),Darwin)
-	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.1.dylib
+	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.2.dylib
 else ifeq ($(UNAME_S),Linux)
-	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.1
+	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.2
 endif
 	@set -eu; ver=$$($(CARGO) pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
 	test -n "$$ver"; \
@@ -138,9 +142,9 @@ endif
 go-bench:
 	$(CARGO) build --locked --release -p $(FFI_CRATE)
 ifeq ($(UNAME_S),Darwin)
-	ln -sf librisk_ffi.dylib target/release/librisk_ffi.0.1.dylib
+	ln -sf librisk_ffi.dylib target/release/librisk_ffi.0.2.dylib
 else ifeq ($(UNAME_S),Linux)
-	ln -sf librisk_ffi.so target/release/librisk_ffi.so.0.1
+	ln -sf librisk_ffi.so target/release/librisk_ffi.so.0.2
 endif
 	@set -eu; ver=$$($(CARGO) pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
 	test -n "$$ver"; \

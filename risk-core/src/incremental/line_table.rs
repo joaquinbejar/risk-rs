@@ -1,6 +1,7 @@
 //! Per-instrument line aggregates, slab arenas, and open-addressing lookup tables.
 
 use super::cache::IncrementalAccountCache;
+use super::rate::Leverage;
 use crate::traits::{FeeScheduleIdentity, RestingOrderExposure};
 use crate::types::{
     FeeTreatment, InstrumentId, InstrumentKind, NewOrderInput, PositionEntry, RiskError,
@@ -48,6 +49,7 @@ pub(super) struct LineAggregate {
     pub(super) pos_mark_unknown: bool,
     pub(super) accum_bad: bool,
     pub(super) bad_line: bool,
+    pub(super) leverage: Option<Leverage>,
 }
 
 impl LineAggregate {
@@ -100,6 +102,13 @@ impl LineAggregate {
             tick_size: cand.tick_size,
             ..Self::default()
         }
+    }
+
+    /// Attaches the leverage chosen for the instrument of a new line.
+    #[inline]
+    pub(super) const fn with_leverage(mut self, leverage: Option<Leverage>) -> Self {
+        self.leverage = leverage;
+        self
     }
 
     #[inline]

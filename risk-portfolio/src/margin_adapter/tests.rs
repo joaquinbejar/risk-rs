@@ -46,6 +46,7 @@ fn margin_rs_oracle_flat_tier_smoke() {
             positions: &pos,
             resting_orders: &[],
             candidate: None,
+            ..MarginQuery::default()
         })
         .unwrap();
     assert_eq!(res.initial_margin_positions_only, 1_000);
@@ -62,6 +63,7 @@ fn margin_rs_oracle_flat_tier_smoke() {
             positions: &pos,
             resting_orders: &[],
             candidate: None,
+            ..MarginQuery::default()
         })
         .unwrap_err();
     assert!(matches!(err, RiskError::InvalidConfig(_)));

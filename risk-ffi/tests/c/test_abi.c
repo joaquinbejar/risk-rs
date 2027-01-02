@@ -127,7 +127,7 @@ static void test_version_and_validation_edges(void) {
     risk_abi_version_t ver = risk_abi_version();
     assert(ver.major == RISK_ABI_MAJOR);
     assert(ver.minor == RISK_ABI_MINOR);
-    assert(ver.major == 0u && ver.minor == 1u);
+    assert(ver.major == 0u && ver.minor == 2u);
     assert(ver.feature_flags == 0u);
     assert(risk_crate_version() != NULL);
     assert(strlen(risk_crate_version()) > 0);
@@ -253,6 +253,63 @@ static void test_i128_and_pre_trade_gate(void) {
     assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_KILL_SWITCH_HALTED);
 
     risk_pre_trade_gate_destroy(gate);
+}
+
+static void test_reference_price_limits(void) {
+    assert(RISK_REJECT_ORACLE_PRICE_MISSING == 38 && RISK_REJECT_MARK_BAND_EXCEEDED == 46);
+    assert(strcmp(risk_reject_reason_str(RISK_REJECT_STALE_ORACLE_PRICE), "STALE_ORACLE_PRICE") == 0);
+
+    risk_hierarchical_gate_t *gate = NULL;
+    assert(risk_hierarchical_gate_create(&gate) == RISK_STATUS_OK);
+    risk_scope_limits_t lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.struct_size = (uint32_t)sizeof(lim);
+    lim.reference_prices.has_oracle_adverse_bps = 1;
+    lim.reference_prices.oracle_adverse_bps = 500;
+    lim.reference_prices.has_oracle_passive_bps = 1;
+    lim.reference_prices.oracle_passive_bps = 1000;
+    lim.reference_prices.has_max_oracle_age_ns = 1;
+    lim.reference_prices.max_oracle_age_ns = 100;
+    risk_scope_key_t scope = {RISK_SCOPE_GLOBAL, 0, 0};
+    assert(risk_hierarchical_gate_set_limits(gate, scope, &lim) == RISK_STATUS_OK);
+
+    risk_context_t ctx = make_ctx(1, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 1, 900, 1000);
+    risk_reference_quote_t quote;
+    memset(&quote, 0, sizeof(quote));
+    quote.struct_size = (uint32_t)sizeof(quote);
+    quote.index_ticks = u128_from_u64(1000);
+    quote.timestamp_ns = 1000;
+    risk_i128_t flat;
+    memset(&flat, 0, sizeof(flat));
+    risk_verdict_t verdict;
+    memset(&verdict, 0, sizeof(verdict));
+    verdict.struct_size = (uint32_t)sizeof(verdict);
+
+#define EVAL_REFERENCE()                                                                          \
+    assert(risk_hierarchical_gate_evaluate(gate, &ctx, &order, flat, 0, NULL, 0, &quote, 1000,     \
+                                           &verdict) == RISK_STATUS_OK)
+    EVAL_REFERENCE();
+    assert(verdict.reject_reason == RISK_REJECT_ORACLE_PRICE_MISSING);
+    quote.oracle_price.is_present = 1;
+    quote.oracle_price.timestamp_ns = 900;
+    quote.oracle_price.price_ticks = u128_from_u64(1000);
+    EVAL_REFERENCE();
+    assert(verdict.approved == 1);
+    order.limit_price_ticks = u128_from_u64(899);
+    EVAL_REFERENCE();
+    assert(verdict.reject_reason == RISK_REJECT_ORACLE_BAND_EXCEEDED);
+    quote.oracle_price.timestamp_ns = 899;
+    EVAL_REFERENCE();
+    assert(verdict.reject_reason == RISK_REJECT_STALE_ORACLE_PRICE);
+    quote.oracle_price.is_present = 2;
+    assert(risk_hierarchical_gate_evaluate(gate, &ctx, &order, flat, 0, NULL, 0, &quote, 1000,
+                                           &verdict) == RISK_STATUS_INVALID_ENUM);
+#undef EVAL_REFERENCE
+
+    lim.reference_prices.oracle_adverse_bps = 10000;
+    assert(risk_hierarchical_gate_set_limits(gate, scope, &lim) != RISK_STATUS_OK);
+    risk_hierarchical_gate_destroy(gate);
 }
 
 static void test_hierarchical_gate(void) {
@@ -497,6 +554,88 @@ static void test_rate_limiters_and_limits(void) {
     risk_luld_breaker_destroy(lb);
 }
 
+static void test_action_quota(void) {
+    risk_action_quota_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.initial_allowance = 100;
+    cfg.credit_actions = 1;
+    cfg.credit_notional = u128_from_u64(10);
+    cfg.cancel_extra = 50;
+    cfg.cancel_multiplier = 2;
+    cfg.reserve = 10;
+    cfg.recovery_interval_ns = 1000;
+    cfg.has_recovery_interval_ns = 1;
+
+    risk_action_quota_t *quota = NULL;
+    risk_action_quota_destroy(NULL);
+    assert(risk_action_quota_create(NULL, 0, &quota) == RISK_STATUS_NULL_POINTER);
+    cfg.cancel_multiplier = 0;
+    assert(risk_action_quota_create(&cfg, 0, &quota) == RISK_STATUS_INVALID_CONFIG);
+    cfg.cancel_multiplier = 2;
+    assert(risk_action_quota_create(&cfg, 0, &quota) == RISK_STATUS_OK);
+
+    risk_quota_action_t batch[3];
+    memset(batch, 0, sizeof(batch));
+    batch[0].class_ = RISK_QUOTA_CLASS_ORDINARY;
+    batch[0].weight = 90;
+    batch[1].class_ = RISK_QUOTA_CLASS_RISK_REDUCING;
+    batch[1].weight = 10;
+    batch[2].class_ = RISK_QUOTA_CLASS_CANCEL;
+    batch[2].weight = 51;
+    risk_verdict_t verdict = init_verdict();
+    assert(risk_action_quota_try_consume(quota, 1, batch, 3, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 && verdict.reject_reason == RISK_REJECT_ACTION_QUOTA_EXCEEDED);
+    assert(RISK_REJECT_ACTION_QUOTA_EXCEEDED == 35);
+    batch[2].weight = 50;
+    assert(risk_action_quota_check(quota, 1, batch, 3, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+
+    /* A call that fails uses nothing */
+    risk_verdict_t bad_verdict = init_verdict();
+    bad_verdict.struct_size = 1;
+    assert(risk_action_quota_try_consume(quota, 1, batch, 3, &bad_verdict) ==
+           RISK_STATUS_INVALID_STRUCT_SIZE);
+    assert(risk_action_quota_try_consume(quota, 1, batch, 0, &verdict) ==
+           RISK_STATUS_INVALID_INPUT);
+    batch[0].class_ = 9;
+    assert(risk_action_quota_try_consume(quota, 1, batch, 3, &verdict) ==
+           RISK_STATUS_INVALID_ENUM);
+    batch[0].class_ = RISK_QUOTA_CLASS_ORDINARY;
+    risk_action_quota_status_t status;
+    memset(&status, 0, sizeof(status));
+    status.struct_size = (uint32_t)sizeof(status);
+    assert(risk_action_quota_status(quota, &status) == RISK_STATUS_OK);
+    assert(status.used == 0 && status.limit == 100 && status.remaining_ordinary == 90 &&
+           status.remaining_risk_reducing == 100 && status.remaining_cancel == 150 &&
+           status.has_recovery_at_ns == 1 && status.recovery_at_ns == 1000);
+
+    assert(risk_action_quota_try_consume(quota, 1, batch, 3, &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+
+    uint8_t flag = 0;
+    assert(risk_action_quota_record_fill(quota, 2, 2, u128_from_u64(25), &flag) ==
+           RISK_STATUS_OK);
+    assert(flag == 1);
+    risk_action_quota_report_t report;
+    memset(&report, 0, sizeof(report));
+    report.struct_size = (uint32_t)sizeof(report);
+    report.credit_kind = RISK_QUOTA_CREDIT_TRADED_NOTIONAL;
+    report.timestamp_ns = 5;
+    report.used = 40;
+    report.credit = u128_from_u64(200);
+    assert(risk_action_quota_resync(quota, 6, &report, &flag) == RISK_STATUS_OK && flag == 1);
+    assert(risk_action_quota_resync(quota, 6, &report, &flag) == RISK_STATUS_OK && flag == 0);
+    assert(risk_action_quota_status(quota, &status) == RISK_STATUS_OK);
+    assert(status.used == 40 && status.limit == 120);
+    report.credit_kind = RISK_QUOTA_CREDIT_LIMIT;
+    report.timestamp_ns = 6;
+    assert(risk_action_quota_resync(quota, 6, &report, &flag) == RISK_STATUS_OK && flag == 1);
+    assert(risk_action_quota_status(quota, &status) == RISK_STATUS_OK);
+    assert(status.limit == 200);
+    risk_action_quota_destroy(quota);
+}
+
 static void test_risk_monitor(void) {
     /* 1. 3-action trip: Active + reject_burst_limit=1 + cancel_increasing_on_loss_trip=true */
     risk_monitor_config_t cfg;
@@ -569,6 +708,296 @@ static void test_risk_monitor(void) {
     assert(actions.actions[0].mode == RISK_KILL_SWITCH_HALTED);
     assert(actions.actions[1].filter == RISK_ACTION_FILTER_ALL);
     assert(actions.actions[2].alert_code == RISK_ALERT_DEADMAN_TIMEOUT);
+    risk_monitor_destroy(mon);
+}
+
+static void test_rational_tiers(void) {
+    risk_rational_tier_t tiers[2];
+    memset(tiers, 0, sizeof(tiers));
+    assert(risk_rational_tier_from_leverage(u128_from_u64(0), 25, 1, 1, 2, &tiers[0]) ==
+           RISK_STATUS_OK);
+    assert(risk_rational_tier_from_leverage(u128_from_u64(100000000), 15, 1, 1, 2, &tiers[1]) ==
+           RISK_STATUS_OK);
+    assert(tiers[1].im_num == 1 && tiers[1].im_den == 15);
+    assert(tiers[1].mm_num == 1 && tiers[1].mm_den == 30);
+    assert(risk_rational_tier_from_leverage(u128_from_u64(0), 0, 1, 1, 2, &tiers[0]) ==
+           RISK_STATUS_INVALID_CONFIG);
+    assert(risk_rational_tier_from_leverage(u128_from_u64(0), 25, 1, 1, 2, NULL) ==
+           RISK_STATUS_NULL_POINTER);
+
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.fill_subset_semantics = RISK_FILL_SUBSET_WORST_CASE;
+    cfg.fee_treatment = RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED;
+    cfg.option_buyback_policy = RISK_OPTION_BUYBACK_COLLATERAL_DELTA;
+    cfg.strict_cash_default_policy = RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY;
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 1;
+    cfg.lines_capacity = 1;
+    cfg.orders_capacity = 1;
+    cfg.pending_holds_capacity = 1;
+
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create_rational(&cfg, tiers, 2, &gate, NULL) == RISK_STATUS_OK);
+    assert(gate != NULL);
+    risk_admission_gate_destroy(gate);
+
+    gate = NULL;
+    tiers[1].im_den = 0;
+    assert(risk_admission_gate_create_rational(&cfg, tiers, 2, &gate, NULL) ==
+           RISK_STATUS_INVALID_CONFIG);
+    /* Coprime denominators beyond the bound. */
+    tiers[1].im_den = 1000000007;
+    tiers[1].im_num = 1000000000;
+    tiers[1].mm_num = 1000000000;
+    tiers[1].mm_den = 1000000009;
+    assert(risk_admission_gate_create_rational(&cfg, tiers, 2, &gate, NULL) ==
+           RISK_STATUS_INVALID_CONFIG);
+    assert(gate == NULL);
+}
+
+/* The margin of a pool with rates 1/15 and 1/30 is the one of the Rust table: 66667 for a notional
+ * of 1000000, where basis points would give 66700. */
+static void test_rational_collateral_pool(void) {
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.fill_subset_semantics = RISK_FILL_SUBSET_WORST_CASE;
+    cfg.fee_treatment = RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED;
+    cfg.option_buyback_policy = RISK_OPTION_BUYBACK_COLLATERAL_DELTA;
+    cfg.strict_cash_default_policy = RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY;
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 2;
+    cfg.lines_capacity = 2;
+    cfg.orders_capacity = 2;
+    cfg.pending_holds_capacity = 2;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+
+    risk_collateral_pool_t pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.struct_size = (uint32_t)sizeof(pool);
+    pool.pool_id = 7;
+    pool.asset_id = 9;
+    pool.cash_quantum = u128_from_u64(1);
+    risk_rational_tier_t exact = {u128_from_u64(0), 1, 15, 1, 30};
+    risk_rational_tier_t invalid = exact;
+    invalid.im_den = 0;
+    assert(risk_admission_gate_register_pool_rational(NULL, &pool, &exact, 1) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_register_pool_rational(gate, NULL, &exact, 1) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_register_pool_rational(gate, &pool, NULL, 1) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_register_pool_rational(gate, &pool, &invalid, 1) ==
+           RISK_STATUS_INVALID_CONFIG);
+    assert(risk_admission_gate_register_pool_rational(gate, &pool, &exact, 1) == RISK_STATUS_OK);
+    assert(risk_admission_gate_assign_instrument_pool(gate, 1, 7) == RISK_STATUS_OK);
+
+    risk_context_t ctx = make_ctx(7, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 1000, 1000, 1000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.pool_id = 7;
+    risk_hold_result_t res = init_hold_result();
+    snap.cash_quanta = i128_from_i64(66666);
+    snap.collateral_quanta = snap.cash_quanta;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_INSUFFICIENT_COLLATERAL);
+    snap.cash_quanta = i128_from_i64(66667);
+    snap.collateral_quanta = snap.cash_quanta;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 2, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    assert(risk_admission_gate_rollback(gate, res.hold_token) == RISK_STATUS_OK);
+
+    /* An isolated position of the pool uses the same exact rate */
+    risk_verdict_t verdict = init_verdict();
+    assert(risk_admission_gate_set_margin_mode(gate, 7, 1, RISK_MARGIN_MODE_ISOLATED, &snap,
+                                               &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+    risk_isolated_margin_t row;
+    memset(&row, 0, sizeof(row));
+    row.instrument_id = 1;
+    snap.isolated = &row;
+    snap.isolated_len = 1;
+    snap.cash_quanta = i128_from_i64(66666);
+    snap.collateral_quanta = snap.cash_quanta;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 3, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_INSUFFICIENT_COLLATERAL);
+    snap.cash_quanta = i128_from_i64(66667);
+    snap.collateral_quanta = snap.cash_quanta;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 4, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    assert(risk_admission_gate_rollback(gate, res.hold_token) == RISK_STATUS_OK);
+
+    row.has_position = 1;
+    row.collateral_quanta = i128_from_i64(66666);
+    row.position.instrument_id = 1;
+    row.position.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    row.position.position_lots = 1000;
+    row.position.mark_price_ticks = u128_from_u64(1000);
+    row.position.index_price_ticks = u128_from_u64(1000);
+    row.position.lot_size = u128_from_u64(1);
+    row.position.contract_num = u128_from_u64(1);
+    row.position.contract_den = u128_from_u64(1);
+    row.position.tick_size = u128_from_u64(1);
+    risk_bucket_margin_t bucket;
+    assert(risk_admission_gate_bucket_margin(gate, 7, RISK_MARGIN_BUCKET_ISOLATED, 1, &snap, &fee,
+                                             &verdict, &bucket) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+    assert(i128_eq(bucket.initial_margin_positions_only, i128_from_i64(66667)));
+    assert(i128_eq(bucket.maintenance_margin, i128_from_i64(33334)));
+    assert(i128_eq(bucket.free_quanta, i128_from_i64(-1)));
+
+    /* The rows of a pool change have no isolated balance: the mode returns to cross first */
+    const risk_account_position_t flat = {7, 0};
+    assert(risk_admission_gate_change_instrument_pool(gate, 1, 0, &flat, 1) ==
+           RISK_STATUS_INVALID_INPUT);
+    assert(risk_admission_gate_restore_margin_mode(gate, 7, 1, RISK_MARGIN_MODE_CROSS, &verdict) ==
+           RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+    assert(risk_admission_gate_change_instrument_pool(gate, 1, 0, &flat, 1) == RISK_STATUS_OK);
+    risk_admission_gate_destroy(gate);
+}
+
+static void test_position_leverage(void) {
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.fill_subset_semantics = RISK_FILL_SUBSET_WORST_CASE;
+    cfg.fee_treatment = RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED;
+    cfg.option_buyback_policy = RISK_OPTION_BUYBACK_COLLATERAL_DELTA;
+    cfg.strict_cash_default_policy = RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY;
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 2;
+    cfg.lines_capacity = 2;
+    cfg.orders_capacity = 2;
+    cfg.pending_holds_capacity = 2;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500}; /* 10x */
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.cash_quanta = i128_from_i64(4000);
+    snap.collateral_quanta = i128_from_i64(4000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+
+    risk_verdict_t verdict = init_verdict();
+    risk_leverage_t lev = {11, 1};
+    assert(risk_admission_gate_set_leverage(gate, 7, 1, &lev, &snap, &fee, &verdict) ==
+           RISK_STATUS_OK);
+    assert(verdict.approved == 0);
+    assert(verdict.reject_reason == RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM);
+    lev.num = 0;
+    assert(risk_admission_gate_set_leverage(gate, 7, 1, &lev, &snap, &fee, &verdict) !=
+           RISK_STATUS_OK);
+    lev.num = 5;
+    lev.den = 2;
+    assert(risk_admission_gate_set_leverage(gate, 7, 1, &lev, &snap, &fee, NULL) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_set_leverage(gate, 7, 1, &lev, &snap, &fee, &verdict) ==
+           RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+
+    /* 10 lots at 1000 and 2.5x need 4000. */
+    risk_context_t ctx = make_ctx(7, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 10, 1000, 1000);
+    risk_hold_result_t res = init_hold_result();
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    risk_commit_outcome_t outcome = RISK_COMMIT_COMMITTED;
+    assert(risk_admission_gate_commit(gate, res.hold_token, 1, &outcome) == RISK_STATUS_OK);
+
+    lev.num = 2;
+    lev.den = 1;
+    assert(risk_admission_gate_set_leverage(gate, 7, 1, &lev, &snap, &fee, &verdict) ==
+           RISK_STATUS_OK);
+    assert(verdict.approved == 0);
+    assert(verdict.reject_reason == RISK_REJECT_INSUFFICIENT_COLLATERAL);
+
+    uint8_t has = 0;
+    risk_leverage_t got = {0, 0};
+    assert(risk_admission_gate_get_leverage(gate, 7, 1, &has, &got) == RISK_STATUS_OK);
+    assert(has == 1 && got.num == 5 && got.den == 2);
+    assert(risk_admission_gate_get_leverage(gate, 7, 2, &has, &got) == RISK_STATUS_OK);
+    assert(has == 0);
+
+    risk_account_leverage_t all[2];
+    memset(all, 0, sizeof(all));
+    uintptr_t len = 0;
+    assert(risk_admission_gate_restore_leverage(gate, 7, 2, &lev) == RISK_STATUS_OK);
+    assert(risk_admission_gate_leverages(gate, NULL, 0, &len) == RISK_STATUS_OK && len == 2);
+    assert(risk_admission_gate_leverages(gate, all, 1, &len) == RISK_STATUS_OK && len == 2);
+    assert(all[0].account_id == 7 && all[0].instrument_id == 1 && all[1].account_id == 0);
+    assert(risk_admission_gate_leverages(gate, all, 2, &len) == RISK_STATUS_OK && len == 2);
+    assert(all[1].instrument_id == 2 && all[1].leverage.num == 2);
+
+    /* NULL returns to the tier table. */
+    assert(risk_admission_gate_set_leverage(gate, 7, 1, NULL, &snap, &fee, &verdict) ==
+           RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+    assert(risk_admission_gate_get_leverage(gate, 7, 1, &has, &got) == RISK_STATUS_OK && has == 0);
+    risk_admission_gate_destroy(gate);
+}
+
+static void test_risk_monitor_session(void) {
+    risk_monitor_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.scope.kind = RISK_SCOPE_GLOBAL;
+    cfg.loss_trip_mode = RISK_KILL_SWITCH_REDUCE_ONLY;
+    cfg.has_max_intraday_drawdown_quanta = 1;
+    cfg.max_intraday_drawdown_quanta = i128_from_i64(500);
+    risk_monitor_t *mon = NULL;
+    assert(risk_monitor_create(&cfg, i128_from_i64(10000), 0, &mon) == RISK_STATUS_OK);
+
+    /* A withdrawal is not a loss, a real loss trips. */
+    risk_monitor_actions_t actions = init_actions();
+    assert(risk_monitor_apply_cash_flow(mon, i128_from_i64(-4000)) == RISK_STATUS_OK);
+    assert(risk_monitor_on_equity_update(mon, i128_from_i64(6000), &actions) == RISK_STATUS_OK);
+    assert(actions.len == 0);
+    assert(risk_monitor_on_equity_update(mon, i128_from_i64(5499), &actions) == RISK_STATUS_OK);
+    assert(actions.len == 2);
+
+    /* A new session keeps the mode; a rejected rearm must not lose the action. */
+    risk_kill_switch_mode_t mode = RISK_KILL_SWITCH_ACTIVE;
+    assert(risk_monitor_start_session(mon, i128_from_i64(5499)) == RISK_STATUS_OK);
+    assert(risk_monitor_rearm(mon, NULL) == RISK_STATUS_NULL_POINTER);
+    actions.struct_size = 4;
+    assert(risk_monitor_rearm(mon, &actions) == RISK_STATUS_INVALID_STRUCT_SIZE);
+    assert(risk_monitor_current_mode(mon, &mode) == RISK_STATUS_OK);
+    assert(mode == RISK_KILL_SWITCH_REDUCE_ONLY);
+
+    actions = init_actions();
+    assert(risk_monitor_rearm(mon, &actions) == RISK_STATUS_OK);
+    assert(actions.len == 1);
+    assert(actions.actions[0].kind == RISK_ACTION_SET_KILL_SWITCH);
+    assert(actions.actions[0].mode == RISK_KILL_SWITCH_ACTIVE);
+    assert(risk_monitor_rearm(mon, &actions) == RISK_STATUS_OK);
+    assert(actions.len == 0);
+    assert(risk_monitor_on_equity_update(mon, i128_from_i64(5499), &actions) == RISK_STATUS_OK);
+    assert(actions.len == 0);
+
+    assert(risk_monitor_start_session(NULL, i128_from_i64(0)) == RISK_STATUS_NULL_POINTER);
+    assert(risk_monitor_rearm(NULL, &actions) == RISK_STATUS_NULL_POINTER);
+    assert(risk_monitor_apply_cash_flow(NULL, i128_from_i64(0)) == RISK_STATUS_NULL_POINTER);
     risk_monitor_destroy(mon);
 }
 
@@ -717,9 +1146,9 @@ static void test_admission_gate_lifecycle_and_replay(void) {
 
     /* 3. Resize -> HOLD_TABLE_FULL check + resize -> cancel -> late commit */
     risk_order_shape_t old_shape = {(uint32_t)sizeof(old_shape), RISK_SIDE_BUY, 8,
-                                    u128_from_u64(1000)};
+                                    u128_from_u64(1000), 0, 0, {0}};
     risk_order_shape_t new_shape = {(uint32_t)sizeof(new_shape), RISK_SIDE_BUY, 15,
-                                    u128_from_u64(1000)};
+                                    u128_from_u64(1000), 0, 0, {0}};
 
     /* Fill capacity-1 table first, then verify resize returns HOLD_TABLE_FULL without touching 1001 */
     risk_hold_result_t res_fill = init_hold_result();
@@ -777,6 +1206,46 @@ static void test_admission_gate_lifecycle_and_replay(void) {
                                        107, &res_opt) == RISK_STATUS_OK);
     assert(res_opt.approved == 1);
     assert(risk_admission_gate_rollback(gate_a, res_opt.hold_token) == RISK_STATUS_OK);
+
+    /* Open interest limit: argument validation and the reject codes */
+    risk_open_interest_config_t oi_cfg;
+    memset(&oi_cfg, 0, sizeof(oi_cfg));
+    uint8_t accepted = 9;
+    assert(risk_admission_gate_update_open_interest(gate_a, 1, u128_from_u64(0), u128_from_u64(1), 1,
+                                                    &accepted) == RISK_STATUS_INVALID_INPUT);
+    assert(accepted == 9);
+    assert(risk_admission_gate_set_open_interest_limit(gate_a, 1, &oi_cfg) ==
+           RISK_STATUS_INVALID_STRUCT_SIZE);
+    oi_cfg.struct_size = (uint32_t)sizeof(oi_cfg);
+    oi_cfg.source = 2;
+    assert(risk_admission_gate_set_open_interest_limit(gate_a, 1, &oi_cfg) ==
+           RISK_STATUS_INVALID_ENUM);
+    oi_cfg.source = RISK_OPEN_INTEREST_SOURCE_CONSERVATIVE_ESTIMATE;
+    oi_cfg.max_data_age_ns = 10;
+    assert(risk_admission_gate_set_open_interest_limit(gate_a, 1, &oi_cfg) == RISK_STATUS_OK);
+    assert(risk_admission_gate_update_open_interest(gate_a, 1, u128_from_u64(1), u128_from_u64(10),
+                                                    100, NULL) == RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_update_open_interest(gate_a, 1, u128_from_u64(1), u128_from_u64(10),
+                                                    100, &accepted) == RISK_STATUS_OK);
+    assert(accepted == 1);
+    assert(risk_admission_gate_open_interest_usage(gate_a, 1, 0, 0, NULL) ==
+           RISK_STATUS_NULL_POINTER);
+    static const struct {
+        uint64_t now_ns;
+        uint32_t reason;
+    } oi_cases[] = {
+        {100, 54}, /* 1 open + 10 new > 10 */
+        {111, 55}, /* older than 10 ns */
+        {99, 56},  /* from the future */
+    };
+    for (size_t i = 0; i < sizeof(oi_cases) / sizeof(oi_cases[0]); i++) {
+        risk_hold_result_t res_oi = init_hold_result();
+        assert(risk_admission_gate_reserve(gate_a, &ctx, &order, &snap, NULL, 0, &fee_zero, NULL,
+                                           oi_cases[i].now_ns, &res_oi) == RISK_STATUS_OK);
+        assert(res_oi.approved == 0 && res_oi.reject_reason == oi_cases[i].reason);
+        assert(strcmp(risk_reject_reason_str(res_oi.reject_reason), "UNKNOWN") != 0);
+    }
+    assert(risk_admission_gate_set_open_interest_limit(gate_a, 1, NULL) == RISK_STATUS_OK);
 
     /* 4. Reconciliation mismatch + OrderNotFound typed error details */
     assert(risk_admission_gate_mark_pending_cancel(gate_a, 999999) == RISK_STATUS_ORDER_NOT_FOUND);
@@ -894,8 +1363,10 @@ static void test_admission_gate_lifecycle_and_replay(void) {
            RISK_STATUS_OK);
     assert(outcome == RISK_COMMIT_COMMITTED);
 
-    risk_order_shape_t rs_old = {(uint32_t)sizeof(rs_old), RISK_SIDE_BUY, 25, u128_from_u64(1020)};
-    risk_order_shape_t rs_new = {(uint32_t)sizeof(rs_new), RISK_SIDE_BUY, 30, u128_from_u64(1020)};
+    risk_order_shape_t rs_old = {(uint32_t)sizeof(rs_old), RISK_SIDE_BUY, 25,
+                                 u128_from_u64(1020), 0, 0, {0}};
+    risk_order_shape_t rs_new = {(uint32_t)sizeof(rs_new), RISK_SIDE_BUY, 30,
+                                 u128_from_u64(1020), 0, 0, {0}};
     assert(risk_admission_gate_resize(ag_scope, &ag_ctx, 7001, &rs_old, &rs_new, &ag_snap, NULL, 0,
                                       &fee_zero, NULL, 105, &ag_res) == RISK_STATUS_OK);
     assert(ag_res.approved == 0 && ag_res.reject_reason == RISK_REJECT_INVALID_STATE);
@@ -1015,14 +1486,396 @@ static void test_dense_scenario_cache_and_tls_clear(void) {
     risk_dense_scenario_cache_destroy(cache);
 }
 
+static void test_open_order_limit(void) {
+    uint32_t limit = 0;
+    assert(risk_open_order_limit_at(1, u128_from_u64(100), 3, u128_from_u64(199), &limit) ==
+           RISK_STATUS_OK);
+    assert(limit == 2);
+    assert(risk_open_order_limit_at(1, u128_from_u64(0), 3, u128_from_u64(0), &limit) ==
+           RISK_STATUS_INVALID_CONFIG);
+    assert(risk_open_order_limit_at(1, u128_from_u64(1), 3, u128_from_u64(0), NULL) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(strcmp(risk_reject_reason_str(36), "OPEN_ORDER_LIMIT_EXCEEDED") == 0);
+    assert(strcmp(risk_reject_reason_str(37), "PROTECTIVE_ORDER_LIMIT_EXCEEDED") == 0);
+
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 4;
+    cfg.lines_capacity = 4;
+    cfg.orders_capacity = 4;
+    cfg.pending_holds_capacity = 4;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+
+    risk_scope_key_t acct = {RISK_SCOPE_ACCOUNT, 0, 1};
+    risk_scope_limits_t lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.struct_size = (uint32_t)sizeof(lim);
+    /* A threshold without its limit is a configuration mistake. */
+    lim.aggregates.has_protective_order_threshold = 1;
+    lim.aggregates.protective_order_threshold = 1;
+    assert(risk_admission_gate_set_scope_limits(gate, acct, &lim) == RISK_STATUS_INVALID_INPUT);
+    lim.aggregates.has_open_order_limit = 1;
+    lim.aggregates.open_order_limit = limit;
+    assert(risk_admission_gate_set_scope_limits(gate, acct, &lim) == RISK_STATUS_OK);
+
+    risk_context_t ctx = make_ctx(1, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 10, 1000, 1000);
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.cash_quanta = i128_from_i64(1000000);
+    snap.collateral_quanta = i128_from_i64(1000000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+
+    risk_hold_result_t res = init_hold_result();
+    risk_commit_outcome_t outcome = RISK_COMMIT_COMMITTED;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    assert(risk_admission_gate_commit(gate, res.hold_token, 1, &outcome) == RISK_STATUS_OK);
+
+    order.trigger = 1;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 2, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 &&
+           res.reject_reason == RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED);
+    order.trigger = 0;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 3, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    assert(risk_admission_gate_commit(gate, res.hold_token, 2, &outcome) == RISK_STATUS_OK);
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 4, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED);
+
+    /* Changing the class of a live order checks the threshold again. */
+    risk_order_shape_t old_shape;
+    memset(&old_shape, 0, sizeof(old_shape));
+    old_shape.struct_size = (uint32_t)sizeof(old_shape);
+    old_shape.side = RISK_SIDE_BUY;
+    old_shape.qty_lots = 10;
+    old_shape.limit_price_ticks = u128_from_u64(1000);
+    risk_order_shape_t new_shape = old_shape;
+    new_shape.reduce_only = 1;
+    assert(risk_admission_gate_resize(gate, &ctx, 1, &old_shape, &new_shape, &snap, NULL, 0, &fee,
+                                      NULL, 5, &res) == RISK_STATUS_OK);
+    assert(res.approved == 0 &&
+           res.reject_reason == RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED);
+    risk_admission_gate_destroy(gate);
+}
+
+static void test_reduce_only_causes_and_exposure_query(void) {
+    risk_hierarchical_gate_t *hg = NULL;
+    assert(risk_hierarchical_gate_create(&hg) == RISK_STATUS_OK);
+    risk_context_t ctx = make_ctx(7, 1);
+    risk_new_order_input_t buy = make_perp_order(1, RISK_SIDE_BUY, 10, 1000, 1000);
+    risk_new_order_input_t sell = make_perp_order(1, RISK_SIDE_SELL, 10, 1000, 1000);
+    risk_verdict_t verdict;
+    memset(&verdict, 0, sizeof(verdict));
+    verdict.struct_size = (uint32_t)sizeof(verdict);
+    const risk_i128_t long_10 = i128_from_i64(10);
+
+    assert(risk_hierarchical_gate_set_reduce_only_cause(
+               hg, 1, RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED, 1) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(
+               hg, 1, RISK_REDUCE_ONLY_CAUSE_HOST_DEFINED, 1) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_set_market_rules_expiry(hg, 1, 1, 500) == RISK_STATUS_OK);
+
+    /* Derived cause, unknown bits, several bits and non-boolean flags are refused */
+    assert(risk_hierarchical_gate_set_reduce_only_cause(
+               hg, 1, RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED, 1) == RISK_STATUS_INVALID_INPUT);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(hg, 1, 3, 1) == RISK_STATUS_INVALID_ENUM);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(hg, 1, 1, 2) == RISK_STATUS_INVALID_ENUM);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(NULL, 1, 1, 1) ==
+           RISK_STATUS_NULL_POINTER);
+
+    risk_reduce_only_cause_t causes = 0;
+    assert(risk_hierarchical_gate_reduce_only_causes(hg, 1, 499, &causes) == RISK_STATUS_OK);
+    assert(causes ==
+           (RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED | RISK_REDUCE_ONLY_CAUSE_HOST_DEFINED));
+    assert(risk_hierarchical_gate_reduce_only_causes(hg, 1, 500, &causes) == RISK_STATUS_OK);
+    assert(causes == (RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED | RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED |
+                      RISK_REDUCE_ONLY_CAUSE_HOST_DEFINED));
+
+    assert(risk_hierarchical_gate_evaluate(hg, &ctx, &buy, long_10, 0, NULL, 0, NULL, 499,
+                                           &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 &&
+           verdict.reject_reason == RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED);
+    assert(risk_hierarchical_gate_evaluate(hg, &ctx, &sell, long_10, 0, NULL, 0, NULL, 499,
+                                           &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+
+    /* A change of limits or mode leaves the causes alone */
+    assert(risk_hierarchical_gate_set_mode(hg, (risk_scope_key_t){RISK_SCOPE_INSTRUMENT, 0, 1},
+                                           RISK_KILL_SWITCH_ACTIVE) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(
+               hg, 1, RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED, 0) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_evaluate(hg, &ctx, &buy, long_10, 0, NULL, 0, NULL, 499,
+                                           &verdict) == RISK_STATUS_OK);
+    assert(verdict.reject_reason == RISK_REJECT_REDUCE_ONLY_HOST_DEFINED);
+    assert(risk_hierarchical_gate_evaluate(hg, &ctx, &buy, long_10, 0, NULL, 0, NULL, 500,
+                                           &verdict) == RISK_STATUS_OK);
+    assert(verdict.reject_reason == RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED);
+    assert(strcmp(risk_reject_reason_str(verdict.reject_reason), "REDUCE_ONLY_RULES_EXPIRED") == 0);
+    risk_hierarchical_gate_destroy(hg);
+
+    /* Query of resting orders that add exposure */
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 16;
+    cfg.lines_capacity = 16;
+    cfg.orders_capacity = 16;
+    cfg.pending_holds_capacity = 4;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    risk_privileged_cap_t *cap = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, &cap) == RISK_STATUS_OK);
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.cash_quanta = i128_from_i64(50000);
+    snap.collateral_quanta = i128_from_i64(50000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+    for (uint64_t id = 1; id <= 2; ++id) {
+        risk_hold_result_t res = init_hold_result();
+        risk_commit_outcome_t outcome = RISK_COMMIT_ROLLED_BACK_STALE;
+        assert(risk_admission_gate_reserve(gate, &ctx, id == 1 ? &sell : &buy, &snap, NULL, 0, &fee,
+                                           NULL, 100, &res) == RISK_STATUS_OK);
+        assert(res.approved == 1);
+        assert(risk_admission_gate_commit(gate, res.hold_token, id, &outcome) == RISK_STATUS_OK);
+    }
+    assert(risk_admission_gate_set_reduce_only_cause(
+               gate, 1, RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE, 1) == RISK_STATUS_OK);
+    assert(risk_admission_gate_set_market_rules_expiry(gate, 1, 1, 200) == RISK_STATUS_OK);
+    assert(risk_admission_gate_reduce_only_causes(gate, 1, 200, &causes) == RISK_STATUS_OK);
+    assert(causes ==
+           (RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE | RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED));
+
+    risk_account_position_t positions[2] = {{7, 10}, {7, 10}};
+    risk_exposure_adding_order_t orders[2];
+    size_t total = 99;
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 1, orders, 2, &total) ==
+           RISK_STATUS_OK);
+    assert(total == 1 && orders[0].order_id == 2 && orders[0].account_id == 7);
+    assert(orders[0].remaining_lots == 10 && orders[0].side == RISK_SIDE_BUY);
+    assert(orders[0].pending_cancel == 0);
+    /* Flat account: both orders add exposure, and a short buffer still reports the total */
+    positions[0].position_lots = 0;
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 1, orders, 1, &total) ==
+           RISK_STATUS_OK);
+    assert(total == 2 && orders[0].order_id == 1);
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 1, NULL, 0, &total) ==
+           RISK_STATUS_OK);
+    assert(total == 2);
+    /* Missing and repeated accounts fail closed */
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, NULL, 0, orders, 2, &total) ==
+           RISK_STATUS_INVALID_INPUT);
+    assert(total == 0);
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 2, orders, 2, &total) ==
+           RISK_STATUS_INVALID_INPUT);
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 1, NULL, 2, &total) ==
+           RISK_STATUS_NULL_POINTER);
+    risk_privileged_cap_destroy(cap);
+    risk_admission_gate_destroy(gate);
+}
+
+static void test_isolated_margin(void) {
+    assert(strcmp(risk_reject_reason_str(57), "MARGIN_MODE_IN_USE") == 0);
+    assert(strcmp(risk_reject_reason_str(58), "MARGIN_MODE_UNSUPPORTED") == 0);
+    assert(strcmp(risk_reject_reason_str(59), "ISOLATED_WITHDRAWAL_NOT_ALLOWED") == 0);
+    assert(strcmp(risk_reject_reason_str(60), "ISOLATED_MARGIN_INSUFFICIENT") == 0);
+    assert(sizeof(risk_isolated_margin_t) == 168);
+
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 4;
+    cfg.lines_capacity = 4;
+    cfg.orders_capacity = 4;
+    cfg.pending_holds_capacity = 4;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.cash_quanta = i128_from_i64(10000);
+    snap.collateral_quanta = i128_from_i64(10000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+    risk_verdict_t v = init_verdict();
+
+    assert(risk_admission_gate_set_margin_mode(gate, 1, 1, 9, &snap, &v) ==
+           RISK_STATUS_INVALID_ENUM);
+    assert(risk_admission_gate_set_margin_mode(gate, 1, 1, RISK_MARGIN_MODE_ISOLATED, NULL, &v) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_set_margin_mode(gate, 1, 1, RISK_MARGIN_MODE_ISOLATED, &snap, &v) ==
+           RISK_STATUS_OK);
+    assert(v.approved == 1);
+    uint8_t assigned = 0;
+    risk_margin_bucket_t kind = RISK_MARGIN_BUCKET_POOL;
+    uint64_t id = 0;
+    assert(risk_admission_gate_margin_bucket(gate, 1, 1, &assigned, &kind, &id) ==
+           RISK_STATUS_OK);
+    assert(assigned == 1 && kind == RISK_MARGIN_BUCKET_ISOLATED && id == 1);
+
+    /* Without the row of the isolated instrument the order is rejected. */
+    risk_context_t ctx = make_ctx(1, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 10, 110, 100);
+    risk_hold_result_t res = init_hold_result();
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_INVALID_STATE);
+
+    risk_isolated_margin_t rows[2];
+    memset(rows, 0, sizeof(rows));
+    rows[0].instrument_id = 1;
+    rows[1].instrument_id = 1;
+    snap.isolated = rows;
+    snap.isolated_len = 2;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_INVALID_STATE);
+    snap.isolated_len = 1;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    risk_i128_t cash;
+    risk_u128_t base;
+    assert(risk_admission_gate_isolated_reserved(gate, 1, 1, &cash, &base) == RISK_STATUS_OK);
+    assert(i128_eq(cash, i128_from_i64(100)) && u128_eq(base, u128_from_u64(0)));
+    assert(risk_admission_gate_set_margin_mode(gate, 1, 1, RISK_MARGIN_MODE_CROSS, &snap, &v) ==
+           RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_MARGIN_MODE_IN_USE);
+    risk_commit_outcome_t outcome = RISK_COMMIT_COMMITTED;
+    assert(risk_admission_gate_commit(gate, res.hold_token, 1, &outcome) == RISK_STATUS_OK);
+
+    /* The fill takes from the pool what the order had reserved. */
+    risk_isolated_fill_t fill;
+    memset(&fill, 0, sizeof(fill));
+    fill.struct_size = (uint32_t)sizeof(fill);
+    fill.side = RISK_SIDE_BUY;
+    fill.instrument_id = 1;
+    fill.qty_lots = 10;
+    fill.price_ticks = u128_from_u64(100);
+    fill.mark_price_ticks = u128_from_u64(100);
+    fill.lot_size = u128_from_u64(1);
+    fill.contract_num = u128_from_u64(1);
+    fill.contract_den = u128_from_u64(1);
+    risk_isolated_settlement_t moved;
+    memset(&moved, 0, sizeof(moved));
+    assert(risk_admission_gate_settle_isolated_fill(gate, 1, &fill, &v, &moved) ==
+           RISK_STATUS_INVALID_STRUCT_SIZE);
+    moved.struct_size = (uint32_t)sizeof(moved);
+    assert(risk_admission_gate_settle_isolated_fill(gate, 1, &fill, &v, &moved) == RISK_STATUS_OK);
+    assert(v.approved == 1 && moved.opened_lots == 10 && moved.closed_lots == 0);
+    assert(i128_eq(moved.from_pool_quanta, i128_from_i64(100)));
+    assert(i128_eq(moved.margin_quanta, i128_from_i64(100)));
+    assert(risk_admission_gate_on_fill(gate, 1, 10, i128_from_i64(-1000), i128_from_i64(0)) ==
+           RISK_STATUS_OK);
+    assert(risk_admission_gate_release(gate, 1) == RISK_STATUS_OK);
+
+    rows[0].has_position = 1;
+    rows[0].collateral_quanta = i128_from_i64(120);
+    rows[0].position.instrument_id = 1;
+    rows[0].position.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    rows[0].position.position_lots = 10;
+    rows[0].position.basis_quanta = i128_from_i64(1000);
+    rows[0].position.mark_price_ticks = u128_from_u64(100);
+    rows[0].position.index_price_ticks = u128_from_u64(100);
+    rows[0].position.lot_size = u128_from_u64(1);
+    rows[0].position.contract_num = u128_from_u64(1);
+    rows[0].position.contract_den = u128_from_u64(1);
+    rows[0].position.tick_size = u128_from_u64(1);
+    const risk_i128_t zero = i128_from_i64(0);
+    assert(risk_admission_gate_check_isolated_withdrawal(gate, 1, 1, i128_from_i64(20), zero, &snap,
+                                                         &fee, &v) == RISK_STATUS_OK);
+    assert(v.approved == 1);
+    assert(risk_admission_gate_check_isolated_withdrawal(gate, 1, 1, i128_from_i64(20),
+                                                         i128_from_i64(110), &snap, &fee,
+                                                         &v) == RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT);
+    assert(risk_admission_gate_check_isolated_deposit(gate, 1, 1, i128_from_i64(10000), &snap,
+                                                      &fee, &v) == RISK_STATUS_OK);
+    assert(v.approved == 1);
+    assert(risk_admission_gate_check_isolated_deposit(gate, 1, 1, i128_from_i64(10001), &snap,
+                                                      &fee, &v) == RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_INSUFFICIENT_COLLATERAL);
+
+    risk_bucket_margin_t one;
+    assert(risk_admission_gate_bucket_margin(gate, 1, RISK_MARGIN_BUCKET_ISOLATED, 1, &snap, &fee,
+                                             &v, &one) == RISK_STATUS_OK);
+    assert(v.approved == 1 && one.kind == RISK_MARGIN_BUCKET_ISOLATED && one.id == 1);
+    assert(i128_eq(one.collateral_quanta, i128_from_i64(120)));
+    assert(i128_eq(one.initial_margin_positions_only, i128_from_i64(100)));
+    assert(i128_eq(one.free_quanta, i128_from_i64(20)));
+    assert(risk_admission_gate_bucket_margin(gate, 1, RISK_MARGIN_BUCKET_ISOLATED, 2, &snap, &fee,
+                                             &v, &one) == RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_MARGIN_MODE_UNSUPPORTED);
+    assert(i128_eq(one.collateral_quanta, zero));
+    risk_bucket_margin_t all[2];
+    uintptr_t len = 0;
+    assert(risk_admission_gate_account_margins(gate, 1, &snap, &fee, &v, NULL, 0, &len) ==
+           RISK_STATUS_OK);
+    assert(v.approved == 1 && len == 2);
+    assert(risk_admission_gate_account_margins(gate, 1, &snap, &fee, &v, all, 2, &len) ==
+           RISK_STATUS_OK);
+    assert(all[0].kind == RISK_MARGIN_BUCKET_ISOLATED && all[1].kind == RISK_MARGIN_BUCKET_POOL);
+    assert(i128_eq(all[1].free_quanta, i128_from_i64(10000)));
+
+    /* Save, restore and the mode without withdrawal. */
+    risk_account_margin_mode_t saved[1];
+    assert(risk_admission_gate_margin_modes(gate, NULL, 0, &len) == RISK_STATUS_OK && len == 1);
+    assert(risk_admission_gate_margin_modes(gate, saved, 1, &len) == RISK_STATUS_OK);
+    assert(saved[0].account_id == 1 && saved[0].instrument_id == 1);
+    assert(saved[0].mode == RISK_MARGIN_MODE_ISOLATED);
+    risk_admission_gate_destroy(gate);
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+    assert(risk_admission_gate_restore_margin_mode(
+               gate, 1, 1, RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL, &v) == RISK_STATUS_OK);
+    assert(v.approved == 1);
+    risk_margin_mode_t mode = RISK_MARGIN_MODE_CROSS;
+    assert(risk_admission_gate_get_margin_mode(gate, 1, 1, &mode) == RISK_STATUS_OK);
+    assert(mode == RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL);
+    assert(risk_admission_gate_check_isolated_withdrawal(gate, 1, 1, i128_from_i64(1), zero, &snap,
+                                                         &fee, &v) == RISK_STATUS_OK);
+    assert(v.approved == 0 && v.reject_reason == RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED);
+    risk_admission_gate_destroy(gate);
+}
+
 int main(void) {
     test_version_and_validation_edges();
     test_i128_and_pre_trade_gate();
     test_hierarchical_gate();
+    test_reference_price_limits();
     test_rate_limiters_and_limits();
+    test_action_quota();
     test_risk_monitor();
+    test_rational_tiers();
+    test_rational_collateral_pool();
+    test_position_leverage();
+    test_risk_monitor_session();
     test_admission_gate_lifecycle_and_replay();
     test_dense_scenario_cache_and_tls_clear();
+    test_open_order_limit();
+    test_reduce_only_causes_and_exposure_query();
+    test_isolated_margin();
     printf("test_abi: all C11 ABI checks passed\n");
     return 0;
 }

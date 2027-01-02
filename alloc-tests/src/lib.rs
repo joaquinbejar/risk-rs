@@ -10,10 +10,10 @@ mod tests {
         AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
         BucketedSlidingWindow, FeeTreatment, FillSubsetSemantics, HierarchicalGate,
         IncrementalAccountCache, InstrumentId, InstrumentKind, LinearTierTable, NewOrderInput,
-        OrderCheckInput, OrderId, OrderLimits, OrderShape, PositionEntry, PreTradeGate,
-        RestingOrderExposure, RingSlidingWindow, RiskContext, RiskError, ScaledTokenBucket,
-        ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, Side,
-        StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
+        OpenOrderLimit, OrderCheckInput, OrderId, OrderLimits, OrderShape, PositionEntry,
+        PreTradeGate, RestingOrderExposure, RingSlidingWindow, RiskContext, RiskError,
+        ScaledTokenBucket, ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits,
+        ScopeOrderLedger, Side, StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
     };
 
     struct CountingAllocator;
@@ -133,6 +133,8 @@ mod tests {
             index_price_ticks: 100,
             tick_size: 1,
             is_cancel: false,
+            reduce_only: false,
+            trigger: false,
         };
         let host = StaticHost {
             pos: [PositionEntry {
@@ -195,6 +197,11 @@ mod tests {
                     max_gross_notional: Some(1_000_000_000),
                     max_net_notional: Some(1_000_000_000),
                     max_leverage_bps: Some(100_000),
+                    open_order_limit: Some(OpenOrderLimit {
+                        limit: 1_000,
+                        protective_threshold: Some(500),
+                        reserved_slots: 10,
+                    }),
                 },
                 ..ScopeLimits::default()
             };
@@ -698,11 +705,16 @@ mod tests {
                     side: Side::Buy,
                     qty_lots: 5,
                     limit_price_ticks: 100,
+                    reduce_only: false,
+                    trigger: false,
                 };
                 let new_shape = OrderShape {
                     side: Side::Buy,
                     qty_lots: 8,
                     limit_price_ticks: 100,
+                    reduce_only: false,
+                    // The class changes, so the open order limits are checked again.
+                    trigger: true,
                 };
                 let h_res = adm_scoped
                     .resize(
@@ -763,11 +775,15 @@ mod tests {
                     side: Side::Buy,
                     qty_lots: 5,
                     limit_price_ticks: 100,
+                    reduce_only: false,
+                    trigger: false,
                 };
                 let new_shape = OrderShape {
                     side: Side::Buy,
                     qty_lots: 6,
                     limit_price_ticks: 100,
+                    reduce_only: false,
+                    trigger: false,
                 };
                 let h_res = adm_sparse_64
                     .resize_with_positions_version(

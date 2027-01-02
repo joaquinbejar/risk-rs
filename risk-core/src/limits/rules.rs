@@ -1,7 +1,10 @@
 //! Scope threshold definitions and compiled 6-level hierarchical risk rules.
 
+use super::market_state::MarketState;
+use super::open_orders::OpenOrderLimit;
+use super::reference_prices::ReferencePriceLimits;
 use crate::rate_limit::OtrConfig;
-use crate::types::{KillSwitchMode, RiskError, ScopeKey};
+use crate::types::{KillSwitchMode, RiskError, ScopeKey, TimestampNs};
 
 /// Per-order and per-scope thresholds assignable at any level of the 6-level hierarchy.
 ///
@@ -25,13 +28,17 @@ pub struct ScopeLimits {
     pub otr: Option<OtrConfig>,
     /// When `true`, all non-cancel orders at this scope are blocked unless allowlisted.
     pub restricted: bool,
+    /// Separate limits against the oracle and mark prices (each one `min`-composed).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reference_prices: ReferencePriceLimits,
 }
 
 impl ScopeLimits {
     /// Validates static configuration invariants (e.g. `price_band_bps < 10_000`).
     ///
     /// # Errors
-    /// Returns [`RiskError::InvalidConfig`] if `price_band_bps >= 10_000`.
+    /// Returns [`RiskError::InvalidConfig`] if `price_band_bps` or a band of
+    /// `reference_prices` is `10_000` or more.
     pub const fn validate(&self) -> Result<(), RiskError> {
         if let Some(band) = self.price_band_bps
             && band >= 10_000
@@ -40,7 +47,7 @@ impl ScopeLimits {
                 "price_band_bps must be strictly less than 10_000",
             ));
         }
-        Ok(())
+        self.reference_prices.validate()
     }
 
     /// Returns `true` if this scope declares at least one scope-aggregated limit.
@@ -51,6 +58,7 @@ impl ScopeLimits {
             || self.aggregates.max_gross_notional.is_some()
             || self.aggregates.max_net_notional.is_some()
             || self.aggregates.max_leverage_bps.is_some()
+            || self.aggregates.open_order_limit.is_some()
             || self.otr.is_some()
     }
 }
@@ -70,6 +78,21 @@ pub struct ScopeAggregateThresholds {
     pub max_net_notional: Option<u128>,
     /// Maximum leverage ratio in basis points (`10_000 == 1.0x`, `50_000 == 5.0x`).
     pub max_leverage_bps: Option<u32>,
+    /// Volume dependent open order limit with a threshold for protective orders. Applies
+    /// together with `max_open_orders` when both are set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub open_order_limit: Option<OpenOrderLimit>,
+}
+
+impl ScopeAggregateThresholds {
+    /// Returns `true` if any threshold compares a sum of monetary amounts.
+    #[inline]
+    #[must_use]
+    pub const fn has_monetary_limit(&self) -> bool {
+        self.max_gross_notional.is_some()
+            || self.max_net_notional.is_some()
+            || self.max_leverage_bps.is_some()
+    }
 }
 
 /// Scalar limits merged by `min` / `stricter` along a 6-level `RiskContext` chain.
@@ -88,10 +111,16 @@ pub struct EffectiveOrderRule {
     pub max_md_age_ns: Option<u64>,
     /// True if any parent/instrument scope marked `restricted`.
     pub restricted: bool,
+    /// Tightest value of each oracle and mark price limit.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reference_prices: ReferencePriceLimits,
+    /// Reduce-only causes and rule expiry of the instrument.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub market: MarketState,
 }
 
 #[inline]
-const fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+pub(super) const fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(x), Some(y)) => Some(if x < y { x } else { y }),
         (Some(x), None) | (None, Some(x)) => Some(x),
@@ -109,7 +138,7 @@ const fn min_opt_u128(a: Option<u128>, b: Option<u128>) -> Option<u128> {
 }
 
 #[inline]
-const fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+pub(super) const fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     match (a, b) {
         (Some(x), Some(y)) => Some(if x < y { x } else { y }),
         (Some(x), None) | (None, Some(x)) => Some(x),
@@ -127,6 +156,14 @@ impl EffectiveOrderRule {
         self.price_band_bps = min_opt_u32(self.price_band_bps, scope.price_band_bps);
         self.max_md_age_ns = min_opt_u64(self.max_md_age_ns, scope.max_md_age_ns);
         self.restricted |= scope.restricted;
+        self.reference_prices = self.reference_prices.stricter(scope.reference_prices);
+    }
+
+    /// Mode in force at `now`: the stricter of the kill switch and the market causes.
+    #[inline]
+    #[must_use]
+    pub const fn mode_at(&self, now: TimestampNs) -> KillSwitchMode {
+        self.kill_switch.stricter(self.market.mode(now))
     }
 }
 

@@ -1,5 +1,6 @@
 //! `IncrementalAccountCache`: exact $O(1)$ per-account incremental margin & scenario evaluator.
 
+use super::leverage::InstrumentLeverage;
 #[cfg(test)]
 use super::line_table::ReserveStep;
 use super::line_table::{
@@ -17,11 +18,14 @@ use crate::traits::{
     FeeModel, MarginOracle, MarginQuery, RestingOrderExposure, quantize_fee_quanta,
 };
 use crate::types::{
-    AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, NewOrderInput,
-    PositionEntry, RejectReason, RiskError, SellFeeBound, Side,
+    AccountId, CollateralPool, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind,
+    NewOrderInput, PositionEntry, RejectReason, RiskError, SellFeeBound, Side,
 };
 
 /// Per-account exact fixed-point incremental evaluator (ADR 0003 §4.A).
+///
+/// It covers one collateral pool: a host with several pools keeps one cache per
+/// `(account, pool)` (see [`Self::with_pool`]) and passes only the positions and orders of it.
 ///
 /// On a clean position-less instrument line (`pos_count == 0 && q_lots == 0`, `!orders_stale`,
 /// `!resting_marks_dirty`), `(mark_price_ticks, index_price_ticks)` is deterministically defined
@@ -139,6 +143,9 @@ pub struct IncrementalAccountCache {
     pub(super) tracked_resting_hash: u64,
     pub(super) fallback_resting_scratch: Vec<RestingOrderExposure>,
     pub(super) stats: CacheStats,
+    /// Chosen leverages, sorted by instrument.
+    pub(super) leverages: Vec<InstrumentLeverage>,
+    pub(super) pool: CollateralPool,
 }
 
 #[inline]
@@ -191,6 +198,10 @@ impl IncrementalAccountCache {
                 "(AllOrdersFilled, RestingFeesIncluded) is forbidden; AllOrdersFilled requires FeeTreatment::Adr0014",
             ));
         }
+        let pool = CollateralPool {
+            cash_quantum: tier_table.cash_quantum,
+            ..CollateralPool::default()
+        };
         Ok(Self {
             account,
             semantics,
@@ -229,7 +240,30 @@ impl IncrementalAccountCache {
             tracked_resting_hash: 0,
             fallback_resting_scratch: Vec::with_capacity(64),
             stats: CacheStats::default(),
+            leverages: Vec::new(),
+            pool,
         })
+    }
+
+    /// Binds the cache to `pool`, which is passed to the fallback [`MarginOracle`].
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidConfig`] if the quantum of `pool` differs from the quantum of
+    /// the tier table.
+    pub fn with_pool(mut self, pool: CollateralPool) -> Result<Self, RiskError> {
+        if pool.cash_quantum != self.tier_table.cash_quantum {
+            return Err(RiskError::InvalidConfig(
+                "collateral pool cash_quantum must equal the tier table quantum",
+            ));
+        }
+        self.pool = pool;
+        Ok(self)
+    }
+
+    /// Collateral pool covered by this cache.
+    #[must_use]
+    pub const fn pool(&self) -> CollateralPool {
+        self.pool
     }
 
     /// Fallibly preallocates the internal resting-order index arenas and power-of-two lookup buckets
@@ -1486,7 +1520,8 @@ impl IncrementalAccountCache {
         for pos in positions {
             let ph = Self::position_entry_hash(pos);
             pos_sum_hash = pos_sum_hash.wrapping_add(ph);
-            let mut line = LineAggregate::from_position(pos, ph);
+            let mut line = LineAggregate::from_position(pos, ph)
+                .with_leverage(self.leverage(pos.instrument_id));
             if let Some(existing) = self.lines.get(pos.instrument_id) {
                 line.pos_count = existing.pos_count.saturating_add(1);
             }
@@ -1503,9 +1538,11 @@ impl IncrementalAccountCache {
                 if let Some((idx, l)) = self.lines.get_idx_and_mut(ord.instrument_id) {
                     (idx, l, true)
                 } else {
-                    let (idx, l) = self
-                        .lines
-                        .upsert_with_idx(ord.instrument_id, LineAggregate::from_resting(ord));
+                    let leverage = self.leverage(ord.instrument_id);
+                    let (idx, l) = self.lines.upsert_with_idx(
+                        ord.instrument_id,
+                        LineAggregate::from_resting(ord).with_leverage(leverage),
+                    );
                     (idx, l, false)
                 };
             line.rest_entry_hash = line.rest_entry_hash.wrapping_add(rh);
@@ -1667,7 +1704,8 @@ impl IncrementalAccountCache {
                 FillSubsetSemantics::WorstCaseFillSubset => {
                     let q_plus_b = q.checked_add(buys).ok_or(RiskError::ArithmeticOverflow)?;
                     let q_minus_s = q.checked_sub(sells).ok_or(RiskError::ArithmeticOverflow)?;
-                    let (im0, mm0) = tier_table.margin_for_lots(
+                    let (im0, mm0) = tier_table.margin_for_lots_at(
+                        line.leverage,
                         q,
                         line.mark_price_ticks,
                         line.lot_size,
@@ -1677,7 +1715,8 @@ impl IncrementalAccountCache {
                     let im_b = if buys == 0 {
                         im0
                     } else {
-                        tier_table.im_for_lots(
+                        tier_table.im_for_lots_at(
+                            line.leverage,
                             q_plus_b,
                             line.mark_price_ticks,
                             line.lot_size,
@@ -1688,7 +1727,8 @@ impl IncrementalAccountCache {
                     let im_s = if sells == 0 {
                         im0
                     } else {
-                        tier_table.im_for_lots(
+                        tier_table.im_for_lots_at(
+                            line.leverage,
                             q_minus_s,
                             line.mark_price_ticks,
                             line.lot_size,
@@ -1704,7 +1744,8 @@ impl IncrementalAccountCache {
                     (im0, mm0, im_b, im_s, im, mm0, dv)
                 }
                 FillSubsetSemantics::AllOrdersFilled => {
-                    let (im0, mm0) = tier_table.margin_for_lots(
+                    let (im0, mm0) = tier_table.margin_for_lots_at(
+                        line.leverage,
                         q,
                         line.mark_price_ticks,
                         line.lot_size,
@@ -1714,7 +1755,8 @@ impl IncrementalAccountCache {
                     let (im, mm) = if buys == 0 && sells == 0 {
                         (im0, mm0)
                     } else {
-                        tier_table.margin_for_lots(
+                        tier_table.margin_for_lots_at(
+                            line.leverage,
                             new_lots,
                             line.mark_price_ticks,
                             line.lot_size,
@@ -1943,7 +1985,9 @@ impl IncrementalAccountCache {
             ));
         }
 
-        let mut line = existing.unwrap_or_else(|| LineAggregate::from_resting(ord));
+        let mut line = existing.unwrap_or_else(|| {
+            LineAggregate::from_resting(ord).with_leverage(self.leverage(ord.instrument_id))
+        });
         if let Some(line_idx) = existing_idx
             && let Some(ex) = existing
             && ex.is_positionless()
@@ -2520,7 +2564,9 @@ impl IncrementalAccountCache {
         }
         let old_pos_count = existing.map_or(0, |l| l.pos_count);
         let old_ph = existing.map_or(0, |l| l.pos_entry_hash);
-        let mut line = existing.unwrap_or_else(|| LineAggregate::from_position(pos, ph));
+        let mut line = existing.unwrap_or_else(|| {
+            LineAggregate::from_position(pos, ph).with_leverage(self.leverage(pos.instrument_id))
+        });
         line.kind = pos.kind;
         line.q_lots = pos.position_lots;
         line.basis_quanta = pos.basis_quanta;
@@ -2873,7 +2919,8 @@ impl IncrementalAccountCache {
                 let q_plus_b = q.checked_add(buys)?;
                 let im_b = self
                     .tier_table
-                    .im_for_lots(
+                    .im_for_lots_at(
+                        existing_line.leverage,
                         q_plus_b,
                         existing_line.mark_price_ticks,
                         existing_line.lot_size,
@@ -2887,7 +2934,8 @@ impl IncrementalAccountCache {
                 let q_minus_s = q.checked_sub(sells)?;
                 let im_s = self
                     .tier_table
-                    .im_for_lots(
+                    .im_for_lots_at(
+                        existing_line.leverage,
                         q_minus_s,
                         existing_line.mark_price_ticks,
                         existing_line.lot_size,
@@ -2918,7 +2966,8 @@ impl IncrementalAccountCache {
     ) -> Option<(i128, i128, i128)> {
         let (im, mm) = self
             .tier_table
-            .margin_for_lots(
+            .margin_for_lots_at(
+                existing_line.leverage,
                 new_lots,
                 existing_line.mark_price_ticks,
                 existing_line.lot_size,
@@ -3124,7 +3173,8 @@ impl IncrementalAccountCache {
                 line,
             )
         } else {
-            let empty = LineAggregate::from_candidate(cand);
+            let empty = LineAggregate::from_candidate(cand)
+                .with_leverage(self.leverage(cand.instrument_id));
             self.fast_eval_with_line(
                 collateral_quanta,
                 cand,
@@ -3302,7 +3352,8 @@ impl IncrementalAccountCache {
                 stored_line,
             )
         } else {
-            empty = LineAggregate::from_candidate(cand);
+            empty = LineAggregate::from_candidate(cand)
+                .with_leverage(self.leverage(cand.instrument_id));
             (0, 0, 0, &empty)
         };
 
@@ -4142,6 +4193,8 @@ impl IncrementalAccountCache {
             positions,
             resting_orders: &self.fallback_resting_scratch,
             candidate: Some(cand),
+            leverages: &self.leverages,
+            pool: self.pool,
         };
         let res = oracle_impl
             .evaluate_margin(&query)
