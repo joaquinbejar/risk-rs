@@ -14,6 +14,8 @@ use super::types::{ExpiryBucket, GreeksTotals, UnitGreeks};
 ///
 /// The `max_short_*` limits only bind when the net value is negative, so short gamma or short
 /// vega can be capped more tightly than long. They apply in addition to the absolute limits.
+/// A negative limit is invalid: orders on that underlying are rejected with
+/// [`RejectReason::InvalidState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnderlyingGreeksLimits {
@@ -38,6 +40,23 @@ pub struct UnderlyingGreeksLimits {
 }
 
 impl UnderlyingGreeksLimits {
+    fn has_negative_limit(&self) -> bool {
+        [
+            self.max_abs_delta,
+            self.max_abs_dollar_delta,
+            self.max_abs_gamma,
+            self.max_abs_dollar_gamma,
+            self.max_abs_vega,
+            self.max_abs_theta,
+            self.max_short_gamma,
+            self.max_short_dollar_gamma,
+            self.max_short_vega,
+        ]
+        .iter()
+        .flatten()
+        .any(|max| *max < Decimal::ZERO)
+    }
+
     fn allows(&self, current: &GreeksTotals, next: &GreeksTotals) -> bool {
         let abs = |cur: Decimal, nxt: Decimal, max: Option<Decimal>| {
             within_or_reducing(cur.abs(), nxt.abs(), max)
@@ -125,8 +144,8 @@ impl PortfolioGreeks {
     /// shrink it.
     ///
     /// # Errors
-    /// Returns [`RejectReason::InvalidState`], [`RejectReason::ArithmeticOverflow`], or
-    /// [`RejectReason::GreeksLimitExceeded`].
+    /// Returns [`RejectReason::InvalidState`] (also when a limit of the underlying is negative),
+    /// [`RejectReason::ArithmeticOverflow`], or [`RejectReason::GreeksLimitExceeded`].
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_with_underlying_limits(
         &self,
@@ -155,6 +174,9 @@ impl PortfolioGreeks {
         let Some(own_limits) = underlying_limits.limits_for(underlying_id) else {
             return Ok(());
         };
+        if own_limits.has_negative_limit() {
+            return Err(RejectReason::InvalidState);
+        }
         let signed_q = match side {
             Side::Buy => qty_contracts,
             Side::Sell => -qty_contracts,
