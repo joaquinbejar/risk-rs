@@ -572,6 +572,52 @@ static void test_risk_monitor(void) {
     risk_monitor_destroy(mon);
 }
 
+static void test_rational_tiers(void) {
+    risk_rational_tier_t tiers[2];
+    memset(tiers, 0, sizeof(tiers));
+    assert(risk_rational_tier_from_leverage(u128_from_u64(0), 25, 1, 1, 2, &tiers[0]) ==
+           RISK_STATUS_OK);
+    assert(risk_rational_tier_from_leverage(u128_from_u64(100000000), 15, 1, 1, 2, &tiers[1]) ==
+           RISK_STATUS_OK);
+    assert(tiers[1].im_num == 1 && tiers[1].im_den == 15);
+    assert(tiers[1].mm_num == 1 && tiers[1].mm_den == 30);
+    assert(risk_rational_tier_from_leverage(u128_from_u64(0), 0, 1, 1, 2, &tiers[0]) ==
+           RISK_STATUS_INVALID_CONFIG);
+    assert(risk_rational_tier_from_leverage(u128_from_u64(0), 25, 1, 1, 2, NULL) ==
+           RISK_STATUS_NULL_POINTER);
+
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.fill_subset_semantics = RISK_FILL_SUBSET_WORST_CASE;
+    cfg.fee_treatment = RISK_FEE_TREATMENT_RESTING_FEES_INCLUDED;
+    cfg.option_buyback_policy = RISK_OPTION_BUYBACK_COLLATERAL_DELTA;
+    cfg.strict_cash_default_policy = RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY;
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 1;
+    cfg.lines_capacity = 1;
+    cfg.orders_capacity = 1;
+    cfg.pending_holds_capacity = 1;
+
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create_rational(&cfg, tiers, 2, &gate, NULL) == RISK_STATUS_OK);
+    assert(gate != NULL);
+    risk_admission_gate_destroy(gate);
+
+    gate = NULL;
+    tiers[1].im_den = 0;
+    assert(risk_admission_gate_create_rational(&cfg, tiers, 2, &gate, NULL) ==
+           RISK_STATUS_INVALID_CONFIG);
+    /* Coprime denominators beyond the bound. */
+    tiers[1].im_den = 1000000007;
+    tiers[1].im_num = 1000000000;
+    tiers[1].mm_num = 1000000000;
+    tiers[1].mm_den = 1000000009;
+    assert(risk_admission_gate_create_rational(&cfg, tiers, 2, &gate, NULL) ==
+           RISK_STATUS_INVALID_CONFIG);
+    assert(gate == NULL);
+}
+
 static void test_admission_gate_lifecycle_and_replay(void) {
     risk_linear_tier_t bad_tiers[2] = {
         {u128_from_u64(0), 1000, 500},
@@ -1021,6 +1067,7 @@ int main(void) {
     test_hierarchical_gate();
     test_rate_limiters_and_limits();
     test_risk_monitor();
+    test_rational_tiers();
     test_admission_gate_lifecycle_and_replay();
     test_dense_scenario_cache_and_tls_clear();
     printf("test_abi: all C11 ABI checks passed\n");

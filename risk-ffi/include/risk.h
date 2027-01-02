@@ -228,6 +228,34 @@ typedef struct risk_linear_tier_t {
 } risk_linear_tier_t;
 
 /*
+ Fixed-layout array element representing one progressive margin tier with exact rates.
+
+ Each rate is a fraction with `0 < num <= den`; it does not need to be in lowest terms.
+ */
+typedef struct risk_rational_tier_t {
+    /*
+     Lower notional bound in cash quanta (`tiers[0].floor_notional` must be `0`).
+     */
+    struct risk_u128_t floor_notional;
+    /*
+     Numerator of the initial margin rate.
+     */
+    uint64_t im_num;
+    /*
+     Denominator of the initial margin rate.
+     */
+    uint64_t im_den;
+    /*
+     Numerator of the maintenance margin rate.
+     */
+    uint64_t mm_num;
+    /*
+     Denominator of the maintenance margin rate.
+     */
+    uint64_t mm_den;
+} risk_rational_tier_t;
+
+/*
  Hierarchical scope kind discriminant.
  */
 typedef uint32_t risk_scope_kind_t;
@@ -1714,6 +1742,37 @@ risk_status_t risk_admission_gate_create(const struct risk_admission_gate_config
                                          uintptr_t tiers_len,
                                          struct risk_admission_gate_t **out_gate,
                                          struct risk_privileged_cap_t **out_priv_cap);
+
+/*
+ Creates a gate like [`risk_admission_gate_create`], from tiers with exact fractional rates
+ such as `1/15` and `1/30`.
+
+ Returns `RISK_STATUS_INVALID_CONFIG` if a rate is outside `(0, 1]`, if a tier invariant fails,
+ or if the common denominator of the rates exceeds `10^12`.
+
+ # Safety
+ Same contract as [`risk_admission_gate_create`].
+ */
+risk_status_t risk_admission_gate_create_rational(const struct risk_admission_gate_config_t *cfg,
+                                                  const struct risk_rational_tier_t *tiers,
+                                                  uintptr_t tiers_len,
+                                                  struct risk_admission_gate_t **out_gate,
+                                                  struct risk_privileged_cap_t **out_priv_cap);
+
+/*
+ Fills `out` with the exact rates of a tier defined by a maximum leverage
+ (`leverage_num / leverage_den`, at least `1`) and the fraction of the initial rate required as
+ maintenance. Leverage `15/1` and fraction `1/2` give `1/15` and `1/30`.
+
+ # Safety
+ `out` must be valid for writes when non-null.
+ */
+risk_status_t risk_rational_tier_from_leverage(struct risk_u128_t floor_notional,
+                                               uint64_t leverage_num,
+                                               uint64_t leverage_den,
+                                               uint64_t maintenance_fraction_num,
+                                               uint64_t maintenance_fraction_den,
+                                               struct risk_rational_tier_t *out);
 
 /*
  Destroys a [`risk_admission_gate_t`] handle.

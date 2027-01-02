@@ -629,6 +629,24 @@ pub struct risk_linear_tier_t {
     pub mm_bps: u32,
 }
 
+/// Fixed-layout array element representing one progressive margin tier with exact rates.
+///
+/// Each rate is a fraction with `0 < num <= den`; it does not need to be in lowest terms.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_rational_tier_t {
+    /// Lower notional bound in cash quanta (`tiers[0].floor_notional` must be `0`).
+    pub floor_notional: risk_u128_t,
+    /// Numerator of the initial margin rate.
+    pub im_num: u64,
+    /// Denominator of the initial margin rate.
+    pub im_den: u64,
+    /// Numerator of the maintenance margin rate.
+    pub mm_num: u64,
+    /// Denominator of the maintenance margin rate.
+    pub mm_den: u64,
+}
+
 /// Concrete fee schedule configuration for `risk_admission_gate_*`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

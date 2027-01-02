@@ -268,27 +268,9 @@ type AdmissionGate struct {
 
 // NewAdmissionGate creates an AdmissionGate and optional PrivilegedCap (when cfg.EnablePrivilegedCap is true).
 func NewAdmissionGate(cfg AdmissionGateConfig, tiers []LinearTier) (*AdmissionGate, *PrivilegedCap, error) {
-	if err := ensureABIVersion(); err != nil {
+	cCfg, err := admissionConfigToC(cfg)
+	if err != nil {
 		return nil, nil, err
-	}
-	if cfg.AccountsCapacity < 0 || cfg.LinesCapacity < 0 ||
-		cfg.OrdersCapacity < 0 || cfg.PendingHoldsCapacity < 0 {
-		return nil, nil, fmt.Errorf("%w: negative capacity in AdmissionGateConfig", ErrInvalidConfig)
-	}
-	cCfg := C.risk_admission_gate_config_t{
-		struct_size:                C.uint32_t(C.sizeof_risk_admission_gate_config_t),
-		fill_subset_semantics:      C.risk_fill_subset_semantics_t(cfg.FillSubsetSemantics),
-		fee_treatment:              C.risk_fee_treatment_t(cfg.FeeTreatment),
-		option_buyback_policy:      C.risk_option_buyback_policy_t(cfg.OptionBuybackPolicy),
-		strict_cash_default_policy: C.risk_strict_cash_default_policy_t(cfg.StrictCashDefaultPolicy),
-		enable_privileged_cap:      boolToU8(cfg.EnablePrivilegedCap),
-		has_logical_gate_id:        boolToU8(cfg.HasLogicalGateID),
-		logical_gate_id:            C.uint64_t(cfg.LogicalGateID),
-		cash_quantum:               toCU128(cfg.CashQuantum),
-		accounts_capacity:          C.uintptr_t(cfg.AccountsCapacity),
-		lines_capacity:             C.uintptr_t(cfg.LinesCapacity),
-		orders_capacity:            C.uintptr_t(cfg.OrdersCapacity),
-		pending_holds_capacity:     C.uintptr_t(cfg.PendingHoldsCapacity),
 	}
 
 	var tiersPtr *C.risk_linear_tier_t
@@ -312,8 +294,100 @@ func NewAdmissionGate(cfg AdmissionGateConfig, tiers []LinearTier) (*AdmissionGa
 	}
 
 	res := C.risk_go_admission_gate_create(cCfg, tiersPtr, C.uintptr_t(len(tiers)))
+	return admissionGateFromResult("NewAdmissionGate", &res)
+}
+
+// NewAdmissionGateRational creates an AdmissionGate like NewAdmissionGate, from
+// tiers with exact fractional rates.
+func NewAdmissionGateRational(cfg AdmissionGateConfig, tiers []RationalTier) (*AdmissionGate, *PrivilegedCap, error) {
+	cCfg, err := admissionConfigToC(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var tiersPtr *C.risk_rational_tier_t
+	if len(tiers) > 0 {
+		if _, err := checkedCAllocBytes(len(tiers), C.sizeof_risk_rational_tier_t, "tiers length"); err != nil {
+			return nil, nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+		tiersPtr = (*C.risk_rational_tier_t)(C.calloc(C.size_t(len(tiers)), C.sizeof_risk_rational_tier_t))
+		if tiersPtr == nil {
+			return nil, nil, fmt.Errorf("%w: failed to allocate C tiers buffer", ErrInternalPanic)
+		}
+		defer C.free(unsafe.Pointer(tiersPtr))
+		dst := unsafe.Slice(tiersPtr, len(tiers))
+		for i, t := range tiers {
+			dst[i] = C.risk_rational_tier_t{
+				floor_notional: toCU128(t.FloorNotional),
+				im_num:         C.uint64_t(t.ImNum),
+				im_den:         C.uint64_t(t.ImDen),
+				mm_num:         C.uint64_t(t.MmNum),
+				mm_den:         C.uint64_t(t.MmDen),
+			}
+		}
+	}
+
+	res := C.risk_go_admission_gate_create_rational(cCfg, tiersPtr, C.uintptr_t(len(tiers)))
+	return admissionGateFromResult("NewAdmissionGateRational", &res)
+}
+
+// RationalTierFromLeverage builds the exact rates of a tier from its maximum
+// leverage (leverageNum / leverageDen, at least 1) and the fraction of the
+// initial rate required as maintenance. Leverage 15/1 and fraction 1/2 give
+// 1/15 and 1/30.
+func RationalTierFromLeverage(
+	floorNotional U128,
+	leverageNum, leverageDen uint64,
+	maintenanceFractionNum, maintenanceFractionDen uint64,
+) (RationalTier, error) {
+	if err := ensureABIVersion(); err != nil {
+		return RationalTier{}, err
+	}
+	res := C.risk_go_rational_tier_from_leverage(
+		toCU128(floorNotional),
+		C.uint64_t(leverageNum), C.uint64_t(leverageDen),
+		C.uint64_t(maintenanceFractionNum), C.uint64_t(maintenanceFractionDen),
+	)
 	if res.status != C.RISK_STATUS_OK {
-		return nil, nil, errorFromDetail("NewAdmissionGate", res.status, &res.err_detail)
+		return RationalTier{}, errorFromDetail("RationalTierFromLeverage", res.status, &res.err_detail)
+	}
+	return RationalTier{
+		FloorNotional: floorNotional,
+		ImNum:         uint64(res.tier.im_num),
+		ImDen:         uint64(res.tier.im_den),
+		MmNum:         uint64(res.tier.mm_num),
+		MmDen:         uint64(res.tier.mm_den),
+	}, nil
+}
+
+func admissionConfigToC(cfg AdmissionGateConfig) (C.risk_admission_gate_config_t, error) {
+	if err := ensureABIVersion(); err != nil {
+		return C.risk_admission_gate_config_t{}, err
+	}
+	if cfg.AccountsCapacity < 0 || cfg.LinesCapacity < 0 ||
+		cfg.OrdersCapacity < 0 || cfg.PendingHoldsCapacity < 0 {
+		return C.risk_admission_gate_config_t{}, fmt.Errorf("%w: negative capacity in AdmissionGateConfig", ErrInvalidConfig)
+	}
+	return C.risk_admission_gate_config_t{
+		struct_size:                C.uint32_t(C.sizeof_risk_admission_gate_config_t),
+		fill_subset_semantics:      C.risk_fill_subset_semantics_t(cfg.FillSubsetSemantics),
+		fee_treatment:              C.risk_fee_treatment_t(cfg.FeeTreatment),
+		option_buyback_policy:      C.risk_option_buyback_policy_t(cfg.OptionBuybackPolicy),
+		strict_cash_default_policy: C.risk_strict_cash_default_policy_t(cfg.StrictCashDefaultPolicy),
+		enable_privileged_cap:      boolToU8(cfg.EnablePrivilegedCap),
+		has_logical_gate_id:        boolToU8(cfg.HasLogicalGateID),
+		logical_gate_id:            C.uint64_t(cfg.LogicalGateID),
+		cash_quantum:               toCU128(cfg.CashQuantum),
+		accounts_capacity:          C.uintptr_t(cfg.AccountsCapacity),
+		lines_capacity:             C.uintptr_t(cfg.LinesCapacity),
+		orders_capacity:            C.uintptr_t(cfg.OrdersCapacity),
+		pending_holds_capacity:     C.uintptr_t(cfg.PendingHoldsCapacity),
+	}, nil
+}
+
+func admissionGateFromResult(op string, res *C.risk_go_create_admission_res_t) (*AdmissionGate, *PrivilegedCap, error) {
+	if res.status != C.RISK_STATUS_OK {
+		return nil, nil, errorFromDetail(op, res.status, &res.err_detail)
 	}
 	errDetail, err := allocErrDetail()
 	if err != nil {

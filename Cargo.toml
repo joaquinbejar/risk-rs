@@ -28,6 +28,7 @@ margin-rs = "0.3"
 libm = "0.2"
 criterion = { version = "0.8", default-features = false }
 proptest = "1.12"
+serde_json = "1.0"
 risk-core = { path = "risk-core", version = "0.7" }
 risk-portfolio = { path = "risk-portfolio", version = "0.7" }
 risk-analytics = { path = "risk-analytics", version = "0.7" }

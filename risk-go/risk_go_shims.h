@@ -342,6 +342,46 @@ static inline risk_go_create_admission_res_t risk_go_admission_gate_create(
     return res;
 }
 
+static inline risk_go_create_admission_res_t risk_go_admission_gate_create_rational(
+    risk_admission_gate_config_t cfg,
+    const risk_rational_tier_t *tiers,
+    uintptr_t tiers_len
+) {
+    risk_go_create_admission_res_t res;
+    res.gate = NULL;
+    res.cap = NULL;
+    cfg.struct_size = (uint32_t)sizeof(risk_admission_gate_config_t);
+    res.status = risk_admission_gate_create_rational(
+        &cfg, tiers, tiers_len, &res.gate, cfg.enable_privileged_cap ? &res.cap : NULL);
+    if (res.status != RISK_STATUS_OK) {
+        res.err_detail = risk_go_capture_stateless_err(res.status);
+    }
+    return res;
+}
+
+typedef struct {
+    risk_status_t status;
+    risk_rational_tier_t tier;
+    risk_error_detail_t err_detail;
+} risk_go_rational_tier_res_t;
+
+static inline risk_go_rational_tier_res_t risk_go_rational_tier_from_leverage(
+    risk_u128_t floor_notional,
+    uint64_t leverage_num,
+    uint64_t leverage_den,
+    uint64_t maintenance_fraction_num,
+    uint64_t maintenance_fraction_den
+) {
+    risk_go_rational_tier_res_t res = {0};
+    res.status = risk_rational_tier_from_leverage(
+        floor_notional, leverage_num, leverage_den,
+        maintenance_fraction_num, maintenance_fraction_den, &res.tier);
+    if (res.status != RISK_STATUS_OK) {
+        res.err_detail = risk_go_capture_stateless_err(res.status);
+    }
+    return res;
+}
+
 static inline risk_go_u64_res_t risk_go_admission_gate_id(
     const risk_admission_gate_t *gate,
     risk_error_detail_t *err_detail

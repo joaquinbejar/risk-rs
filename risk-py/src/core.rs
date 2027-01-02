@@ -12,12 +12,13 @@ use risk_core::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
     AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow, CommitOutcome, CompiledScopeRule,
     FeeModel, FeeTreatment, FillSubsetSemantics, HierarchicalGate, HoldToken, InstrumentId,
-    InstrumentKind, KillSwitchActionFilter, KillSwitchMode, LinearMarginTier, LinearTierTable,
-    LuldBreaker, MarginOracle, MarginQuery, MarginResult, NewOrderInput, OptionBuybackPolicy,
-    OrderCheckInput, OrderId, OrderLimits, OrderShape, OtrConfig, PositionEntry, PreTradeGate,
-    PriceSource, PrivilegedCap, PrivilegedOrigin, ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS,
-    ReferenceQuote, RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction,
-    RiskContext, RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
+    InstrumentKind, KillSwitchActionFilter, KillSwitchMode, Leverage, LinearMarginTier,
+    LinearTierTable, LuldBreaker, MarginOracle, MarginQuery, MarginRate, MarginResult,
+    NewOrderInput, OptionBuybackPolicy, OrderCheckInput, OrderId, OrderLimits, OrderShape,
+    OtrConfig, PositionEntry, PreTradeGate, PriceSource, PrivilegedCap, PrivilegedOrigin,
+    ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS, RationalMarginTier, ReferenceQuote,
+    RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction, RiskContext,
+    RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
     ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
     SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingCappedFeeModel,
     UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit, check_otr,
@@ -3705,6 +3706,165 @@ impl PyLinearMarginTier {
 }
 
 #[pyclass(
+    name = "MarginRate",
+    module = "risk_rs._risk_rs",
+    eq,
+    ord,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PyMarginRate {
+    pub(crate) inner: MarginRate,
+}
+
+#[pymethods]
+impl PyMarginRate {
+    #[new]
+    fn new(num: u64, den: u64) -> PyResult<Self> {
+        MarginRate::new(num, den)
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[staticmethod]
+    fn from_bps(bps: u32) -> PyResult<Self> {
+        MarginRate::from_bps(bps)
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[getter]
+    fn num(&self) -> u64 {
+        self.inner.num()
+    }
+
+    #[getter]
+    fn den(&self) -> u64 {
+        self.inner.den()
+    }
+
+    fn as_bps(&self) -> Option<u32> {
+        self.inner.as_bps()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("MarginRate({}, {})", self.inner.num(), self.inner.den())
+    }
+}
+
+#[pyclass(
+    name = "Leverage",
+    module = "risk_rs._risk_rs",
+    eq,
+    ord,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PyLeverage {
+    pub(crate) inner: Leverage,
+}
+
+#[pymethods]
+impl PyLeverage {
+    #[new]
+    #[pyo3(signature = (num, den = 1))]
+    fn new(num: u64, den: u64) -> PyResult<Self> {
+        Leverage::new(num, den)
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[getter]
+    fn num(&self) -> u64 {
+        self.inner.num()
+    }
+
+    #[getter]
+    fn den(&self) -> u64 {
+        self.inner.den()
+    }
+
+    fn initial_rate(&self) -> PyMarginRate {
+        PyMarginRate {
+            inner: self.inner.initial_rate(),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Leverage({}, {})", self.inner.num(), self.inner.den())
+    }
+}
+
+#[pyclass(
+    name = "RationalMarginTier",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyRationalMarginTier {
+    pub(crate) inner: RationalMarginTier,
+}
+
+#[pymethods]
+impl PyRationalMarginTier {
+    #[new]
+    fn new(
+        floor_notional: u128,
+        initial_rate: PyMarginRate,
+        maintenance_rate: PyMarginRate,
+    ) -> Self {
+        Self {
+            inner: RationalMarginTier {
+                floor_notional,
+                initial_rate: initial_rate.inner,
+                maintenance_rate: maintenance_rate.inner,
+            },
+        }
+    }
+
+    #[staticmethod]
+    fn from_max_leverage(
+        floor_notional: u128,
+        max_leverage: PyLeverage,
+        maintenance_fraction: PyMarginRate,
+    ) -> PyResult<Self> {
+        RationalMarginTier::from_max_leverage(
+            floor_notional,
+            max_leverage.inner,
+            maintenance_fraction.inner,
+        )
+        .map(|inner| Self { inner })
+        .map_err(risk_error_to_py)
+    }
+
+    #[getter]
+    fn floor_notional(&self) -> u128 {
+        self.inner.floor_notional
+    }
+
+    #[getter]
+    fn initial_rate(&self) -> PyMarginRate {
+        PyMarginRate {
+            inner: self.inner.initial_rate,
+        }
+    }
+
+    #[getter]
+    fn maintenance_rate(&self) -> PyMarginRate {
+        PyMarginRate {
+            inner: self.inner.maintenance_rate,
+        }
+    }
+}
+
+#[pyclass(
     name = "LinearTierTable",
     module = "risk_rs._risk_rs",
     eq,
@@ -3722,6 +3882,14 @@ impl PyLinearTierTable {
     fn new(tiers: Vec<PyLinearMarginTier>, cash_quantum: u128) -> PyResult<Self> {
         let raw: Vec<LinearMarginTier> = tiers.into_iter().map(|t| t.inner).collect();
         LinearTierTable::new(raw, cash_quantum)
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (tiers, cash_quantum = 1))]
+    fn from_rational(tiers: Vec<PyRationalMarginTier>, cash_quantum: u128) -> PyResult<Self> {
+        LinearTierTable::from_rational(tiers.into_iter().map(|t| t.inner).collect(), cash_quantum)
             .map(|inner| Self { inner })
             .map_err(risk_error_to_py)
     }
@@ -3745,6 +3913,19 @@ impl PyLinearTierTable {
             .copied()
             .map(|inner| PyLinearMarginTier { inner })
             .collect()
+    }
+
+    fn rational_tiers(&self) -> Vec<PyRationalMarginTier> {
+        self.inner
+            .rational_tiers()
+            .iter()
+            .copied()
+            .map(|inner| PyRationalMarginTier { inner })
+            .collect()
+    }
+
+    fn rate_denominator(&self) -> u128 {
+        self.inner.rate_denominator()
     }
 
     fn margin_for_lots(
@@ -5263,6 +5444,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLuldBreaker>()?;
 
     m.add_class::<PyLinearMarginTier>()?;
+    m.add_class::<PyMarginRate>()?;
+    m.add_class::<PyLeverage>()?;
+    m.add_class::<PyRationalMarginTier>()?;
     m.add_class::<PyLinearTierTable>()?;
     m.add_class::<PyAdmissionGateConfig>()?;
     m.add_class::<PyHoldToken>()?;

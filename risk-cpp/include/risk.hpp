@@ -450,6 +450,12 @@ public:
         const ::risk_linear_tier_t *tiers,
         size_t tiers_len) noexcept;
 
+    /// Same as `create`, from tiers with exact fractional rates such as 1/15 and 1/30.
+    [[nodiscard]] static inline Result<AdmissionGatePair> create_rational(
+        const ::risk_admission_gate_config_t &cfg,
+        const ::risk_rational_tier_t *tiers,
+        size_t tiers_len) noexcept;
+
     void reset(::risk_admission_gate_t *ptr = nullptr) noexcept {
         if (ptr_ != nullptr) {
             ::risk_admission_gate_destroy(ptr_);
@@ -635,6 +641,38 @@ struct AdmissionGatePair final {
         return Status{st};
     }
     return AdmissionGatePair{AdmissionGate{raw_gate}, PrivilegedCap{raw_cap}};
+}
+
+[[nodiscard]] inline Result<AdmissionGatePair> AdmissionGate::create_rational(
+    const ::risk_admission_gate_config_t &cfg,
+    const ::risk_rational_tier_t *tiers,
+    size_t tiers_len) noexcept {
+    ::risk_admission_gate_t *raw_gate = nullptr;
+    ::risk_privileged_cap_t *raw_cap = nullptr;
+    const ::risk_status_t st =
+        ::risk_admission_gate_create_rational(&cfg, tiers, tiers_len, &raw_gate, &raw_cap);
+    if (st != RISK_STATUS_OK) {
+        return Status{st};
+    }
+    return AdmissionGatePair{AdmissionGate{raw_gate}, PrivilegedCap{raw_cap}};
+}
+
+/// Builds the exact rates of a tier from its maximum leverage (`leverage_num / leverage_den`) and
+/// the fraction of the initial rate required as maintenance.
+[[nodiscard]] inline Result<::risk_rational_tier_t> rational_tier_from_leverage(
+    U128 floor_notional,
+    uint64_t leverage_num,
+    uint64_t leverage_den,
+    uint64_t maintenance_fraction_num,
+    uint64_t maintenance_fraction_den) noexcept {
+    ::risk_rational_tier_t out{};
+    const ::risk_status_t st = ::risk_rational_tier_from_leverage(
+        floor_notional.raw(), leverage_num, leverage_den, maintenance_fraction_num,
+        maintenance_fraction_den, &out);
+    if (st != RISK_STATUS_OK) {
+        return Status{st};
+    }
+    return out;
 }
 
 /// Move-only RAII wrapper over `risk_monitor_t*`.

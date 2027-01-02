@@ -717,7 +717,17 @@ type LinearTier struct {
 	MmBps         uint32
 }
 
-// AdmissionGateConfig configures NewAdmissionGate.
+// RationalTier defines one progressive margin tier with exact fractional rates,
+// such as 1/15 and 1/30. Each rate must satisfy 0 < num <= den.
+type RationalTier struct {
+	FloorNotional U128
+	ImNum         uint64
+	ImDen         uint64
+	MmNum         uint64
+	MmDen         uint64
+}
+
+// AdmissionGateConfig configures NewAdmissionGate and NewAdmissionGateRational.
 type AdmissionGateConfig struct {
 	FillSubsetSemantics     FillSubsetSemantics
 	FeeTreatment            FeeTreatment

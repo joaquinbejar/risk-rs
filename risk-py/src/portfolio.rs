@@ -21,8 +21,8 @@ use rust_decimal::Decimal;
 
 #[cfg(feature = "margin")]
 use crate::core::{
-    PyFeeTreatment, PyFillSubsetSemantics, PyLinearMarginTier, PyMarginResult, PyNewOrderInput,
-    PyPositionEntry, PyRestingOrderExposure,
+    PyFeeTreatment, PyFillSubsetSemantics, PyLinearMarginTier, PyLinearTierTable, PyMarginResult,
+    PyNewOrderInput, PyPositionEntry, PyRestingOrderExposure,
 };
 use crate::core::{PyRiskVerdict, PySide};
 use crate::errors::risk_error_to_py;
@@ -980,6 +980,22 @@ impl PyMarginRsOracle {
         }
         .map_err(risk_error_to_py)?;
         Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        table,
+        cash_dp = 0,
+        semantics = PyFillSubsetSemantics::WorstCaseFillSubset,
+    ))]
+    fn from_tier_table(
+        table: PyLinearTierTable,
+        cash_dp: u32,
+        semantics: PyFillSubsetSemantics,
+    ) -> PyResult<Self> {
+        MarginRsOracle::from_tier_table(&table.inner, cash_dp, semantics.into())
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
     }
 
     fn fill_subset_semantics(&self) -> PyFillSubsetSemantics {

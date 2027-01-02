@@ -74,6 +74,13 @@ int main() {
     acfg.pending_holds_capacity = 4;
 
     const risk_linear_tier_t tier{risk::U128::from_u64(0).raw(), 1000, 500};
+    const auto exact_tier =
+        risk::rational_tier_from_leverage(risk::U128::from_u64(0), 15, 1, 1, 2);
+    assert(exact_tier.has_value());
+    assert(exact_tier.value().im_den == 15 && exact_tier.value().mm_den == 30);
+    assert(risk::AdmissionGate::create_rational(acfg, &exact_tier.value(), 1).has_value());
+    assert(!risk::rational_tier_from_leverage(risk::U128::from_u64(0), 0, 1, 1, 2).has_value());
+
     auto pair_res = risk::AdmissionGate::create(acfg, &tier, 1);
     assert(pair_res.has_value());
     auto gate = std::move(pair_res.value().gate);

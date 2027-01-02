@@ -8,7 +8,8 @@ use margin_rs::initial_margin::RuleId;
 use margin_rs::rules::{MarginTier, TieredLinearIm};
 use risk_core::{
     FeeTreatment, FillSubsetSemantics, IncrementalAccountCache, InstrumentId, InstrumentKind,
-    LinearMarginTier, MarginOracle, MarginQuery, MarginResult, RiskError, Side,
+    LinearMarginTier, LinearTierTable, MarginOracle, MarginQuery, MarginRate, MarginResult,
+    RiskError, Side,
 };
 
 use super::u768::{MAX_DECIMAL_MANTISSA, MAX_DECIMAL_SCALE, U768, fits_decimal};
@@ -747,7 +748,8 @@ impl core::fmt::Debug for LineSpec {
 /// under matching [`FillSubsetSemantics`] (**I5**).
 #[derive(Debug)]
 pub struct MarginRsOracle {
-    rule: TieredLinearIm,
+    /// `None` when a rate has no exact `Decimal` form: the compiled tiers hold the fractions.
+    rule: Option<TieredLinearIm>,
     compiled_tiers: Vec<CompiledOracleTier>,
     rate_scale_den: u128,
     extra_floor_pow: u128,
@@ -842,10 +844,74 @@ impl MarginRsOracle {
             compile_oracle_tiers(rule.tiers(), cash_dp)?;
 
         Ok(Self {
-            rule,
+            rule: Some(rule),
             compiled_tiers,
             rate_scale_den,
             extra_floor_pow,
+            max_rate_scaled,
+            cash_dp,
+            cash_quantum,
+            semantics,
+            scratch: Mutex::new(OracleScratch::new()),
+        })
+    }
+
+    /// Builds a [`MarginRsOracle`] from a validated [`LinearTierTable`], with the
+    /// `cash_quantum` of the table.
+    ///
+    /// `margin-rs` stores rates as `Decimal`, where `1/15` has no exact form. When a rate of
+    /// the table is not a whole number of basis points, every tier is evaluated here with its
+    /// exact fraction and no rate is ever converted to `Decimal`. Other tables give the same
+    /// oracle as [`Self::new_with_quantum`].
+    ///
+    /// # Errors
+    /// Returns [`RiskError`] if `cash_dp > 28` or a tier floor does not fit `Decimal`.
+    pub fn from_tier_table(
+        table: &LinearTierTable,
+        cash_dp: u32,
+        semantics: FillSubsetSemantics,
+    ) -> Result<Self, RiskError> {
+        let cash_quantum = table.cash_quantum();
+        if !table.tiers().is_empty() {
+            return Self::new_with_quantum(table, cash_dp, cash_quantum, semantics);
+        }
+        if cash_dp > MAX_DECIMAL_SCALE {
+            return Err(RiskError::InvalidConfig(
+                "MarginRsOracle cash_dp must be <= 28",
+            ));
+        }
+        let rate_scale_den = table.rate_denominator();
+        let scale = |rate: MarginRate| {
+            let den = u128::from(rate.den());
+            if !rate_scale_den.is_multiple_of(den) {
+                return Err(RiskError::InvalidConfig(
+                    "tier rate does not divide the common denominator of the table",
+                ));
+            }
+            u128::from(rate.num())
+                .checked_mul(rate_scale_den / den)
+                .ok_or(RiskError::ArithmeticOverflow)
+        };
+        let mut compiled_tiers = Vec::with_capacity(table.rational_tiers().len());
+        let mut max_rate_scaled = 0_u128;
+        for tier in table.rational_tiers() {
+            if !fits_decimal(tier.floor_notional, cash_dp) {
+                return Err(RiskError::ArithmeticOverflow);
+            }
+            let im_rate_scaled = scale(tier.initial_rate)?;
+            let mm_rate_scaled = scale(tier.maintenance_rate)?;
+            max_rate_scaled = max_rate_scaled.max(im_rate_scaled).max(mm_rate_scaled);
+            compiled_tiers.push(CompiledOracleTier {
+                floor_quanta: tier.floor_notional,
+                im_rate_scaled,
+                mm_rate_scaled,
+            });
+        }
+        Ok(Self {
+            rule: None,
+            compiled_tiers,
+            rate_scale_den,
+            extra_floor_pow: 1,
             max_rate_scaled,
             cash_dp,
             cash_quantum,

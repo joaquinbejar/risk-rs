@@ -6,6 +6,7 @@ mod avl;
 mod cache;
 mod kway;
 mod line_table;
+mod rate;
 mod sample_sort;
 mod scenario;
 mod tiers;
@@ -14,6 +15,7 @@ mod tiers;
 mod tests;
 
 pub use cache::IncrementalAccountCache;
+pub use rate::{Leverage, MAX_COMMON_RATE_DENOMINATOR, MarginRate, RationalMarginTier};
 pub use scenario::{DenseScenarioCache, DenseScenarioConfig};
 pub use tiers::{
     CacheStats, LinearMarginTier, LinearTierTable, compute_order_risk_terms,

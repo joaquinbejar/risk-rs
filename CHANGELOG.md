@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Exact rational margin rates: `MarginRate`, `Leverage`, `RationalMarginTier` (with `from_max_leverage`), `LinearTierTable::from_rational`, `rational_tiers`, `rate_denominator`, and `MAX_COMMON_RATE_DENOMINATOR`. Rates such as `1/15` and `1/30` are no longer rounded to basis points. Tables built from `LinearMarginTier` give the same results as before (`#268`).
+- `MarginRsOracle::from_tier_table`: evaluates exact fractions without converting them to `Decimal` (`#268`).
+- C `risk_rational_tier_t`, `risk_admission_gate_create_rational`, and `risk_rational_tier_from_leverage`, with their C++, Go, and Python equivalents (`#268`).
+
+### Changed
+- `LinearTierTable::tiers` returns an empty slice when a rate is not a whole number of basis points; `rational_tiers` always returns the exact tiers (`#268`).
+- With `feature = "serde"`, `LinearTierTable` is validated when it is read and has a new `rational_tiers` field. Self-describing formats such as JSON still read data from 0.7.0; positional binary formats need the data to be written again (`#268`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).

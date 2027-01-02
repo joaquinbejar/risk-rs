@@ -8,8 +8,9 @@ pub use crate::gate::{
     HierarchicalGate, PreTradeGate, is_per_instrument_reducing, is_risk_reducing_input,
 };
 pub use crate::incremental::{
-    CacheStats, DenseScenarioCache, DenseScenarioConfig, IncrementalAccountCache, LinearMarginTier,
-    LinearTierTable, compute_order_risk_terms, per_lot_mark_delta_and_principal,
+    CacheStats, DenseScenarioCache, DenseScenarioConfig, IncrementalAccountCache, Leverage,
+    LinearMarginTier, LinearTierTable, MAX_COMMON_RATE_DENOMINATOR, MarginRate, RationalMarginTier,
+    compute_order_risk_terms, per_lot_mark_delta_and_principal,
 };
 pub use crate::kill_switch::{
     RISK_MONITOR_MAX_ACTIONS, RiskAction, RiskMonitor, RiskMonitorConfig,

@@ -1,5 +1,6 @@
 //! Progressive piecewise-linear margin tiers and per-order risk term calculation.
 
+use super::rate::{RationalMarginTier, ScaledTier, scale_tiers};
 use crate::traits::{FeeModel, quantize_fee_quanta};
 use crate::types::{
     FeeTreatment, InstrumentId, InstrumentKind, RejectReason, RiskError, SellFeeBound, Side,
@@ -21,11 +22,61 @@ pub struct LinearMarginTier {
 }
 
 /// Validates and evaluates progressive piecewise-linear margin tiers.
+///
+/// Rates are exact fractions scaled to one common denominator when the table is built, so the
+/// evaluation keeps a single division and a single rounding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(into = "LinearTierTableWire", try_from = "LinearTierTableWire")
+)]
 pub struct LinearTierTable {
-    pub(super) tiers: Vec<LinearMarginTier>,
+    /// Basis-point view; empty when a rate is not a whole number of basis points.
+    bps_tiers: Vec<LinearMarginTier>,
+    rational_tiers: Vec<RationalMarginTier>,
+    scaled: Vec<ScaledTier>,
+    /// Common denominator of every rate in `scaled`.
+    rate_den: u128,
     pub(super) cash_quantum: u128,
+}
+
+/// Persisted form of [`LinearTierTable`]. Exactly one of the two tier lists is present, so a
+/// reader that only knows basis points fails on an exact table instead of misreading it.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LinearTierTableWire {
+    tiers: Option<Vec<LinearMarginTier>>,
+    cash_quantum: u128,
+    #[serde(default)]
+    rational_tiers: Option<Vec<RationalMarginTier>>,
+}
+
+#[cfg(feature = "serde")]
+impl From<LinearTierTable> for LinearTierTableWire {
+    fn from(table: LinearTierTable) -> Self {
+        let exact = table.bps_tiers.is_empty();
+        Self {
+            tiers: (!exact).then_some(table.bps_tiers),
+            cash_quantum: table.cash_quantum,
+            rational_tiers: exact.then_some(table.rational_tiers),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<LinearTierTableWire> for LinearTierTable {
+    type Error = RiskError;
+
+    fn try_from(wire: LinearTierTableWire) -> Result<Self, RiskError> {
+        match (wire.tiers, wire.rational_tiers) {
+            (Some(tiers), None) => Self::new(tiers, wire.cash_quantum),
+            (None, Some(tiers)) => Self::from_rational(tiers, wire.cash_quantum),
+            _ => Err(RiskError::InvalidConfig(
+                "linear margin table requires exactly one of tiers and rational_tiers",
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +292,30 @@ impl LinearTierTable {
     /// Returns [`RiskError::InvalidConfig`] if convexity or range invariants fail.
     #[inline(never)]
     pub fn new(tiers: Vec<LinearMarginTier>, cash_quantum: u128) -> Result<Self, RiskError> {
+        let mut rational = Vec::with_capacity(tiers.len());
+        for tier in &tiers {
+            if tier.mm_bps == 0 || tier.mm_bps > tier.im_bps || tier.im_bps > 10_000 {
+                return Err(RiskError::InvalidConfig(
+                    "tier rates must satisfy 0 < mm_bps <= im_bps <= 10_000",
+                ));
+            }
+            rational.push(RationalMarginTier::try_from(*tier)?);
+        }
+        Self::from_rational(rational, cash_quantum)
+    }
+
+    /// Builds a table from tiers with exact rates, such as `1/15` and `1/30`.
+    ///
+    /// Applies the same invariants as [`Self::new`], compared by exact cross multiplication.
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidConfig`] if an invariant fails or if the common denominator
+    /// of the rates exceeds [`MAX_COMMON_RATE_DENOMINATOR`](crate::MAX_COMMON_RATE_DENOMINATOR).
+    #[inline(never)]
+    pub fn from_rational(
+        tiers: Vec<RationalMarginTier>,
+        cash_quantum: u128,
+    ) -> Result<Self, RiskError> {
         if tiers.is_empty() || cash_quantum == 0 {
             return Err(RiskError::InvalidConfig(
                 "linear margin table requires non-empty tiers and cash_quantum > 0",
@@ -251,28 +326,37 @@ impl LinearTierTable {
                 "linear margin table must start at floor_notional = 0",
             ));
         }
-        for (idx, tier) in tiers.iter().enumerate() {
-            if tier.mm_bps == 0 || tier.mm_bps > tier.im_bps || tier.im_bps > 10_000 {
+        if tiers.iter().any(|t| t.maintenance_rate > t.initial_rate) {
+            return Err(RiskError::InvalidConfig(
+                "tier rates must satisfy maintenance_rate <= initial_rate",
+            ));
+        }
+        for pair in tiers.windows(2) {
+            let (prev, tier) = (&pair[0], &pair[1]);
+            if tier.floor_notional <= prev.floor_notional {
                 return Err(RiskError::InvalidConfig(
-                    "tier rates must satisfy 0 < mm_bps <= im_bps <= 10_000",
+                    "tier floor_notional must be strictly ascending",
                 ));
             }
-            if idx > 0 {
-                let prev = &tiers[idx - 1];
-                if tier.floor_notional <= prev.floor_notional {
-                    return Err(RiskError::InvalidConfig(
-                        "tier floor_notional must be strictly ascending",
-                    ));
-                }
-                if tier.im_bps < prev.im_bps || tier.mm_bps < prev.mm_bps {
-                    return Err(RiskError::InvalidConfig(
-                        "tier margin rates must be non-decreasing for convexity (WorstCaseFillSubset)",
-                    ));
-                }
+            if tier.initial_rate < prev.initial_rate
+                || tier.maintenance_rate < prev.maintenance_rate
+            {
+                return Err(RiskError::InvalidConfig(
+                    "tier margin rates must be non-decreasing for convexity (WorstCaseFillSubset)",
+                ));
             }
         }
+        let (scaled, rate_den) = scale_tiers(&tiers)?;
+        let bps_tiers = tiers
+            .iter()
+            .map(RationalMarginTier::to_bps)
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
         Ok(Self {
-            tiers,
+            bps_tiers,
+            rational_tiers: tiers,
+            scaled,
+            rate_den: u128::from(rate_den),
             cash_quantum,
         })
     }
@@ -283,10 +367,25 @@ impl LinearTierTable {
         self.cash_quantum
     }
 
-    /// Returns the validated tier slice configured for this table.
+    /// Returns the tiers in basis points.
+    ///
+    /// The slice is **empty** when any rate of the table is not a whole number of basis points.
+    /// [`Self::rational_tiers`] returns the exact tiers of every table.
     #[must_use]
     pub fn tiers(&self) -> &[LinearMarginTier] {
-        &self.tiers
+        &self.bps_tiers
+    }
+
+    /// Returns the validated tiers with their exact rates.
+    #[must_use]
+    pub fn rational_tiers(&self) -> &[RationalMarginTier] {
+        &self.rational_tiers
+    }
+
+    /// Common denominator to which the rates are scaled (`10_000` for basis-point tables).
+    #[must_use]
+    pub const fn rate_denominator(&self) -> u128 {
+        self.rate_den
     }
 
     #[inline]
@@ -343,12 +442,12 @@ impl LinearTierTable {
         let mut im_num = U256::ZERO;
         let mut mm_num = U256::ZERO;
 
-        for (idx, tier) in self.tiers.iter().enumerate() {
+        for (idx, tier) in self.scaled.iter().enumerate() {
             if q_n < tier.floor_notional || (q_n == tier.floor_notional && r_n == 0) {
                 break;
             }
             let upper = self
-                .tiers
+                .scaled
                 .get(idx + 1)
                 .map_or(u128::MAX, |next| next.floor_notional);
             let slice_num = if q_n >= upper {
@@ -357,18 +456,18 @@ impl LinearTierTable {
                 raw_num - tier.floor_notional * contract_den
             };
             im_num = im_num
-                .checked_add(U256::mul_u128(slice_num, u128::from(tier.im_bps)))
+                .checked_add(U256::mul_u128(slice_num, u128::from(tier.im_num)))
                 .ok_or(RiskError::ArithmeticOverflow)?;
             if compute_mm {
                 mm_num = mm_num
-                    .checked_add(U256::mul_u128(slice_num, u128::from(tier.mm_bps)))
+                    .checked_add(U256::mul_u128(slice_num, u128::from(tier.mm_num)))
                     .ok_or(RiskError::ArithmeticOverflow)?;
             }
         }
 
         let den_u256 = U256::mul_u128(
             contract_den
-                .checked_mul(BPS_SCALE)
+                .checked_mul(self.rate_den)
                 .ok_or(RiskError::ArithmeticOverflow)?,
             self.cash_quantum,
         );
@@ -397,39 +496,39 @@ impl LinearTierTable {
         contract_den: u128,
         compute_mm: bool,
     ) -> Option<(u128, u128, u128)> {
-        let den = contract_den.checked_mul(BPS_SCALE)?;
+        let den = contract_den.checked_mul(self.rate_den)?;
         den.checked_mul(self.cash_quantum)?;
 
         let mut im_num = 0_u128;
         let mut mm_num = 0_u128;
         if contract_den == 1 {
-            for (idx, tier) in self.tiers.iter().enumerate() {
+            for (idx, tier) in self.scaled.iter().enumerate() {
                 if raw_num <= tier.floor_notional {
                     break;
                 }
-                let slice = match self.tiers.get(idx + 1) {
+                let slice = match self.scaled.get(idx + 1) {
                     Some(next) if raw_num >= next.floor_notional => {
                         next.floor_notional - tier.floor_notional
                     }
                     _ => raw_num - tier.floor_notional,
                 };
-                im_num = im_num.checked_add(slice.checked_mul(u128::from(tier.im_bps))?)?;
+                im_num = im_num.checked_add(slice.checked_mul(u128::from(tier.im_num))?)?;
                 if compute_mm {
-                    mm_num = mm_num.checked_add(slice.checked_mul(u128::from(tier.mm_bps))?)?;
+                    mm_num = mm_num.checked_add(slice.checked_mul(u128::from(tier.mm_num))?)?;
                 }
             }
-        } else if self.tiers.len() == 1 {
-            im_num = raw_num.checked_mul(u128::from(self.tiers[0].im_bps))?;
+        } else if self.scaled.len() == 1 {
+            im_num = raw_num.checked_mul(u128::from(self.scaled[0].im_num))?;
             if compute_mm {
-                mm_num = raw_num.checked_mul(u128::from(self.tiers[0].mm_bps))?;
+                mm_num = raw_num.checked_mul(u128::from(self.scaled[0].mm_num))?;
             }
         } else {
             let mut floor_num = 0_u128;
-            for (idx, tier) in self.tiers.iter().enumerate() {
+            for (idx, tier) in self.scaled.iter().enumerate() {
                 if raw_num <= floor_num {
                     break;
                 }
-                let slice_num = if let Some(next) = self.tiers.get(idx + 1) {
+                let slice_num = if let Some(next) = self.scaled.get(idx + 1) {
                     let upper_num = next.floor_notional.checked_mul(contract_den)?;
                     let slice = if raw_num >= upper_num {
                         upper_num - floor_num
@@ -441,9 +540,9 @@ impl LinearTierTable {
                 } else {
                     raw_num - floor_num
                 };
-                im_num = im_num.checked_add(slice_num.checked_mul(u128::from(tier.im_bps))?)?;
+                im_num = im_num.checked_add(slice_num.checked_mul(u128::from(tier.im_num))?)?;
                 if compute_mm {
-                    mm_num = mm_num.checked_add(slice_num.checked_mul(u128::from(tier.mm_bps))?)?;
+                    mm_num = mm_num.checked_add(slice_num.checked_mul(u128::from(tier.mm_num))?)?;
                 }
             }
         }
@@ -459,7 +558,7 @@ impl LinearTierTable {
         let q_n = raw_num / contract_den;
         let r_n = raw_num % contract_den;
 
-        let Some(d_scale) = BPS_SCALE.checked_mul(self.cash_quantum) else {
+        let Some(d_scale) = self.rate_den.checked_mul(self.cash_quantum) else {
             return self.compute_margins_u256(raw_num, contract_den, compute_mm);
         };
 
@@ -467,12 +566,12 @@ impl LinearTierTable {
         let mut b_im = 0_u128;
         let mut a_mm = 0_u128;
         let mut b_mm = 0_u128;
-        for (idx, tier) in self.tiers.iter().enumerate() {
+        for (idx, tier) in self.scaled.iter().enumerate() {
             if q_n < tier.floor_notional || (q_n == tier.floor_notional && r_n == 0) {
                 break;
             }
             let upper = self
-                .tiers
+                .scaled
                 .get(idx + 1)
                 .map_or(u128::MAX, |next| next.floor_notional);
             let (slice_q, slice_r) = if q_n >= upper {
@@ -480,7 +579,7 @@ impl LinearTierTable {
             } else {
                 (q_n - tier.floor_notional, r_n)
             };
-            let Some(im_q_term) = slice_q.checked_mul(u128::from(tier.im_bps)) else {
+            let Some(im_q_term) = slice_q.checked_mul(u128::from(tier.im_num)) else {
                 return self.compute_margins_u256(raw_num, contract_den, compute_mm);
             };
             let Some(next_a_im) = a_im.checked_add(im_q_term) else {
@@ -488,13 +587,13 @@ impl LinearTierTable {
             };
             a_im = next_a_im;
             if slice_r > 0 {
-                let Some(im_r_term) = slice_r.checked_mul(u128::from(tier.im_bps)) else {
+                let Some(im_r_term) = slice_r.checked_mul(u128::from(tier.im_num)) else {
                     return self.compute_margins_u256(raw_num, contract_den, compute_mm);
                 };
                 b_im = im_r_term;
             }
             if compute_mm {
-                let Some(mm_q_term) = slice_q.checked_mul(u128::from(tier.mm_bps)) else {
+                let Some(mm_q_term) = slice_q.checked_mul(u128::from(tier.mm_num)) else {
                     return self.compute_margins_u256(raw_num, contract_den, compute_mm);
                 };
                 let Some(next_a_mm) = a_mm.checked_add(mm_q_term) else {
@@ -502,7 +601,7 @@ impl LinearTierTable {
                 };
                 a_mm = next_a_mm;
                 if slice_r > 0 {
-                    let Some(mm_r_term) = slice_r.checked_mul(u128::from(tier.mm_bps)) else {
+                    let Some(mm_r_term) = slice_r.checked_mul(u128::from(tier.mm_num)) else {
                         return self.compute_margins_u256(raw_num, contract_den, compute_mm);
                     };
                     b_mm = mm_r_term;
@@ -511,9 +610,9 @@ impl LinearTierTable {
         }
 
         if contract_den == 1 && self.cash_quantum == 1 {
-            let im = quantize_fee_quanta(a_im, BPS_SCALE, 1, true)?;
+            let im = quantize_fee_quanta(a_im, self.rate_den, 1, true)?;
             let mm = if compute_mm {
-                quantize_fee_quanta(a_mm, BPS_SCALE, 1, true)?
+                quantize_fee_quanta(a_mm, self.rate_den, 1, true)?
             } else {
                 0
             };
@@ -612,10 +711,11 @@ impl LinearTierTable {
     }
 }
 
+/// Same view as [`LinearTierTable::tiers`]: empty when a rate does not fit in basis points.
 impl AsRef<[LinearMarginTier]> for LinearTierTable {
     #[inline]
     fn as_ref(&self) -> &[LinearMarginTier] {
-        &self.tiers
+        &self.bps_tiers
     }
 }
 
