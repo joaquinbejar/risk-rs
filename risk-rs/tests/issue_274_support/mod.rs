@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 
 use risk_rs::{
     AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    AdmissionHold, InstrumentId, InstrumentKind, IsolatedMargin, LinearTierTable, LiquidationPrice,
-    LiquidationPriceSource, LiquidationQuery, MarginBucket, MarginMode, NewOrderInput, OrderId,
-    PositionEntry, ProportionalFeeModel, RejectReason, RiskContext, RiskError, ScopeExposureView,
-    ScopeKey, ScopeLimits, Side, StrategyId, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
+    AdmissionHold, FundingConfig, FundingData, FundingRate, InstrumentId, InstrumentKind,
+    IsolatedMargin, LinearTierTable, LiquidationPrice, LiquidationPriceSource, LiquidationQuery,
+    MarginBucket, MarginMode, NewOrderInput, OrderId, PositionEntry, ProportionalFeeModel,
+    RejectReason, RiskContext, RiskError, ScopeExposureView, ScopeKey, ScopeLimits, Side,
+    StrategyId, TimedPrice, TimestampNs, UnderlyingId, VenueId, ZeroFeeModel,
 };
 
 pub const ACCT: AccountId = AccountId(1);
@@ -323,6 +324,28 @@ pub fn gate(isolated: &[u64], min_distance_bps: Option<u32>) -> AdmissionGate {
         isolated,
         min_distance_bps,
     )
+}
+
+/// Reserve of three payments of `rate` basis points on an index price of twice the mark.
+pub fn set_funding(gate: &mut AdmissionGate, instrument: u64, rate: i64, now: u64) {
+    let config = FundingConfig {
+        reserve_payments: 3,
+        payment_interval_ns: 1_000,
+        max_rate_age_ns: 10,
+        max_index_age_ns: 10,
+        ..FundingConfig::default()
+    };
+    let data = FundingData {
+        rate: FundingRate::new(rate, 10_000).unwrap(),
+        timestamp: TimestampNs(now),
+        next_payment: TimestampNs(now + 1_000),
+        index_price: TimedPrice {
+            price_ticks: 2 * MARK,
+            timestamp: TimestampNs(now),
+        },
+    };
+    gate.set_funding(InstrumentId(instrument), config, data)
+        .unwrap();
 }
 
 pub fn reserve(
