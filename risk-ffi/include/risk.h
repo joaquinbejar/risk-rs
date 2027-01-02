@@ -2263,6 +2263,47 @@ risk_status_t risk_monitor_check_deadman(struct risk_monitor_t *monitor,
                                          struct risk_monitor_actions_t *out_actions);
 
 /*
+ Starts a new trading session at `equity`.
+
+ Resets the daily-loss baseline, the peak equity, the consecutive-loss count, and the recorded
+ rejects. The current mode and the heartbeat are kept: a tripped monitor stays tripped until
+ [`risk_monitor_rearm`].
+
+ # Safety
+ `monitor` must be a valid non-null handle from `risk_monitor_create`.
+ */
+risk_status_t risk_monitor_start_session(struct risk_monitor_t *monitor, struct risk_i128_t equity);
+
+/*
+ Returns a tripped monitor to the active mode and writes the action that propagates it into
+ `out_actions` (`len == 1`), or no action (`len == 0`) when it was already active.
+
+ Thresholds still breached trip again on the next update, so call
+ [`risk_monitor_start_session`] first when the baselines must change too. Caller must set
+ `out_actions->struct_size = sizeof(risk_monitor_actions_t)` before calling. A call rejected for
+ an invalid `out_actions` leaves the monitor tripped.
+
+ # Safety
+ `monitor` and `out_actions` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_monitor_rearm(struct risk_monitor_t *monitor,
+                                 struct risk_monitor_actions_t *out_actions);
+
+/*
+ Records a deposit (`amount > 0`) or withdrawal (`amount < 0`) by moving the session start,
+ peak, and current equity by `amount`.
+
+ Drawdown and daily loss are unchanged. Call it before the first equity update that includes the
+ cash flow. Returns `RISK_STATUS_ARITHMETIC_OVERFLOW` and leaves the monitor unchanged on
+ overflow.
+
+ # Safety
+ `monitor` must be a valid non-null handle from `risk_monitor_create`.
+ */
+risk_status_t risk_monitor_apply_cash_flow(struct risk_monitor_t *monitor,
+                                           struct risk_i128_t amount);
+
+/*
  Creates a new [`risk_pre_trade_gate_t`] in `RISK_KILL_SWITCH_ACTIVE` mode with no limits.
 
  # Safety

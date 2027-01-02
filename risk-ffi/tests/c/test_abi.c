@@ -572,6 +572,50 @@ static void test_risk_monitor(void) {
     risk_monitor_destroy(mon);
 }
 
+static void test_risk_monitor_session(void) {
+    risk_monitor_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.scope.kind = RISK_SCOPE_GLOBAL;
+    cfg.loss_trip_mode = RISK_KILL_SWITCH_REDUCE_ONLY;
+    cfg.has_max_intraday_drawdown_quanta = 1;
+    cfg.max_intraday_drawdown_quanta = i128_from_i64(500);
+    risk_monitor_t *mon = NULL;
+    assert(risk_monitor_create(&cfg, i128_from_i64(10000), 0, &mon) == RISK_STATUS_OK);
+
+    /* A withdrawal is not a loss, a real loss trips. */
+    risk_monitor_actions_t actions = init_actions();
+    assert(risk_monitor_apply_cash_flow(mon, i128_from_i64(-4000)) == RISK_STATUS_OK);
+    assert(risk_monitor_on_equity_update(mon, i128_from_i64(6000), &actions) == RISK_STATUS_OK);
+    assert(actions.len == 0);
+    assert(risk_monitor_on_equity_update(mon, i128_from_i64(5499), &actions) == RISK_STATUS_OK);
+    assert(actions.len == 2);
+
+    /* A new session keeps the mode; a rejected rearm must not lose the action. */
+    risk_kill_switch_mode_t mode = RISK_KILL_SWITCH_ACTIVE;
+    assert(risk_monitor_start_session(mon, i128_from_i64(5499)) == RISK_STATUS_OK);
+    assert(risk_monitor_rearm(mon, NULL) == RISK_STATUS_NULL_POINTER);
+    actions.struct_size = 4;
+    assert(risk_monitor_rearm(mon, &actions) == RISK_STATUS_INVALID_STRUCT_SIZE);
+    assert(risk_monitor_current_mode(mon, &mode) == RISK_STATUS_OK);
+    assert(mode == RISK_KILL_SWITCH_REDUCE_ONLY);
+
+    actions = init_actions();
+    assert(risk_monitor_rearm(mon, &actions) == RISK_STATUS_OK);
+    assert(actions.len == 1);
+    assert(actions.actions[0].kind == RISK_ACTION_SET_KILL_SWITCH);
+    assert(actions.actions[0].mode == RISK_KILL_SWITCH_ACTIVE);
+    assert(risk_monitor_rearm(mon, &actions) == RISK_STATUS_OK);
+    assert(actions.len == 0);
+    assert(risk_monitor_on_equity_update(mon, i128_from_i64(5499), &actions) == RISK_STATUS_OK);
+    assert(actions.len == 0);
+
+    assert(risk_monitor_start_session(NULL, i128_from_i64(0)) == RISK_STATUS_NULL_POINTER);
+    assert(risk_monitor_rearm(NULL, &actions) == RISK_STATUS_NULL_POINTER);
+    assert(risk_monitor_apply_cash_flow(NULL, i128_from_i64(0)) == RISK_STATUS_NULL_POINTER);
+    risk_monitor_destroy(mon);
+}
+
 static void test_admission_gate_lifecycle_and_replay(void) {
     risk_linear_tier_t bad_tiers[2] = {
         {u128_from_u64(0), 1000, 500},
@@ -1021,6 +1065,7 @@ int main(void) {
     test_hierarchical_gate();
     test_rate_limiters_and_limits();
     test_risk_monitor();
+    test_risk_monitor_session();
     test_admission_gate_lifecycle_and_replay();
     test_dense_scenario_cache_and_tls_clear();
     printf("test_abi: all C11 ABI checks passed\n");

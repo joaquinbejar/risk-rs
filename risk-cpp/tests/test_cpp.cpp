@@ -58,6 +58,17 @@ int main() {
     assert(trip.value().actions[1].kind == RISK_ACTION_CANCEL_ALL_RESTING);
     assert(trip.value().actions[2].alert_code == RISK_ALERT_REJECT_BURST);
 
+    // Session operations (#281)
+    assert(mon.start_session(risk::I128::from_i64(90000)).is_ok());
+    assert(mon.current_mode().value() == RISK_KILL_SWITCH_HALTED);
+    auto rearmed = mon.rearm();
+    assert(rearmed.has_value() && rearmed.value().len == 1);
+    assert(rearmed.value().actions[0].kind == RISK_ACTION_SET_KILL_SWITCH);
+    assert(rearmed.value().actions[0].mode == RISK_KILL_SWITCH_ACTIVE);
+    assert(mon.rearm().value().len == 0);
+    assert(mon.apply_cash_flow(risk::I128::from_i64(-10000)).is_ok());
+    assert(!mon.apply_cash_flow(risk::I128{UINT64_MAX, INT64_MAX}).is_ok());
+
     // 4. AdmissionGate + PrivilegedCap RAII lifecycle
     auto acfg = risk::make_sized<risk_admission_gate_config_t>();
     acfg.fill_subset_semantics = RISK_FILL_SUBSET_WORST_CASE;
