@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod adl;
 pub mod admission;
 pub mod gate;
 pub mod incremental;
@@ -16,6 +17,10 @@ pub mod rate_limit;
 pub mod traits;
 pub mod types;
 
+pub use adl::{
+    AdlAlert, AdlExposure, AdlFormula, AdlIndex, AdlIndicator, AdlMonitor, AdlMonitorConfig,
+    AdlRaisedPosition, AdlThreshold, AdlThresholds, AdlUpdate, adl_indicator,
+};
 pub use admission::{
     AccountOpenInterestCapacity, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
     AdmissionHold, BucketMargin, CommitOutcome, ExposureAddingOrder, HoldToken, OpenInterestBook,

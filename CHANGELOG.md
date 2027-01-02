@@ -66,6 +66,8 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - `AccountExposureView::isolated_margin`, which returns an `IsolatedMargin`. By default it is an error, so a view without it cannot back an isolated instrument (`#271`).
 - `RejectReason::MarginModeInUse` (C code `57`), `MarginModeUnsupported` (`58`), `IsolatedWithdrawalNotAllowed` (`59`), and `IsolatedMarginInsufficient` (`60`) (`#271`).
 - C `risk_isolated_margin_t`, `risk_bucket_margin_t`, `risk_isolated_fill_t`, `risk_isolated_settlement_t`, `risk_account_margin_mode_t`, and the `risk_admission_gate_*` functions of the methods above, with their C++, Go, and Python equivalents (`#271`).
+- `adl_indicator` and `AdlMonitor`: how exposed a position is to an auto-deleveraging, as an exact fraction, with an alert per account, pool, and instrument that is raised at one threshold and armed again at a lower one. The host chooses the formula: `AdlFormula::MarkToEntry` is the index that a venue publishes and covers longs only, and `AdlFormula::ProfitToEntry` covers both sides but is not official. It only reports and never rejects an order (`#278`).
+- C `risk_adl_indicator` and the `risk_adl_monitor_*` functions, with their C++, Go, and Python equivalents (`#278`).
 
 ### Changed
 - `StrictCashDefaultPolicy::AllowInReduceOnly` also applies while a reduce-only cause is active (`#277`).

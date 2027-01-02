@@ -5,6 +5,47 @@
 
 #include "risk.hpp"
 
+static void test_adl_monitor() {
+    ::risk_adl_monitor_config_t cfg{};
+    cfg.formula = RISK_ADL_FORMULA_MARK_TO_ENTRY;
+    cfg.thresholds = {4, 1, 2, 1};
+    assert(!risk::AdlMonitor::create(cfg).has_value());
+    cfg.max_raised = 4;
+    auto monitor = std::move(risk::AdlMonitor::create(cfg)).value();
+
+    // 10 lots from 100 to 200: the index is 4000 / account value.
+    ::risk_adl_exposure_t exposure{};
+    exposure.account_id = 1;
+    exposure.position.instrument_id = 7;
+    exposure.position.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    exposure.position.position_lots = 10;
+    exposure.position.basis_quanta = risk::I128::from_i64(1000).raw();
+    exposure.position.mark_price_ticks = risk::U128::from_u64(200).raw();
+    exposure.position.lot_size = risk::U128::from_u64(1).raw();
+    exposure.position.contract_num = exposure.position.lot_size;
+    exposure.position.contract_den = exposure.position.lot_size;
+    exposure.account_value_quanta = risk::I128::from_i64(1000).raw();
+
+    const auto stateless = risk::adl_indicator(RISK_ADL_FORMULA_PROFIT_TO_ENTRY, exposure.position,
+                                               risk::I128::from_i64(1000));
+    assert(stateless.value().kind == RISK_ADL_INDEX && stateless.value().leverage_num.lo == 2);
+
+    const auto first = monitor.observe(exposure).value();
+    assert(first.alert == 1 && first.raised == 1 && first.indicator.price_num.lo == 2);
+    assert(monitor.observe(exposure).value().alert == 0);
+    assert(monitor.is_raised(1, 0, 7).value() && !monitor.is_raised(1, 0, 8).value());
+    assert(monitor.raised_len().value() == 1);
+    const auto saved = monitor.raised_at(0).value();
+    assert(saved.instrument_id == 7 && saved.side == RISK_SIDE_BUY);
+    assert(!monitor.raised_at(1).has_value());
+    assert(monitor.reset(1, 0, 7).value() && !monitor.reset(1, 0, 7).value());
+    assert(monitor.restore(saved).is_ok());
+    assert(monitor.observe(exposure).value().alert == 0);
+
+    const ::risk_adl_thresholds_t own{40, 1, 20, 1};
+    assert(monitor.observe(exposure, &own).value().raised == 0);
+}
+
 static void test_isolated_margin() {
     auto cfg = risk::make_sized<risk_admission_gate_config_t>();
     cfg.cash_quantum = risk::U128::from_u64(1).raw();
@@ -84,6 +125,7 @@ static void test_isolated_margin() {
 
 int main() {
     test_isolated_margin();
+    test_adl_monitor();
     // 1. Version & U128/I128 helpers
     const auto ver = risk::abi_version();
     assert(ver.major == 0u && ver.minor == 2u);
