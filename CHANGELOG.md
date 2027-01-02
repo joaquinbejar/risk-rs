@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Python: `ZeroFeeModel.sell_fee_bound` takes `instrument_id` as a keyword, as the stub and the other fee models do. It was `_instrument_id`, which is no longer accepted. The parameters of `Hold.__exit__` and `__deepcopy__` also lose their underscore, and the stub shows that those of `Hold.__exit__` are optional. A test now compares every signature with the stub (`#288`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).
