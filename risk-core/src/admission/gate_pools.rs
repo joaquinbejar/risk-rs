@@ -203,6 +203,7 @@ impl AdmissionGate {
                 }
             }
             self.move_isolated_pool(instrument, pool_idx);
+            self.funding.restart_instrument(instrument);
             self.move_leverages(instrument, self.pools.effective(instrument), pool_idx);
             // The host slices of both pools change, even if the host keeps its version number.
             for acct in &mut self.accounts {
@@ -298,13 +299,19 @@ impl AdmissionGate {
             })
     }
 
-    /// Margin and adverse order loss required by `account` in `pool`, as of the last evaluation
+    /// Margin, adverse order loss and funding reserve required by `account` in `pool`, as of the last evaluation
     /// without an oracle. `None` if the account never used the pool or the figure is stale.
     #[must_use]
     pub fn pool_requirement(&self, account: AccountId, pool: PoolId) -> Option<i128> {
         let idx = self.pools.index_of(pool)?;
-        let acct = &self.accounts[self.get_account_slot(account, idx)?];
-        (acct.cached_total_valid && acct.head_dirty_line.is_none()).then_some(acct.cached_total_req)
+        let slot = self.get_account_slot(account, idx)?;
+        let acct = &self.accounts[slot];
+        if !acct.cached_total_valid || acct.head_dirty_line.is_some() {
+            return None;
+        }
+        self.bucket_funding_reserve(slot, None, None, None)
+            .and_then(|reserve| reserve.add_to_required(acct.cached_total_req))
+            .ok()
     }
 
     /// Creates the state of `(account, pool)` so that its first order does not allocate.

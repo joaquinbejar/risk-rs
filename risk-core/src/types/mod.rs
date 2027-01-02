@@ -3,6 +3,7 @@
 
 mod enums;
 mod error;
+mod funding;
 mod ids;
 mod margin_mode;
 mod orders;
@@ -14,6 +15,10 @@ pub use enums::{
     StrictCashDefaultPolicy,
 };
 pub use error::RiskError;
+pub use funding::{
+    FundingConfig, FundingData, FundingPaid, FundingPaidLimit, FundingPaidMode, FundingPayment,
+    FundingRate,
+};
 pub use ids::{
     AccountId, AssetId, InstrumentId, OrderId, ScopeKey, StrategyId, TimestampNs, UnderlyingId,
     VenueId,

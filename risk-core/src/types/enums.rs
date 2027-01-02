@@ -257,6 +257,14 @@ pub enum RejectReason {
     IsolatedWithdrawalNotAllowed,
     /// Balance of the isolated position does not cover the requirement of the position.
     IsolatedMarginInsufficient,
+    /// Funding rate has reached its limit and the order adds exposure on the side that pays.
+    FundingRateExceeded,
+    /// Funding paid by the position has reached its limit: only reductions pass.
+    FundingPaidExceeded,
+    /// Funding rate is older than its maximum age.
+    StaleFundingRate,
+    /// Funding rate timestamp is ahead of logical `now`.
+    LookAheadFundingRate,
 }
 
 impl fmt::Display for RejectReason {

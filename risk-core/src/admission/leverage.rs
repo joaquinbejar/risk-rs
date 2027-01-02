@@ -364,6 +364,9 @@ impl AdmissionGate {
                 (before, after?)
             }
         };
+        let lines_follow = oracle.is_some().then_some(positions);
+        let before = self.with_funding_reserve(acct_slot, lines_follow, before)?;
+        let after = self.with_funding_reserve(acct_slot, lines_follow, after)?;
         if let Some(pool_free) = pool_free {
             if after.required_with_orders > before.required_with_orders
                 || after.initial_margin_positions_only > before.initial_margin_positions_only

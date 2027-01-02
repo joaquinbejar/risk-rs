@@ -8,6 +8,7 @@ use super::config::{
     RuleCacheTag, ceil_scale_i128, order_cash_signed_cq, scale_order_notional,
 };
 use super::engine::AdmissionEngine;
+use super::funding::FundingBook;
 use super::isolated::IsolatedBook;
 use super::leverage::LeverageBook;
 use super::open_interest::OpenInterestBook;
@@ -85,6 +86,7 @@ pub struct AdmissionGate {
     pub(super) leverages: LeverageBook,
     pub(super) open_interest: OpenInterestBook,
     pub(super) isolated: IsolatedBook,
+    pub(super) funding: FundingBook,
 }
 
 /// Plain [`Clone::clone`] assigns a fresh `gate_id` and yields a gate **without** privileged
@@ -138,6 +140,7 @@ impl Clone for AdmissionGate {
             leverages: self.leverages.clone(),
             open_interest: self.open_interest.clone(),
             isolated: self.isolated.clone(),
+            funding: self.funding.clone(),
         };
         for acct in &mut cloned.accounts {
             acct.pending_reserved_cash = 0;
@@ -268,6 +271,7 @@ impl AdmissionGate {
             leverages: LeverageBook::default(),
             open_interest: OpenInterestBook::default(),
             isolated: IsolatedBook::default(),
+            funding: FundingBook::default(),
         };
         Ok((gate, cap))
     }
@@ -1709,6 +1713,7 @@ impl AdmissionEngine for AdmissionGate {
         };
 
         let cash_quantum = self.pools.cash_quantum(self.accounts[acct_slot].pool_idx);
+        self.note_funding_fill(line_slot, kind, side, filled);
         self.note_open_interest_fill(line_slot, kind, side, filled);
 
         let new_remaining = remaining_lots - filled;

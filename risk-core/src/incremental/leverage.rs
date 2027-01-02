@@ -185,7 +185,7 @@ impl LinearTierTable {
 
 /// Notional times `contract_den`.
 #[inline]
-fn raw_notional(
+pub(super) fn raw_notional(
     lots: i128,
     mark_ticks: u128,
     lot_size: u128,
@@ -205,7 +205,7 @@ fn raw_notional(
 }
 
 /// `a * b * c` in 256 bits; fails when no pair of factors fits in 128 bits.
-fn wide_product(a: u128, b: u128, c: u128) -> Result<U256, RiskError> {
+pub(super) fn wide_product(a: u128, b: u128, c: u128) -> Result<U256, RiskError> {
     [(a, b, c), (a, c, b), (b, c, a)]
         .into_iter()
         .find_map(|(x, y, z)| x.checked_mul(y).map(|xy| U256::mul_u128(xy, z)))

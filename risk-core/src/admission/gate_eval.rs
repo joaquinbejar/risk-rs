@@ -4,6 +4,7 @@ use super::config::{
     AcctLineState, LiveOrder, PendingHold, RULE_BODY_NOOP, RULE_CACHE_WAYS, RuleCacheTag,
     ceil_scale_i128, order_cash_signed_cq, signed_value_cq,
 };
+use super::funding::FundingCandidate;
 use super::gate::AdmissionGate;
 use super::open_order_class::check_reclassified_order;
 use super::pending_ledger::PendingScopeLedger;
@@ -1436,6 +1437,8 @@ impl AdmissionGate {
             order.mark_price_ticks,
             order.index_price_ticks,
         );
+        self.funding
+            .note_index_price(order.instrument_id, quote, now);
         let acct_slot = match existing_acct_slot {
             Some(s) => s,
             None => self.get_or_create_bucket_slot(ctx.account, order.instrument_id, pool_idx),
@@ -1655,6 +1658,7 @@ impl AdmissionGate {
                 line_sells_with_pending,
                 old_slot_opt,
             )?;
+            self.check_funding_limits(ctx.account, order, cur_pos, now)?;
         }
 
         // Common OptionBuybackPolicy::StrictCash precondition BEFORE reducing exemption.
@@ -1735,7 +1739,9 @@ impl AdmissionGate {
                     let res = oracle_impl
                         .evaluate_margin(&query)
                         .map_err(|_| RejectReason::InvalidState)?;
-                    if avail_after_spot_res < res.required_with_orders {
+                    let funding =
+                        self.bucket_funding_reserve(acct_slot, Some(positions), None, None)?;
+                    if avail_after_spot_res < funding.add_to_required(res.required_with_orders)? {
                         return Err(RejectReason::InsufficientCollateral);
                     }
                 } else {
@@ -1770,7 +1776,8 @@ impl AdmissionGate {
                         });
                     }
                     let acct_req_total = self.ensure_account_total_valid(acct_slot)?;
-                    if avail_after_spot_res < acct_req_total {
+                    let funding = self.bucket_funding_reserve(acct_slot, None, None, None)?;
+                    if avail_after_spot_res < funding.add_to_required(acct_req_total)? {
                         return Err(RejectReason::InsufficientCollateral);
                     }
                 }
@@ -1840,6 +1847,13 @@ impl AdmissionGate {
             let avail_after_res = free_collateral
                 .checked_sub(lhs_fee)
                 .ok_or(RejectReason::ArithmeticOverflow)?;
+            let adds_exposure = !is_privileged && !is_reducing_inst;
+            let funding_candidate = FundingCandidate {
+                order,
+                position_lots: cur_pos,
+                orders: (line_buys_with_pending, line_sells_with_pending),
+            };
+            let funding_fresh_at = adds_exposure.then_some(now);
 
             if let Some(oracle_impl) = oracle {
                 let positions = positions_opt.unwrap_or(&[]);
@@ -1887,14 +1901,31 @@ impl AdmissionGate {
                     .map_err(|_| RejectReason::InvalidState)?;
                 self.resting_scratch.pop();
 
-                let avail_after_res = match &funding {
-                    Some(f) => f.with_position_margin(
-                        avail_after_res,
-                        res_after.initial_margin_positions_only,
-                    )?,
-                    None => avail_after_res,
+                let required_after = self
+                    .bucket_funding_reserve(
+                        acct_slot,
+                        Some(positions),
+                        Some(funding_candidate),
+                        funding_fresh_at,
+                    )
+                    .and_then(|reserve| {
+                        Ok((
+                            reserve.add_to_positions(res_after.initial_margin_positions_only)?,
+                            reserve.add_to_required(res_after.required_with_orders)?,
+                        ))
+                    });
+                let req_delta_free = match required_after {
+                    Ok((position_margin, required)) => {
+                        let available = match &funding {
+                            Some(f) => f.with_position_margin(avail_after_res, position_margin)?,
+                            None => avail_after_res,
+                        };
+                        available >= required
+                    }
+                    Err(reason) if adds_exposure => return Err(reason),
+                    // A reduction does not raise the reserve: it passes on the margin alone.
+                    Err(_) => false,
                 };
-                let req_delta_free = avail_after_res >= res_after.required_with_orders;
                 if !req_delta_free {
                     if is_privileged {
                         // Privileged closeout/intervention exempt from collateral check.
@@ -1995,14 +2026,22 @@ impl AdmissionGate {
                         old_slot_opt,
                         fee_model,
                     )?;
+                    let reserve = self.bucket_funding_reserve(
+                        acct_slot,
+                        None,
+                        Some(funding_candidate),
+                        funding_fresh_at,
+                    )?;
                     let avail_after_res = match &funding {
                         Some(f) => f.with_position_margin(
                             avail_after_res,
-                            self.position_margin_at(acct_slot, order, cur_pos)?,
+                            reserve.add_to_positions(
+                                self.position_margin_at(acct_slot, order, cur_pos)?,
+                            )?,
                         )?,
                         None => avail_after_res,
                     };
-                    if avail_after_res < cand_req_total {
+                    if avail_after_res < reserve.add_to_required(cand_req_total)? {
                         return Err(RejectReason::InsufficientCollateral);
                     }
                     if replaces_order.is_none() {

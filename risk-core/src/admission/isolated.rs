@@ -405,7 +405,7 @@ impl AdmissionGate {
         self.accounts[slot].last_positions_version = None;
         if let Some(oracle) = oracle {
             self.collect_resting_with_oracle(slot, positions, None, 0, 0, 0, None, fee_model)?;
-            return oracle
+            let result = oracle
                 .evaluate_margin(&MarginQuery {
                     account,
                     collateral_quanta,
@@ -416,7 +416,8 @@ impl AdmissionGate {
                     leverages: self.leverages.of_account(slot),
                     pool: self.pools.entries[self.accounts[slot].pool_idx].pool,
                 })
-                .map_err(|_| RejectReason::InvalidState);
+                .map_err(|_| RejectReason::InvalidState)?;
+            return self.with_funding_reserve(slot, Some(positions), result);
         }
         self.sync_account_lines(slot, account, positions, None, None, 0, 0, 0, fee_model)?;
         let mut result = MarginResult {
@@ -444,7 +445,23 @@ impl AdmissionGate {
             result.initial_margin_positions_only = add(result.initial_margin_positions_only, im)?;
             result.maintenance_margin = add(result.maintenance_margin, mm)?;
         }
-        Ok(result)
+        self.with_funding_reserve(slot, None, result)
+    }
+
+    /// Adds the funding reserve of a bucket to its initial margin. Maintenance does not change.
+    pub(super) fn with_funding_reserve(
+        &self,
+        slot: usize,
+        positions: Option<&[PositionEntry]>,
+        margin: MarginResult,
+    ) -> Result<MarginResult, RejectReason> {
+        let reserve = self.bucket_funding_reserve(slot, positions, None, None)?;
+        Ok(MarginResult {
+            initial_margin_positions_only: reserve
+                .add_to_positions(margin.initial_margin_positions_only)?,
+            required_with_orders: reserve.add_to_required(margin.required_with_orders)?,
+            ..margin
+        })
     }
 
     fn line_order_lots(
@@ -820,8 +837,8 @@ impl AdmissionGate {
     ///   at least its share, and closing the last lot releases everything.
     /// - The realized result and the fee of a fill that only closes go with the released margin.
     ///   A loss beyond it is taken from the margin that stays and never from the pool.
-    /// - Opened lots take from the pool their initial margin, the adverse distance between the
-    ///   fill and the mark, and the fee. The reserve of the order covers them.
+    /// - Opened lots take from the pool their initial margin, their funding reserve, the adverse
+    ///   distance between the fill and the mark, and the fee. The reserve of the order covers them.
     ///
     /// The margin of opened lots comes from the tiers of the pool and the chosen leverage. The
     /// gate does not change: the host applies the result to its balances, updates the position
@@ -904,7 +921,7 @@ impl AdmissionGate {
         Ok(out)
     }
 
-    /// Initial margin that `opened` lots add, plus their adverse distance to the mark.
+    /// Initial margin and funding reserve that `opened` lots add, plus their adverse distance to the mark.
     fn opening_margin(
         &self,
         slot: usize,
@@ -933,7 +950,29 @@ impl AdmissionGate {
         } else {
             i128::from(fill.position_lots.unsigned_abs())
         };
-        let added = sub(im(before + i128::from(opened))?, im(before)?)?;
+        let after = before + i128::from(opened);
+        let mut added = sub(im(after)?, im(before)?)?;
+        if let Some(terms) = self
+            .funding
+            .terms(self.accounts[slot].account, fill.instrument_id)
+        {
+            let sign = match fill.side {
+                Side::Buy => 1,
+                Side::Sell => -1,
+            };
+            let reserve = |lots: i128| {
+                terms
+                    .reserve(
+                        sign * lots,
+                        fill.lot_size,
+                        fill.contract_num,
+                        fill.contract_den,
+                        self.pools.cash_quantum(pool_idx),
+                    )
+                    .map_err(overflow)
+            };
+            added = add(added, sub(reserve(after)?, reserve(before)?)?)?;
+        }
         let (per_lot_loss, _) = per_lot_mark_delta_and_principal(
             fill.side,
             fill.price_ticks,

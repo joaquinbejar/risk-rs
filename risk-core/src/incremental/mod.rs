@@ -4,6 +4,7 @@
 
 mod avl;
 mod cache;
+mod funding;
 mod kway;
 mod leverage;
 mod line_table;
@@ -16,6 +17,7 @@ mod tiers;
 mod tests;
 
 pub use cache::IncrementalAccountCache;
+pub use funding::{FundingTerms, InstrumentFunding};
 pub use leverage::InstrumentLeverage;
 pub use rate::{Leverage, MAX_COMMON_RATE_DENOMINATOR, MarginRate, RationalMarginTier};
 pub use scenario::{DenseScenarioCache, DenseScenarioConfig};
