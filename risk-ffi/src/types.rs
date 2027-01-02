@@ -346,6 +346,14 @@ pub const RISK_REJECT_MARGIN_MODE_UNSUPPORTED: risk_reject_reason_t = 58;
 pub const RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED: risk_reject_reason_t = 59;
 /// `RejectReason::IsolatedMarginInsufficient`.
 pub const RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT: risk_reject_reason_t = 60;
+/// `RejectReason::FundingRateExceeded`.
+pub const RISK_REJECT_FUNDING_RATE_EXCEEDED: risk_reject_reason_t = 64;
+/// `RejectReason::FundingPaidExceeded`.
+pub const RISK_REJECT_FUNDING_PAID_EXCEEDED: risk_reject_reason_t = 65;
+/// `RejectReason::StaleFundingRate`.
+pub const RISK_REJECT_STALE_FUNDING_RATE: risk_reject_reason_t = 66;
+/// `RejectReason::LookAheadFundingRate`.
+pub const RISK_REJECT_LOOK_AHEAD_FUNDING_RATE: risk_reject_reason_t = 67;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -1559,6 +1567,10 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::MarginModeUnsupported => RISK_REJECT_MARGIN_MODE_UNSUPPORTED,
         RejectReason::IsolatedWithdrawalNotAllowed => RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED,
         RejectReason::IsolatedMarginInsufficient => RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT,
+        RejectReason::FundingRateExceeded => RISK_REJECT_FUNDING_RATE_EXCEEDED,
+        RejectReason::FundingPaidExceeded => RISK_REJECT_FUNDING_PAID_EXCEEDED,
+        RejectReason::StaleFundingRate => RISK_REJECT_STALE_FUNDING_RATE,
+        RejectReason::LookAheadFundingRate => RISK_REJECT_LOOK_AHEAD_FUNDING_RATE,
     }
 }
 
@@ -1655,6 +1667,10 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_MARGIN_MODE_UNSUPPORTED => b"MARGIN_MODE_UNSUPPORTED\0",
         RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED => b"ISOLATED_WITHDRAWAL_NOT_ALLOWED\0",
         RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT => b"ISOLATED_MARGIN_INSUFFICIENT\0",
+        RISK_REJECT_FUNDING_RATE_EXCEEDED => b"FUNDING_RATE_EXCEEDED\0",
+        RISK_REJECT_FUNDING_PAID_EXCEEDED => b"FUNDING_PAID_EXCEEDED\0",
+        RISK_REJECT_STALE_FUNDING_RATE => b"STALE_FUNDING_RATE\0",
+        RISK_REJECT_LOOK_AHEAD_FUNDING_RATE => b"LOOK_AHEAD_FUNDING_RATE\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

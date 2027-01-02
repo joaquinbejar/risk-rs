@@ -76,6 +76,10 @@ def test_enums_completeness_and_hashability() -> None:
         "MarginModeUnsupported",
         "IsolatedWithdrawalNotAllowed",
         "IsolatedMarginInsufficient",
+        "FundingRateExceeded",
+        "FundingPaidExceeded",
+        "StaleFundingRate",
+        "LookAheadFundingRate",
     ]
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
     assert len(reasons) == len(reject_names)
@@ -106,6 +110,10 @@ def test_enums_completeness_and_hashability() -> None:
     assert risk.RejectReason.MarginModeUnsupported == 58
     assert risk.RejectReason.IsolatedWithdrawalNotAllowed == 59
     assert risk.RejectReason.IsolatedMarginInsufficient == 60
+    assert risk.RejectReason.FundingRateExceeded == 64
+    assert risk.RejectReason.FundingPaidExceeded == 65
+    assert risk.RejectReason.StaleFundingRate == 66
+    assert risk.RejectReason.LookAheadFundingRate == 67
 
     commit_names = [
         "Committed",

@@ -1158,6 +1158,180 @@ typedef struct risk_error_detail_t {
 } risk_error_detail_t;
 
 /*
+ How the payments of a position are added for its limit.
+ */
+typedef uint32_t risk_funding_paid_mode_t;
+
+/*
+ Funding rate of one payment as an exact signed fraction. With a positive rate longs pay.
+ */
+typedef struct risk_funding_rate_t {
+    /*
+     Signed numerator.
+     */
+    int64_t num;
+    /*
+     Denominator (`> 0`).
+     */
+    uint64_t den;
+} risk_funding_rate_t;
+
+/*
+ Funding reserve and limits of an instrument.
+ */
+typedef struct risk_funding_config_t {
+    /*
+     Caller-populated `sizeof(risk_funding_config_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Number of payments that the reserve covers. With `0` there is no reserve.
+     */
+    uint32_t reserve_payments;
+    /*
+     Time between two payments in nanoseconds (`> 0` with a reserve).
+     */
+    uint64_t payment_interval_ns;
+    /*
+     Maximum age of the rate in nanoseconds, for the reserve and for `max_rate`.
+     */
+    uint64_t max_rate_age_ns;
+    /*
+     Maximum age of the index price in nanoseconds, for the reserve.
+     */
+    uint64_t max_index_age_ns;
+    /*
+     `1` if `max_rate` applies.
+     */
+    uint8_t has_max_rate;
+    /*
+     `1` if `max_paid_quanta` applies.
+     */
+    uint8_t has_max_paid;
+    /*
+     Explicit padding (must be zero).
+     */
+    uint8_t _pad[2];
+    /*
+     How the payments are added for `max_paid_quanta`.
+     */
+    risk_funding_paid_mode_t max_paid_mode;
+    /*
+     Rate (`> 0`) at which no more exposure is accepted on the side that pays it.
+     */
+    struct risk_funding_rate_t max_rate;
+    /*
+     Funding paid by a position, in cash quanta of its pool, at which the limit is reached.
+     */
+    struct risk_u128_t max_paid_quanta;
+} risk_funding_config_t;
+
+/*
+ Current funding rate of an instrument and its index price.
+ */
+typedef struct risk_funding_data_t {
+    /*
+     Caller-populated `sizeof(risk_funding_data_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Explicit padding (must be zero).
+     */
+    uint32_t _pad;
+    /*
+     Expected rate of each payment.
+     */
+    struct risk_funding_rate_t rate;
+    /*
+     Time of the rate in nanoseconds.
+     */
+    uint64_t timestamp_ns;
+    /*
+     Time of the first payment that the reserve covers. Move it forward only after reporting
+     the payments before it.
+     */
+    uint64_t next_payment_ns;
+    /*
+     Time of the index price in nanoseconds.
+     */
+    uint64_t index_timestamp_ns;
+    /*
+     Index price in ticks (`> 0`), which gives the notional that pays.
+     */
+    struct risk_u128_t index_price_ticks;
+} risk_funding_data_t;
+
+/*
+ One funding payment of a position, already applied to the balance by the host.
+ */
+typedef struct risk_funding_payment_t {
+    /*
+     Identifier, which increases with each payment of the position.
+     */
+    uint64_t id;
+    /*
+     Scheduled time of the payment in nanoseconds.
+     */
+    uint64_t timestamp_ns;
+    /*
+     Signed position that paid or received (not zero).
+     */
+    int64_t position_lots;
+    /*
+     Amount in cash quanta of the pool: positive when paid, negative when received.
+     */
+    struct risk_i128_t amount_quanta;
+} risk_funding_payment_t;
+
+/*
+ Funding of a position since it was opened.
+ */
+typedef struct risk_funding_paid_t {
+    /*
+     Sum of the payments made, in cash quanta of the pool.
+     */
+    struct risk_u128_t paid_quanta;
+    /*
+     Sum of the payments received, in cash quanta of the pool.
+     */
+    struct risk_u128_t received_quanta;
+    /*
+     Identifier of the last payment counted.
+     */
+    uint64_t last_payment_id;
+    /*
+     `1` if a payment was counted.
+     */
+    uint8_t has_last_payment;
+    /*
+     Explicit padding.
+     */
+    uint8_t _pad[7];
+} risk_funding_paid_t;
+
+/*
+ Terms that the reserve of an account uses now.
+ */
+typedef struct risk_funding_terms_t {
+    /*
+     Expected rate of each payment.
+     */
+    struct risk_funding_rate_t rate;
+    /*
+     Payments of the horizon that were not reported yet.
+     */
+    uint32_t payments;
+    /*
+     Explicit padding.
+     */
+    uint32_t _pad;
+    /*
+     Index price in ticks.
+     */
+    struct risk_u128_t index_price_ticks;
+} risk_funding_terms_t;
+
+/*
  Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
  */
 typedef struct risk_verdict_t {
@@ -2037,6 +2211,16 @@ typedef struct risk_action_quota_status_t {
 #define RISK_STATUS_INTERNAL_PANIC -99
 
 /*
+ Funding paid less funding received (`FundingPaidMode::Net`).
+ */
+#define RISK_FUNDING_PAID_MODE_NET 0
+
+/*
+ Funding paid only (`FundingPaidMode::Gross`).
+ */
+#define RISK_FUNDING_PAID_MODE_GROSS 1
+
+/*
  `MarginMode::Cross`.
  */
 #define RISK_MARGIN_MODE_CROSS 0
@@ -2597,6 +2781,26 @@ typedef struct risk_action_quota_status_t {
 #define RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT 60
 
 /*
+ `RejectReason::FundingRateExceeded`.
+ */
+#define RISK_REJECT_FUNDING_RATE_EXCEEDED 64
+
+/*
+ `RejectReason::FundingPaidExceeded`.
+ */
+#define RISK_REJECT_FUNDING_PAID_EXCEEDED 65
+
+/*
+ `RejectReason::StaleFundingRate`.
+ */
+#define RISK_REJECT_STALE_FUNDING_RATE 66
+
+/*
+ `RejectReason::LookAheadFundingRate`.
+ */
+#define RISK_REJECT_LOOK_AHEAD_FUNDING_RATE 67
+
+/*
  Order that can add risk (`QuotaActionClass::Ordinary`).
  */
 #define RISK_QUOTA_CLASS_ORDINARY 0
@@ -2965,6 +3169,108 @@ risk_status_t risk_last_error_detail(struct risk_error_detail_t *out);
  For cross-thread error capture, prefer [`risk_last_error_detail`].
  */
 const char *risk_last_error_message(void);
+
+/*
+ Sets the funding reserve and the funding limits of `instrument_id`, with its first data.
+
+ The counters of its positions are kept. An invalid configuration changes nothing.
+
+ # Safety
+ `gate` must be a valid non-null handle; `config` and `data` valid, aligned, readable pointers.
+ */
+risk_status_t risk_admission_gate_set_funding(struct risk_admission_gate_t *gate,
+                                              uint64_t instrument_id,
+                                              const struct risk_funding_config_t *config,
+                                              const struct risk_funding_data_t *data);
+
+/*
+ Removes the reserve, the limits and the counters of `instrument_id`.
+
+ Writes `1` to `*out_removed`, or `0` if the instrument had none.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_removed` a valid, writable pointer.
+ */
+risk_status_t risk_admission_gate_clear_funding(struct risk_admission_gate_t *gate,
+                                                uint64_t instrument_id,
+                                                uint8_t *out_removed);
+
+/*
+ Supplies a new rate and index price.
+
+ Each one replaces the current one only if it is not older. Writes `1` to `*out_accepted` if the
+ rate was accepted, or `0` if it is older than the current one.
+
+ # Safety
+ `gate` must be a valid non-null handle, `data` a valid, aligned, readable pointer, and
+ `out_accepted` a valid, writable pointer.
+ */
+risk_status_t risk_admission_gate_update_funding(struct risk_admission_gate_t *gate,
+                                                 uint64_t instrument_id,
+                                                 const struct risk_funding_data_t *data,
+                                                 uint8_t *out_accepted);
+
+/*
+ Records a funding payment that the host has already applied to the balance.
+
+ The reserve stops covering it. Writes `1` to `*out_counted`, or `0` if its identifier is not
+ greater than the last one of the position, and then nothing changes.
+
+ # Safety
+ `gate` must be a valid non-null handle, `payment` a valid, aligned, readable pointer, and
+ `out_counted` a valid, writable pointer.
+ */
+risk_status_t risk_admission_gate_record_funding_payment(struct risk_admission_gate_t *gate,
+                                                         uint64_t account_id,
+                                                         uint64_t instrument_id,
+                                                         const struct risk_funding_payment_t *payment,
+                                                         uint8_t *out_counted);
+
+/*
+ Restarts the counters of a position whose close the gate did not see.
+
+ Writes `1` to `*out_restarted`, or `0` if the position had no counters.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_restarted` a valid, writable pointer.
+ */
+risk_status_t risk_admission_gate_restart_funding_counters(struct risk_admission_gate_t *gate,
+                                                           uint64_t account_id,
+                                                           uint64_t instrument_id,
+                                                           uint8_t *out_restarted);
+
+/*
+ Reserves memory for the counters of `additional` more positions.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_reserve_funding_positions(struct risk_admission_gate_t *gate,
+                                                            uint32_t additional);
+
+/*
+ Writes the funding of the position of an account since it was opened.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_paid` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_funding_paid(const struct risk_admission_gate_t *gate,
+                                               uint64_t account_id,
+                                               uint64_t instrument_id,
+                                               struct risk_funding_paid_t *out_paid);
+
+/*
+ Writes the terms that the reserve of an account uses now.
+
+ Returns `RISK_STATUS_INVALID_INPUT` if the instrument has no reserve.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_terms` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_funding_terms(const struct risk_admission_gate_t *gate,
+                                                uint64_t account_id,
+                                                uint64_t instrument_id,
+                                                struct risk_funding_terms_t *out_terms);
 
 /*
  Creates a new [`risk_hierarchical_gate_t`] with no configured limits.

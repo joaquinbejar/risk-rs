@@ -1809,6 +1809,137 @@ static void test_isolated_margin(void) {
     risk_admission_gate_destroy(gate);
 }
 
+static void test_funding(void) {
+    assert(strcmp(risk_reject_reason_str(64), "FUNDING_RATE_EXCEEDED") == 0);
+    assert(strcmp(risk_reject_reason_str(65), "FUNDING_PAID_EXCEEDED") == 0);
+    assert(strcmp(risk_reject_reason_str(66), "STALE_FUNDING_RATE") == 0);
+    assert(strcmp(risk_reject_reason_str(67), "LOOK_AHEAD_FUNDING_RATE") == 0);
+    assert(sizeof(risk_funding_config_t) == 72);
+    assert(sizeof(risk_funding_data_t) == 64);
+    assert(sizeof(risk_funding_payment_t) == 40);
+    assert(sizeof(risk_funding_paid_t) == 48);
+    assert(sizeof(risk_funding_terms_t) == 40);
+
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 4;
+    cfg.lines_capacity = 4;
+    cfg.orders_capacity = 4;
+    cfg.pending_holds_capacity = 4;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+
+    risk_funding_data_t data;
+    memset(&data, 0, sizeof(data));
+    data.struct_size = (uint32_t)sizeof(data);
+    data.rate.num = 1;
+    data.rate.den = 100;
+    data.timestamp_ns = 1000;
+    data.next_payment_ns = 1100;
+    data.index_timestamp_ns = 1000;
+    data.index_price_ticks = u128_from_u64(2000);
+    risk_funding_config_t funding;
+    memset(&funding, 0, sizeof(funding));
+    funding.reserve_payments = 3;
+    funding.payment_interval_ns = 100;
+    funding.max_rate_age_ns = 50;
+    funding.max_index_age_ns = 50;
+    funding.has_max_paid = 1;
+    funding.max_paid_mode = 2;
+    funding.max_paid_quanta = u128_from_u64(300);
+
+    uint8_t flag = 9;
+    assert(risk_admission_gate_update_funding(gate, 1, &data, &flag) == RISK_STATUS_INVALID_INPUT);
+    assert(flag == 9);
+    assert(risk_admission_gate_set_funding(NULL, 1, &funding, &data) == RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_set_funding(gate, 1, NULL, &data) == RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_set_funding(gate, 1, &funding, &data) ==
+           RISK_STATUS_INVALID_STRUCT_SIZE);
+    funding.struct_size = (uint32_t)sizeof(funding);
+    assert(risk_admission_gate_set_funding(gate, 1, &funding, &data) == RISK_STATUS_INVALID_ENUM);
+    funding.max_paid_mode = RISK_FUNDING_PAID_MODE_GROSS;
+    data.rate.den = 0;
+    assert(risk_admission_gate_set_funding(gate, 1, &funding, &data) != RISK_STATUS_OK);
+    data.rate.den = 100;
+    assert(risk_admission_gate_clear_funding(gate, 1, &flag) == RISK_STATUS_OK && flag == 0);
+    assert(risk_admission_gate_set_funding(gate, 1, &funding, &data) == RISK_STATUS_OK);
+    assert(risk_admission_gate_reserve_funding_positions(gate, 4) == RISK_STATUS_OK);
+
+    /* Ten per cent of the mark and three payments of one per cent of the index, for 10 lots. */
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    risk_context_t ctx = make_ctx(1, 1);
+    static const struct {
+        risk_side_t side;
+        int64_t collateral;
+        uint64_t now_ns;
+        uint32_t reason;
+    } cases[] = {
+        {RISK_SIDE_BUY, 1600, 1000, 0},
+        {RISK_SIDE_BUY, 1599, 1000, RISK_REJECT_INSUFFICIENT_COLLATERAL},
+        {RISK_SIDE_SELL, 1000, 1000, 0},
+        {RISK_SIDE_SELL, 1000, 1051, RISK_REJECT_STALE_FUNDING_RATE},
+        {RISK_SIDE_SELL, 1000, 999, RISK_REJECT_LOOK_AHEAD_FUNDING_RATE},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        risk_new_order_input_t order = make_perp_order(1, cases[i].side, 10, 1000, 1000);
+        snap.cash_quanta = i128_from_i64(cases[i].collateral);
+        snap.collateral_quanta = snap.cash_quanta;
+        risk_hold_result_t res = init_hold_result();
+        assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL,
+                                           cases[i].now_ns, &res) == RISK_STATUS_OK);
+        assert(res.approved == (cases[i].reason == 0) && res.reject_reason == cases[i].reason);
+        if (res.approved) {
+            assert(risk_admission_gate_rollback(gate, res.hold_token) == RISK_STATUS_OK);
+        }
+    }
+
+    risk_funding_payment_t payment;
+    memset(&payment, 0, sizeof(payment));
+    payment.id = 5;
+    payment.timestamp_ns = 1100;
+    payment.amount_quanta = i128_from_i64(-20);
+    assert(risk_admission_gate_record_funding_payment(gate, 1, 1, &payment, &flag) ==
+           RISK_STATUS_INVALID_INPUT);
+    payment.position_lots = -10;
+    assert(risk_admission_gate_record_funding_payment(gate, 1, 1, &payment, NULL) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(risk_admission_gate_record_funding_payment(gate, 1, 1, &payment, &flag) ==
+           RISK_STATUS_OK);
+    assert(flag == 1);
+    assert(risk_admission_gate_record_funding_payment(gate, 1, 1, &payment, &flag) ==
+           RISK_STATUS_OK);
+    assert(flag == 0);
+    risk_funding_paid_t paid;
+    assert(risk_admission_gate_funding_paid(gate, 1, 1, &paid) == RISK_STATUS_OK);
+    assert(u128_eq(paid.paid_quanta, u128_from_u64(0)));
+    assert(u128_eq(paid.received_quanta, u128_from_u64(20)));
+    assert(paid.has_last_payment == 1 && paid.last_payment_id == 5);
+    risk_funding_terms_t terms;
+    assert(risk_admission_gate_funding_terms(gate, 1, 1, &terms) == RISK_STATUS_OK);
+    assert(terms.payments == 2 && terms.rate.num == 1 && terms.rate.den == 100);
+    assert(u128_eq(terms.index_price_ticks, u128_from_u64(2000)));
+    assert(risk_admission_gate_funding_terms(gate, 1, 2, &terms) == RISK_STATUS_INVALID_INPUT);
+    assert(risk_admission_gate_restart_funding_counters(gate, 1, 1, &flag) == RISK_STATUS_OK);
+    assert(flag == 1);
+    assert(risk_admission_gate_funding_paid(gate, 1, 1, &paid) == RISK_STATUS_OK);
+    assert(paid.has_last_payment == 0);
+
+    data.timestamp_ns = 999;
+    assert(risk_admission_gate_update_funding(gate, 1, &data, &flag) == RISK_STATUS_OK);
+    assert(flag == 0);
+    assert(risk_admission_gate_clear_funding(gate, 1, &flag) == RISK_STATUS_OK && flag == 1);
+    risk_admission_gate_destroy(gate);
+}
+
 int main(void) {
     test_version_and_validation_edges();
     test_i128_and_pre_trade_gate();
@@ -1826,6 +1957,7 @@ int main(void) {
     test_open_order_limit();
     test_reduce_only_causes_and_exposure_query();
     test_isolated_margin();
+    test_funding();
     printf("test_abi: all C11 ABI checks passed\n");
     return 0;
 }

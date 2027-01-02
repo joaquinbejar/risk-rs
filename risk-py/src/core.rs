@@ -32,6 +32,9 @@ use crate::errors::{
     FeeModelError, HoldError, HoldTableFullError, HostViewError, InvalidInputError,
     MarginOracleError, PrivilegedCapError, risk_error_to_py,
 };
+use crate::funding::{
+    PyFundingConfig, PyFundingData, PyFundingPaid, PyFundingPayment, PyFundingTerms,
+};
 use crate::isolated::{
     PyBucketMargin, PyIsolatedFill, PyIsolatedMargin, PyIsolatedSettlement, PyMarginBucket,
     PyMarginMode, or_verdict, verdict,
@@ -621,6 +624,10 @@ pub(crate) enum PyRejectReason {
     MarginModeUnsupported = 58,
     IsolatedWithdrawalNotAllowed = 59,
     IsolatedMarginInsufficient = 60,
+    FundingRateExceeded = 64,
+    FundingPaidExceeded = 65,
+    StaleFundingRate = 66,
+    LookAheadFundingRate = 67,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -679,6 +686,10 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::MarginModeUnsupported => Self::MarginModeUnsupported,
             RejectReason::IsolatedWithdrawalNotAllowed => Self::IsolatedWithdrawalNotAllowed,
             RejectReason::IsolatedMarginInsufficient => Self::IsolatedMarginInsufficient,
+            RejectReason::FundingRateExceeded => Self::FundingRateExceeded,
+            RejectReason::FundingPaidExceeded => Self::FundingPaidExceeded,
+            RejectReason::StaleFundingRate => Self::StaleFundingRate,
+            RejectReason::LookAheadFundingRate => Self::LookAheadFundingRate,
         }
     }
 }
@@ -739,6 +750,10 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::MarginModeUnsupported => Self::MarginModeUnsupported,
             PyRejectReason::IsolatedWithdrawalNotAllowed => Self::IsolatedWithdrawalNotAllowed,
             PyRejectReason::IsolatedMarginInsufficient => Self::IsolatedMarginInsufficient,
+            PyRejectReason::FundingRateExceeded => Self::FundingRateExceeded,
+            PyRejectReason::FundingPaidExceeded => Self::FundingPaidExceeded,
+            PyRejectReason::StaleFundingRate => Self::StaleFundingRate,
+            PyRejectReason::LookAheadFundingRate => Self::LookAheadFundingRate,
         }
     }
 }
@@ -6085,6 +6100,82 @@ impl PyAdmissionGate {
             .inner
             .open_interest_usage(InstrumentId(instrument_id), account.map(AccountId))
             .map(|inner| PyOpenInterestUsage { inner }))
+    }
+
+    fn set_funding(
+        &mut self,
+        instrument_id: u64,
+        config: PyFundingConfig,
+        data: PyFundingData,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .set_funding(InstrumentId(instrument_id), config.inner, data.inner)
+            .map_err(risk_error_to_py)
+    }
+
+    fn clear_funding(&mut self, instrument_id: u64) -> PyResult<bool> {
+        self.ensure_open()?;
+        Ok(self.core.inner.clear_funding(InstrumentId(instrument_id)))
+    }
+
+    fn update_funding(&mut self, instrument_id: u64, data: PyFundingData) -> PyResult<bool> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .update_funding(InstrumentId(instrument_id), data.inner)
+            .map_err(risk_error_to_py)
+    }
+
+    fn record_funding_payment(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        payment: PyFundingPayment,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .record_funding_payment(
+                AccountId(account),
+                InstrumentId(instrument_id),
+                payment.inner,
+            )
+            .map_err(risk_error_to_py)
+    }
+
+    fn restart_funding_counters(&mut self, account: u64, instrument_id: u64) -> PyResult<bool> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .restart_funding_counters(AccountId(account), InstrumentId(instrument_id)))
+    }
+
+    fn funding_paid(&mut self, account: u64, instrument_id: u64) -> PyResult<PyFundingPaid> {
+        self.ensure_open()?;
+        Ok(PyFundingPaid {
+            inner: self
+                .core
+                .inner
+                .funding()
+                .paid(AccountId(account), InstrumentId(instrument_id)),
+        })
+    }
+
+    fn funding_terms(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+    ) -> PyResult<Option<PyFundingTerms>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .funding()
+            .terms(AccountId(account), InstrumentId(instrument_id))
+            .map(|inner| PyFundingTerms { inner }))
     }
 
     fn release(&mut self, order_id: u64) -> PyResult<()> {

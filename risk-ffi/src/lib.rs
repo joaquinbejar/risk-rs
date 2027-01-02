@@ -15,6 +15,7 @@
 
 pub mod admission;
 pub mod error;
+pub mod funding;
 pub mod guard;
 pub mod hierarchical;
 pub mod isolated;
@@ -36,6 +37,7 @@ pub mod action_quota;
 pub use action_quota::*;
 pub use admission::*;
 pub use error::*;
+pub use funding::*;
 pub use hierarchical::*;
 pub use isolated::*;
 pub use leverage::*;

@@ -732,6 +732,90 @@ public:
         return open_interest_usage_inner(instrument_id, 1, account_id);
     }
 
+    // Sets the funding reserve and limits of an instrument with its first data.
+    [[nodiscard]] Status set_funding(uint64_t instrument_id,
+                                     const ::risk_funding_config_t &config,
+                                     const ::risk_funding_data_t &data) noexcept {
+        return Status{::risk_admission_gate_set_funding(ptr_, instrument_id, &config, &data)};
+    }
+
+    // Returns false if the instrument had no funding configuration.
+    [[nodiscard]] Result<bool> clear_funding(uint64_t instrument_id) noexcept {
+        uint8_t removed = 0;
+        const ::risk_status_t st =
+            ::risk_admission_gate_clear_funding(ptr_, instrument_id, &removed);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return removed == 1;
+    }
+
+    // Returns false when the rate is older than the current one and is ignored.
+    [[nodiscard]] Result<bool> update_funding(uint64_t instrument_id,
+                                              const ::risk_funding_data_t &data) noexcept {
+        uint8_t accepted = 0;
+        const ::risk_status_t st =
+            ::risk_admission_gate_update_funding(ptr_, instrument_id, &data, &accepted);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return accepted == 1;
+    }
+
+    // Records a payment already in the balance. Returns false if it was counted before.
+    [[nodiscard]] Result<bool> record_funding_payment(
+        uint64_t account_id,
+        uint64_t instrument_id,
+        const ::risk_funding_payment_t &payment) noexcept {
+        uint8_t counted = 0;
+        const ::risk_status_t st = ::risk_admission_gate_record_funding_payment(
+            ptr_, account_id, instrument_id, &payment, &counted);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return counted == 1;
+    }
+
+    // Restarts the counters of a position whose close the gate did not see.
+    [[nodiscard]] Result<bool> restart_funding_counters(uint64_t account_id,
+                                                        uint64_t instrument_id) noexcept {
+        uint8_t restarted = 0;
+        const ::risk_status_t st = ::risk_admission_gate_restart_funding_counters(
+            ptr_, account_id, instrument_id, &restarted);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return restarted == 1;
+    }
+
+    [[nodiscard]] Status reserve_funding_positions(uint32_t additional) noexcept {
+        return Status{::risk_admission_gate_reserve_funding_positions(ptr_, additional)};
+    }
+
+    // Funding of a position since it was opened.
+    [[nodiscard]] Result<::risk_funding_paid_t> funding_paid(
+        uint64_t account_id, uint64_t instrument_id) const noexcept {
+        ::risk_funding_paid_t paid{};
+        const ::risk_status_t st =
+            ::risk_admission_gate_funding_paid(ptr_, account_id, instrument_id, &paid);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return paid;
+    }
+
+    // Terms that the reserve of an account uses now; fails without a reserve.
+    [[nodiscard]] Result<::risk_funding_terms_t> funding_terms(
+        uint64_t account_id, uint64_t instrument_id) const noexcept {
+        ::risk_funding_terms_t terms{};
+        const ::risk_status_t st =
+            ::risk_admission_gate_funding_terms(ptr_, account_id, instrument_id, &terms);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return terms;
+    }
+
     [[nodiscard]] Status release(uint64_t order_id) noexcept {
         return Status{::risk_admission_gate_release(ptr_, order_id)};
     }
