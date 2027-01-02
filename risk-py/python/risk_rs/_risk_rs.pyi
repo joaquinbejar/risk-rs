@@ -125,6 +125,15 @@ class RejectReason(IntEnum):
     ActionQuotaExceeded = 35
     OpenOrderLimitExceeded = 36
     ProtectiveOrderLimitExceeded = 37
+    OraclePriceMissing = 38
+    MarkPriceMissing = 39
+    LookAheadOraclePrice = 40
+    LookAheadMarkPrice = 41
+    StaleOraclePrice = 42
+    StaleMarkPrice = 43
+    MarkOracleBandExceeded = 44
+    OracleBandExceeded = 45
+    MarkBandExceeded = 46
 
 class CommitOutcome(IntEnum):
     Committed = 0
@@ -299,12 +308,21 @@ class PositionEntry:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class TimedPrice:
+    price_ticks: int
+    timestamp: int
+    def __init__(self, price_ticks: int, timestamp: int) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class ReferenceQuote:
     index_ticks: int
     timestamp: int
     mark_ticks: Optional[int]
     best_bid_ticks: Optional[int]
     best_ask_ticks: Optional[int]
+    oracle_price: Optional[TimedPrice]
+    mark_price: Optional[TimedPrice]
     def __init__(
         self,
         index_ticks: int,
@@ -312,6 +330,8 @@ class ReferenceQuote:
         mark_ticks: Optional[int] = None,
         best_bid_ticks: Optional[int] = None,
         best_ask_ticks: Optional[int] = None,
+        oracle_price: Optional[TimedPrice] = None,
+        mark_price: Optional[TimedPrice] = None,
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -372,6 +392,36 @@ class ScopeAggregateThresholds:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class PriceBand:
+    adverse_bps: Optional[int]
+    passive_bps: Optional[int]
+    def __init__(
+        self,
+        adverse_bps: Optional[int] = None,
+        passive_bps: Optional[int] = None,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class ReferencePriceLimits:
+    oracle_band: PriceBand
+    mark_band: PriceBand
+    mark_oracle_band_bps: Optional[int]
+    max_oracle_age_ns: Optional[int]
+    max_mark_age_ns: Optional[int]
+    def __init__(
+        self,
+        oracle_band: Optional[PriceBand] = None,
+        mark_band: Optional[PriceBand] = None,
+        mark_oracle_band_bps: Optional[int] = None,
+        max_oracle_age_ns: Optional[int] = None,
+        max_mark_age_ns: Optional[int] = None,
+    ) -> None: ...
+    def is_active(self) -> bool: ...
+    def validate(self) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class ScopeLimits:
     def __init__(
         self,
@@ -383,6 +433,7 @@ class ScopeLimits:
         aggregates: Optional[ScopeAggregateThresholds] = None,
         otr: Optional[OtrConfig] = None,
         restricted: bool = False,
+        reference_prices: Optional[ReferencePriceLimits] = None,
     ) -> None: ...
     def validate(self) -> None: ...
     def has_aggregates(self) -> bool: ...
@@ -822,6 +873,15 @@ def check_price_band_and_freshness(
     now: int,
     max_md_age_ns: Optional[int] = None,
     price_band_bps: Optional[int] = None,
+) -> RiskVerdict: ...
+
+def check_reference_prices(
+    side: Side,
+    limit_price_ticks: int,
+    quote: Optional[ReferenceQuote],
+    now: int,
+    limits: ReferencePriceLimits,
+    max_md_age_ns: Optional[int] = None,
 ) -> RiskVerdict: ...
 
 def check_account_position_limit(

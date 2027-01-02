@@ -6,6 +6,7 @@ mod checks;
 mod ledger;
 mod luld;
 mod open_orders;
+mod reference_prices;
 mod rules;
 mod slot_map;
 
@@ -17,6 +18,7 @@ pub use checks::{
 pub use ledger::ScopeOrderLedger;
 pub use luld::LuldBreaker;
 pub use open_orders::{OpenOrderLimit, OpenOrderSchedule};
+pub use reference_prices::{PriceBand, ReferencePriceLimits, check_reference_prices};
 pub use rules::{
     CompiledScopeRule, EffectiveOrderRule, ScopeAggregateThresholds, ScopeLimits,
     ScopeThresholdList,

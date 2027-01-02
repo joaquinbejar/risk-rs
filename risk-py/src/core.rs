@@ -16,15 +16,15 @@ use risk_core::{
     LinearMarginTier, LinearTierTable, LuldBreaker, MarginOracle, MarginQuery, MarginRate,
     MarginResult, NewOrderInput, OpenOrderLimit, OpenOrderSchedule, OptionBuybackPolicy,
     OrderCheckInput, OrderId, OrderLimits, OrderShape, OtrConfig, PoolId, PoolValuation,
-    PositionEntry, PreTradeGate, PriceSource, PrivilegedCap, PrivilegedOrigin,
-    ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS, RationalMarginTier, ReferenceQuote,
-    RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction, RiskContext,
-    RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
+    PositionEntry, PreTradeGate, PriceBand, PriceSource, PrivilegedCap, PrivilegedOrigin,
+    ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS, RationalMarginTier, ReferencePriceLimits,
+    ReferenceQuote, RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction,
+    RiskContext, RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
     ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
-    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingCappedFeeModel,
-    UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit, check_otr,
-    check_price_band_and_freshness, compute_order_notional, is_per_instrument_reducing,
-    is_risk_reducing_input,
+    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimedPrice, TimestampNs,
+    UnderlyingCappedFeeModel, UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit,
+    check_otr, check_price_band_and_freshness, check_reference_prices, compute_order_notional,
+    is_per_instrument_reducing, is_risk_reducing_input,
 };
 
 use crate::errors::{
@@ -594,6 +594,15 @@ pub(crate) enum PyRejectReason {
     ActionQuotaExceeded = 35,
     OpenOrderLimitExceeded = 36,
     ProtectiveOrderLimitExceeded = 37,
+    OraclePriceMissing = 38,
+    MarkPriceMissing = 39,
+    LookAheadOraclePrice = 40,
+    LookAheadMarkPrice = 41,
+    StaleOraclePrice = 42,
+    StaleMarkPrice = 43,
+    MarkOracleBandExceeded = 44,
+    OracleBandExceeded = 45,
+    MarkBandExceeded = 46,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -632,6 +641,15 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
             RejectReason::OpenOrderLimitExceeded => Self::OpenOrderLimitExceeded,
             RejectReason::ProtectiveOrderLimitExceeded => Self::ProtectiveOrderLimitExceeded,
+            RejectReason::OraclePriceMissing => Self::OraclePriceMissing,
+            RejectReason::MarkPriceMissing => Self::MarkPriceMissing,
+            RejectReason::LookAheadOraclePrice => Self::LookAheadOraclePrice,
+            RejectReason::LookAheadMarkPrice => Self::LookAheadMarkPrice,
+            RejectReason::StaleOraclePrice => Self::StaleOraclePrice,
+            RejectReason::StaleMarkPrice => Self::StaleMarkPrice,
+            RejectReason::MarkOracleBandExceeded => Self::MarkOracleBandExceeded,
+            RejectReason::OracleBandExceeded => Self::OracleBandExceeded,
+            RejectReason::MarkBandExceeded => Self::MarkBandExceeded,
         }
     }
 }
@@ -672,6 +690,15 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
             PyRejectReason::OpenOrderLimitExceeded => Self::OpenOrderLimitExceeded,
             PyRejectReason::ProtectiveOrderLimitExceeded => Self::ProtectiveOrderLimitExceeded,
+            PyRejectReason::OraclePriceMissing => Self::OraclePriceMissing,
+            PyRejectReason::MarkPriceMissing => Self::MarkPriceMissing,
+            PyRejectReason::LookAheadOraclePrice => Self::LookAheadOraclePrice,
+            PyRejectReason::LookAheadMarkPrice => Self::LookAheadMarkPrice,
+            PyRejectReason::StaleOraclePrice => Self::StaleOraclePrice,
+            PyRejectReason::StaleMarkPrice => Self::StaleMarkPrice,
+            PyRejectReason::MarkOracleBandExceeded => Self::MarkOracleBandExceeded,
+            PyRejectReason::OracleBandExceeded => Self::OracleBandExceeded,
+            PyRejectReason::MarkBandExceeded => Self::MarkBandExceeded,
         }
     }
 }
@@ -1463,6 +1490,42 @@ impl PyPositionEntry {
 }
 
 #[pyclass(
+    name = "TimedPrice",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyTimedPrice {
+    pub(crate) inner: TimedPrice,
+}
+
+#[pymethods]
+impl PyTimedPrice {
+    #[new]
+    fn new(price_ticks: u128, timestamp: u64) -> Self {
+        Self {
+            inner: TimedPrice {
+                price_ticks,
+                timestamp: TimestampNs(timestamp),
+            },
+        }
+    }
+
+    #[getter]
+    fn price_ticks(&self) -> u128 {
+        self.inner.price_ticks
+    }
+
+    #[getter]
+    fn timestamp(&self) -> u64 {
+        self.inner.timestamp.0
+    }
+}
+
+#[pyclass(
     name = "ReferenceQuote",
     module = "risk_rs._risk_rs",
     eq,
@@ -1484,13 +1547,18 @@ impl PyReferenceQuote {
         mark_ticks = None,
         best_bid_ticks = None,
         best_ask_ticks = None,
+        oracle_price = None,
+        mark_price = None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         index_ticks: u128,
         timestamp: u64,
         mark_ticks: Option<u128>,
         best_bid_ticks: Option<u128>,
         best_ask_ticks: Option<u128>,
+        oracle_price: Option<PyTimedPrice>,
+        mark_price: Option<PyTimedPrice>,
     ) -> Self {
         Self {
             inner: ReferenceQuote {
@@ -1499,6 +1567,8 @@ impl PyReferenceQuote {
                 best_bid_ticks,
                 best_ask_ticks,
                 timestamp: TimestampNs(timestamp),
+                oracle_price: oracle_price.map(|p| p.inner),
+                mark_price: mark_price.map(|p| p.inner),
             },
         }
     }
@@ -1526,6 +1596,16 @@ impl PyReferenceQuote {
     #[getter]
     fn timestamp(&self) -> u64 {
         self.inner.timestamp.0
+    }
+
+    #[getter]
+    fn oracle_price(&self) -> Option<PyTimedPrice> {
+        self.inner.oracle_price.map(|inner| PyTimedPrice { inner })
+    }
+
+    #[getter]
+    fn mark_price(&self) -> Option<PyTimedPrice> {
+        self.inner.mark_price.map(|inner| PyTimedPrice { inner })
     }
 }
 
@@ -1747,6 +1827,122 @@ impl PyScopeAggregateThresholds {
 }
 
 #[pyclass(
+    name = "PriceBand",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyPriceBand {
+    pub(crate) inner: PriceBand,
+}
+
+#[pymethods]
+impl PyPriceBand {
+    #[new]
+    #[pyo3(signature = (adverse_bps = None, passive_bps = None))]
+    fn new(adverse_bps: Option<u32>, passive_bps: Option<u32>) -> Self {
+        Self {
+            inner: PriceBand {
+                adverse_bps,
+                passive_bps,
+            },
+        }
+    }
+
+    #[getter]
+    fn adverse_bps(&self) -> Option<u32> {
+        self.inner.adverse_bps
+    }
+
+    #[getter]
+    fn passive_bps(&self) -> Option<u32> {
+        self.inner.passive_bps
+    }
+}
+
+#[pyclass(
+    name = "ReferencePriceLimits",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyReferencePriceLimits {
+    pub(crate) inner: ReferencePriceLimits,
+}
+
+#[pymethods]
+impl PyReferencePriceLimits {
+    #[new]
+    #[pyo3(signature = (
+        oracle_band = None,
+        mark_band = None,
+        mark_oracle_band_bps = None,
+        max_oracle_age_ns = None,
+        max_mark_age_ns = None,
+    ))]
+    fn new(
+        oracle_band: Option<PyPriceBand>,
+        mark_band: Option<PyPriceBand>,
+        mark_oracle_band_bps: Option<u32>,
+        max_oracle_age_ns: Option<u64>,
+        max_mark_age_ns: Option<u64>,
+    ) -> Self {
+        Self {
+            inner: ReferencePriceLimits {
+                oracle_band: oracle_band.map_or_else(PriceBand::default, |b| b.inner),
+                mark_band: mark_band.map_or_else(PriceBand::default, |b| b.inner),
+                mark_oracle_band_bps,
+                max_oracle_age_ns,
+                max_mark_age_ns,
+            },
+        }
+    }
+
+    #[getter]
+    fn oracle_band(&self) -> PyPriceBand {
+        PyPriceBand {
+            inner: self.inner.oracle_band,
+        }
+    }
+
+    #[getter]
+    fn mark_band(&self) -> PyPriceBand {
+        PyPriceBand {
+            inner: self.inner.mark_band,
+        }
+    }
+
+    #[getter]
+    fn mark_oracle_band_bps(&self) -> Option<u32> {
+        self.inner.mark_oracle_band_bps
+    }
+
+    #[getter]
+    fn max_oracle_age_ns(&self) -> Option<u64> {
+        self.inner.max_oracle_age_ns
+    }
+
+    #[getter]
+    fn max_mark_age_ns(&self) -> Option<u64> {
+        self.inner.max_mark_age_ns
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    fn validate(&self) -> PyResult<()> {
+        self.inner.validate().map_err(risk_error_to_py)
+    }
+}
+
+#[pyclass(
     name = "ScopeLimits",
     module = "risk_rs._risk_rs",
     eq,
@@ -1771,6 +1967,7 @@ impl PyScopeLimits {
         aggregates = None,
         otr = None,
         restricted = false,
+        reference_prices = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1782,6 +1979,7 @@ impl PyScopeLimits {
         aggregates: Option<PyScopeAggregateThresholds>,
         otr: Option<PyOtrConfig>,
         restricted: bool,
+        reference_prices: Option<PyReferencePriceLimits>,
     ) -> Self {
         Self {
             inner: ScopeLimits {
@@ -1793,6 +1991,8 @@ impl PyScopeLimits {
                 aggregates: aggregates.map_or_else(ScopeAggregateThresholds::default, |a| a.inner),
                 otr: otr.map(|o| o.inner),
                 restricted,
+                reference_prices: reference_prices
+                    .map_or_else(ReferencePriceLimits::default, |r| r.inner),
             },
         }
     }
@@ -3995,6 +4195,27 @@ fn py_check_price_band_and_freshness(
 }
 
 #[pyfunction]
+#[pyo3(name = "check_reference_prices", signature = (side, limit_price_ticks, quote, now, limits, max_md_age_ns = None))]
+fn py_check_reference_prices(
+    side: PySide,
+    limit_price_ticks: u128,
+    quote: Option<PyReferenceQuote>,
+    now: u64,
+    limits: &PyReferencePriceLimits,
+    max_md_age_ns: Option<u64>,
+) -> PyRiskVerdict {
+    check_reference_prices(
+        side.into(),
+        limit_price_ticks,
+        quote.as_ref().map(|q| &q.inner),
+        TimestampNs(now),
+        &limits.inner,
+        max_md_age_ns,
+    )
+    .into()
+}
+
+#[pyfunction]
 #[pyo3(name = "check_account_position_limit")]
 fn py_check_account_position_limit(
     account_exposure: &Bound<'_, PyAny>,
@@ -6047,6 +6268,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOrderShape>()?;
     m.add_class::<PyNewOrderInput>()?;
     m.add_class::<PyPositionEntry>()?;
+    m.add_class::<PyTimedPrice>()?;
+    m.add_class::<PyPriceBand>()?;
+    m.add_class::<PyReferencePriceLimits>()?;
     m.add_class::<PyReferenceQuote>()?;
     m.add_class::<PyOtrConfig>()?;
     m.add_class::<PyOpenOrderSchedule>()?;
@@ -6095,6 +6319,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_is_per_instrument_reducing, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_order_notional, m)?)?;
     m.add_function(wrap_pyfunction!(py_check_price_band_and_freshness, m)?)?;
+    m.add_function(wrap_pyfunction!(py_check_reference_prices, m)?)?;
     m.add_function(wrap_pyfunction!(py_check_account_position_limit, m)?)?;
     Ok(())
 }

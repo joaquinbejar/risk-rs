@@ -255,6 +255,63 @@ static void test_i128_and_pre_trade_gate(void) {
     risk_pre_trade_gate_destroy(gate);
 }
 
+static void test_reference_price_limits(void) {
+    assert(RISK_REJECT_ORACLE_PRICE_MISSING == 38 && RISK_REJECT_MARK_BAND_EXCEEDED == 46);
+    assert(strcmp(risk_reject_reason_str(RISK_REJECT_STALE_ORACLE_PRICE), "STALE_ORACLE_PRICE") == 0);
+
+    risk_hierarchical_gate_t *gate = NULL;
+    assert(risk_hierarchical_gate_create(&gate) == RISK_STATUS_OK);
+    risk_scope_limits_t lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.struct_size = (uint32_t)sizeof(lim);
+    lim.reference_prices.has_oracle_adverse_bps = 1;
+    lim.reference_prices.oracle_adverse_bps = 500;
+    lim.reference_prices.has_oracle_passive_bps = 1;
+    lim.reference_prices.oracle_passive_bps = 1000;
+    lim.reference_prices.has_max_oracle_age_ns = 1;
+    lim.reference_prices.max_oracle_age_ns = 100;
+    risk_scope_key_t scope = {RISK_SCOPE_GLOBAL, 0, 0};
+    assert(risk_hierarchical_gate_set_limits(gate, scope, &lim) == RISK_STATUS_OK);
+
+    risk_context_t ctx = make_ctx(1, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 1, 900, 1000);
+    risk_reference_quote_t quote;
+    memset(&quote, 0, sizeof(quote));
+    quote.struct_size = (uint32_t)sizeof(quote);
+    quote.index_ticks = u128_from_u64(1000);
+    quote.timestamp_ns = 1000;
+    risk_i128_t flat;
+    memset(&flat, 0, sizeof(flat));
+    risk_verdict_t verdict;
+    memset(&verdict, 0, sizeof(verdict));
+    verdict.struct_size = (uint32_t)sizeof(verdict);
+
+#define EVAL_REFERENCE()                                                                          \
+    assert(risk_hierarchical_gate_evaluate(gate, &ctx, &order, flat, 0, NULL, 0, &quote, 1000,     \
+                                           &verdict) == RISK_STATUS_OK)
+    EVAL_REFERENCE();
+    assert(verdict.reject_reason == RISK_REJECT_ORACLE_PRICE_MISSING);
+    quote.oracle_price.is_present = 1;
+    quote.oracle_price.timestamp_ns = 900;
+    quote.oracle_price.price_ticks = u128_from_u64(1000);
+    EVAL_REFERENCE();
+    assert(verdict.approved == 1);
+    order.limit_price_ticks = u128_from_u64(899);
+    EVAL_REFERENCE();
+    assert(verdict.reject_reason == RISK_REJECT_ORACLE_BAND_EXCEEDED);
+    quote.oracle_price.timestamp_ns = 899;
+    EVAL_REFERENCE();
+    assert(verdict.reject_reason == RISK_REJECT_STALE_ORACLE_PRICE);
+    quote.oracle_price.is_present = 2;
+    assert(risk_hierarchical_gate_evaluate(gate, &ctx, &order, flat, 0, NULL, 0, &quote, 1000,
+                                           &verdict) == RISK_STATUS_INVALID_ENUM);
+#undef EVAL_REFERENCE
+
+    lim.reference_prices.oracle_adverse_bps = 10000;
+    assert(risk_hierarchical_gate_set_limits(gate, scope, &lim) != RISK_STATUS_OK);
+    risk_hierarchical_gate_destroy(gate);
+}
+
 static void test_hierarchical_gate(void) {
     risk_hierarchical_gate_t *hgate = NULL;
     assert(risk_hierarchical_gate_create(&hgate) == RISK_STATUS_OK);
@@ -1320,6 +1377,7 @@ int main(void) {
     test_version_and_validation_edges();
     test_i128_and_pre_trade_gate();
     test_hierarchical_gate();
+    test_reference_price_limits();
     test_rate_limiters_and_limits();
     test_action_quota();
     test_risk_monitor();

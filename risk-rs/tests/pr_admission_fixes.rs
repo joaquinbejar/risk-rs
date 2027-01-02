@@ -576,6 +576,7 @@ fn issue_6_resting_orders_recompute_at_current_mark_and_resize_uses_current_mark
                 best_bid_ticks: None,
                 best_ask_ticks: None,
                 timestamp: TimestampNs(10),
+                ..ReferenceQuote::default()
             })
         }
     }

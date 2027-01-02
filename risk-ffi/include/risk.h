@@ -384,6 +384,79 @@ typedef struct risk_scope_aggregate_thresholds_t {
 } risk_scope_aggregate_thresholds_t;
 
 /*
+ Limits on the oracle and mark prices inside `risk_scope_limits_t`.
+
+ Bands are in basis points (`< 10_000`). The adverse side is a buy above the reference or a
+ sell below it; the passive side is the opposite. A zeroed struct sets no limit.
+ */
+typedef struct risk_reference_price_limits_t {
+    /*
+     `1` if `oracle_adverse_bps` is set.
+     */
+    uint8_t has_oracle_adverse_bps;
+    /*
+     `1` if `oracle_passive_bps` is set.
+     */
+    uint8_t has_oracle_passive_bps;
+    /*
+     `1` if `mark_adverse_bps` is set.
+     */
+    uint8_t has_mark_adverse_bps;
+    /*
+     `1` if `mark_passive_bps` is set.
+     */
+    uint8_t has_mark_passive_bps;
+    /*
+     `1` if `mark_oracle_band_bps` is set.
+     */
+    uint8_t has_mark_oracle_band_bps;
+    /*
+     `1` if `max_oracle_age_ns` is set.
+     */
+    uint8_t has_max_oracle_age_ns;
+    /*
+     `1` if `max_mark_age_ns` is set.
+     */
+    uint8_t has_max_mark_age_ns;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad;
+    /*
+     Order against oracle, adverse side.
+     */
+    uint32_t oracle_adverse_bps;
+    /*
+     Order against oracle, passive side.
+     */
+    uint32_t oracle_passive_bps;
+    /*
+     Order against mark, adverse side.
+     */
+    uint32_t mark_adverse_bps;
+    /*
+     Order against mark, passive side.
+     */
+    uint32_t mark_passive_bps;
+    /*
+     Mark against oracle, measured on the oracle price.
+     */
+    uint32_t mark_oracle_band_bps;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad2;
+    /*
+     Maximum age of the oracle price in nanoseconds.
+     */
+    uint64_t max_oracle_age_ns;
+    /*
+     Maximum age of the mark price in nanoseconds.
+     */
+    uint64_t max_mark_age_ns;
+} risk_reference_price_limits_t;
+
+/*
  Per-scope limits assignable to any level of `HierarchicalGate` or `AdmissionGate`.
  */
 typedef struct risk_scope_limits_t {
@@ -459,6 +532,10 @@ typedef struct risk_scope_limits_t {
      Scope-aggregated thresholds.
      */
     struct risk_scope_aggregate_thresholds_t aggregates;
+    /*
+     Separate limits against the oracle and mark prices.
+     */
+    struct risk_reference_price_limits_t reference_prices;
 } risk_scope_limits_t;
 
 /*
@@ -762,6 +839,28 @@ typedef struct risk_fee_model_config_t {
 } risk_fee_model_config_t;
 
 /*
+ Price with its own timestamp, optional inside `risk_reference_quote_t`.
+ */
+typedef struct risk_timed_price_t {
+    /*
+     `1` if the price is present. `0` means no price, and the other fields are ignored.
+     */
+    uint8_t is_present;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[7];
+    /*
+     Time of the price in nanoseconds.
+     */
+    uint64_t timestamp_ns;
+    /*
+     Price in ticks.
+     */
+    struct risk_u128_t price_ticks;
+} risk_timed_price_t;
+
+/*
  Freshness-tagged market reference quote.
  */
 typedef struct risk_reference_quote_t {
@@ -802,9 +901,17 @@ typedef struct risk_reference_quote_t {
      */
     struct risk_u128_t best_ask_ticks;
     /*
-     Quote timestamp in nanoseconds.
+     Timestamp in nanoseconds of the index, mark, bid, and ask fields above.
      */
     uint64_t timestamp_ns;
+    /*
+     Oracle price with its own timestamp, used only by `reference_prices` limits.
+     */
+    struct risk_timed_price_t oracle_price;
+    /*
+     Mark price with its own timestamp, used only by `reference_prices` limits.
+     */
+    struct risk_timed_price_t mark_price;
 } risk_reference_quote_t;
 
 /*
@@ -2025,6 +2132,51 @@ typedef struct risk_action_quota_status_t {
  `RejectReason::ProtectiveOrderLimitExceeded`.
  */
 #define RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED 37
+
+/*
+ `RejectReason::OraclePriceMissing`.
+ */
+#define RISK_REJECT_ORACLE_PRICE_MISSING 38
+
+/*
+ `RejectReason::MarkPriceMissing`.
+ */
+#define RISK_REJECT_MARK_PRICE_MISSING 39
+
+/*
+ `RejectReason::LookAheadOraclePrice`.
+ */
+#define RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE 40
+
+/*
+ `RejectReason::LookAheadMarkPrice`.
+ */
+#define RISK_REJECT_LOOK_AHEAD_MARK_PRICE 41
+
+/*
+ `RejectReason::StaleOraclePrice`.
+ */
+#define RISK_REJECT_STALE_ORACLE_PRICE 42
+
+/*
+ `RejectReason::StaleMarkPrice`.
+ */
+#define RISK_REJECT_STALE_MARK_PRICE 43
+
+/*
+ `RejectReason::MarkOracleBandExceeded`.
+ */
+#define RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED 44
+
+/*
+ `RejectReason::OracleBandExceeded`.
+ */
+#define RISK_REJECT_ORACLE_BAND_EXCEEDED 45
+
+/*
+ `RejectReason::MarkBandExceeded`.
+ */
+#define RISK_REJECT_MARK_BAND_EXCEEDED 46
 
 /*
  Order that can add risk (`QuotaActionClass::Ordinary`).

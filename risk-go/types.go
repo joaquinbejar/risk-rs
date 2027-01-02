@@ -462,6 +462,15 @@ const (
 	RejectOpenOrderLimitExceeded RejectReason = C.RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED
 	// RejectProtectiveOrderLimitExceeded: the lower threshold for reduce-only and trigger orders is reached.
 	RejectProtectiveOrderLimitExceeded RejectReason = C.RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED
+	RejectOraclePriceMissing           RejectReason = C.RISK_REJECT_ORACLE_PRICE_MISSING
+	RejectMarkPriceMissing             RejectReason = C.RISK_REJECT_MARK_PRICE_MISSING
+	RejectLookAheadOraclePrice         RejectReason = C.RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE
+	RejectLookAheadMarkPrice           RejectReason = C.RISK_REJECT_LOOK_AHEAD_MARK_PRICE
+	RejectStaleOraclePrice             RejectReason = C.RISK_REJECT_STALE_ORACLE_PRICE
+	RejectStaleMarkPrice               RejectReason = C.RISK_REJECT_STALE_MARK_PRICE
+	RejectMarkOracleBandExceeded       RejectReason = C.RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED
+	RejectOracleBandExceeded           RejectReason = C.RISK_REJECT_ORACLE_BAND_EXCEEDED
+	RejectMarkBandExceeded             RejectReason = C.RISK_REJECT_MARK_BAND_EXCEEDED
 )
 
 // String returns the canonical static string name of the reject reason.
@@ -579,6 +588,48 @@ type ScopeAggregateThresholds struct {
 	ReservedProtectiveSlots uint32
 }
 
+// PriceBand limits the distance between an order price and a reference price. The adverse side is
+// a buy above the reference or a sell below it; the passive side is the opposite. Values are in
+// basis points and must be below 10,000.
+type PriceBand struct {
+	HasAdverseBps bool
+	AdverseBps    uint32
+	HasPassiveBps bool
+	PassiveBps    uint32
+}
+
+// ReferencePriceLimits configures separate limits against the oracle and mark prices of a
+// ReferenceQuote. The zero value sets no limit.
+type ReferencePriceLimits struct {
+	OracleBand           PriceBand
+	MarkBand             PriceBand
+	HasMarkOracleBandBps bool
+	MarkOracleBandBps    uint32
+	HasMaxOracleAgeNs    bool
+	MaxOracleAgeNs       uint64
+	HasMaxMarkAgeNs      bool
+	MaxMarkAgeNs         uint64
+}
+
+func toCReferencePriceLimits(l ReferencePriceLimits) C.risk_reference_price_limits_t {
+	return C.risk_reference_price_limits_t{
+		has_oracle_adverse_bps:   boolToU8(l.OracleBand.HasAdverseBps),
+		has_oracle_passive_bps:   boolToU8(l.OracleBand.HasPassiveBps),
+		has_mark_adverse_bps:     boolToU8(l.MarkBand.HasAdverseBps),
+		has_mark_passive_bps:     boolToU8(l.MarkBand.HasPassiveBps),
+		has_mark_oracle_band_bps: boolToU8(l.HasMarkOracleBandBps),
+		has_max_oracle_age_ns:    boolToU8(l.HasMaxOracleAgeNs),
+		has_max_mark_age_ns:      boolToU8(l.HasMaxMarkAgeNs),
+		oracle_adverse_bps:       C.uint32_t(l.OracleBand.AdverseBps),
+		oracle_passive_bps:       C.uint32_t(l.OracleBand.PassiveBps),
+		mark_adverse_bps:         C.uint32_t(l.MarkBand.AdverseBps),
+		mark_passive_bps:         C.uint32_t(l.MarkBand.PassiveBps),
+		mark_oracle_band_bps:     C.uint32_t(l.MarkOracleBandBps),
+		max_oracle_age_ns:        C.uint64_t(l.MaxOracleAgeNs),
+		max_mark_age_ns:          C.uint64_t(l.MaxMarkAgeNs),
+	}
+}
+
 // ScopeLimits configures limits assignable to any scope of HierarchicalGate or AdmissionGate.
 type ScopeLimits struct {
 	KillSwitch          KillSwitchMode
@@ -596,6 +647,7 @@ type ScopeLimits struct {
 	OtrMaxRatio         uint64
 	Restricted          bool
 	Aggregates          ScopeAggregateThresholds
+	ReferencePrices     ReferencePriceLimits
 }
 
 func toCScopeLimits(l ScopeLimits) C.risk_scope_limits_t {
@@ -632,6 +684,7 @@ func toCScopeLimits(l ScopeLimits) C.risk_scope_limits_t {
 			protective_order_threshold:     C.uint32_t(l.Aggregates.ProtectiveOrderThreshold),
 			reserved_protective_slots:      C.uint32_t(l.Aggregates.ReservedProtectiveSlots),
 		},
+		reference_prices: toCReferencePriceLimits(l.ReferencePrices),
 	}
 }
 
@@ -684,7 +737,22 @@ func toCNewOrderInput(o NewOrderInput) C.risk_new_order_input_t {
 	}
 }
 
-// ReferenceQuote is a freshness-tagged market reference quote.
+// TimedPrice is a price that always travels with the time it was observed.
+type TimedPrice struct {
+	PriceTicks  U128
+	TimestampNs uint64
+}
+
+func toCTimedPrice(present bool, p TimedPrice) C.risk_timed_price_t {
+	return C.risk_timed_price_t{
+		is_present:   boolToU8(present),
+		timestamp_ns: C.uint64_t(p.TimestampNs),
+		price_ticks:  toCU128(p.PriceTicks),
+	}
+}
+
+// ReferenceQuote is a freshness-tagged market reference quote. OraclePrice and MarkPrice carry
+// their own timestamps and are used only by ReferencePriceLimits.
 type ReferenceQuote struct {
 	HasMarkTicks    bool
 	HasBestBidTicks bool
@@ -694,6 +762,10 @@ type ReferenceQuote struct {
 	BestBidTicks    U128
 	BestAskTicks    U128
 	TimestampNs     uint64
+	HasOraclePrice  bool
+	OraclePrice     TimedPrice
+	HasMarkPrice    bool
+	MarkPrice       TimedPrice
 }
 
 func toCReferenceQuote(q *ReferenceQuote) (C.uint8_t, C.risk_reference_quote_t) {
@@ -710,6 +782,8 @@ func toCReferenceQuote(q *ReferenceQuote) (C.uint8_t, C.risk_reference_quote_t) 
 		best_bid_ticks:     toCU128(q.BestBidTicks),
 		best_ask_ticks:     toCU128(q.BestAskTicks),
 		timestamp_ns:       C.uint64_t(q.TimestampNs),
+		oracle_price:       toCTimedPrice(q.HasOraclePrice, q.OraclePrice),
+		mark_price:         toCTimedPrice(q.HasMarkPrice, q.MarkPrice),
 	}
 }
 

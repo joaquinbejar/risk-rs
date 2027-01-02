@@ -19,6 +19,6 @@ pub use ids::{
 };
 pub use orders::{
     NewOrderInput, OrderCheckInput, OrderLimits, OrderShape, PositionEntry, ReferenceQuote,
-    RiskContext,
+    RiskContext, TimedPrice,
 };
 pub use pool::{CollateralPool, PoolId, PoolValuation};
