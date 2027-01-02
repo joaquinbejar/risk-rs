@@ -1034,6 +1034,26 @@ public:
         return actions;
     }
 
+    /// Starts a session at `equity`. A tripped monitor stays tripped until `rearm`.
+    [[nodiscard]] Status start_session(I128 equity) noexcept {
+        return Status{::risk_monitor_start_session(ptr_, equity.raw())};
+    }
+
+    /// Returns to the active mode. `len` is 0 when the monitor was already active.
+    [[nodiscard]] Result<::risk_monitor_actions_t> rearm() noexcept {
+        auto actions = make_sized<::risk_monitor_actions_t>();
+        const ::risk_status_t st = ::risk_monitor_rearm(ptr_, &actions);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return actions;
+    }
+
+    /// Records a deposit (`amount > 0`) or a withdrawal (`amount < 0`).
+    [[nodiscard]] Status apply_cash_flow(I128 amount) noexcept {
+        return Status{::risk_monitor_apply_cash_flow(ptr_, amount.raw())};
+    }
+
     [[nodiscard]] ::risk_monitor_t *get() noexcept { return ptr_; }
     [[nodiscard]] const ::risk_monitor_t *get() const noexcept { return ptr_; }
     [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }

@@ -9,6 +9,10 @@ mod errors;
 mod market;
 mod open_interest;
 mod portfolio;
+mod reval;
+mod sizing;
+mod stress_mode;
+mod underlying_limits;
 
 use pyo3::prelude::*;
 
@@ -21,6 +25,10 @@ fn _risk_rs(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     market::register(m)?;
     open_interest::register(m)?;
     portfolio::register(m)?;
+    stress_mode::register(m)?;
+    underlying_limits::register(m)?;
+    sizing::register(m)?;
     analytics::register(m)?;
+    reval::register(m)?;
     Ok(())
 }

@@ -1359,32 +1359,6 @@ typedef struct risk_monitor_actions_t {
 } risk_monitor_actions_t;
 
 /*
- Collateral pool registered with `risk_admission_gate_register_pool`.
- */
-typedef struct risk_collateral_pool_t {
-    /*
-     Caller-populated `sizeof(risk_collateral_pool_t)`.
-     */
-    uint32_t struct_size;
-    /*
-     Explicit zero padding.
-     */
-    uint32_t _pad;
-    /*
-     Pool identifier (not `0`, the default pool).
-     */
-    uint64_t pool_id;
-    /*
-     Collateral asset of the pool.
-     */
-    uint64_t asset_id;
-    /*
-     Cash quantum of the pool (`>= 1`).
-     */
-    struct risk_u128_t cash_quantum;
-} risk_collateral_pool_t;
-
-/*
  Unit of the open interest figures of an instrument.
  */
 typedef uint32_t risk_open_interest_unit_t;
@@ -1433,6 +1407,32 @@ typedef struct risk_open_interest_usage_t {
      */
     struct risk_u128_t unconfirmed_fill_lots;
 } risk_open_interest_usage_t;
+
+/*
+ Collateral pool registered with `risk_admission_gate_register_pool`.
+ */
+typedef struct risk_collateral_pool_t {
+    /*
+     Caller-populated `sizeof(risk_collateral_pool_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Pool identifier (not `0`, the default pool).
+     */
+    uint64_t pool_id;
+    /*
+     Collateral asset of the pool.
+     */
+    uint64_t asset_id;
+    /*
+     Cash quantum of the pool (`>= 1`).
+     */
+    struct risk_u128_t cash_quantum;
+} risk_collateral_pool_t;
 
 /*
  Per-instrument limits for `risk_pre_trade_gate_t`.
@@ -3157,6 +3157,95 @@ risk_status_t risk_monitor_check_deadman(struct risk_monitor_t *monitor,
                                          struct risk_monitor_actions_t *out_actions);
 
 /*
+ Sets the open interest limit of `instrument_id`, or removes it when `config_opt` is `NULL`.
+
+ Orders that add exposure are rejected until data arrives.
+
+ # Safety
+ `gate` must be a valid non-null handle; `config_opt` may be `NULL`.
+ */
+risk_status_t risk_admission_gate_set_open_interest_limit(struct risk_admission_gate_t *gate,
+                                                          uint64_t instrument_id,
+                                                          const struct risk_open_interest_config_t *config_opt);
+
+/*
+ Supplies the open interest and the cap of a market.
+
+ Writes `1` to `*out_accepted`, or `0` when the data is older than the current one and is ignored.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_accepted` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_update_open_interest(struct risk_admission_gate_t *gate,
+                                                       uint64_t instrument_id,
+                                                       struct risk_u128_t open_interest,
+                                                       struct risk_u128_t cap,
+                                                       uint64_t timestamp_ns,
+                                                       uint8_t *out_accepted);
+
+/*
+ Supplies the authoritative capacity of an account in a market.
+
+ Writes `1` to `*out_accepted`, or `0` when the data is older than the current one and is ignored.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_accepted` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_update_account_open_interest_capacity(struct risk_admission_gate_t *gate,
+                                                                        uint64_t account_id,
+                                                                        uint64_t instrument_id,
+                                                                        struct risk_u128_t available,
+                                                                        uint64_t timestamp_ns,
+                                                                        uint8_t *out_accepted);
+
+/*
+ Discards the open interest data of `instrument_id` and keeps its unconfirmed fills.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_clear_open_interest_data(struct risk_admission_gate_t *gate,
+                                                           uint64_t instrument_id);
+
+/*
+ Declares that the current data already includes every fill reported without a time.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_acknowledge_untimed_open_interest_fills(struct risk_admission_gate_t *gate,
+                                                                          uint64_t instrument_id);
+
+/*
+ Reads the estimated capacity in use by `account_id`, or by the whole gate when `has_account` is `0`.
+
+ Returns `RISK_STATUS_INVALID_INPUT` if the instrument has no open interest limit.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_usage` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_open_interest_usage(const struct risk_admission_gate_t *gate,
+                                                      uint64_t instrument_id,
+                                                      uint8_t has_account,
+                                                      uint64_t account_id,
+                                                      struct risk_open_interest_usage_t *out_usage);
+
+/*
+ Records a partial or full fill like `risk_admission_gate_on_fill`, with the time of the fill.
+
+ An open interest limit keeps the capacity of the fill until data later than `fill_time_ns`.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_on_fill_at(struct risk_admission_gate_t *gate,
+                                             uint64_t order_id,
+                                             uint64_t filled_lots,
+                                             struct risk_i128_t fill_cash_quanta,
+                                             struct risk_i128_t fee_quanta,
+                                             uint64_t fill_time_ns);
+
+/*
  Registers a collateral pool with its own margin tiers.
 
  From the first registration on, every instrument needs
@@ -3255,93 +3344,45 @@ risk_status_t risk_admission_gate_pool_reserved(const struct risk_admission_gate
                                                 struct risk_u128_t *out_base);
 
 /*
- Sets the open interest limit of `instrument_id`, or removes it when `config_opt` is `NULL`.
+ Starts a new trading session at `equity`.
 
- Orders that add exposure are rejected until data arrives.
+ Resets the daily-loss baseline, the peak equity, the consecutive-loss count, and the recorded
+ rejects. The current mode and the heartbeat are kept: a tripped monitor stays tripped until
+ [`risk_monitor_rearm`].
 
  # Safety
- `gate` must be a valid non-null handle; `config_opt` may be `NULL`.
+ `monitor` must be a valid non-null handle from `risk_monitor_create`.
  */
-risk_status_t risk_admission_gate_set_open_interest_limit(struct risk_admission_gate_t *gate,
-                                                          uint64_t instrument_id,
-                                                          const struct risk_open_interest_config_t *config_opt);
+risk_status_t risk_monitor_start_session(struct risk_monitor_t *monitor, struct risk_i128_t equity);
 
 /*
- Supplies the open interest and the cap of a market.
+ Returns a tripped monitor to the active mode and writes the action that propagates it into
+ `out_actions` (`len == 1`), or no action (`len == 0`) when it was already active.
 
- Writes `1` to `*out_accepted`, or `0` when the data is older than the current one and is ignored.
+ Thresholds still breached trip again on the next update, so call
+ [`risk_monitor_start_session`] first when the baselines must change too. Caller must set
+ `out_actions->struct_size = sizeof(risk_monitor_actions_t)` before calling. A call rejected for
+ an invalid `out_actions` leaves the monitor tripped.
 
  # Safety
- `gate` must be a valid non-null handle and `out_accepted` a valid, aligned, writable pointer.
+ `monitor` and `out_actions` must be valid, aligned, non-null pointers.
  */
-risk_status_t risk_admission_gate_update_open_interest(struct risk_admission_gate_t *gate,
-                                                       uint64_t instrument_id,
-                                                       struct risk_u128_t open_interest,
-                                                       struct risk_u128_t cap,
-                                                       uint64_t timestamp_ns,
-                                                       uint8_t *out_accepted);
+risk_status_t risk_monitor_rearm(struct risk_monitor_t *monitor,
+                                 struct risk_monitor_actions_t *out_actions);
 
 /*
- Supplies the authoritative capacity of an account in a market.
+ Records a deposit (`amount > 0`) or withdrawal (`amount < 0`) by moving the session start,
+ peak, and current equity by `amount`.
 
- Writes `1` to `*out_accepted`, or `0` when the data is older than the current one and is ignored.
-
- # Safety
- `gate` must be a valid non-null handle and `out_accepted` a valid, aligned, writable pointer.
- */
-risk_status_t risk_admission_gate_update_account_open_interest_capacity(struct risk_admission_gate_t *gate,
-                                                                        uint64_t account_id,
-                                                                        uint64_t instrument_id,
-                                                                        struct risk_u128_t available,
-                                                                        uint64_t timestamp_ns,
-                                                                        uint8_t *out_accepted);
-
-/*
- Discards the open interest data of `instrument_id` and keeps its unconfirmed fills.
+ Drawdown and daily loss are unchanged. Call it before the first equity update that includes the
+ cash flow. Returns `RISK_STATUS_ARITHMETIC_OVERFLOW` and leaves the monitor unchanged on
+ overflow.
 
  # Safety
- `gate` must be a valid non-null handle.
+ `monitor` must be a valid non-null handle from `risk_monitor_create`.
  */
-risk_status_t risk_admission_gate_clear_open_interest_data(struct risk_admission_gate_t *gate,
-                                                           uint64_t instrument_id);
-
-/*
- Declares that the current data already includes every fill reported without a time.
-
- # Safety
- `gate` must be a valid non-null handle.
- */
-risk_status_t risk_admission_gate_acknowledge_untimed_open_interest_fills(struct risk_admission_gate_t *gate,
-                                                                          uint64_t instrument_id);
-
-/*
- Reads the estimated capacity in use by `account_id`, or by the whole gate when `has_account` is `0`.
-
- Returns `RISK_STATUS_INVALID_INPUT` if the instrument has no open interest limit.
-
- # Safety
- `gate` must be a valid non-null handle and `out_usage` a valid, aligned, writable pointer.
- */
-risk_status_t risk_admission_gate_open_interest_usage(const struct risk_admission_gate_t *gate,
-                                                      uint64_t instrument_id,
-                                                      uint8_t has_account,
-                                                      uint64_t account_id,
-                                                      struct risk_open_interest_usage_t *out_usage);
-
-/*
- Records a partial or full fill like `risk_admission_gate_on_fill`, with the time of the fill.
-
- An open interest limit keeps the capacity of the fill until data later than `fill_time_ns`.
-
- # Safety
- `gate` must be a valid non-null handle.
- */
-risk_status_t risk_admission_gate_on_fill_at(struct risk_admission_gate_t *gate,
-                                             uint64_t order_id,
-                                             uint64_t filled_lots,
-                                             struct risk_i128_t fill_cash_quanta,
-                                             struct risk_i128_t fee_quanta,
-                                             uint64_t fill_time_ns);
+risk_status_t risk_monitor_apply_cash_flow(struct risk_monitor_t *monitor,
+                                           struct risk_i128_t amount);
 
 /*
  Creates a new [`risk_pre_trade_gate_t`] in `RISK_KILL_SWITCH_ACTIVE` mode with no limits.

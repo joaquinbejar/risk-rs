@@ -68,6 +68,13 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - `AdmissionEngine::on_fill_at`: a fill with its time. With an open interest limit, a fill reported through `on_fill` keeps its capacity until `acknowledge_untimed_open_interest_fills`.
 - `RejectReason::{OpenInterestCapExceeded, OpenInterestDataUnavailable, OpenInterestDataFromFuture}` (C codes 54 to 56). Code that matches `RejectReason` without a wildcard needs the new variants.
 
+### Added
+- C, C++, Go, and Python: `RiskMonitor` session operations `start_session`, `rearm`, and `apply_cash_flow` (`risk_monitor_start_session`, `risk_monitor_rearm`, and `risk_monitor_apply_cash_flow` in the C ABI) (`#281`).
+- Python: `filtered_historical_returns`, `filtered_historical_var_es_with_warmup`, `historical_full_reval_var_es`, and `filtered_historical_full_reval_var_es`, with `RevalPortfolio`, `RevalPosition`, and `FullRevalTailReport`. An exception raised by a pricing callable is propagated to the caller (`#281`).
+- Python: `StressMode`, `MissingStressInput`, `StressEngine.with_mode`, `mode`, `missing_inputs`, and `check_stress_budget_allowing_reduction`, `StressScenario.joint_spot_vol_grid`, and the `StressScenario` properties `underlying_shocks` and `full_repriced_values` (`#281`).
+- Python: `UnderlyingGreeksLimits`, `PerUnderlyingGreeksLimits`, `PortfolioGreeks.underlying_totals`, and `PortfolioGreeks.evaluate_with_underlying_limits` (`#281`).
+- Python: `largest_tradable_quantity` with `QuantityGrid`, `SizingBudget`, `SizingDecision`, `SizingBinding`, and `BudgetUsage` (`#281`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).
