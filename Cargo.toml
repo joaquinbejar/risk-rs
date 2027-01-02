@@ -11,7 +11,7 @@ members = [
 exclude = ["alloc-tests", "risk-py"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -29,10 +29,10 @@ margin-rs = "0.3"
 libm = "0.2"
 criterion = { version = "0.8", default-features = false }
 proptest = "1.12"
-risk-core = { path = "risk-core", version = "0.7" }
-risk-portfolio = { path = "risk-portfolio", version = "0.7" }
-risk-analytics = { path = "risk-analytics", version = "0.7" }
-risk-rs = { path = "risk-rs", version = "0.7" }
+risk-core = { path = "risk-core", version = "0.8" }
+risk-portfolio = { path = "risk-portfolio", version = "0.8" }
+risk-analytics = { path = "risk-analytics", version = "0.8" }
+risk-rs = { path = "risk-rs", version = "0.8" }
 
 [profile.release]
 lto = "thin"

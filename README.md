@@ -221,10 +221,10 @@ Add `risk-rs` to your `Cargo.toml` (minimal integer core or with optional module
 ```toml
 [dependencies]
 # Minimal zero-float integer core (risk-core + thiserror only)
-risk-rs = "0.7"
+risk-rs = "0.8"
 
 # Or enable Greeks, stress testing, margin-rs oracle, analytics, and serde
-# risk-rs = { version = "0.7", features = ["serde", "margin", "analytics"] }
+# risk-rs = { version = "0.8", features = ["serde", "margin", "analytics"] }
 ```
 
 ### Crates.io Publish Order
@@ -237,7 +237,7 @@ When releasing workspace crates to crates.io, publish in topological dependency 
 
 ## Status
 
-`risk-rs` is currently at **`v0.7.0`** (Rust Edition **2024**, MSRV **`1.90`**). All pure-Rust library crates (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]` (while `risk-ffi` enforces `missing_docs = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`, and `undocumented_unsafe_blocks = "deny"` at its `extern "C"` boundary); `risk-core`, `risk-portfolio`, `risk-rs`, and `risk-ffi` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, package-tarball, rustdoc, and polyglot (`ffi-header-check`, `c-test`, `cpp-test`, `go-test`, `py-check`) gates verified.
+`risk-rs` is currently at **`v0.8.0`** (Rust Edition **2024**, MSRV **`1.90`**). All pure-Rust library crates (`risk-core`, `risk-portfolio`, `risk-analytics`, `risk-rs`) enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]` (while `risk-ffi` enforces `missing_docs = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`, and `undocumented_unsafe_blocks = "deny"` at its `extern "C"` boundary); `risk-core`, `risk-portfolio`, `risk-rs`, and `risk-ffi` enforce `[lints.clippy] float_arithmetic = "deny"`, while floating-point estimation lives strictly in `risk-analytics` (where `f64::mul_add` is banned and transcendentals route through `libm`), with all unit, property (`proptest`), zero-allocation (`alloc-tests`), MSRV, feature-matrix, clippy, package-tarball, rustdoc, and polyglot (`ffi-header-check`, `c-test`, `cpp-test`, `go-test`, `py-check`) gates verified.
 
 ## Quick Start
 
@@ -676,7 +676,7 @@ clang++ -std=c++20 -fno-exceptions -fno-rtti -Irisk-ffi/include -Irisk-cpp/inclu
 Install the Go module (requires `librisk_ffi` and `risk_ffi.pc` discoverable via `PKG_CONFIG_PATH`):
 
 ```sh
-go get github.com/joaquinbejar/risk-rs/risk-go@v0.6.0
+go get github.com/joaquinbejar/risk-rs/risk-go@v0.8.0
 ```
 
 See [`risk-go/README.md`](risk-go/README.md) or run `make go-test` from the repository root to verify with `-race` and `GOEXPERIMENT=cgocheck2`.
