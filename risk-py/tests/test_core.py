@@ -49,10 +49,14 @@ def test_enums_completeness_and_hashability() -> None:
         "FeeUncertified",
         "InvalidState",
         "InstrumentRestricted",
+        "OpenOrderLimitExceeded",
+        "ProtectiveOrderLimitExceeded",
     ]
-    assert len(reject_names) == 26
+    assert len(reject_names) == 28
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
-    assert len(reasons) == 26
+    assert len(reasons) == 28
+    assert risk.RejectReason.OpenOrderLimitExceeded == 36
+    assert risk.RejectReason.ProtectiveOrderLimitExceeded == 37
 
     commit_names = [
         "Committed",

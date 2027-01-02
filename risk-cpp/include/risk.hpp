@@ -1075,6 +1075,21 @@ private:
     ::risk_luld_breaker_t *ptr_{nullptr};
 };
 
+/// Computes the open order limit earned by `traded_volume`:
+/// `min(cap, base + traded_volume / volume_step)`.
+[[nodiscard]] inline Result<uint32_t> open_order_limit_at(uint32_t base,
+                                                          ::risk_u128_t volume_step,
+                                                          uint32_t cap,
+                                                          ::risk_u128_t traded_volume) noexcept {
+    uint32_t limit = 0;
+    const ::risk_status_t st =
+        ::risk_open_order_limit_at(base, volume_step, cap, traded_volume, &limit);
+    if (st != RISK_STATUS_OK) {
+        return Status{st};
+    }
+    return limit;
+}
+
 /// Evaluates Order-to-Trade Ratio (OTR) threshold.
 [[nodiscard]] inline Result<bool> check_otr(uint64_t order_messages,
                                             uint64_t fills,

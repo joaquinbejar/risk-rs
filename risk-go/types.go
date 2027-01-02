@@ -453,6 +453,10 @@ const (
 	RejectFeeUncertified             RejectReason = C.RISK_REJECT_FEE_UNCERTIFIED
 	RejectInvalidState               RejectReason = C.RISK_REJECT_INVALID_STATE
 	RejectInstrumentRestricted       RejectReason = C.RISK_REJECT_INSTRUMENT_RESTRICTED
+	// RejectOpenOrderLimitExceeded: the volume dependent open order limit is reached.
+	RejectOpenOrderLimitExceeded RejectReason = C.RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED
+	// RejectProtectiveOrderLimitExceeded: the lower threshold for reduce-only and trigger orders is reached.
+	RejectProtectiveOrderLimitExceeded RejectReason = C.RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED
 )
 
 // String returns the canonical static string name of the reject reason.
@@ -560,6 +564,14 @@ type ScopeAggregateThresholds struct {
 	MaxNetNotional      U128
 	HasMaxLeverageBps   bool
 	MaxLeverageBps      uint32
+	// HasOpenOrderLimit enables OpenOrderLimit, usually from OpenOrderSchedule.LimitAt.
+	HasOpenOrderLimit bool
+	OpenOrderLimit    uint32
+	// ProtectiveOrderThreshold is the open order count from which reduce-only and trigger orders are rejected.
+	HasProtectiveOrderThreshold bool
+	ProtectiveOrderThreshold    uint32
+	// ReservedProtectiveSlots keeps slots free for reduce-only and trigger orders (0 turns this off).
+	ReservedProtectiveSlots uint32
 }
 
 // ScopeLimits configures limits assignable to any scope of HierarchicalGate or AdmissionGate.
@@ -599,16 +611,21 @@ func toCScopeLimits(l ScopeLimits) C.risk_scope_limits_t {
 		otr_max_ratio:          C.uint64_t(l.OtrMaxRatio),
 		max_order_notional:     toCU128(l.MaxOrderNotional),
 		aggregates: C.risk_scope_aggregate_thresholds_t{
-			has_max_open_orders:    boolToU8(l.Aggregates.HasMaxOpenOrders),
-			has_max_position_abs:   boolToU8(l.Aggregates.HasMaxPositionAbs),
-			has_max_gross_notional: boolToU8(l.Aggregates.HasMaxGrossNotional),
-			has_max_net_notional:   boolToU8(l.Aggregates.HasMaxNetNotional),
-			has_max_leverage_bps:   boolToU8(l.Aggregates.HasMaxLeverageBps),
-			max_open_orders:        C.uint32_t(l.Aggregates.MaxOpenOrders),
-			max_leverage_bps:       C.uint32_t(l.Aggregates.MaxLeverageBps),
-			max_position_abs:       toCI128(l.Aggregates.MaxPositionAbs),
-			max_gross_notional:     toCU128(l.Aggregates.MaxGrossNotional),
-			max_net_notional:       toCU128(l.Aggregates.MaxNetNotional),
+			has_max_open_orders:            boolToU8(l.Aggregates.HasMaxOpenOrders),
+			has_max_position_abs:           boolToU8(l.Aggregates.HasMaxPositionAbs),
+			has_max_gross_notional:         boolToU8(l.Aggregates.HasMaxGrossNotional),
+			has_max_net_notional:           boolToU8(l.Aggregates.HasMaxNetNotional),
+			has_max_leverage_bps:           boolToU8(l.Aggregates.HasMaxLeverageBps),
+			max_open_orders:                C.uint32_t(l.Aggregates.MaxOpenOrders),
+			max_leverage_bps:               C.uint32_t(l.Aggregates.MaxLeverageBps),
+			max_position_abs:               toCI128(l.Aggregates.MaxPositionAbs),
+			max_gross_notional:             toCU128(l.Aggregates.MaxGrossNotional),
+			max_net_notional:               toCU128(l.Aggregates.MaxNetNotional),
+			has_open_order_limit:           boolToU8(l.Aggregates.HasOpenOrderLimit),
+			has_protective_order_threshold: boolToU8(l.Aggregates.HasProtectiveOrderThreshold),
+			open_order_limit:               C.uint32_t(l.Aggregates.OpenOrderLimit),
+			protective_order_threshold:     C.uint32_t(l.Aggregates.ProtectiveOrderThreshold),
+			reserved_protective_slots:      C.uint32_t(l.Aggregates.ReservedProtectiveSlots),
 		},
 	}
 }
@@ -637,6 +654,9 @@ type NewOrderInput struct {
 	MarkPriceTicks  U128
 	IndexPriceTicks U128
 	TickSize        U128
+	// ReduceOnly and Trigger are the flags the order carries to the venue.
+	ReduceOnly bool
+	Trigger    bool
 }
 
 func toCNewOrderInput(o NewOrderInput) C.risk_new_order_input_t {
@@ -645,6 +665,8 @@ func toCNewOrderInput(o NewOrderInput) C.risk_new_order_input_t {
 		kind:              C.risk_instrument_kind_t(o.Kind),
 		side:              C.risk_side_t(o.Side),
 		is_cancel:         boolToU8(o.IsCancel),
+		reduce_only:       boolToU8(o.ReduceOnly),
+		trigger:           boolToU8(o.Trigger),
 		instrument_id:     C.uint64_t(o.InstrumentID),
 		qty_lots:          C.uint64_t(o.QtyLots),
 		limit_price_ticks: toCU128(o.LimitPriceTicks),
@@ -766,6 +788,8 @@ type OrderShape struct {
 	Side            Side
 	QtyLots         uint64
 	LimitPriceTicks U128
+	ReduceOnly      bool
+	Trigger         bool
 }
 
 func toCOrderShape(s OrderShape) C.risk_order_shape_t {
@@ -774,6 +798,8 @@ func toCOrderShape(s OrderShape) C.risk_order_shape_t {
 		side:              C.risk_side_t(s.Side),
 		qty_lots:          C.uint64_t(s.QtyLots),
 		limit_price_ticks: toCU128(s.LimitPriceTicks),
+		reduce_only:       boolToU8(s.ReduceOnly),
+		trigger:           boolToU8(s.Trigger),
 	}
 }
 

@@ -37,6 +37,31 @@ func CheckOTR(orderMessages, fills uint64, cfg OTRConfig, isCancel, isReduceOnly
 	return res.value != 0, nil
 }
 
+// OpenOrderSchedule turns traded volume into an open order limit:
+// min(Cap, Base + tradedVolume / VolumeStep).
+type OpenOrderSchedule struct {
+	Base       uint32
+	VolumeStep U128
+	Cap        uint32
+}
+
+// LimitAt computes the open order limit earned by tradedVolume (quote quanta).
+func (s OpenOrderSchedule) LimitAt(tradedVolume U128) (uint32, error) {
+	if err := ensureABIVersion(); err != nil {
+		return 0, err
+	}
+	res := C.risk_go_open_order_limit_at(
+		C.uint32_t(s.Base),
+		toCU128(s.VolumeStep),
+		C.uint32_t(s.Cap),
+		toCU128(tradedVolume),
+	)
+	if res.status != C.RISK_STATUS_OK {
+		return 0, errorFromStatelessU32("OpenOrderSchedule.LimitAt", res)
+	}
+	return uint32(res.value), nil
+}
+
 // ---- PreTradeGate ----
 
 type preTradeGateState struct {

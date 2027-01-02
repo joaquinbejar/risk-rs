@@ -13,16 +13,16 @@ use risk_core::{
     AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow, CommitOutcome, CompiledScopeRule,
     FeeModel, FeeTreatment, FillSubsetSemantics, HierarchicalGate, HoldToken, InstrumentId,
     InstrumentKind, KillSwitchActionFilter, KillSwitchMode, LinearMarginTier, LinearTierTable,
-    LuldBreaker, MarginOracle, MarginQuery, MarginResult, NewOrderInput, OptionBuybackPolicy,
-    OrderCheckInput, OrderId, OrderLimits, OrderShape, OtrConfig, PositionEntry, PreTradeGate,
-    PriceSource, PrivilegedCap, PrivilegedOrigin, ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS,
-    ReferenceQuote, RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction,
-    RiskContext, RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
-    ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
-    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingCappedFeeModel,
-    UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit, check_otr,
-    check_price_band_and_freshness, compute_order_notional, is_per_instrument_reducing,
-    is_risk_reducing_input,
+    LuldBreaker, MarginOracle, MarginQuery, MarginResult, NewOrderInput, OpenOrderLimit,
+    OpenOrderSchedule, OptionBuybackPolicy, OrderCheckInput, OrderId, OrderLimits, OrderShape,
+    OtrConfig, PositionEntry, PreTradeGate, PriceSource, PrivilegedCap, PrivilegedOrigin,
+    ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS, ReferenceQuote, RejectReason, ReplayToken,
+    RestingOrderExposure, RingSlidingWindow, RiskAction, RiskContext, RiskError, RiskMonitor,
+    RiskMonitorConfig, RiskVerdict, ScaledTokenBucket, ScopeAggregateThresholds, ScopeExposureView,
+    ScopeKey, ScopeLimits, ScopeOrderLedger, SellFeeBound, Side, StrategyId,
+    StrictCashDefaultPolicy, TimestampNs, UnderlyingCappedFeeModel, UnderlyingId, VenueId,
+    ZeroFeeModel, check_account_position_limit, check_otr, check_price_band_and_freshness,
+    compute_order_notional, is_per_instrument_reducing, is_risk_reducing_input,
 };
 
 use crate::errors::{
@@ -585,6 +585,8 @@ pub(crate) enum PyRejectReason {
     FeeUncertified = 24,
     InvalidState = 25,
     InstrumentRestricted = 26,
+    OpenOrderLimitExceeded = 36,
+    ProtectiveOrderLimitExceeded = 37,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -616,6 +618,8 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::FeeUncertified => Self::FeeUncertified,
             RejectReason::InvalidState => Self::InvalidState,
             RejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            RejectReason::OpenOrderLimitExceeded => Self::OpenOrderLimitExceeded,
+            RejectReason::ProtectiveOrderLimitExceeded => Self::ProtectiveOrderLimitExceeded,
         }
     }
 }
@@ -649,6 +653,8 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::FeeUncertified => Self::FeeUncertified,
             PyRejectReason::InvalidState => Self::InvalidState,
             PyRejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            PyRejectReason::OpenOrderLimitExceeded => Self::OpenOrderLimitExceeded,
+            PyRejectReason::ProtectiveOrderLimitExceeded => Self::ProtectiveOrderLimitExceeded,
         }
     }
 }
@@ -1141,12 +1147,21 @@ pub(crate) struct PyOrderShape {
 #[pymethods]
 impl PyOrderShape {
     #[new]
-    fn new(side: PySide, qty_lots: u64, limit_price_ticks: u128) -> Self {
+    #[pyo3(signature = (side, qty_lots, limit_price_ticks, reduce_only = false, trigger = false))]
+    fn new(
+        side: PySide,
+        qty_lots: u64,
+        limit_price_ticks: u128,
+        reduce_only: bool,
+        trigger: bool,
+    ) -> Self {
         Self {
             inner: OrderShape {
                 side: side.into(),
                 qty_lots,
                 limit_price_ticks,
+                reduce_only,
+                trigger,
             },
         }
     }
@@ -1164,6 +1179,16 @@ impl PyOrderShape {
     #[getter]
     fn limit_price_ticks(&self) -> u128 {
         self.inner.limit_price_ticks
+    }
+
+    #[getter]
+    fn reduce_only(&self) -> bool {
+        self.inner.reduce_only
+    }
+
+    #[getter]
+    fn trigger(&self) -> bool {
+        self.inner.trigger
     }
 }
 
@@ -1196,6 +1221,8 @@ impl PyNewOrderInput {
         index_price_ticks = 0,
         tick_size = 1,
         is_cancel = false,
+        reduce_only = false,
+        trigger = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1211,6 +1238,8 @@ impl PyNewOrderInput {
         index_price_ticks: u128,
         tick_size: u128,
         is_cancel: bool,
+        reduce_only: bool,
+        trigger: bool,
     ) -> Self {
         Self {
             inner: NewOrderInput {
@@ -1226,6 +1255,8 @@ impl PyNewOrderInput {
                 index_price_ticks,
                 tick_size,
                 is_cancel,
+                reduce_only,
+                trigger,
             },
         }
     }
@@ -1288,6 +1319,21 @@ impl PyNewOrderInput {
     #[getter]
     fn is_cancel(&self) -> bool {
         self.inner.is_cancel
+    }
+
+    #[getter]
+    fn reduce_only(&self) -> bool {
+        self.inner.reduce_only
+    }
+
+    #[getter]
+    fn trigger(&self) -> bool {
+        self.inner.trigger
+    }
+
+    #[getter]
+    fn is_protective(&self) -> bool {
+        self.inner.is_protective()
     }
 }
 
@@ -1510,6 +1556,103 @@ impl PyOtrConfig {
 }
 
 #[pyclass(
+    name = "OpenOrderSchedule",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyOpenOrderSchedule {
+    pub(crate) inner: OpenOrderSchedule,
+}
+
+#[pymethods]
+impl PyOpenOrderSchedule {
+    #[new]
+    fn new(base: u32, volume_step: u128, cap: u32) -> Self {
+        Self {
+            inner: OpenOrderSchedule {
+                base,
+                volume_step,
+                cap,
+            },
+        }
+    }
+
+    #[getter]
+    fn base(&self) -> u32 {
+        self.inner.base
+    }
+
+    #[getter]
+    fn volume_step(&self) -> u128 {
+        self.inner.volume_step
+    }
+
+    #[getter]
+    fn cap(&self) -> u32 {
+        self.inner.cap
+    }
+
+    fn limit_at(&self, traded_volume: u128) -> PyResult<u32> {
+        self.inner.limit_at(traded_volume).map_err(risk_error_to_py)
+    }
+}
+
+#[pyclass(
+    name = "OpenOrderLimit",
+    module = "risk_rs._risk_rs",
+    eq,
+    hash,
+    frozen,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PyOpenOrderLimit {
+    pub(crate) inner: OpenOrderLimit,
+}
+
+#[pymethods]
+impl PyOpenOrderLimit {
+    #[new]
+    #[pyo3(signature = (limit, protective_threshold = None, reserved_slots = 0))]
+    fn new(limit: u32, protective_threshold: Option<u32>, reserved_slots: u32) -> Self {
+        Self {
+            inner: OpenOrderLimit {
+                limit,
+                protective_threshold,
+                reserved_slots,
+            },
+        }
+    }
+
+    #[getter]
+    fn limit(&self) -> u32 {
+        self.inner.limit
+    }
+
+    #[getter]
+    fn protective_threshold(&self) -> Option<u32> {
+        self.inner.protective_threshold
+    }
+
+    #[getter]
+    fn reserved_slots(&self) -> u32 {
+        self.inner.reserved_slots
+    }
+
+    fn ordinary_limit(&self) -> u32 {
+        self.inner.ordinary_limit()
+    }
+
+    fn protective_limit(&self) -> u32 {
+        self.inner.protective_limit()
+    }
+}
+
+#[pyclass(
     name = "ScopeAggregateThresholds",
     module = "risk_rs._risk_rs",
     eq,
@@ -1531,6 +1674,7 @@ impl PyScopeAggregateThresholds {
         max_gross_notional = None,
         max_net_notional = None,
         max_leverage_bps = None,
+        open_order_limit = None,
     ))]
     fn new(
         max_open_orders: Option<u32>,
@@ -1538,6 +1682,7 @@ impl PyScopeAggregateThresholds {
         max_gross_notional: Option<u128>,
         max_net_notional: Option<u128>,
         max_leverage_bps: Option<u32>,
+        open_order_limit: Option<PyOpenOrderLimit>,
     ) -> Self {
         Self {
             inner: ScopeAggregateThresholds {
@@ -1546,6 +1691,7 @@ impl PyScopeAggregateThresholds {
                 max_gross_notional,
                 max_net_notional,
                 max_leverage_bps,
+                open_order_limit: open_order_limit.map(|l| l.inner),
             },
         }
     }
@@ -1573,6 +1719,13 @@ impl PyScopeAggregateThresholds {
     #[getter]
     fn max_leverage_bps(&self) -> Option<u32> {
         self.inner.max_leverage_bps
+    }
+
+    #[getter]
+    fn open_order_limit(&self) -> Option<PyOpenOrderLimit> {
+        self.inner
+            .open_order_limit
+            .map(|inner| PyOpenOrderLimit { inner })
     }
 }
 
@@ -5236,6 +5389,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPositionEntry>()?;
     m.add_class::<PyReferenceQuote>()?;
     m.add_class::<PyOtrConfig>()?;
+    m.add_class::<PyOpenOrderSchedule>()?;
+    m.add_class::<PyOpenOrderLimit>()?;
     m.add_class::<PyScopeAggregateThresholds>()?;
     m.add_class::<PyScopeLimits>()?;
     m.add_class::<PyCompiledScopeRule>()?;

@@ -204,6 +204,11 @@ func errorFromDetail(op string, st C.risk_status_t, detail *C.risk_error_detail_
 }
 
 //go:noinline
+func errorFromStatelessU32(op string, res C.risk_go_stateless_u32_res_t) error {
+	return errorFromDetail(op, res.status, &res.err_detail)
+}
+
+//go:noinline
 func errorFromStatelessU8(op string, res C.risk_go_stateless_u8_res_t) error {
 	return errorFromDetail(op, res.status, &res.err_detail)
 }
