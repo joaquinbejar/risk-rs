@@ -2,6 +2,7 @@
 //! 6-level `HierarchicalGate` (ADR 0004).
 
 mod hierarchical;
+mod market;
 mod pre_trade;
 mod reducing;
 

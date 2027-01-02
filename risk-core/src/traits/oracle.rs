@@ -1,8 +1,9 @@
 //! Authoritative margin oracle trait and query/result payloads.
 
+use crate::incremental::InstrumentLeverage;
 use crate::types::{
-    AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, NewOrderInput,
-    PositionEntry, RiskError, Side,
+    AccountId, CollateralPool, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind,
+    NewOrderInput, PositionEntry, RiskError, Side,
 };
 
 /// Resting order description passed into [`MarginOracle::evaluate_margin`].
@@ -41,12 +42,12 @@ pub struct RestingOrderExposure {
     pub res_quanta: i128,
 }
 
-/// Query payload passed to [`MarginOracle::evaluate_margin`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Query payload passed to [`MarginOracle::evaluate_margin`], for one `(account, pool)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MarginQuery<'a> {
     /// Target account.
     pub account: AccountId,
-    /// Current account collateral in cash quanta.
+    /// Current collateral of the pool in cash quanta.
     pub collateral_quanta: i128,
     /// Active fee treatment mode.
     pub fee_treatment: FeeTreatment,
@@ -56,6 +57,11 @@ pub struct MarginQuery<'a> {
     pub resting_orders: &'a [RestingOrderExposure],
     /// Optional candidate order under risk-reducing evaluation.
     pub candidate: Option<&'a NewOrderInput>,
+    /// Leverage chosen per instrument, sorted by `instrument_id`; empty when every line follows
+    /// the margin rule of the oracle. Look entries up with [`InstrumentLeverage::find`].
+    pub leverages: &'a [InstrumentLeverage],
+    /// Collateral pool that backs every position and order of the query.
+    pub pool: CollateralPool,
 }
 
 /// Full-path margin requirement returned by [`MarginOracle::evaluate_margin`].

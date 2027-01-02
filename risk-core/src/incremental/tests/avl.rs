@@ -282,6 +282,8 @@ fn issue155_avl_tree_invariants_and_trending_anchor_stress() {
             index_price_ticks: 4_999_999,
             tick_size: 1,
             is_cancel: false,
+            reduce_only: false,
+            trigger: false,
         };
         assert_eq!(
             c.evaluate_cached(100_000_000, &cand, &ZeroFeeModel)
@@ -384,6 +386,8 @@ fn issue155_avl_tree_invariants_and_trending_anchor_stress() {
         index_price_ticks: 105,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     assert_eq!(
         q_cache

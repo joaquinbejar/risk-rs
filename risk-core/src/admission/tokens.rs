@@ -2,7 +2,9 @@
 
 #[cfg(doc)]
 use super::{AdmissionGate, AdmissionGateConfig};
-use crate::types::{AccountId, InstrumentId, NewOrderInput, OrderId, ScopeKey, SellFeeBound};
+use crate::types::{
+    AccountId, InstrumentId, NewOrderInput, OrderId, PoolId, ScopeKey, SellFeeBound,
+};
 
 /// Process-local, gate-bound recovery token returned by [`AdmissionHold::token`],
 /// [`AdmissionGate::rebind_token`], or [`AdmissionGate::rebind_replay_token`].
@@ -152,6 +154,8 @@ pub struct AdmissionHold {
     pub(super) buyback_reserved_cash: i128,
     pub(super) is_resize: bool,
     pub(super) replaces_order: Option<OrderId>,
+    pub(super) pool: PoolId,
+    pub(super) unvalued: bool,
 }
 
 impl AdmissionHold {
@@ -165,6 +169,12 @@ impl AdmissionHold {
     #[must_use]
     pub const fn instrument(&self) -> InstrumentId {
         self.instrument
+    }
+
+    /// Collateral pool charged by this hold.
+    #[must_use]
+    pub const fn pool(&self) -> PoolId {
+        self.pool
     }
 
     /// Reserved quote cash quanta covered by this hold.

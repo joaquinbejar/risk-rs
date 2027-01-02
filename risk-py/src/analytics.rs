@@ -14,7 +14,7 @@ use risk_analytics::{
 
 use crate::errors::analytics_error_to_py;
 
-fn extract_f64_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+pub(crate) fn extract_f64_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
     if obj.is_instance_of::<pyo3::types::PyString>() || obj.is_instance_of::<pyo3::types::PyBytes>()
     {
         return Err(PyTypeError::new_err(format!(
@@ -30,7 +30,7 @@ fn extract_f64_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
     Ok(out)
 }
 
-fn extract_returns_panel(
+pub(crate) fn extract_returns_panel(
     returns: &Bound<'_, PyAny>,
     t_obs: Option<usize>,
     n_assets: Option<usize>,
@@ -210,7 +210,7 @@ impl PyParametricVarReport {
 #[pyclass(name = "EmpiricalTailReport", module = "risk_rs._risk_rs", eq)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PyEmpiricalTailReport {
-    inner: EmpiricalTailReport,
+    pub(crate) inner: EmpiricalTailReport,
 }
 
 #[pymethods]
@@ -311,10 +311,28 @@ impl PyDrawdownMetrics {
     }
 }
 
-struct PyFullRevalCallback<'py> {
+pub(crate) struct PyFullRevalCallback<'py> {
     obj: Bound<'py, PyAny>,
     is_callable: bool,
     last_err: std::cell::RefCell<Option<PyErr>>,
+}
+
+impl<'py> PyFullRevalCallback<'py> {
+    pub(crate) fn new(pricer: &Bound<'py, PyAny>) -> Self {
+        Self {
+            is_callable: pricer.is_callable(),
+            obj: pricer.clone(),
+            last_err: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Returns the exception raised by the pricer, if any, in place of `result`.
+    pub(crate) fn finish<R>(&self, result: Result<R, RustAnalyticsError>) -> PyResult<R> {
+        match self.last_err.take() {
+            Some(err) => Err(err),
+            None => result.map_err(analytics_error_to_py),
+        }
+    }
 }
 
 impl FullRevalPricer for PyFullRevalCallback<'_> {
@@ -444,18 +462,9 @@ fn py_monte_carlo_var_es(
     let w = extract_f64_vec(weights, "weights")?;
     let cov_mat = cov.inner.clone();
     if let Some(p_obj) = pricer {
-        let cb = PyFullRevalCallback {
-            is_callable: p_obj.is_callable(),
-            obj: p_obj.clone(),
-            last_err: std::cell::RefCell::new(None),
-        };
+        let cb = PyFullRevalCallback::new(p_obj);
         let res = monte_carlo_var_es(&means, &cov_mat, &w, num_paths, alpha, seed, Some(&cb));
-        if let Ok(mut slot) = cb.last_err.try_borrow_mut()
-            && let Some(err) = slot.take()
-        {
-            return Err(err);
-        }
-        let report = res.map_err(analytics_error_to_py)?;
+        let report = cb.finish(res)?;
         Ok(PyEmpiricalTailReport { inner: report })
     } else {
         let report = py

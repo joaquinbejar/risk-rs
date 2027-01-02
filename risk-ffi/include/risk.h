@@ -10,17 +10,17 @@
 #include <stdbool.h>
 
 /*
- C ABI major version (`0` for pre-1.0 ABI `0.1`).
+ C ABI major version (`0` for pre-1.0 ABI `0.2`).
  */
 #define RISK_ABI_MAJOR 0
 
 /*
- C ABI minor version (`1` for pre-1.0 ABI `0.1`).
+ C ABI minor version (`2` for pre-1.0 ABI `0.2`).
  */
-#define RISK_ABI_MINOR 1
+#define RISK_ABI_MINOR 2
 
 /*
- C ABI patch version (`0` for `0.1.0`).
+ C ABI patch version (`0` for `0.2.0`).
  */
 #define RISK_ABI_PATCH 0
 
@@ -28,6 +28,21 @@
  Maximum number of actions emitted by a single `risk_monitor_*` call.
  */
 #define RISK_MONITOR_MAX_ACTIONS 3
+
+/*
+ Largest number of entries in one `risk_action_quota_*` batch.
+ */
+#define RISK_ACTION_QUOTA_MAX_BATCH 64
+
+/*
+ Opaque handle wrapping an [`ActionQuota`].
+ */
+typedef struct risk_action_quota_t risk_action_quota_t;
+
+/*
+ Opaque handle wrapping an [`AdlMonitor`].
+ */
+typedef struct risk_adl_monitor_t risk_adl_monitor_t;
 
 /*
  Opaque handle wrapping an [`AdmissionGate`] with a fixed-capacity hold table and reusable scratch buffers.
@@ -101,7 +116,7 @@ typedef struct risk_abi_version_t {
      */
     uint32_t patch;
     /*
-     Reserved capability bitmask (`0` in ABI `0.1`).
+     Reserved capability bitmask (`0` in ABI `0.2`).
      */
     uint32_t feature_flags;
 } risk_abi_version_t;
@@ -228,6 +243,34 @@ typedef struct risk_linear_tier_t {
 } risk_linear_tier_t;
 
 /*
+ Fixed-layout array element representing one progressive margin tier with exact rates.
+
+ Each rate is a fraction with `0 < num <= den`; it does not need to be in lowest terms.
+ */
+typedef struct risk_rational_tier_t {
+    /*
+     Lower notional bound in cash quanta (`tiers[0].floor_notional` must be `0`).
+     */
+    struct risk_u128_t floor_notional;
+    /*
+     Numerator of the initial margin rate.
+     */
+    uint64_t im_num;
+    /*
+     Denominator of the initial margin rate.
+     */
+    uint64_t im_den;
+    /*
+     Numerator of the maintenance margin rate.
+     */
+    uint64_t mm_num;
+    /*
+     Denominator of the maintenance margin rate.
+     */
+    uint64_t mm_den;
+} risk_rational_tier_t;
+
+/*
  Hierarchical scope kind discriminant.
  */
 typedef uint32_t risk_scope_kind_t;
@@ -319,7 +362,104 @@ typedef struct risk_scope_aggregate_thresholds_t {
      Maximum absolute net notional across all positions in this scope.
      */
     struct risk_u128_t max_net_notional;
+    /*
+     `1` if the `open_order_limit` group is set.
+     */
+    uint8_t has_open_order_limit;
+    /*
+     `1` if `protective_order_threshold` is set (requires `has_open_order_limit`).
+     */
+    uint8_t has_protective_order_threshold;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad2[2];
+    /*
+     Open order limit, usually from `risk_open_order_limit_at`.
+     */
+    uint32_t open_order_limit;
+    /*
+     Number of open orders from which reduce-only and trigger orders are rejected.
+     */
+    uint32_t protective_order_threshold;
+    /*
+     Slots kept free for reduce-only and trigger orders (`0` turns this off).
+     */
+    uint32_t reserved_protective_slots;
 } risk_scope_aggregate_thresholds_t;
+
+/*
+ Limits on the oracle and mark prices inside `risk_scope_limits_t`.
+
+ Bands are in basis points (`< 10_000`). The adverse side is a buy above the reference or a
+ sell below it; the passive side is the opposite. A zeroed struct sets no limit.
+ */
+typedef struct risk_reference_price_limits_t {
+    /*
+     `1` if `oracle_adverse_bps` is set.
+     */
+    uint8_t has_oracle_adverse_bps;
+    /*
+     `1` if `oracle_passive_bps` is set.
+     */
+    uint8_t has_oracle_passive_bps;
+    /*
+     `1` if `mark_adverse_bps` is set.
+     */
+    uint8_t has_mark_adverse_bps;
+    /*
+     `1` if `mark_passive_bps` is set.
+     */
+    uint8_t has_mark_passive_bps;
+    /*
+     `1` if `mark_oracle_band_bps` is set.
+     */
+    uint8_t has_mark_oracle_band_bps;
+    /*
+     `1` if `max_oracle_age_ns` is set.
+     */
+    uint8_t has_max_oracle_age_ns;
+    /*
+     `1` if `max_mark_age_ns` is set.
+     */
+    uint8_t has_max_mark_age_ns;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad;
+    /*
+     Order against oracle, adverse side.
+     */
+    uint32_t oracle_adverse_bps;
+    /*
+     Order against oracle, passive side.
+     */
+    uint32_t oracle_passive_bps;
+    /*
+     Order against mark, adverse side.
+     */
+    uint32_t mark_adverse_bps;
+    /*
+     Order against mark, passive side.
+     */
+    uint32_t mark_passive_bps;
+    /*
+     Mark against oracle, measured on the oracle price.
+     */
+    uint32_t mark_oracle_band_bps;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad2;
+    /*
+     Maximum age of the oracle price in nanoseconds.
+     */
+    uint64_t max_oracle_age_ns;
+    /*
+     Maximum age of the mark price in nanoseconds.
+     */
+    uint64_t max_mark_age_ns;
+} risk_reference_price_limits_t;
 
 /*
  Per-scope limits assignable to any level of `HierarchicalGate` or `AdmissionGate`.
@@ -397,6 +537,10 @@ typedef struct risk_scope_limits_t {
      Scope-aggregated thresholds.
      */
     struct risk_scope_aggregate_thresholds_t aggregates;
+    /*
+     Separate limits against the oracle and mark prices.
+     */
+    struct risk_reference_price_limits_t reference_prices;
 } risk_scope_limits_t;
 
 /*
@@ -464,9 +608,17 @@ typedef struct risk_new_order_input_t {
      */
     uint8_t is_cancel;
     /*
+     `1` if the order carries the reduce-only flag of the venue.
+     */
+    uint8_t reduce_only;
+    /*
+     `1` if the order is a trigger (stop or take profit) order.
+     */
+    uint8_t trigger;
+    /*
      Explicit zero padding.
      */
-    uint8_t _pad[3];
+    uint8_t _pad;
     /*
      Target instrument identifier.
      */
@@ -556,6 +708,32 @@ typedef struct risk_position_entry_t {
 } risk_position_entry_t;
 
 /*
+ Fixed-layout array element: balance and position of an instrument in an isolated margin mode.
+ */
+typedef struct risk_isolated_margin_t {
+    /*
+     Instrument identifier.
+     */
+    uint64_t instrument_id;
+    /*
+     `1` if `position` is present, `0` without an open position.
+     */
+    uint8_t has_position;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[7];
+    /*
+     Assigned margin plus unrealized profit and loss, in cash quanta of the pool.
+     */
+    struct risk_i128_t collateral_quanta;
+    /*
+     Open position on `instrument_id`.
+     */
+    struct risk_position_entry_t position;
+} risk_isolated_margin_t;
+
+/*
  Host account exposure snapshot passed to `risk_admission_gate_*`.
  */
 typedef struct risk_account_snapshot_t {
@@ -595,6 +773,21 @@ typedef struct risk_account_snapshot_t {
      Number of elements in `positions`.
      */
     uintptr_t positions_len;
+    /*
+     Collateral pool of these figures and positions (`0` is the default pool). An order on an
+     instrument of another pool is rejected.
+     */
+    uint64_t pool_id;
+    /*
+     Instruments in an isolated margin mode (may be `NULL` iff `isolated_len == 0`). The
+     figures and `positions` above must not include them. Without the row of an isolated
+     instrument, its orders are rejected.
+     */
+    const struct risk_isolated_margin_t *isolated;
+    /*
+     Number of elements in `isolated`.
+     */
+    uintptr_t isolated_len;
 } risk_account_snapshot_t;
 
 /*
@@ -687,6 +880,28 @@ typedef struct risk_fee_model_config_t {
 } risk_fee_model_config_t;
 
 /*
+ Price with its own timestamp, optional inside `risk_reference_quote_t`.
+ */
+typedef struct risk_timed_price_t {
+    /*
+     `1` if the price is present. `0` means no price, and the other fields are ignored.
+     */
+    uint8_t is_present;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[7];
+    /*
+     Time of the price in nanoseconds.
+     */
+    uint64_t timestamp_ns;
+    /*
+     Price in ticks.
+     */
+    struct risk_u128_t price_ticks;
+} risk_timed_price_t;
+
+/*
  Freshness-tagged market reference quote.
  */
 typedef struct risk_reference_quote_t {
@@ -727,13 +942,21 @@ typedef struct risk_reference_quote_t {
      */
     struct risk_u128_t best_ask_ticks;
     /*
-     Quote timestamp in nanoseconds.
+     Timestamp in nanoseconds of the index, mark, bid, and ask fields above.
      */
     uint64_t timestamp_ns;
+    /*
+     Oracle price with its own timestamp, used only by `reference_prices` limits.
+     */
+    struct risk_timed_price_t oracle_price;
+    /*
+     Mark price with its own timestamp, used only by `reference_prices` limits.
+     */
+    struct risk_timed_price_t mark_price;
 } risk_reference_quote_t;
 
 /*
- Domain rejection reason (`0 = NONE`, `1..=26` mapping 1:1 to `RejectReason`).
+ Domain rejection reason (`0 = NONE`, any other value maps 1:1 to `RejectReason`).
  */
 typedef uint32_t risk_reject_reason_t;
 
@@ -839,6 +1062,18 @@ typedef struct risk_order_shape_t {
      Limit price in ticks.
      */
     struct risk_u128_t limit_price_ticks;
+    /*
+     `1` if the order carries the reduce-only flag of the venue.
+     */
+    uint8_t reduce_only;
+    /*
+     `1` if the order is a trigger (stop or take profit) order.
+     */
+    uint8_t trigger;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[6];
 } risk_order_shape_t;
 
 /*
@@ -948,6 +1183,265 @@ typedef struct risk_verdict_t {
      */
     risk_reject_reason_t reject_reason;
 } risk_verdict_t;
+
+/*
+ Margin mode of an account on an instrument.
+ */
+typedef uint32_t risk_margin_mode_t;
+
+/*
+ Fixed-layout array element: an instrument in an isolated margin mode.
+ */
+typedef struct risk_account_margin_mode_t {
+    /*
+     Account identifier.
+     */
+    uint64_t account_id;
+    /*
+     Instrument identifier.
+     */
+    uint64_t instrument_id;
+    /*
+     `RISK_MARGIN_MODE_*`.
+     */
+    risk_margin_mode_t mode;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+} risk_account_margin_mode_t;
+
+/*
+ What backs a position: `RISK_MARGIN_BUCKET_*`.
+ */
+typedef uint32_t risk_margin_bucket_t;
+
+/*
+ Fixed-layout array element: collateral and margin of one bucket, in cash quanta of its pool.
+ */
+typedef struct risk_bucket_margin_t {
+    /*
+     `RISK_MARGIN_BUCKET_*`.
+     */
+    risk_margin_bucket_t kind;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Pool or instrument identifier, according to `kind`.
+     */
+    uint64_t id;
+    /*
+     Pool of the bucket.
+     */
+    uint64_t pool_id;
+    /*
+     Collateral from the host.
+     */
+    struct risk_i128_t collateral_quanta;
+    /*
+     For a pool, spot reservations plus what the orders of its isolated positions take from
+     it. For an isolated position, the part that its own orders take from the pool.
+     */
+    struct risk_i128_t reserved_quanta;
+    /*
+     Collateral available for more exposure, negative when it is short: for a pool, what is
+     left after `reserved_quanta` and the requirement with orders; for an isolated position,
+     what is left after the initial margin of the position.
+     */
+    struct risk_i128_t free_quanta;
+    /*
+     Initial margin of the positions.
+     */
+    struct risk_i128_t initial_margin_positions_only;
+    /*
+     Maintenance margin.
+     */
+    struct risk_i128_t maintenance_margin;
+    /*
+     Initial margin with the orders and their adverse loss.
+     */
+    struct risk_i128_t required_with_orders;
+} risk_bucket_margin_t;
+
+/*
+ A fill on an isolated instrument, with the host figures from just before it.
+ */
+typedef struct risk_isolated_fill_t {
+    /*
+     Caller-populated `sizeof(risk_isolated_fill_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Side of the fill (`RISK_SIDE_*`).
+     */
+    risk_side_t side;
+    /*
+     Instrument identifier.
+     */
+    uint64_t instrument_id;
+    /*
+     Filled lots (`> 0`).
+     */
+    uint64_t qty_lots;
+    /*
+     Signed position in lots before the fill.
+     */
+    int64_t position_lots;
+    /*
+     Fill price in ticks.
+     */
+    struct risk_u128_t price_ticks;
+    /*
+     Mark price in ticks.
+     */
+    struct risk_u128_t mark_price_ticks;
+    /*
+     Lot size (`>= 1`).
+     */
+    struct risk_u128_t lot_size;
+    /*
+     Contract numerator (`>= 1`).
+     */
+    struct risk_u128_t contract_num;
+    /*
+     Contract denominator (`>= 1`).
+     */
+    struct risk_u128_t contract_den;
+    /*
+     Margin assigned before the fill, without unrealized profit and loss.
+     */
+    struct risk_i128_t margin_quanta;
+    /*
+     Profit or loss that the fill realizes; zero when it closes nothing.
+     */
+    struct risk_i128_t realized_pnl_quanta;
+    /*
+     Fee of the fill; negative for a rebate.
+     */
+    struct risk_i128_t fee_quanta;
+} risk_isolated_fill_t;
+
+/*
+ Transfers that a fill causes between an isolated position and its pool.
+ */
+typedef struct risk_isolated_settlement_t {
+    /*
+     Caller-populated `sizeof(risk_isolated_settlement_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Lots that the fill closed.
+     */
+    uint64_t closed_lots;
+    /*
+     Lots that the fill opened.
+     */
+    uint64_t opened_lots;
+    /*
+     Amount that leaves the pool.
+     */
+    struct risk_i128_t from_pool_quanta;
+    /*
+     Amount that returns to the pool.
+     */
+    struct risk_i128_t to_pool_quanta;
+    /*
+     Margin assigned after the fill, without unrealized profit and loss.
+     */
+    struct risk_i128_t margin_quanta;
+    /*
+     Loss beyond the margin of a position closed in full. It is never charged to the pool.
+     */
+    struct risk_i128_t shortfall_quanta;
+} risk_isolated_settlement_t;
+
+/*
+ Leverage as an exact fraction `num / den` of at least `1`, so `2.5` is `5 / 2`.
+ */
+typedef struct risk_leverage_t {
+    /*
+     Numerator.
+     */
+    uint64_t num;
+    /*
+     Denominator.
+     */
+    uint64_t den;
+} risk_leverage_t;
+
+/*
+ Leverage that one account chose for one instrument.
+ */
+typedef struct risk_account_leverage_t {
+    /*
+     Account that chose the leverage.
+     */
+    uint64_t account_id;
+    /*
+     Instrument it applies to.
+     */
+    uint64_t instrument_id;
+    /*
+     Chosen leverage.
+     */
+    struct risk_leverage_t leverage;
+} risk_account_leverage_t;
+
+/*
+ Bit of one reduce-only cause, or the OR of several (`uint32_t`).
+ */
+typedef uint32_t risk_reduce_only_cause_t;
+
+/*
+ Fixed-layout array element: position of one account on the instrument of
+ `risk_admission_gate_change_instrument_pool` or `risk_admission_gate_exposure_adding_orders`.
+ */
+typedef struct risk_account_position_t {
+    /*
+     Account identifier.
+     */
+    uint64_t account_id;
+    /*
+     Signed position in lots.
+     */
+    int64_t position_lots;
+} risk_account_position_t;
+
+/*
+ Resting order that adds exposure.
+ */
+typedef struct risk_exposure_adding_order_t {
+    /*
+     Order ID.
+     */
+    uint64_t order_id;
+    /*
+     Account that owns the order.
+     */
+    uint64_t account_id;
+    /*
+     Lots still open.
+     */
+    uint64_t remaining_lots;
+    /*
+     Order side.
+     */
+    risk_side_t side;
+    /*
+     `1` when a cancel was already sent and is not confirmed yet.
+     */
+    uint8_t pending_cancel;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[3];
+} risk_exposure_adding_order_t;
 
 /*
  Closed machine-readable alert code enum for `RiskAction::EmitAlert`.
@@ -1081,6 +1575,82 @@ typedef struct risk_monitor_actions_t {
      */
     struct risk_action_t actions[RISK_MONITOR_MAX_ACTIONS];
 } risk_monitor_actions_t;
+
+/*
+ Unit of the open interest figures of an instrument.
+ */
+typedef uint32_t risk_open_interest_unit_t;
+
+/*
+ Figure that bounds the orders of an instrument.
+ */
+typedef uint32_t risk_open_interest_source_t;
+
+/*
+ Open interest limit configuration of an instrument.
+ */
+typedef struct risk_open_interest_config_t {
+    /*
+     Caller-populated `sizeof(risk_open_interest_config_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Unit of every figure supplied for the instrument.
+     */
+    risk_open_interest_unit_t unit;
+    /*
+     Which figure applies.
+     */
+    risk_open_interest_source_t source;
+    /*
+     Explicit padding (must be zero).
+     */
+    uint32_t _pad;
+    /*
+     Maximum age of the data in nanoseconds.
+     */
+    uint64_t max_data_age_ns;
+} risk_open_interest_config_t;
+
+/*
+ Estimated capacity in use, in lots.
+ */
+typedef struct risk_open_interest_usage_t {
+    /*
+     Lots that live orders and unsettled holds would open.
+     */
+    struct risk_u128_t resting_lots;
+    /*
+     Lots opened by fills that the data of the host does not include yet.
+     */
+    struct risk_u128_t unconfirmed_fill_lots;
+} risk_open_interest_usage_t;
+
+/*
+ Collateral pool registered with `risk_admission_gate_register_pool`.
+ */
+typedef struct risk_collateral_pool_t {
+    /*
+     Caller-populated `sizeof(risk_collateral_pool_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Pool identifier (not `0`, the default pool).
+     */
+    uint64_t pool_id;
+    /*
+     Collateral asset of the pool.
+     */
+    uint64_t asset_id;
+    /*
+     Cash quantum of the pool (`>= 1`).
+     */
+    struct risk_u128_t cash_quantum;
+} risk_collateral_pool_t;
 
 /*
  Per-instrument limits for `risk_pre_trade_gate_t`.
@@ -1231,6 +1801,330 @@ typedef struct risk_dense_scenario_config_t {
 } risk_dense_scenario_config_t;
 
 /*
+ Parameters of a `risk_action_quota_t`.
+ */
+typedef struct risk_action_quota_config_t {
+    /*
+     Caller-populated `sizeof(risk_action_quota_config_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Multiplicative term of the cancel ceiling (`>= 1`).
+     */
+    uint32_t cancel_multiplier;
+    /*
+     Actions available before any traded volume.
+     */
+    uint64_t initial_allowance;
+    /*
+     Actions earned for every `credit_notional` traded.
+     */
+    uint64_t credit_actions;
+    /*
+     Traded notional that earns `credit_actions` (`>= 1`).
+     */
+    struct risk_u128_t credit_notional;
+    /*
+     Additive term of the cancel ceiling.
+     */
+    uint64_t cancel_extra;
+    /*
+     Actions of the limit that ordinary orders cannot use.
+     */
+    uint64_t reserve;
+    /*
+     Actions sent this long before a report are treated as not included in it.
+     */
+    uint64_t report_lag_ns;
+    /*
+     Interval of the recovery with time (used when `has_recovery_interval_ns == 1`).
+     */
+    uint64_t recovery_interval_ns;
+    /*
+     `1` if `recovery_interval_ns` is set.
+     */
+    uint8_t has_recovery_interval_ns;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[7];
+} risk_action_quota_config_t;
+
+/*
+ Class of an action (`RISK_QUOTA_CLASS_*`).
+ */
+typedef uint32_t risk_quota_class_t;
+
+/*
+ One entry of a batch: `weight` actions of the same class.
+ */
+typedef struct risk_quota_action_t {
+    /*
+     Class of the actions (`RISK_QUOTA_CLASS_*`).
+     */
+    risk_quota_class_t class_;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Number of actions that the venue counts (`>= 1`).
+     */
+    uint64_t weight;
+} risk_quota_action_t;
+
+/*
+ Meaning of `risk_action_quota_report_t.credit` (`RISK_QUOTA_CREDIT_*`).
+ */
+typedef uint32_t risk_quota_credit_kind_t;
+
+/*
+ Usage of the quota as reported by the venue.
+ */
+typedef struct risk_action_quota_report_t {
+    /*
+     Caller-populated `sizeof(risk_action_quota_report_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Meaning of `credit` (`RISK_QUOTA_CREDIT_*`).
+     */
+    risk_quota_credit_kind_t credit_kind;
+    /*
+     Time at which the host received the report.
+     */
+    uint64_t timestamp_ns;
+    /*
+     Cumulative number of actions used, from every session.
+     */
+    uint64_t used;
+    /*
+     Traded notional or limit, according to `credit_kind`.
+     */
+    struct risk_u128_t credit;
+} risk_action_quota_report_t;
+
+/*
+ Snapshot of a `risk_action_quota_t`.
+ */
+typedef struct risk_action_quota_status_t {
+    /*
+     Caller-populated `sizeof(risk_action_quota_status_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     `1` if `recovery_at_ns` is set.
+     */
+    uint8_t has_recovery_at_ns;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[3];
+    /*
+     Actions used.
+     */
+    uint64_t used;
+    /*
+     Current limit, without the extra room for cancels.
+     */
+    uint64_t limit;
+    /*
+     Ordinary orders left.
+     */
+    uint64_t remaining_ordinary;
+    /*
+     Orders that only reduce risk left.
+     */
+    uint64_t remaining_risk_reducing;
+    /*
+     Cancels left.
+     */
+    uint64_t remaining_cancel;
+    /*
+     Earliest time for an action above the ceiling, when recovery is configured.
+     */
+    uint64_t recovery_at_ns;
+} risk_action_quota_status_t;
+
+/*
+ Formula of the indicator (`RISK_ADL_FORMULA_*`).
+ */
+typedef uint32_t risk_adl_formula_t;
+
+/*
+ Kind of result of the indicator (`RISK_ADL_*`).
+ */
+typedef uint32_t risk_adl_indicator_kind_t;
+
+/*
+ Fixed-layout result of the indicator.
+
+ With `RISK_ADL_INDEX` the exact index is
+ `(price_num / price_den) * (leverage_num / leverage_den)`, each factor in lowest terms. With
+ any other kind the four fields are zero.
+ */
+typedef struct risk_adl_indicator_t {
+    /*
+     Kind of result (`RISK_ADL_*`).
+     */
+    risk_adl_indicator_kind_t kind;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Numerator of the price factor.
+     */
+    struct risk_u128_t price_num;
+    /*
+     Denominator of the price factor.
+     */
+    struct risk_u128_t price_den;
+    /*
+     Numerator of the notional over the account value.
+     */
+    struct risk_u128_t leverage_num;
+    /*
+     Denominator of the notional over the account value.
+     */
+    struct risk_u128_t leverage_den;
+} risk_adl_indicator_t;
+
+/*
+ Thresholds of an alert: raised when `index >= raise`, re-armed when `index <= clear`.
+
+ Both are fractions with a positive denominator, and `clear` must be below `raise`.
+ */
+typedef struct risk_adl_thresholds_t {
+    /*
+     Numerator of the threshold that raises the alert.
+     */
+    uint64_t raise_num;
+    /*
+     Denominator of the threshold that raises the alert.
+     */
+    uint64_t raise_den;
+    /*
+     Numerator of the threshold that re-arms the alert.
+     */
+    uint64_t clear_num;
+    /*
+     Denominator of the threshold that re-arms the alert.
+     */
+    uint64_t clear_den;
+} risk_adl_thresholds_t;
+
+/*
+ Parameters of a `risk_adl_monitor_t`.
+ */
+typedef struct risk_adl_monitor_config_t {
+    /*
+     Caller-populated `sizeof(risk_adl_monitor_config_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Formula of the indicator (`RISK_ADL_FORMULA_*`).
+     */
+    risk_adl_formula_t formula;
+    /*
+     Thresholds of every position without its own.
+     */
+    struct risk_adl_thresholds_t thresholds;
+    /*
+     Largest number of alerts raised at the same time (`>= 1`). The number of open positions is
+     always enough.
+     */
+    uint32_t max_raised;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+} risk_adl_monitor_config_t;
+
+/*
+ One position next to the equity that backs it.
+ */
+typedef struct risk_adl_exposure_t {
+    /*
+     Caller-populated `sizeof(risk_adl_exposure_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Account of the position.
+     */
+    uint64_t account_id;
+    /*
+     Collateral pool of the instrument (`0` is the default pool).
+     */
+    uint64_t pool_id;
+    /*
+     The position, with zero lots once it is closed. `basis_quanta` must be the entry notional
+     without fees, funding, or realized profit.
+     */
+    struct risk_position_entry_t position;
+    /*
+     Equity of the pool in cross margin, or of the position when it is isolated.
+     */
+    struct risk_i128_t account_value_quanta;
+} risk_adl_exposure_t;
+
+/*
+ Result of one observation.
+ */
+typedef struct risk_adl_update_t {
+    /*
+     Caller-populated `sizeof(risk_adl_update_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     `1` if the alert of the position is raised after the observation.
+     */
+    uint8_t raised;
+    /*
+     `1` only in the observation that raises the alert: the host must report it now.
+     */
+    uint8_t alert;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[2];
+    /*
+     Indicator of the position.
+     */
+    struct risk_adl_indicator_t indicator;
+} risk_adl_update_t;
+
+/*
+ Fixed-layout element: a position whose alert is raised.
+ */
+typedef struct risk_adl_raised_position_t {
+    /*
+     Account of the position.
+     */
+    uint64_t account_id;
+    /*
+     Collateral pool of the instrument.
+     */
+    uint64_t pool_id;
+    /*
+     Instrument of the position.
+     */
+    uint64_t instrument_id;
+    /*
+     `RISK_SIDE_BUY` for a long and `RISK_SIDE_SELL` for a short.
+     */
+    risk_side_t side;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+} risk_adl_raised_position_t;
+
+/*
  Operation succeeded.
  */
 #define RISK_STATUS_OK 0
@@ -1324,6 +2218,71 @@ typedef struct risk_dense_scenario_config_t {
  Rust panic caught at FFI boundary during this call (handle is now poisoned).
  */
 #define RISK_STATUS_INTERNAL_PANIC -99
+
+/*
+ `MarginMode::Cross`.
+ */
+#define RISK_MARGIN_MODE_CROSS 0
+
+/*
+ `MarginMode::Isolated`.
+ */
+#define RISK_MARGIN_MODE_ISOLATED 1
+
+/*
+ `MarginMode::IsolatedNoWithdrawal`.
+ */
+#define RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL 2
+
+/*
+ Cross margin of a collateral pool; the identifier is the pool.
+ */
+#define RISK_MARGIN_BUCKET_POOL 0
+
+/*
+ Own collateral of an isolated position; the identifier is the instrument.
+ */
+#define RISK_MARGIN_BUCKET_ISOLATED 1
+
+/*
+ The trading session of the market is closed (`ReduceOnlyCause::SessionClosed`).
+ */
+#define RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED 1
+
+/*
+ The venue announced a restriction (`ReduceOnlyCause::VenueNotice`).
+ */
+#define RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE 2
+
+/*
+ The market rules have expired (`ReduceOnlyCause::RulesExpired`, read only).
+ */
+#define RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED 4
+
+/*
+ Any other cause owned by the host (`ReduceOnlyCause::HostDefined`).
+ */
+#define RISK_REDUCE_ONLY_CAUSE_HOST_DEFINED 8
+
+/*
+ Integer lots (`OpenInterestUnit::Lots`).
+ */
+#define RISK_OPEN_INTEREST_UNIT_LOTS 0
+
+/*
+ Notional in quote quanta (`OpenInterestUnit::Notional`).
+ */
+#define RISK_OPEN_INTEREST_UNIT_NOTIONAL 1
+
+/*
+ Open interest and cap of the market (`OpenInterestSource::ConservativeEstimate`).
+ */
+#define RISK_OPEN_INTEREST_SOURCE_CONSERVATIVE_ESTIMATE 0
+
+/*
+ Capacity of the account (`OpenInterestSource::AccountCapacity`).
+ */
+#define RISK_OPEN_INTEREST_SOURCE_ACCOUNT_CAPACITY 1
 
 /*
  Buy order (`Side::Buy`).
@@ -1685,12 +2644,214 @@ typedef struct risk_dense_scenario_config_t {
  */
 #define RISK_REJECT_INSTRUMENT_RESTRICTED 26
 
+/*
+ `RejectReason::LeverageAboveMaximum`.
+ */
+#define RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM 27
+
+/*
+ `RejectReason::InstrumentPoolUnassigned`.
+ */
+#define RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED 29
+
+/*
+ `RejectReason::PoolValuationMissing`.
+ */
+#define RISK_REJECT_POOL_VALUATION_MISSING 30
+
+/*
+ `RejectReason::CollateralPoolMismatch`.
+ */
+#define RISK_REJECT_COLLATERAL_POOL_MISMATCH 31
+
+/*
+ `RejectReason::ActionQuotaExceeded`.
+ */
+#define RISK_REJECT_ACTION_QUOTA_EXCEEDED 35
+
+/*
+ `RejectReason::OpenOrderLimitExceeded`.
+ */
+#define RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED 36
+
+/*
+ `RejectReason::ProtectiveOrderLimitExceeded`.
+ */
+#define RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED 37
+
+/*
+ `RejectReason::OraclePriceMissing`.
+ */
+#define RISK_REJECT_ORACLE_PRICE_MISSING 38
+
+/*
+ `RejectReason::MarkPriceMissing`.
+ */
+#define RISK_REJECT_MARK_PRICE_MISSING 39
+
+/*
+ `RejectReason::LookAheadOraclePrice`.
+ */
+#define RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE 40
+
+/*
+ `RejectReason::LookAheadMarkPrice`.
+ */
+#define RISK_REJECT_LOOK_AHEAD_MARK_PRICE 41
+
+/*
+ `RejectReason::StaleOraclePrice`.
+ */
+#define RISK_REJECT_STALE_ORACLE_PRICE 42
+
+/*
+ `RejectReason::StaleMarkPrice`.
+ */
+#define RISK_REJECT_STALE_MARK_PRICE 43
+
+/*
+ `RejectReason::MarkOracleBandExceeded`.
+ */
+#define RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED 44
+
+/*
+ `RejectReason::OracleBandExceeded`.
+ */
+#define RISK_REJECT_ORACLE_BAND_EXCEEDED 45
+
+/*
+ `RejectReason::MarkBandExceeded`.
+ */
+#define RISK_REJECT_MARK_BAND_EXCEEDED 46
+
+/*
+ `RejectReason::ReduceOnlySessionClosed`.
+ */
+#define RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED 48
+
+/*
+ `RejectReason::ReduceOnlyVenueNotice`.
+ */
+#define RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE 49
+
+/*
+ `RejectReason::ReduceOnlyRulesExpired`.
+ */
+#define RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED 50
+
+/*
+ `RejectReason::ReduceOnlyHostDefined`.
+ */
+#define RISK_REJECT_REDUCE_ONLY_HOST_DEFINED 51
+
+/*
+ `RejectReason::OpenInterestCapExceeded`.
+ */
+#define RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED 54
+
+/*
+ `RejectReason::OpenInterestDataUnavailable`.
+ */
+#define RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE 55
+
+/*
+ `RejectReason::OpenInterestDataFromFuture`.
+ */
+#define RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE 56
+
+/*
+ `RejectReason::MarginModeInUse`.
+ */
+#define RISK_REJECT_MARGIN_MODE_IN_USE 57
+
+/*
+ `RejectReason::MarginModeUnsupported`.
+ */
+#define RISK_REJECT_MARGIN_MODE_UNSUPPORTED 58
+
+/*
+ `RejectReason::IsolatedWithdrawalNotAllowed`.
+ */
+#define RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED 59
+
+/*
+ `RejectReason::IsolatedMarginInsufficient`.
+ */
+#define RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT 60
+
+/*
+ Order that can add risk (`QuotaActionClass::Ordinary`).
+ */
+#define RISK_QUOTA_CLASS_ORDINARY 0
+
+/*
+ Order that only reduces risk (`QuotaActionClass::RiskReducing`).
+ */
+#define RISK_QUOTA_CLASS_RISK_REDUCING 1
+
+/*
+ Cancel (`QuotaActionClass::Cancel`).
+ */
+#define RISK_QUOTA_CLASS_CANCEL 2
+
+/*
+ `credit` is the cumulative traded notional.
+ */
+#define RISK_QUOTA_CREDIT_TRADED_NOTIONAL 0
+
+/*
+ `credit` is the limit itself (it must fit in 64 bits).
+ */
+#define RISK_QUOTA_CREDIT_LIMIT 1
+
+/*
+ `(mark_price / entry_price) * (notional / account_value)`, for long positions only: the index
+ that a venue publishes. A short gives `RISK_ADL_NOT_DEFINED`.
+ */
+#define RISK_ADL_FORMULA_MARK_TO_ENTRY 0
+
+/*
+ `(unrealized_profit / entry_notional) * (notional / account_value)`, for both sides. It is not
+ official and no venue has confirmed it.
+ */
+#define RISK_ADL_FORMULA_PROFIT_TO_ENTRY 1
+
+/*
+ There is no position.
+ */
+#define RISK_ADL_FLAT 0
+
+/*
+ The basis is zero, so there is no entry price.
+ */
+#define RISK_ADL_ZERO_ENTRY_PRICE 1
+
+/*
+ The chosen formula does not cover the side of the position.
+ */
+#define RISK_ADL_NOT_DEFINED 2
+
+/*
+ The position has no profit at the mark price.
+ */
+#define RISK_ADL_NOT_IN_PROFIT 3
+
+/*
+ The account value is zero or negative.
+ */
+#define RISK_ADL_NON_POSITIVE_ACCOUNT_VALUE 4
+
+/*
+ There is an exact index.
+ */
+#define RISK_ADL_INDEX 5
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
 
 /*
- Returns the C ABI version descriptor (`0.1.0`, `feature_flags = 0`).
+ Returns the C ABI version descriptor (`0.2.0`, `feature_flags = 0`).
  */
 struct risk_abi_version_t risk_abi_version(void);
 
@@ -1714,6 +2875,37 @@ risk_status_t risk_admission_gate_create(const struct risk_admission_gate_config
                                          uintptr_t tiers_len,
                                          struct risk_admission_gate_t **out_gate,
                                          struct risk_privileged_cap_t **out_priv_cap);
+
+/*
+ Creates a gate like [`risk_admission_gate_create`], from tiers with exact fractional rates
+ such as `1/15` and `1/30`.
+
+ Returns `RISK_STATUS_INVALID_CONFIG` if a rate is outside `(0, 1]`, if a tier invariant fails,
+ or if the common denominator of the rates exceeds `10^12`.
+
+ # Safety
+ Same contract as [`risk_admission_gate_create`].
+ */
+risk_status_t risk_admission_gate_create_rational(const struct risk_admission_gate_config_t *cfg,
+                                                  const struct risk_rational_tier_t *tiers,
+                                                  uintptr_t tiers_len,
+                                                  struct risk_admission_gate_t **out_gate,
+                                                  struct risk_privileged_cap_t **out_priv_cap);
+
+/*
+ Fills `out` with the exact rates of a tier defined by a maximum leverage
+ (`leverage_num / leverage_den`, at least `1`) and the fraction of the initial rate required as
+ maintenance. Leverage `15/1` and fraction `1/2` give `1/15` and `1/30`.
+
+ # Safety
+ `out` must be valid for writes when non-null.
+ */
+risk_status_t risk_rational_tier_from_leverage(struct risk_u128_t floor_notional,
+                                               uint64_t leverage_num,
+                                               uint64_t leverage_den,
+                                               uint64_t maintenance_fraction_num,
+                                               uint64_t maintenance_fraction_den,
+                                               struct risk_rational_tier_t *out);
 
 /*
  Destroys a [`risk_admission_gate_t`] handle.
@@ -2067,6 +3259,258 @@ risk_status_t risk_hierarchical_gate_config_epoch(const struct risk_hierarchical
                                                   uint64_t *out_epoch);
 
 /*
+ Changes the margin mode of `account_id` on `instrument_id` (`RISK_MARGIN_MODE_*`).
+
+ A position, an isolated balance, a live order, a cancel not yet confirmed, a hold or a
+ replacement in progress gives `RISK_REJECT_MARGIN_MODE_IN_USE`. An instrument that is already
+ isolated needs its row in `account_snapshot->isolated`. Assign the pool of the instrument
+ first, and do not leave a position out of the snapshot.
+
+ # Safety
+ `gate`, `account_snapshot` and `out_verdict` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_set_margin_mode(struct risk_admission_gate_t *gate,
+                                                  uint64_t account_id,
+                                                  uint64_t instrument_id,
+                                                  risk_margin_mode_t mode,
+                                                  const struct risk_account_snapshot_t *account_snapshot,
+                                                  struct risk_verdict_t *out_verdict);
+
+/*
+ Sets a margin mode without the host figures, only to restore saved state or to replay a
+ change that was already accepted. Call it after the pools and before the orders.
+
+ # Safety
+ `gate` and `out_verdict` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_restore_margin_mode(struct risk_admission_gate_t *gate,
+                                                      uint64_t account_id,
+                                                      uint64_t instrument_id,
+                                                      risk_margin_mode_t mode,
+                                                      struct risk_verdict_t *out_verdict);
+
+/*
+ Reads the margin mode of `account_id` on `instrument_id`.
+
+ # Safety
+ `gate` and `out_mode` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_get_margin_mode(const struct risk_admission_gate_t *gate,
+                                                  uint64_t account_id,
+                                                  uint64_t instrument_id,
+                                                  risk_margin_mode_t *out_mode);
+
+/*
+ Copies up to `capacity` isolated instruments into `out_entries`, to save the state of the gate.
+
+ `out_len` always receives the total: call once with `(NULL, 0)` to size the buffer. Restore
+ each entry with `risk_admission_gate_restore_margin_mode`.
+
+ # Safety
+ `out_entries` must be valid for `capacity` writes (`NULL` only when `capacity == 0`);
+ `gate` and `out_len` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_margin_modes(const struct risk_admission_gate_t *gate,
+                                               struct risk_account_margin_mode_t *out_entries,
+                                               uintptr_t capacity,
+                                               uintptr_t *out_len);
+
+/*
+ Writes the bucket that backs `instrument_id` for `account_id`. `*out_assigned` is `0` when the
+ instrument needs a pool, and then `*out_kind` and `*out_id` are `0` too.
+
+ # Safety
+ `gate` and the three outputs must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_margin_bucket(const struct risk_admission_gate_t *gate,
+                                                uint64_t account_id,
+                                                uint64_t instrument_id,
+                                                uint8_t *out_assigned,
+                                                risk_margin_bucket_t *out_kind,
+                                                uint64_t *out_id);
+
+/*
+ Returns the `(cash_quanta, base_quanta)` reserved by the orders of an isolated instrument,
+ zero in cross mode. It is their cost without their margin: `reserved_quanta` of
+ `risk_admission_gate_bucket_margin` has what they take from the pool.
+
+ # Safety
+ `gate`, `out_cash` and `out_base` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_isolated_reserved(const struct risk_admission_gate_t *gate,
+                                                    uint64_t account_id,
+                                                    uint64_t instrument_id,
+                                                    struct risk_i128_t *out_cash,
+                                                    struct risk_u128_t *out_base);
+
+/*
+ Collateral and margin of one bucket of `account_id` (`RISK_MARGIN_BUCKET_*` and its
+ identifier). A rejection zeroes `out_margin`.
+
+ # Safety
+ Every pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_bucket_margin(struct risk_admission_gate_t *gate,
+                                                uint64_t account_id,
+                                                risk_margin_bucket_t kind,
+                                                uint64_t id,
+                                                const struct risk_account_snapshot_t *account_snapshot,
+                                                const struct risk_fee_model_config_t *fee_model,
+                                                struct risk_verdict_t *out_verdict,
+                                                struct risk_bucket_margin_t *out_margin);
+
+/*
+ Margin of every isolated instrument of `account_id` in the pool of `account_snapshot`, and
+ then, as the last entry, of the cross bucket of that pool.
+
+ `out_len` receives the total: when it is above `capacity`, the last entries are missing. A
+ rejection leaves `*out_len = 0`, and then `out_entries` has no meaning.
+
+ # Safety
+ `out_entries` must be valid for `capacity` writes (`NULL` only when `capacity == 0`); every
+ other pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_account_margins(struct risk_admission_gate_t *gate,
+                                                  uint64_t account_id,
+                                                  const struct risk_account_snapshot_t *account_snapshot,
+                                                  const struct risk_fee_model_config_t *fee_model,
+                                                  struct risk_verdict_t *out_verdict,
+                                                  struct risk_bucket_margin_t *out_entries,
+                                                  uintptr_t capacity,
+                                                  uintptr_t *out_len);
+
+/*
+ Checks that `amount_quanta` can move from the pool to an isolated position. The host moves it.
+
+ # Safety
+ Every pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_check_isolated_deposit(struct risk_admission_gate_t *gate,
+                                                         uint64_t account_id,
+                                                         uint64_t instrument_id,
+                                                         struct risk_i128_t amount_quanta,
+                                                         const struct risk_account_snapshot_t *account_snapshot,
+                                                         const struct risk_fee_model_config_t *fee_model,
+                                                         struct risk_verdict_t *out_verdict);
+
+/*
+ Checks that `amount_quanta` can move from an isolated position to the pool. The position has
+ to keep the greater of its initial margin and `transfer_requirement_quanta`, the rule of the
+ venue. `RISK_MARGIN_MODE_ISOLATED_NO_WITHDRAWAL` always gives
+ `RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED`.
+
+ # Safety
+ Every pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_check_isolated_withdrawal(struct risk_admission_gate_t *gate,
+                                                            uint64_t account_id,
+                                                            uint64_t instrument_id,
+                                                            struct risk_i128_t amount_quanta,
+                                                            struct risk_i128_t transfer_requirement_quanta,
+                                                            const struct risk_account_snapshot_t *account_snapshot,
+                                                            const struct risk_fee_model_config_t *fee_model,
+                                                            struct risk_verdict_t *out_verdict);
+
+/*
+ Computes the transfers between an isolated position and its pool that `fill` causes.
+
+ The gate does not change: the host applies `out_settlement` to its balances, updates the
+ position and calls `risk_admission_gate_on_fill` as one step. A rejection leaves
+ `out_settlement` without changes.
+
+ # Safety
+ Every pointer must be valid, aligned and non-null.
+ */
+risk_status_t risk_admission_gate_settle_isolated_fill(const struct risk_admission_gate_t *gate,
+                                                       uint64_t account_id,
+                                                       const struct risk_isolated_fill_t *fill,
+                                                       struct risk_verdict_t *out_verdict,
+                                                       struct risk_isolated_settlement_t *out_settlement);
+
+/*
+ Chooses the leverage of `account_id` on `instrument_id`, or returns it to the tier table when
+ `leverage_opt` is `NULL`.
+
+ The initial margin of the position, the resting orders, the pending holds and every later
+ candidate becomes `notional / leverage`; the maintenance margin stays on the tiers.
+
+ A leverage above the maximum of the tier gives `RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM`, and a
+ change that the free collateral does not cover gives `RISK_REJECT_INSUFFICIENT_COLLATERAL`.
+ Both return `RISK_STATUS_OK` with `out_verdict->approved = 0` and keep the previous leverage.
+ A leverage below `1` or with a zero term returns `RISK_STATUS_INVALID_CONFIG`.
+ Caller must set `out_verdict->struct_size = sizeof(risk_verdict_t)` before calling.
+
+ # Safety
+ `gate`, `account_snapshot`, `fee_model` and `out_verdict` must be valid and aligned;
+ `leverage_opt` may be `NULL`.
+ */
+risk_status_t risk_admission_gate_set_leverage(struct risk_admission_gate_t *gate,
+                                               uint64_t account_id,
+                                               uint64_t instrument_id,
+                                               const struct risk_leverage_t *leverage_opt,
+                                               const struct risk_account_snapshot_t *account_snapshot,
+                                               const struct risk_fee_model_config_t *fee_model,
+                                               struct risk_verdict_t *out_verdict);
+
+/*
+ Sets a leverage without checking the collateral nor the maximum of the tier, or clears it
+ when `leverage_opt` is `NULL`.
+
+ Use it only to restore saved state or to replay a change that was already accepted.
+
+ # Safety
+ `gate` must be a valid handle; `leverage_opt` may be `NULL`.
+ */
+risk_status_t risk_admission_gate_restore_leverage(struct risk_admission_gate_t *gate,
+                                                   uint64_t account_id,
+                                                   uint64_t instrument_id,
+                                                   const struct risk_leverage_t *leverage_opt);
+
+/*
+ Reads the leverage that `account_id` chose for `instrument_id`.
+
+ `out_has_leverage` is `0` and `out_leverage` is zeroed when the tier table applies.
+
+ # Safety
+ `gate`, `out_has_leverage` and `out_leverage` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_get_leverage(const struct risk_admission_gate_t *gate,
+                                               uint64_t account_id,
+                                               uint64_t instrument_id,
+                                               uint8_t *out_has_leverage,
+                                               struct risk_leverage_t *out_leverage);
+
+/*
+ Copies up to `capacity` chosen leverages into `out_entries`, to save the state of the gate.
+
+ `out_len` always receives the total number of entries: call once with `(NULL, 0)` to size the
+ buffer. Restore each entry with `risk_admission_gate_restore_leverage`.
+
+ # Safety
+ `out_entries` must be valid for `capacity` writes (`NULL` only when `capacity == 0`);
+ `gate` and `out_len` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_leverages(const struct risk_admission_gate_t *gate,
+                                            struct risk_account_leverage_t *out_entries,
+                                            uintptr_t capacity,
+                                            uintptr_t *out_len);
+
+/*
+ Computes the open order limit earned by `traded_volume`:
+ `min(cap, base + traded_volume / volume_step)`.
+
+ Returns `RISK_STATUS_INVALID_CONFIG` if `volume_step == 0` or `cap < base`.
+
+ # Safety
+ `out_limit` must be a valid, aligned, writable pointer.
+ */
+risk_status_t risk_open_order_limit_at(uint32_t base,
+                                       struct risk_u128_t volume_step,
+                                       uint32_t cap,
+                                       struct risk_u128_t traded_volume,
+                                       uint32_t *out_limit);
+
+/*
  Creates a new empty [`risk_borrow_tracker_t`].
 
  # Safety
@@ -2165,6 +3609,108 @@ risk_status_t risk_luld_breaker_observe_price(struct risk_luld_breaker_t *breake
                                               struct risk_verdict_t *out_verdict);
 
 /*
+ Activates (`active = 1`) or clears (`active = 0`) one reduce-only cause of a market.
+
+ Other causes and the kill switch are not touched. `RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED` is
+ derived from the expiry and returns `RISK_STATUS_INVALID_INPUT`.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_hierarchical_gate_set_reduce_only_cause(struct risk_hierarchical_gate_t *gate,
+                                                           uint64_t instrument_id,
+                                                           risk_reduce_only_cause_t cause,
+                                                           uint8_t active);
+
+/*
+ Sets when the rules of a market expire (`has_expiry = 1`), or removes the expiry
+ (`has_expiry = 0`).
+
+ From `expires_at_ns` on the market is in reduce-only, without any other call.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_hierarchical_gate_set_market_rules_expiry(struct risk_hierarchical_gate_t *gate,
+                                                             uint64_t instrument_id,
+                                                             uint8_t has_expiry,
+                                                             uint64_t expires_at_ns);
+
+/*
+ Writes the OR of every `RISK_REDUCE_ONLY_CAUSE_*` active on a market at `now_ns`.
+
+ # Safety
+ `gate` and `out_causes` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_hierarchical_gate_reduce_only_causes(const struct risk_hierarchical_gate_t *gate,
+                                                        uint64_t instrument_id,
+                                                        uint64_t now_ns,
+                                                        risk_reduce_only_cause_t *out_causes);
+
+/*
+ Activates (`active = 1`) or clears (`active = 0`) one reduce-only cause of a market.
+
+ Other causes and the kill switch are not touched. `RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED` is
+ derived from the expiry and returns `RISK_STATUS_INVALID_INPUT`.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_set_reduce_only_cause(struct risk_admission_gate_t *gate,
+                                                        uint64_t instrument_id,
+                                                        risk_reduce_only_cause_t cause,
+                                                        uint8_t active);
+
+/*
+ Sets when the rules of a market expire (`has_expiry = 1`), or removes the expiry
+ (`has_expiry = 0`).
+
+ From `expires_at_ns` on the market is in reduce-only, without any other call.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_set_market_rules_expiry(struct risk_admission_gate_t *gate,
+                                                          uint64_t instrument_id,
+                                                          uint8_t has_expiry,
+                                                          uint64_t expires_at_ns);
+
+/*
+ Writes the OR of every `RISK_REDUCE_ONLY_CAUSE_*` active on a market at `now_ns`.
+
+ # Safety
+ `gate` and `out_causes` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_reduce_only_causes(const struct risk_admission_gate_t *gate,
+                                                     uint64_t instrument_id,
+                                                     uint64_t now_ns,
+                                                     risk_reduce_only_cause_t *out_causes);
+
+/*
+ Writes the resting orders of a market that add exposure, in every account, so that the host can
+ cancel them.
+
+ - `positions` must have one entry for each account with resting orders in the market. A missing
+   or repeated account returns `RISK_STATUS_INVALID_INPUT`.
+ - `out_total` receives how many orders there are. When it is larger than `out_capacity`, only
+   the first `out_capacity` orders are written.
+ - `(NULL, 0)` is allowed for both arrays, for example to ask only for the total.
+ - On error `out_total` is `0` and `out_orders` may have been written in part.
+
+ # Safety
+ `gate` and `out_total` must be valid, aligned, non-null pointers. `positions` must be readable
+ for `positions_len` elements and `out_orders` writable for `out_capacity` elements. The arrays
+ must not overlap.
+ */
+risk_status_t risk_admission_gate_exposure_adding_orders(const struct risk_admission_gate_t *gate,
+                                                         uint64_t instrument_id,
+                                                         const struct risk_account_position_t *positions,
+                                                         uintptr_t positions_len,
+                                                         struct risk_exposure_adding_order_t *out_orders,
+                                                         uintptr_t out_capacity,
+                                                         uintptr_t *out_total);
+
+/*
  Returns a static NUL-terminated string name for `code`.
  */
 const char *risk_alert_code_str(risk_alert_code_t code);
@@ -2261,6 +3807,250 @@ risk_status_t risk_monitor_on_heartbeat(struct risk_monitor_t *monitor, uint64_t
 risk_status_t risk_monitor_check_deadman(struct risk_monitor_t *monitor,
                                          uint64_t now_ns,
                                          struct risk_monitor_actions_t *out_actions);
+
+/*
+ Starts a new trading session at `equity`.
+
+ Resets the daily-loss baseline, the peak equity, the consecutive-loss count, and the recorded
+ rejects. The current mode and the heartbeat are kept: a tripped monitor stays tripped until
+ [`risk_monitor_rearm`].
+
+ # Safety
+ `monitor` must be a valid non-null handle from `risk_monitor_create`.
+ */
+risk_status_t risk_monitor_start_session(struct risk_monitor_t *monitor, struct risk_i128_t equity);
+
+/*
+ Returns a tripped monitor to the active mode and writes the action that propagates it into
+ `out_actions` (`len == 1`), or no action (`len == 0`) when it was already active.
+
+ Thresholds still breached trip again on the next update, so call
+ [`risk_monitor_start_session`] first when the baselines must change too. Caller must set
+ `out_actions->struct_size = sizeof(risk_monitor_actions_t)` before calling. A call rejected for
+ an invalid `out_actions` leaves the monitor tripped.
+
+ # Safety
+ `monitor` and `out_actions` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_monitor_rearm(struct risk_monitor_t *monitor,
+                                 struct risk_monitor_actions_t *out_actions);
+
+/*
+ Records a deposit (`amount > 0`) or withdrawal (`amount < 0`) by moving the session start,
+ peak, and current equity by `amount`.
+
+ Drawdown and daily loss are unchanged. Call it before the first equity update that includes the
+ cash flow. Returns `RISK_STATUS_ARITHMETIC_OVERFLOW` and leaves the monitor unchanged on
+ overflow.
+
+ # Safety
+ `monitor` must be a valid non-null handle from `risk_monitor_create`.
+ */
+risk_status_t risk_monitor_apply_cash_flow(struct risk_monitor_t *monitor,
+                                           struct risk_i128_t amount);
+
+/*
+ Sets the open interest limit of `instrument_id`, or removes it when `config_opt` is `NULL`.
+
+ Orders that add exposure are rejected until data arrives.
+
+ # Safety
+ `gate` must be a valid non-null handle; `config_opt` may be `NULL`.
+ */
+risk_status_t risk_admission_gate_set_open_interest_limit(struct risk_admission_gate_t *gate,
+                                                          uint64_t instrument_id,
+                                                          const struct risk_open_interest_config_t *config_opt);
+
+/*
+ Supplies the open interest and the cap of a market.
+
+ Writes `1` to `*out_accepted`, or `0` when the data is older than the current one and is ignored.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_accepted` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_update_open_interest(struct risk_admission_gate_t *gate,
+                                                       uint64_t instrument_id,
+                                                       struct risk_u128_t open_interest,
+                                                       struct risk_u128_t cap,
+                                                       uint64_t timestamp_ns,
+                                                       uint8_t *out_accepted);
+
+/*
+ Supplies the authoritative capacity of an account in a market.
+
+ Writes `1` to `*out_accepted`, or `0` when the data is older than the current one and is ignored.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_accepted` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_update_account_open_interest_capacity(struct risk_admission_gate_t *gate,
+                                                                        uint64_t account_id,
+                                                                        uint64_t instrument_id,
+                                                                        struct risk_u128_t available,
+                                                                        uint64_t timestamp_ns,
+                                                                        uint8_t *out_accepted);
+
+/*
+ Discards the open interest data of `instrument_id` and keeps its unconfirmed fills.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_clear_open_interest_data(struct risk_admission_gate_t *gate,
+                                                           uint64_t instrument_id);
+
+/*
+ Declares that the current data already includes every fill reported without a time.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_acknowledge_untimed_open_interest_fills(struct risk_admission_gate_t *gate,
+                                                                          uint64_t instrument_id);
+
+/*
+ Reads the estimated capacity in use by `account_id`, or by the whole gate when `has_account` is `0`.
+
+ Returns `RISK_STATUS_INVALID_INPUT` if the instrument has no open interest limit.
+
+ # Safety
+ `gate` must be a valid non-null handle and `out_usage` a valid, aligned, writable pointer.
+ */
+risk_status_t risk_admission_gate_open_interest_usage(const struct risk_admission_gate_t *gate,
+                                                      uint64_t instrument_id,
+                                                      uint8_t has_account,
+                                                      uint64_t account_id,
+                                                      struct risk_open_interest_usage_t *out_usage);
+
+/*
+ Records a partial or full fill like `risk_admission_gate_on_fill`, with the time of the fill.
+
+ An open interest limit keeps the capacity of the fill until data later than `fill_time_ns`.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_on_fill_at(struct risk_admission_gate_t *gate,
+                                             uint64_t order_id,
+                                             uint64_t filled_lots,
+                                             struct risk_i128_t fill_cash_quanta,
+                                             struct risk_i128_t fee_quanta,
+                                             uint64_t fill_time_ns);
+
+/*
+ Registers a collateral pool with its own margin tiers.
+
+ From the first registration on, every instrument needs
+ `risk_admission_gate_assign_instrument_pool`; an order on one without a pool is rejected with
+ `RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED`.
+
+ # Safety
+ `gate` and `pool` must be valid, non-null pointers; `tiers` must be valid for `tiers_len` elements.
+ */
+risk_status_t risk_admission_gate_register_pool(struct risk_admission_gate_t *gate,
+                                                const struct risk_collateral_pool_t *pool,
+                                                const struct risk_linear_tier_t *tiers,
+                                                uintptr_t tiers_len);
+
+/*
+ Registers a collateral pool like [`risk_admission_gate_register_pool`], from tiers with exact
+ fractional rates such as `1/15` and `1/30`.
+
+ Returns `RISK_STATUS_INVALID_CONFIG` if a rate is outside `(0, 1]`, if a tier invariant fails,
+ or if the common denominator of the rates exceeds `10^12`.
+
+ # Safety
+ Same contract as [`risk_admission_gate_register_pool`].
+ */
+risk_status_t risk_admission_gate_register_pool_rational(struct risk_admission_gate_t *gate,
+                                                         const struct risk_collateral_pool_t *pool,
+                                                         const struct risk_rational_tier_t *tiers,
+                                                         uintptr_t tiers_len);
+
+/*
+ Sets the collateral asset of the default pool (`0` until this call), the unit of monetary scope
+ limits. Fails while the gate has state.
+
+ # Safety
+ `gate` must be a valid, aligned, non-null pointer.
+ */
+risk_status_t risk_admission_gate_set_default_pool_asset(struct risk_admission_gate_t *gate,
+                                                         uint64_t asset_id);
+
+/*
+ Assigns `instrument_id` to `pool_id` for every account. Repeating the call is a no-op; a different
+ pool needs `risk_admission_gate_change_instrument_pool`.
+
+ # Safety
+ `gate` must be a valid, aligned, non-null pointer.
+ */
+risk_status_t risk_admission_gate_assign_instrument_pool(struct risk_admission_gate_t *gate,
+                                                         uint64_t instrument_id,
+                                                         uint64_t pool_id);
+
+/*
+ Moves `instrument_id` to another pool. Fails while it has a position, a live order, a cancel not
+ yet confirmed, a hold or a replacement in progress.
+
+ `positions` lists the position of every account on the instrument, zeros included: an account
+ known to the gate and missing from the list is an error. The list has no isolated balances, so
+ an instrument in an isolated margin mode must return to cross margin first.
+
+ # Safety
+ `gate` must be a valid, non-null pointer; `positions` must be valid for `positions_len` elements.
+ */
+risk_status_t risk_admission_gate_change_instrument_pool(struct risk_admission_gate_t *gate,
+                                                         uint64_t instrument_id,
+                                                         uint64_t pool_id,
+                                                         const struct risk_account_position_t *positions,
+                                                         uintptr_t positions_len);
+
+/*
+ Sets the value of one cash unit of `pool_id` in cash units of the default pool, as
+ `numerator / denominator` (both `>= 1`). The host owns its freshness.
+
+ # Safety
+ `gate` must be a valid, aligned, non-null pointer.
+ */
+risk_status_t risk_admission_gate_set_pool_valuation(struct risk_admission_gate_t *gate,
+                                                     uint64_t pool_id,
+                                                     struct risk_u128_t numerator,
+                                                     struct risk_u128_t denominator);
+
+/*
+ Removes the valuation of `pool_id`: its orders are rejected again wherever a monetary limit applies.
+
+ # Safety
+ `gate` must be a valid, aligned, non-null pointer.
+ */
+risk_status_t risk_admission_gate_clear_pool_valuation(struct risk_admission_gate_t *gate,
+                                                       uint64_t pool_id);
+
+/*
+ Writes the pool that backs orders on `instrument_id`. `*out_assigned` is `0` when the instrument
+ needs an assignment, and then `*out_pool_id` is `0` too.
+
+ # Safety
+ `gate`, `out_assigned` and `out_pool_id` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_instrument_pool(const struct risk_admission_gate_t *gate,
+                                                  uint64_t instrument_id,
+                                                  uint8_t *out_assigned,
+                                                  uint64_t *out_pool_id);
+
+/*
+ Returns total currently reserved `(cash_quanta, base_quanta)` of `account_id` in `pool_id`, zero if
+ either is unknown. `risk_admission_gate_account_reserved` covers the default pool.
+
+ # Safety
+ `gate`, `out_cash` and `out_base` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_pool_reserved(const struct risk_admission_gate_t *gate,
+                                                uint64_t account_id,
+                                                uint64_t pool_id,
+                                                struct risk_i128_t *out_cash,
+                                                struct risk_u128_t *out_base);
 
 /*
  Creates a new [`risk_pre_trade_gate_t`] in `RISK_KILL_SWITCH_ACTIVE` mode with no limits.
@@ -2617,6 +4407,187 @@ risk_status_t risk_dense_scenario_check_xm3_13b_reducing(struct risk_i128_t orde
  Returns a static NUL-terminated string name for `reason`.
  */
 const char *risk_reject_reason_str(risk_reject_reason_t reason);
+
+/*
+ Creates a new [`risk_action_quota_t`].
+
+ # Safety
+ `config` must be valid and readable; `out_quota` must be a valid, aligned, writable pointer.
+ */
+risk_status_t risk_action_quota_create(const struct risk_action_quota_config_t *config,
+                                       uint64_t initial_ts_ns,
+                                       struct risk_action_quota_t **out_quota);
+
+/*
+ Destroys a [`risk_action_quota_t`] handle. Passing `NULL` is a safe no-op.
+
+ # Safety
+ `quota` must be `NULL` or a pointer returned by [`risk_action_quota_create`] not yet destroyed.
+ */
+void risk_action_quota_destroy(struct risk_action_quota_t *quota);
+
+/*
+ Checks a batch without using quota.
+
+ # Safety
+ `quota` must be a valid handle, `actions` must point to `actions_len` readable entries, and
+ `out_verdict` must be writable with `struct_size` set.
+ */
+risk_status_t risk_action_quota_check(const struct risk_action_quota_t *quota,
+                                      uint64_t now_ns,
+                                      const struct risk_quota_action_t *actions,
+                                      uintptr_t actions_len,
+                                      struct risk_verdict_t *out_verdict);
+
+/*
+ Uses quota for a batch that is about to be sent, or rejects the whole batch.
+
+ Entries go in the order in which the venue counts them. Nothing is used when the call fails or
+ the verdict is a rejection (`RISK_REJECT_ACTION_QUOTA_EXCEEDED`).
+
+ # Safety
+ `quota` must be a valid handle, `actions` must point to `actions_len` readable entries, and
+ `out_verdict` must be writable with `struct_size` set.
+ */
+risk_status_t risk_action_quota_try_consume(struct risk_action_quota_t *quota,
+                                            uint64_t now_ns,
+                                            const struct risk_quota_action_t *actions,
+                                            uintptr_t actions_len,
+                                            struct risk_verdict_t *out_verdict);
+
+/*
+ Adds the credit of a fill; writes `0` when the last report already includes it, else `1`.
+
+ # Safety
+ `quota` and `out_counted` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_action_quota_record_fill(struct risk_action_quota_t *quota,
+                                            uint64_t now_ns,
+                                            uint64_t fill_ts_ns,
+                                            struct risk_u128_t notional,
+                                            uint8_t *out_counted);
+
+/*
+ Applies a venue report; writes `0` when it is not later than the last one applied, else `1`.
+
+ # Safety
+ `quota`, `report`, and `out_applied` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_action_quota_resync(struct risk_action_quota_t *quota,
+                                       uint64_t now_ns,
+                                       const struct risk_action_quota_report_t *report,
+                                       uint8_t *out_applied);
+
+/*
+ Writes usage, limit, and what is left for each class.
+
+ # Safety
+ `quota` must be a valid handle and `out_status` must be writable with `struct_size` set.
+ */
+risk_status_t risk_action_quota_status(const struct risk_action_quota_t *quota,
+                                       struct risk_action_quota_status_t *out_status);
+
+/*
+ Computes the indicator of one position without any state.
+
+ `position->basis_quanta` and `account_value_quanta` follow `risk_adl_exposure_t`.
+
+ # Safety
+ `position` and `out_indicator` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_adl_indicator(risk_adl_formula_t formula,
+                                 const struct risk_position_entry_t *position,
+                                 struct risk_i128_t account_value_quanta,
+                                 struct risk_adl_indicator_t *out_indicator);
+
+/*
+ Creates a new [`risk_adl_monitor_t`].
+
+ # Safety
+ `config` must be valid and readable; `out_monitor` must be a valid, aligned, writable pointer.
+ */
+risk_status_t risk_adl_monitor_create(const struct risk_adl_monitor_config_t *config,
+                                      struct risk_adl_monitor_t **out_monitor);
+
+/*
+ Destroys a [`risk_adl_monitor_t`] handle. Passing `NULL` is a safe no-op.
+
+ # Safety
+ `monitor` must be `NULL` or a pointer returned by [`risk_adl_monitor_create`] not yet
+ destroyed.
+ */
+void risk_adl_monitor_destroy(struct risk_adl_monitor_t *monitor);
+
+/*
+ Evaluates a position and updates its alert.
+
+ `thresholds` may be `NULL` to use those of the configuration; the monitor does not store the
+ ones passed here. Nothing changes when the call fails. Report each close with a zero position
+ or with [`risk_adl_monitor_reset`].
+
+ # Safety
+ `monitor` and `exposure` must be valid, aligned, non-null pointers, `thresholds` must be
+ `NULL` or valid, and `out_update` must be writable with `struct_size` set.
+ */
+risk_status_t risk_adl_monitor_observe(struct risk_adl_monitor_t *monitor,
+                                       const struct risk_adl_exposure_t *exposure,
+                                       const struct risk_adl_thresholds_t *thresholds,
+                                       struct risk_adl_update_t *out_update);
+
+/*
+ Writes `1` if the alert of a position is raised, else `0`.
+
+ # Safety
+ `monitor` and `out_raised` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_adl_monitor_is_raised(const struct risk_adl_monitor_t *monitor,
+                                         uint64_t account_id,
+                                         uint64_t pool_id,
+                                         uint64_t instrument_id,
+                                         uint8_t *out_raised);
+
+/*
+ Discards the state of a position; writes `1` if its alert was raised, else `0`.
+
+ # Safety
+ `monitor` and `out_was_raised` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_adl_monitor_reset(struct risk_adl_monitor_t *monitor,
+                                     uint64_t account_id,
+                                     uint64_t pool_id,
+                                     uint64_t instrument_id,
+                                     uint8_t *out_was_raised);
+
+/*
+ Writes the number of raised alerts.
+
+ # Safety
+ `monitor` and `out_len` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_adl_monitor_raised_len(const struct risk_adl_monitor_t *monitor,
+                                          uintptr_t *out_len);
+
+/*
+ Writes the raised alert number `index`, in order of account, pool, and instrument.
+
+ Save every one and pass it to [`risk_adl_monitor_restore`] to rebuild the monitor. Returns
+ `RISK_STATUS_INVALID_INPUT` when `index` is not below [`risk_adl_monitor_raised_len`].
+
+ # Safety
+ `monitor` and `out_position` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_adl_monitor_raised_at(const struct risk_adl_monitor_t *monitor,
+                                         uintptr_t index,
+                                         struct risk_adl_raised_position_t *out_position);
+
+/*
+ Marks an alert as raised without reporting it. Use it only to restore saved state.
+
+ # Safety
+ `monitor` and `position` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_adl_monitor_restore(struct risk_adl_monitor_t *monitor,
+                                       const struct risk_adl_raised_position_t *position);
 
 #ifdef __cplusplus
 }  // extern "C"

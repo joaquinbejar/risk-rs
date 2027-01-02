@@ -116,6 +116,8 @@ fn perp_order(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOr
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -742,6 +744,8 @@ fn scenario_pm_leg_out_strict_cash_vs_collateral_delta() {
         index_price_ticks: 1_000,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     let ctx = sample_ctx(1, 1, 2);
 
@@ -968,11 +972,15 @@ fn pending_cancel_and_hierarchical_scope_open_orders_and_reconcile() {
                 side: Side::Sell,
                 qty_lots: 1,
                 limit_price_ticks: 100,
+                reduce_only: false,
+                trigger: false,
             },
             &OrderShape {
                 side: Side::Sell,
                 qty_lots: 1,
                 limit_price_ticks: 105,
+                reduce_only: false,
+                trigger: false,
             },
             &host,
             &host,
@@ -1033,6 +1041,7 @@ fn token_bucket_path_independence_luld_borrow_and_risk_monitor() {
         best_bid_ticks: Some(99),
         best_ask_ticks: Some(101),
         timestamp: TimestampNs(200),
+        ..ReferenceQuote::default()
     };
     assert_eq!(
         risk_rs::check_price_band_and_freshness(
@@ -1138,6 +1147,7 @@ fn differential_margin_rs_oracle_matches_incremental_cache() {
                 res_quanta: 0,
             }],
             candidate: Some(&cand),
+            ..MarginQuery::default()
         })
         .unwrap();
     assert_eq!(req_cache, res_oracle.required_with_orders);

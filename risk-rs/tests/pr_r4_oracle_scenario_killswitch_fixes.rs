@@ -759,6 +759,7 @@ mod margin_r3_01_tests {
                 positions: &p1,
                 resting_orders: &[],
                 candidate: None,
+                ..MarginQuery::default()
             })
             .unwrap();
         assert_eq!(t1, (222, 74));
@@ -789,6 +790,7 @@ mod margin_r3_01_tests {
                 positions: &p2,
                 resting_orders: &[],
                 candidate: None,
+                ..MarginQuery::default()
             })
             .unwrap();
         assert_eq!(t2, (13_875, 4_625));
@@ -919,6 +921,7 @@ mod margin_r3_01_tests {
                                         positions: &pos,
                                         resting_orders: &[],
                                         candidate: None,
+                                        ..MarginQuery::default()
                                     })
                                     .unwrap();
                                 if (got.initial_margin_positions_only, got.maintenance_margin)
@@ -970,6 +973,7 @@ mod margin_r3_01_tests {
                                 positions: &pos,
                                 resting_orders: &[],
                                 candidate: None,
+                                ..MarginQuery::default()
                             })
                             .unwrap();
                         assert_eq!(
@@ -1039,6 +1043,8 @@ mod margin_r3_01_tests {
                         index_price_ticks: 1_000,
                         tick_size: 1,
                         is_cancel: false,
+                        reduce_only: false,
+                        trigger: false,
                     };
                     cache.rebuild(&pos, &[], 0);
                     let (_, _, cache_req) = cache
@@ -1096,6 +1102,7 @@ mod margin_r3_01_tests {
                             positions: &pos,
                             resting_orders: &[cand_rest],
                             candidate: Some(&cand),
+                            ..MarginQuery::default()
                         })
                         .unwrap();
                     assert_eq!(cache_req, oracle_res.required_with_orders);
@@ -1169,6 +1176,7 @@ mod margin_r3_01_tests {
                     positions: &huge_mark_pos,
                     resting_orders: &[],
                     candidate: None,
+                    ..MarginQuery::default()
                 })
                 .unwrap_err(),
             RiskError::ArithmeticOverflow
@@ -1208,6 +1216,7 @@ mod margin_r3_01_tests {
                     positions: &wide_pos,
                     resting_orders: &[],
                     candidate: None,
+                    ..MarginQuery::default()
                 })
                 .unwrap();
             assert_eq!(

@@ -66,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         best_bid_ticks: Some(999),
         best_ask_ticks: Some(1_001),
         timestamp: TimestampNs(9_500_000_000),
+        ..ReferenceQuote::default()
     };
     let now = TimestampNs(10_000_000_000);
 

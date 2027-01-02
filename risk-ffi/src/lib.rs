@@ -1,4 +1,4 @@
-//! Stable C11 ABI (`0.1`) bindings for `risk-core`.
+//! Stable C11 ABI (`0.2`) bindings for `risk-core`.
 //!
 //! # Unwind Requirement
 //!
@@ -6,9 +6,9 @@
 //! unexpected Rust panics via `std::panic::catch_unwind`, poison the affected handle, and return
 //! `RISK_STATUS_INTERNAL_PANIC` instead of unwinding across C frames.
 //!
-//! # Scope of ABI `0.1`
+//! # Scope of ABI `0.2`
 //!
-//! ABI `0.1` exposes the deterministic integer core (`risk-core`) exclusively. `risk-portfolio`
+//! ABI `0.2` exposes the deterministic integer core (`risk-core`) exclusively. `risk-portfolio`
 //! (`Decimal`) and `risk-analytics` (`f64`) are intentionally excluded until ABI `0.2`.
 
 #![deny(missing_docs)]
@@ -17,18 +17,36 @@ pub mod admission;
 pub mod error;
 pub mod guard;
 pub mod hierarchical;
+pub mod isolated;
+pub mod leverage;
 pub mod limits;
+pub mod market;
 pub mod monitor;
+pub mod monitor_session;
+pub mod open_interest;
+pub mod pools;
 pub mod pre_trade;
 pub mod rate_limit;
 pub mod scenario;
 pub mod types;
 
+// Kept apart so that the generated header lists the shared types first.
+pub mod action_quota;
+pub mod adl;
+
+pub use action_quota::*;
+pub use adl::*;
 pub use admission::*;
 pub use error::*;
 pub use hierarchical::*;
+pub use isolated::*;
+pub use leverage::*;
 pub use limits::*;
+pub use market::*;
 pub use monitor::*;
+pub use monitor_session::*;
+pub use open_interest::*;
+pub use pools::*;
 pub use pre_trade::*;
 pub use rate_limit::*;
 pub use scenario::*;
@@ -36,7 +54,7 @@ pub use types::*;
 
 use core::ffi::c_char;
 
-/// Returns the C ABI version descriptor (`0.1.0`, `feature_flags = 0`).
+/// Returns the C ABI version descriptor (`0.2.0`, `feature_flags = 0`).
 #[must_use]
 #[unsafe(no_mangle)]
 pub extern "C" fn risk_abi_version() -> risk_abi_version_t {
@@ -66,7 +84,7 @@ mod tests {
     fn test_abi_version_and_crate_version() {
         let v = risk_abi_version();
         assert_eq!(v.major, 0);
-        assert_eq!(v.minor, 1);
+        assert_eq!(v.minor, 2);
         assert_eq!(v.patch, 0);
         assert_eq!(v.feature_flags, 0);
 
@@ -214,7 +232,9 @@ mod tests {
             kind: RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP,
             side: RISK_SIDE_BUY,
             is_cancel: 0,
-            _pad: [0; 3],
+            reduce_only: 0,
+            trigger: 0,
+            _pad: 0,
             instrument_id: 1,
             qty_lots: 10,
             limit_price_ticks: risk_u128_t::from_u128(100),
@@ -235,6 +255,9 @@ mod tests {
             base_quanta: risk_i128_t::from_i128(0),
             positions: core::ptr::null(),
             positions_len: 0,
+            pool_id: 0,
+            isolated: core::ptr::null(),
+            isolated_len: 0,
         };
         let fee = risk_fee_model_config_t {
             struct_size: size_of::<risk_fee_model_config_t>() as u32,

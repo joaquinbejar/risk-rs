@@ -129,6 +129,8 @@ pub const fn perp_order(
         index_price_ticks: mark_price_ticks,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 

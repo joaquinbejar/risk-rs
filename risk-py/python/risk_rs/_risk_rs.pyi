@@ -3,7 +3,18 @@
 from decimal import Decimal
 from enum import IntEnum
 from types import TracebackType
-from typing import Any, Callable, ClassVar, Mapping, NoReturn, Optional, Sequence, Union
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Literal,
+    Mapping,
+    NoReturn,
+    Optional,
+    Protocol,
+    Sequence,
+    Union,
+)
 
 __version__: str
 HAS_MARGIN_ORACLE: bool
@@ -118,6 +129,44 @@ class RejectReason(IntEnum):
     FeeUncertified = 24
     InvalidState = 25
     InstrumentRestricted = 26
+    LeverageAboveMaximum = 27
+    InstrumentPoolUnassigned = 29
+    PoolValuationMissing = 30
+    CollateralPoolMismatch = 31
+    ActionQuotaExceeded = 35
+    OpenOrderLimitExceeded = 36
+    ProtectiveOrderLimitExceeded = 37
+    OraclePriceMissing = 38
+    MarkPriceMissing = 39
+    LookAheadOraclePrice = 40
+    LookAheadMarkPrice = 41
+    StaleOraclePrice = 42
+    StaleMarkPrice = 43
+    MarkOracleBandExceeded = 44
+    OracleBandExceeded = 45
+    MarkBandExceeded = 46
+    ReduceOnlySessionClosed = 48
+    ReduceOnlyVenueNotice = 49
+    ReduceOnlyRulesExpired = 50
+    ReduceOnlyHostDefined = 51
+    OpenInterestCapExceeded = 54
+    OpenInterestDataUnavailable = 55
+    OpenInterestDataFromFuture = 56
+    MarginModeInUse = 57
+    MarginModeUnsupported = 58
+    IsolatedWithdrawalNotAllowed = 59
+    IsolatedMarginInsufficient = 60
+
+class ReduceOnlyCause(IntEnum):
+    SessionClosed = 1
+    VenueNotice = 2
+    RulesExpired = 4
+    HostDefined = 8
+
+class MarginMode(IntEnum):
+    Cross = 0
+    Isolated = 1
+    IsolatedNoWithdrawal = 2
 
 class CommitOutcome(IntEnum):
     Committed = 0
@@ -216,8 +265,15 @@ class OrderShape:
     side: Side
     qty_lots: int
     limit_price_ticks: int
+    reduce_only: bool
+    trigger: bool
     def __init__(
-        self, side: Side, qty_lots: int, limit_price_ticks: int
+        self,
+        side: Side,
+        qty_lots: int,
+        limit_price_ticks: int,
+        reduce_only: bool = False,
+        trigger: bool = False,
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -235,6 +291,9 @@ class NewOrderInput:
     index_price_ticks: int
     tick_size: int
     is_cancel: bool
+    reduce_only: bool
+    trigger: bool
+    is_protective: bool
     def __init__(
         self,
         instrument_id: int,
@@ -249,6 +308,8 @@ class NewOrderInput:
         index_price_ticks: int = 0,
         tick_size: int = 1,
         is_cancel: bool = False,
+        reduce_only: bool = False,
+        trigger: bool = False,
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -280,12 +341,21 @@ class PositionEntry:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class TimedPrice:
+    price_ticks: int
+    timestamp: int
+    def __init__(self, price_ticks: int, timestamp: int) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class ReferenceQuote:
     index_ticks: int
     timestamp: int
     mark_ticks: Optional[int]
     best_bid_ticks: Optional[int]
     best_ask_ticks: Optional[int]
+    oracle_price: Optional[TimedPrice]
+    mark_price: Optional[TimedPrice]
     def __init__(
         self,
         index_ticks: int,
@@ -293,6 +363,8 @@ class ReferenceQuote:
         mark_ticks: Optional[int] = None,
         best_bid_ticks: Optional[int] = None,
         best_ask_ticks: Optional[int] = None,
+        oracle_price: Optional[TimedPrice] = None,
+        mark_price: Optional[TimedPrice] = None,
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -310,12 +382,37 @@ class OtrConfig:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class OpenOrderSchedule:
+    base: int
+    volume_step: int
+    cap: int
+    def __init__(self, base: int, volume_step: int, cap: int) -> None: ...
+    def limit_at(self, traded_volume: int) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class OpenOrderLimit:
+    limit: int
+    protective_threshold: Optional[int]
+    reserved_slots: int
+    def __init__(
+        self,
+        limit: int,
+        protective_threshold: Optional[int] = None,
+        reserved_slots: int = 0,
+    ) -> None: ...
+    def ordinary_limit(self) -> int: ...
+    def protective_limit(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class ScopeAggregateThresholds:
     max_open_orders: Optional[int]
     max_position_abs: Optional[int]
     max_gross_notional: Optional[int]
     max_net_notional: Optional[int]
     max_leverage_bps: Optional[int]
+    open_order_limit: Optional[OpenOrderLimit]
     def __init__(
         self,
         max_open_orders: Optional[int] = None,
@@ -323,7 +420,38 @@ class ScopeAggregateThresholds:
         max_gross_notional: Optional[int] = None,
         max_net_notional: Optional[int] = None,
         max_leverage_bps: Optional[int] = None,
+        open_order_limit: Optional[OpenOrderLimit] = None,
     ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class PriceBand:
+    adverse_bps: Optional[int]
+    passive_bps: Optional[int]
+    def __init__(
+        self,
+        adverse_bps: Optional[int] = None,
+        passive_bps: Optional[int] = None,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class ReferencePriceLimits:
+    oracle_band: PriceBand
+    mark_band: PriceBand
+    mark_oracle_band_bps: Optional[int]
+    max_oracle_age_ns: Optional[int]
+    max_mark_age_ns: Optional[int]
+    def __init__(
+        self,
+        oracle_band: Optional[PriceBand] = None,
+        mark_band: Optional[PriceBand] = None,
+        mark_oracle_band_bps: Optional[int] = None,
+        max_oracle_age_ns: Optional[int] = None,
+        max_mark_age_ns: Optional[int] = None,
+    ) -> None: ...
+    def is_active(self) -> bool: ...
+    def validate(self) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
@@ -338,6 +466,7 @@ class ScopeLimits:
         aggregates: Optional[ScopeAggregateThresholds] = None,
         otr: Optional[OtrConfig] = None,
         restricted: bool = False,
+        reference_prices: Optional[ReferencePriceLimits] = None,
     ) -> None: ...
     def validate(self) -> None: ...
     def has_aggregates(self) -> bool: ...
@@ -348,18 +477,107 @@ class CompiledScopeRule:
     epoch: int
     def __eq__(self, other: object) -> bool: ...
 
+class CollateralPool:
+    """Independent margin bucket of every account. Pool ``0`` is the default pool."""
+
+    pool_id: int
+    asset_id: int
+    cash_quantum: int
+    def __init__(self, pool_id: int, asset_id: int = 0, cash_quantum: int = 1) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class MarginBucket:
+    """What backs a position: the cross margin of a pool or its own isolated collateral."""
+
+    is_isolated: bool
+    id: int
+    @staticmethod
+    def pool(pool_id: int) -> MarginBucket: ...
+    @staticmethod
+    def isolated(instrument_id: int) -> MarginBucket: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class IsolatedMargin:
+    """Balance of an isolated position, with its unrealized profit and loss, and the position."""
+
+    collateral_quanta: int
+    position: Optional[PositionEntry]
+    def __init__(
+        self, collateral_quanta: int = 0, position: Optional[PositionEntry] = None
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class BucketMargin:
+    """Collateral and margin of one bucket, in cash quanta of its pool."""
+
+    bucket: MarginBucket
+    pool_id: int
+    collateral_quanta: int
+    reserved_quanta: int
+    free_quanta: int
+    margin: MarginResult
+    def __eq__(self, other: object) -> bool: ...
+
+class IsolatedFill:
+    """A fill on an isolated instrument, with the host figures from just before it."""
+
+    def __init__(
+        self,
+        instrument_id: int,
+        side: Side,
+        qty_lots: int,
+        price_ticks: int,
+        mark_price_ticks: int,
+        position_lots: int = 0,
+        margin_quanta: int = 0,
+        realized_pnl_quanta: int = 0,
+        fee_quanta: int = 0,
+        lot_size: int = 1,
+        contract_num: int = 1,
+        contract_den: int = 1,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class IsolatedSettlement:
+    """Transfers that a fill causes between an isolated position and its pool."""
+
+    closed_lots: int
+    opened_lots: int
+    from_pool_quanta: int
+    to_pool_quanta: int
+    margin_quanta: int
+    shortfall_quanta: int
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class AccountSnapshot:
+    """Figures and positions of one collateral pool of the account, ``pool_id``.
+
+    ``isolated`` maps every instrument in an isolated margin mode to its own figures, which the
+    others must not include.
+    """
+
     cash_quanta: int
     collateral_quanta: int
+    pool_id: int
     def __init__(
         self,
         cash_quanta: int = 0,
         collateral_quanta: int = 0,
         positions: Optional[Sequence[PositionEntry]] = None,
         base_balances: Optional[Mapping[int, int]] = None,
+        pool_id: int = 0,
+        isolated: Optional[Mapping[int, IsolatedMargin]] = None,
     ) -> None: ...
     def set_base_balance(self, asset_id: int, amount: int) -> None: ...
     def set_positions(self, positions: Sequence[PositionEntry]) -> None: ...
+    def set_isolated_margin(
+        self, instrument_id: int, margin: Optional[IsolatedMargin]
+    ) -> None: ...
 
 class ScopeExposureSnapshot:
     def __init__(
@@ -561,6 +779,18 @@ class HierarchicalGate:
     ) -> HierarchicalGate: ...
     def config_epoch(self) -> int: ...
     def set_scope_limits(self, scope: ScopeKey, limits: ScopeLimits) -> None: ...
+    def set_reduce_only_cause(
+        self, instrument_id: int, cause: ReduceOnlyCause
+    ) -> bool: ...
+    def clear_reduce_only_cause(
+        self, instrument_id: int, cause: ReduceOnlyCause
+    ) -> bool: ...
+    def set_market_rules_expiry(
+        self, instrument_id: int, expires_at: Optional[int]
+    ) -> bool: ...
+    def reduce_only_causes(
+        self, instrument_id: int, now: int
+    ) -> list[ReduceOnlyCause]: ...
     def compile_rule(self, ctx: RiskContext) -> CompiledScopeRule: ...
     def evaluate(
         self,
@@ -630,6 +860,14 @@ class RiskMonitor:
     def on_reject(self, now: int) -> list[RiskAction]: ...
     def on_heartbeat(self, now: int) -> None: ...
     def check_deadman(self, now: int) -> list[RiskAction]: ...
+    def start_session(self, equity: int) -> None:
+        """Start a session at `equity`. The mode is kept until `rearm`."""
+
+    def rearm(self) -> Optional[RiskAction]:
+        """Return to `Active`. The result is `None` if the monitor was already active."""
+
+    def apply_cash_flow(self, amount: int) -> None:
+        """Record a deposit (`amount > 0`) or a withdrawal (`amount < 0`)."""
 
 class ScaledTokenBucket:
     def __init__(
@@ -662,6 +900,123 @@ class BucketedSlidingWindow:
         exempt_cancels: bool = True,
     ) -> None: ...
     def check_and_record(self, now: int, is_cancel: bool = False) -> bool: ...
+
+class QuotaActionClass(IntEnum):
+    Ordinary = 0
+    RiskReducing = 1
+    Cancel = 2
+
+class ActionQuotaStatus:
+    used: int
+    limit: int
+    remaining_ordinary: int
+    remaining_risk_reducing: int
+    remaining_cancel: int
+    recovery_at: Optional[int]
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class ActionQuota:
+    def __init__(
+        self,
+        initial_allowance: int,
+        credit_actions: int,
+        credit_notional: int,
+        *,
+        cancel_extra: int = 0,
+        cancel_multiplier: int = 1,
+        reserve: int = 0,
+        report_lag_ns: int = 0,
+        recovery_interval_ns: Optional[int] = None,
+        initial_ts: int = 0,
+    ) -> None: ...
+    def check(
+        self, now: int, actions: Sequence[tuple[QuotaActionClass, int]]
+    ) -> RiskVerdict: ...
+    def try_consume(
+        self, now: int, actions: Sequence[tuple[QuotaActionClass, int]]
+    ) -> RiskVerdict: ...
+    def record_fill(self, now: int, fill_ts: int, notional: int) -> bool: ...
+    def resync(
+        self,
+        now: int,
+        timestamp: int,
+        used: int,
+        *,
+        traded_notional: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> bool: ...
+    def remaining(self, action_class: QuotaActionClass) -> int: ...
+    def status(self) -> ActionQuotaStatus: ...
+
+class AdlFormula(IntEnum):
+    MarkToEntry = 0
+    ProfitToEntry = 1
+
+class AdlIndicatorKind(IntEnum):
+    Flat = 0
+    ZeroEntryPrice = 1
+    NotDefined = 2
+    NotInProfit = 3
+    NonPositiveAccountValue = 4
+    Index = 5
+
+class AdlIndicator:
+    kind: AdlIndicatorKind
+    price_factor: Optional[tuple[int, int]]
+    leverage_factor: Optional[tuple[int, int]]
+    def to_fraction(self) -> Optional[tuple[int, int]]: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlThresholds:
+    raise_at: tuple[int, int]
+    clear_at: tuple[int, int]
+    def __init__(
+        self, raise_at: tuple[int, int], clear_at: tuple[int, int]
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlRaisedPosition:
+    account: int
+    instrument: int
+    side: Side
+    pool: int
+    def __init__(
+        self, account: int, instrument: int, side: Side, pool: int = 0
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlUpdate:
+    indicator: AdlIndicator
+    raised: bool
+    alert: Optional[AdlRaisedPosition]
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlMonitor:
+    def __init__(
+        self, formula: AdlFormula, thresholds: AdlThresholds, max_raised: int
+    ) -> None: ...
+    def observe(
+        self,
+        account: int,
+        position: PositionEntry,
+        account_value: int,
+        *,
+        pool: int = 0,
+        thresholds: Optional[AdlThresholds] = None,
+    ) -> AdlUpdate: ...
+    def is_raised(self, account: int, instrument: int, pool: int = 0) -> bool: ...
+    def reset(self, account: int, instrument: int, pool: int = 0) -> bool: ...
+    def raised(self) -> list[AdlRaisedPosition]: ...
+    def restore(self, position: AdlRaisedPosition) -> None: ...
+
+def adl_indicator(
+    formula: AdlFormula, position: PositionEntry, account_value: int
+) -> AdlIndicator: ...
 
 class BorrowTracker:
     def __init__(self) -> None: ...
@@ -717,6 +1072,15 @@ def check_price_band_and_freshness(
     price_band_bps: Optional[int] = None,
 ) -> RiskVerdict: ...
 
+def check_reference_prices(
+    side: Side,
+    limit_price_ticks: int,
+    quote: Optional[ReferenceQuote],
+    now: int,
+    limits: ReferencePriceLimits,
+    max_md_age_ns: Optional[int] = None,
+) -> RiskVerdict: ...
+
 def check_account_position_limit(
     account_exposure: Any,
     account: int,
@@ -738,14 +1102,60 @@ class LinearMarginTier:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class MarginRate:
+    num: int
+    den: int
+    def __init__(self, num: int, den: int) -> None: ...
+    @staticmethod
+    def from_bps(bps: int) -> MarginRate: ...
+    def as_bps(self) -> Optional[int]: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __lt__(self, other: MarginRate) -> bool: ...
+    def __le__(self, other: MarginRate) -> bool: ...
+    def __gt__(self, other: MarginRate) -> bool: ...
+    def __ge__(self, other: MarginRate) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class Leverage:
+    num: int
+    den: int
+    def __init__(self, num: int, den: int = 1) -> None: ...
+    def initial_rate(self) -> MarginRate: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __lt__(self, other: Leverage) -> bool: ...
+    def __le__(self, other: Leverage) -> bool: ...
+    def __gt__(self, other: Leverage) -> bool: ...
+    def __ge__(self, other: Leverage) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class RationalMarginTier:
+    floor_notional: int
+    initial_rate: MarginRate
+    maintenance_rate: MarginRate
+    def __init__(
+        self, floor_notional: int, initial_rate: MarginRate, maintenance_rate: MarginRate
+    ) -> None: ...
+    @staticmethod
+    def from_max_leverage(
+        floor_notional: int, max_leverage: Leverage, maintenance_fraction: MarginRate
+    ) -> RationalMarginTier: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class LinearTierTable:
     def __init__(
         self, tiers: Sequence[LinearMarginTier], cash_quantum: int = 1
     ) -> None: ...
     @staticmethod
+    def from_rational(
+        tiers: Sequence[RationalMarginTier], cash_quantum: int = 1
+    ) -> LinearTierTable: ...
+    @staticmethod
     def flat(im_bps: int, mm_bps: int, cash_quantum: int = 1) -> LinearTierTable: ...
     def cash_quantum(self) -> int: ...
     def tiers(self) -> list[LinearMarginTier]: ...
+    def rational_tiers(self) -> list[RationalMarginTier]: ...
+    def rate_denominator(self) -> int: ...
     def margin_for_lots(
         self,
         lots: int,
@@ -754,6 +1164,23 @@ class LinearTierTable:
         contract_num: int,
         contract_den: int,
     ) -> tuple[int, int]: ...
+    def margin_for_lots_at(
+        self,
+        leverage: Optional[Leverage],
+        lots: int,
+        mark_ticks: int,
+        lot_size: int,
+        contract_num: int,
+        contract_den: int,
+    ) -> tuple[int, int]: ...
+    def max_leverage_for_lots(
+        self,
+        lots: int,
+        mark_ticks: int,
+        lot_size: int,
+        contract_num: int,
+        contract_den: int,
+    ) -> Leverage: ...
     def im_for_lots(
         self,
         lots: int,
@@ -815,6 +1242,7 @@ class Hold:
     raw_token: int
     gate_id: int
     instrument_id: int
+    pool_id: int
     reserved_cash: int
     reserved_base: int
     is_resize: bool
@@ -827,12 +1255,50 @@ class Hold:
     def __enter__(self) -> Hold: ...
     def __exit__(
         self,
-        exc_type: Optional[type[BaseException]],
-        exc_val: Optional[BaseException],
-        exc_tb: Optional[TracebackType],
+        exc_type: Optional[type[BaseException]] = None,
+        exc_val: Optional[BaseException] = None,
+        exc_tb: Optional[TracebackType] = None,
     ) -> bool: ...
     def __copy__(self) -> NoReturn: ...
     def __deepcopy__(self, memo: Any) -> NoReturn: ...
+
+class ExposureAddingOrder:
+    order_id: int
+    account: int
+    side: Side
+    remaining_lots: int
+    pending_cancel: bool
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class OpenInterestUnit(IntEnum):
+    Lots = 0
+    Notional = 1
+
+class OpenInterestSource(IntEnum):
+    ConservativeEstimate = 0
+    AccountCapacity = 1
+
+class OpenInterestConfig:
+    unit: OpenInterestUnit
+    source: OpenInterestSource
+    max_data_age_ns: int
+    def __init__(
+        self,
+        max_data_age_ns: int,
+        unit: OpenInterestUnit = OpenInterestUnit.Lots,
+        source: OpenInterestSource = OpenInterestSource.ConservativeEstimate,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class OpenInterestUsage:
+    """Estimated capacity in use, in lots."""
+
+    resting_lots: int
+    unconfirmed_fill_lots: int
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
 
 class AdmissionGate:
     """Transactional admission gate with RAII-style ``Hold`` reservations.
@@ -867,6 +1333,21 @@ class AdmissionGate:
     def hierarchy_set_scope_limits(
         self, scope: ScopeKey, limits: ScopeLimits
     ) -> None: ...
+    def hierarchy_set_reduce_only_cause(
+        self, instrument_id: int, cause: ReduceOnlyCause
+    ) -> bool: ...
+    def hierarchy_clear_reduce_only_cause(
+        self, instrument_id: int, cause: ReduceOnlyCause
+    ) -> bool: ...
+    def hierarchy_set_market_rules_expiry(
+        self, instrument_id: int, expires_at: Optional[int]
+    ) -> bool: ...
+    def hierarchy_reduce_only_causes(
+        self, instrument_id: int, now: int
+    ) -> list[ReduceOnlyCause]: ...
+    def exposure_adding_orders(
+        self, instrument_id: int, positions: Mapping[int, int]
+    ) -> list[ExposureAddingOrder]: ...
     def pre_register(self, account: int, scope_chain: Sequence[ScopeKey]) -> None: ...
     def pre_register_account_line(self, account: int, instrument_id: int) -> None: ...
     def pre_register_instruments(
@@ -927,11 +1408,140 @@ class AdmissionGate:
         fill_cash_quanta: int,
         fee_quanta: int,
     ) -> None: ...
+    def on_fill_at(
+        self,
+        order_id: int,
+        filled_lots: int,
+        fill_cash_quanta: int,
+        fee_quanta: int,
+        fill_time: int,
+    ) -> None: ...
+    def set_open_interest_limit(
+        self, instrument_id: int, config: Optional[OpenInterestConfig]
+    ) -> None: ...
+    def update_open_interest(
+        self, instrument_id: int, open_interest: int, cap: int, timestamp: int
+    ) -> bool: ...
+    def update_account_open_interest_capacity(
+        self, account: int, instrument_id: int, available: int, timestamp: int
+    ) -> bool: ...
+    def clear_open_interest_data(self, instrument_id: int) -> None: ...
+    def acknowledge_untimed_open_interest_fills(self, instrument_id: int) -> None: ...
+    def open_interest_usage(
+        self, instrument_id: int, account: Optional[int] = None
+    ) -> Optional[OpenInterestUsage]: ...
     def release(self, order_id: int) -> None: ...
     def reconcile_scope_orders(
         self, host_counts: Sequence[tuple[ScopeKey, int]]
     ) -> None: ...
+    def set_leverage(
+        self,
+        account: int,
+        instrument_id: int,
+        leverage: Optional[Leverage],
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> RiskVerdict:
+        """Choose the leverage of an account on an instrument (``None``: tier table).
+
+        A rejected change keeps the previous leverage. Once a leverage is chosen, a Python
+        ``oracle`` receives it in the ``leverages`` keyword of ``evaluate_margin``.
+        """
+        ...
+    def restore_leverage(
+        self, account: int, instrument_id: int, leverage: Optional[Leverage]
+    ) -> None:
+        """Set a leverage without checks, only to restore saved state or replay a change."""
+        ...
+    def leverage(self, account: int, instrument_id: int) -> Optional[Leverage]: ...
+    def leverages(self) -> list[tuple[int, int, Leverage]]: ...
     def account_reserved(self, account: int) -> tuple[int, int]: ...
+    def register_collateral_pool(
+        self, pool: CollateralPool, tier_table: LinearTierTable
+    ) -> None:
+        """Register a pool. From then on, every instrument needs a pool."""
+        ...
+    def set_default_pool_asset(self, asset_id: int) -> None: ...
+    def assign_instrument_pool(self, instrument_id: int, pool_id: int) -> None: ...
+    def change_instrument_pool(
+        self, instrument_id: int, pool_id: int, positions: Mapping[int, int]
+    ) -> None:
+        """Move an instrument that is not in use. ``positions`` maps every account to its lots."""
+        ...
+    def set_pool_valuation(
+        self, pool_id: int, numerator: int, denominator: int
+    ) -> None:
+        """Value of one cash unit of the pool in cash units of the default pool."""
+        ...
+    def clear_pool_valuation(self, pool_id: int) -> None: ...
+    def collateral_pools(
+        self,
+    ) -> list[tuple[CollateralPool, Optional[tuple[int, int]]]]: ...
+    def instrument_pools(self) -> dict[int, int]: ...
+    def instrument_pool(self, instrument_id: int) -> Optional[int]: ...
+    def order_pool(self, order_id: int) -> Optional[int]: ...
+    def pool_reserved(self, account: int, pool_id: int) -> tuple[int, int]: ...
+    def set_margin_mode(
+        self, account: int, instrument_id: int, mode: MarginMode, account_exposure: Any
+    ) -> RiskVerdict:
+        """Change the margin mode of an instrument that is not in use.
+
+        A callback ``account_exposure`` needs ``isolated_margin(account, instrument)``, which
+        returns an ``IsolatedMargin``, for every instrument in an isolated mode.
+        """
+        ...
+    def restore_margin_mode(
+        self, account: int, instrument_id: int, mode: MarginMode
+    ) -> RiskVerdict:
+        """Set a margin mode without the host figures, only to restore saved state or replay."""
+        ...
+    def margin_mode(self, account: int, instrument_id: int) -> MarginMode: ...
+    def margin_modes(self) -> list[tuple[int, int, MarginMode]]: ...
+    def margin_bucket(self, account: int, instrument_id: int) -> Optional[MarginBucket]: ...
+    def isolated_reserved(self, account: int, instrument_id: int) -> tuple[int, int]: ...
+    def bucket_margin(
+        self,
+        account: int,
+        bucket: MarginBucket,
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> Union[BucketMargin, RiskVerdict]: ...
+    def account_margins(
+        self,
+        account: int,
+        pool_id: int,
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> Union[list[BucketMargin], RiskVerdict]:
+        """Margins of the isolated instruments of the pool and, last, of its cross bucket."""
+        ...
+    def check_isolated_deposit(
+        self,
+        account: int,
+        instrument_id: int,
+        amount_quanta: int,
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> RiskVerdict: ...
+    def check_isolated_withdrawal(
+        self,
+        account: int,
+        instrument_id: int,
+        amount_quanta: int,
+        transfer_requirement_quanta: int,
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> RiskVerdict: ...
+    def settle_isolated_fill(
+        self, account: int, fill: IsolatedFill
+    ) -> Union[IsolatedSettlement, RiskVerdict]:
+        """Transfers of a fill. The host applies them, updates the position and calls ``on_fill``."""
+        ...
     def order_booking_stats(
         self, order_id: int
     ) -> Optional[tuple[int, int, int, int]]: ...
@@ -1057,6 +1667,56 @@ class PortfolioGreeks:
         beta: Decimal,
         unit_greeks: UnitGreeks,
     ) -> RiskVerdict: ...
+    def underlying_totals(self, underlying_id: int) -> GreeksTotals: ...
+    def evaluate_with_underlying_limits(
+        self,
+        limits: GreeksLimits,
+        underlying_limits: PerUnderlyingGreeksLimits,
+        underlying_id: int,
+        bucket: ExpiryBucket,
+        side: Side,
+        qty_contracts: Decimal,
+        multiplier: Decimal,
+        underlying_price: Decimal,
+        beta: Decimal,
+        unit_greeks: UnitGreeks,
+    ) -> RiskVerdict: ...
+    def __eq__(self, other: object) -> bool: ...
+
+class UnderlyingGreeksLimits:
+    max_abs_delta: Optional[Decimal]
+    max_abs_dollar_delta: Optional[Decimal]
+    max_abs_gamma: Optional[Decimal]
+    max_abs_dollar_gamma: Optional[Decimal]
+    max_abs_vega: Optional[Decimal]
+    max_abs_theta: Optional[Decimal]
+    max_short_gamma: Optional[Decimal]
+    max_short_dollar_gamma: Optional[Decimal]
+    max_short_vega: Optional[Decimal]
+    def __init__(
+        self,
+        max_abs_delta: Optional[Decimal] = None,
+        max_abs_dollar_delta: Optional[Decimal] = None,
+        max_abs_gamma: Optional[Decimal] = None,
+        max_abs_dollar_gamma: Optional[Decimal] = None,
+        max_abs_vega: Optional[Decimal] = None,
+        max_abs_theta: Optional[Decimal] = None,
+        max_short_gamma: Optional[Decimal] = None,
+        max_short_dollar_gamma: Optional[Decimal] = None,
+        max_short_vega: Optional[Decimal] = None,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class PerUnderlyingGreeksLimits:
+    default_limits: Optional[UnderlyingGreeksLimits]
+    by_underlying: dict[int, UnderlyingGreeksLimits]
+    def __init__(
+        self,
+        default_limits: Optional[UnderlyingGreeksLimits] = None,
+        by_underlying: Optional[Mapping[int, UnderlyingGreeksLimits]] = None,
+    ) -> None: ...
+    def limits_for(self, underlying_id: int) -> Optional[UnderlyingGreeksLimits]: ...
     def __eq__(self, other: object) -> bool: ...
 
 class UnderlyingShock:
@@ -1070,12 +1730,21 @@ class UnderlyingShock:
 
 class StressScenario:
     scenario_id: int
+    underlying_shocks: dict[int, UnderlyingShock]
+    full_repriced_values: dict[int, Decimal]
     def __init__(
         self,
         scenario_id: int,
         underlying_shocks: Optional[Mapping[int, UnderlyingShock]] = None,
         full_repriced_values: Optional[Mapping[int, Decimal]] = None,
     ) -> None: ...
+    @staticmethod
+    def joint_spot_vol_grid(
+        first_scenario_id: int,
+        underlyings: Sequence[int],
+        spot_returns: Sequence[Decimal],
+        vol_point_shifts: Sequence[Decimal],
+    ) -> list[StressScenario]: ...
     def __eq__(self, other: object) -> bool: ...
 
 class StressPosition:
@@ -1099,12 +1768,85 @@ class StressReport:
     worst_scenario_by_underlying: dict[int, Decimal]
     def __eq__(self, other: object) -> bool: ...
 
+class StressMode(IntEnum):
+    Permissive = 0
+    RequireShocks = 1
+    Strict = 2
+
+class MissingStressInput:
+    kind: Literal["Shock", "RepricedValue"]
+    scenario_id: int
+    underlying_id: Optional[int]
+    instrument_id: Optional[int]
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class StressBudgetApproval:
+    report: StressReport
+    reduced_from: Optional[Decimal]
+    def __eq__(self, other: object) -> bool: ...
+
 class StressEngine:
+    mode: StressMode
     def __init__(self, scenarios: Sequence[StressScenario]) -> None: ...
     def evaluate(self, positions: Sequence[StressPosition]) -> StressReport: ...
     def check_stress_budget(
         self, positions_with_candidate: Sequence[StressPosition], stress_budget: Decimal
     ) -> tuple[RiskVerdict, Optional[StressReport]]: ...
+    def with_mode(self, mode: StressMode) -> StressEngine:
+        """Return a copy of the engine that evaluates under `mode`."""
+
+    def missing_inputs(
+        self, positions: Sequence[StressPosition]
+    ) -> list[MissingStressInput]: ...
+    def check_stress_budget_allowing_reduction(
+        self,
+        current_positions: Sequence[StressPosition],
+        positions_with_candidate: Sequence[StressPosition],
+        stress_budget: Decimal,
+    ) -> tuple[RiskVerdict, Optional[StressBudgetApproval]]: ...
+
+class QuantityGrid:
+    min: Decimal
+    step: Decimal
+    max: Decimal
+    def __init__(self, min: Decimal, step: Decimal, max: Decimal) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class SizingBudget:
+    name: str
+    limit: Decimal
+    def __init__(
+        self, name: str, limit: Decimal, usage: Callable[[Decimal], Decimal]
+    ) -> None: ...
+
+class BudgetUsage:
+    index: int
+    name: str
+    usage: Decimal
+    limit: Decimal
+    def __eq__(self, other: object) -> bool: ...
+
+class SizingBinding:
+    kind: Literal["MaxQuantity", "BelowMinQuantity", "Budgets"]
+    at_quantity: Optional[Decimal]
+    exceeded: list[BudgetUsage]
+    def __eq__(self, other: object) -> bool: ...
+
+class SizingDecision:
+    quantity: Decimal
+    usages: list[BudgetUsage]
+    binding: SizingBinding
+    def __eq__(self, other: object) -> bool: ...
+
+def largest_tradable_quantity(
+    grid: QuantityGrid, budgets: Sequence[SizingBudget], max_candidates: int
+) -> SizingDecision:
+    """Largest quantity at which every budget holds.
+
+    An exception raised by a `usage` callable is propagated unchanged.
+    """
 
 class VenueExposure:
     venue: int
@@ -1141,7 +1883,18 @@ class MarginRsOracle:
         cash_dp: int = 0,
         semantics: FillSubsetSemantics = FillSubsetSemantics.WorstCaseFillSubset,
         cash_quantum: Optional[int] = None,
+        pool: Optional[CollateralPool] = None,
+        asset_code: str = "USDC",
     ) -> None: ...
+    pool: CollateralPool
+    @staticmethod
+    def from_tier_table(
+        table: LinearTierTable,
+        cash_dp: int = 0,
+        semantics: FillSubsetSemantics = FillSubsetSemantics.WorstCaseFillSubset,
+        pool: Optional[CollateralPool] = None,
+        asset_code: str = "USDC",
+    ) -> MarginRsOracle: ...
     def fill_subset_semantics(self) -> FillSubsetSemantics: ...
     def evaluate_margin(
         self,
@@ -1151,6 +1904,8 @@ class MarginRsOracle:
         positions: Sequence[PositionEntry],
         resting_orders: Sequence[RestingOrderExposure],
         candidate: Optional[NewOrderInput] = None,
+        leverages: Optional[Sequence[tuple[int, Leverage]]] = None,
+        pool: Optional[CollateralPool] = None,
     ) -> MarginResult: ...
 
 def check_oi_concentration(
@@ -1257,6 +2012,93 @@ def filtered_historical_var_es(
     t_obs: Optional[int] = None,
     n_assets: Optional[int] = None,
 ) -> EmpiricalTailReport: ...
+
+def filtered_historical_returns(
+    returns: ReturnsPanel,
+    decay_lambda: float,
+    warmup_obs: int,
+    *,
+    t_obs: Optional[int] = None,
+    n_assets: Optional[int] = None,
+) -> list[list[float]]:
+    """Filtered rows after the first `warmup_obs`, usable as `returns` elsewhere."""
+
+def filtered_historical_var_es_with_warmup(
+    returns: ReturnsPanel,
+    weights: Sequence[float],
+    alpha: float,
+    decay_lambda: float,
+    warmup_obs: int,
+    fd_eps: float = 1e-4,
+    *,
+    t_obs: Optional[int] = None,
+    n_assets: Optional[int] = None,
+) -> EmpiricalTailReport: ...
+
+class RevalPosition:
+    quantity: float
+    multiplier: float
+    current_value: float
+    value_floor: Optional[float]
+    def __init__(
+        self,
+        quantity: float,
+        multiplier: float,
+        current_value: float,
+        value_floor: Optional[float] = None,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+
+class RevalPortfolio:
+    """Positions repriced by `unit_value(position_index, returns)`.
+
+    An exception raised by `unit_value` is propagated unchanged.
+    """
+
+    positions: list[RevalPosition]
+    def __init__(
+        self,
+        positions: Sequence[RevalPosition],
+        unit_value: Callable[[int, list[float]], float],
+    ) -> None: ...
+    def position_losses(self, returns: Sequence[float]) -> list[float]: ...
+    def scenario_loss(self, returns: Sequence[float]) -> float: ...
+
+class FullRevalTailReport:
+    var: float
+    expected_shortfall: float
+    component_es: list[float]
+    tail_rows: list[int]
+    def __eq__(self, other: object) -> bool: ...
+
+class _ScenarioPricer(Protocol):
+    def scenario_loss(self, returns: list[float], /) -> float: ...
+
+_RevalPricer = Union[RevalPortfolio, Callable[[list[float]], float], _ScenarioPricer]
+
+def historical_full_reval_var_es(
+    returns: ReturnsPanel,
+    pricer: _RevalPricer,
+    alpha: float,
+    *,
+    t_obs: Optional[int] = None,
+    n_factors: Optional[int] = None,
+) -> FullRevalTailReport:
+    """Full-repricing VaR, ES, and component ES.
+
+    A callable or an object with `scenario_loss` is treated as one position.
+    """
+
+def filtered_historical_full_reval_var_es(
+    returns: ReturnsPanel,
+    pricer: _RevalPricer,
+    alpha: float,
+    decay_lambda: float,
+    warmup_obs: int,
+    *,
+    t_obs: Optional[int] = None,
+    n_factors: Optional[int] = None,
+) -> FullRevalTailReport: ...
 
 def monte_carlo_var_es(
     mean_returns: Sequence[float],

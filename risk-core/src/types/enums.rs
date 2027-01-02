@@ -202,6 +202,61 @@ pub enum RejectReason {
     InvalidState,
     /// Restricted instrument or allowlist violation.
     InstrumentRestricted,
+    /// Chosen leverage exceeds the maximum of the tier that the resulting notional falls in.
+    LeverageAboveMaximum,
+    /// Collateral pools are in use and the instrument has none assigned.
+    InstrumentPoolUnassigned,
+    /// A monetary limit would add pools with different units and the host gave no valuation.
+    PoolValuationMissing,
+    /// The host view returned, for a pool, a position of an instrument of another pool.
+    CollateralPoolMismatch,
+    /// Cumulative action quota left for this class of action is not enough.
+    ActionQuotaExceeded,
+    /// Open order count has reached the volume dependent `OpenOrderLimit`, less any slots
+    /// reserved for protective orders.
+    OpenOrderLimitExceeded,
+    /// Open order count has reached the lower threshold for reduce-only and trigger orders.
+    ProtectiveOrderLimitExceeded,
+    /// A limit needs the oracle price and the quote has none, or it is zero.
+    OraclePriceMissing,
+    /// A limit needs the mark price and the quote has none, or it is zero.
+    MarkPriceMissing,
+    /// Oracle price timestamp is ahead of logical `now`.
+    LookAheadOraclePrice,
+    /// Mark price timestamp is ahead of logical `now`.
+    LookAheadMarkPrice,
+    /// Oracle price is older than its maximum age.
+    StaleOraclePrice,
+    /// Mark price is older than its maximum age.
+    StaleMarkPrice,
+    /// Mark price is too far from the oracle price.
+    MarkOracleBandExceeded,
+    /// Order price is too far from the oracle price.
+    OracleBandExceeded,
+    /// Order price is too far from the mark price.
+    MarkBandExceeded,
+    /// The market is in reduce-only because its session is closed.
+    ReduceOnlySessionClosed,
+    /// The market is in reduce-only because of a venue notice.
+    ReduceOnlyVenueNotice,
+    /// The market is in reduce-only because its rules have expired.
+    ReduceOnlyRulesExpired,
+    /// The market is in reduce-only for a cause defined by the host.
+    ReduceOnlyHostDefined,
+    /// Estimated open interest after the order exceeds the cap or the capacity of the account.
+    OpenInterestCapExceeded,
+    /// Open interest data is missing or older than its maximum age.
+    OpenInterestDataUnavailable,
+    /// Open interest data has a timestamp ahead of logical `now`.
+    OpenInterestDataFromFuture,
+    /// Margin mode cannot change: the instrument has a position, a balance, an order or a hold.
+    MarginModeInUse,
+    /// Operation does not exist in the margin mode of the instrument.
+    MarginModeUnsupported,
+    /// Margin of this isolated position cannot be withdrawn.
+    IsolatedWithdrawalNotAllowed,
+    /// Balance of the isolated position does not cover the requirement of the position.
+    IsolatedMarginInsufficient,
 }
 
 impl fmt::Display for RejectReason {

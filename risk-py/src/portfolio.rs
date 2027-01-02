@@ -7,7 +7,10 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyDict, PySequence, PyType};
 #[cfg(feature = "margin")]
-use risk_core::{AccountId, MarginOracle, MarginQuery, PositionEntry, RestingOrderExposure};
+use risk_core::{
+    AccountId, CollateralPool, InstrumentLeverage, MarginOracle, MarginQuery, PositionEntry,
+    RestingOrderExposure, RiskError,
+};
 use risk_core::{InstrumentId, UnderlyingId, VenueId};
 #[cfg(feature = "margin")]
 use risk_portfolio::MarginRsOracle;
@@ -21,11 +24,13 @@ use rust_decimal::Decimal;
 
 #[cfg(feature = "margin")]
 use crate::core::{
-    PyFeeTreatment, PyFillSubsetSemantics, PyLinearMarginTier, PyMarginResult, PyNewOrderInput,
-    PyPositionEntry, PyRestingOrderExposure,
+    PyCollateralPool, PyFeeTreatment, PyFillSubsetSemantics, PyLeverage, PyLinearMarginTier,
+    PyLinearTierTable, PyMarginResult, PyNewOrderInput, PyPositionEntry, PyRestingOrderExposure,
 };
 use crate::core::{PyRiskVerdict, PySide};
 use crate::errors::risk_error_to_py;
+use crate::stress_mode::{PyMissingStressInput, PyStressBudgetApproval, PyStressMode};
+use crate::underlying_limits::PyPerUnderlyingGreeksLimits;
 
 static DECIMAL_CLS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
@@ -86,11 +91,11 @@ pub(crate) fn decimal_to_py<'py>(py: Python<'py>, val: Decimal) -> PyResult<Boun
     decimal_cls(py)?.call1((val.to_string(),))
 }
 
-fn opt_py_to_decimal(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Decimal>> {
+pub(crate) fn opt_py_to_decimal(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Decimal>> {
     obj.map(py_to_decimal).transpose()
 }
 
-fn opt_decimal_to_py<'py>(
+pub(crate) fn opt_decimal_to_py<'py>(
     py: Python<'py>,
     val: Option<Decimal>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -562,6 +567,42 @@ impl PyPortfolioGreeks {
         );
         Ok(res.into())
     }
+
+    fn underlying_totals(&self, underlying_id: u64) -> PyResult<PyGreeksTotals> {
+        self.inner
+            .underlying_totals(UnderlyingId(underlying_id))
+            .map(|inner| PyGreeksTotals { inner })
+            .map_err(risk_error_to_py)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_underlying_limits(
+        &self,
+        limits: &PyGreeksLimits,
+        underlying_limits: &PyPerUnderlyingGreeksLimits,
+        underlying_id: u64,
+        bucket: PyExpiryBucket,
+        side: PySide,
+        qty_contracts: &Bound<'_, PyAny>,
+        multiplier: &Bound<'_, PyAny>,
+        underlying_price: &Bound<'_, PyAny>,
+        beta: &Bound<'_, PyAny>,
+        unit_greeks: &PyUnitGreeks,
+    ) -> PyResult<PyRiskVerdict> {
+        let res = self.inner.evaluate_with_underlying_limits(
+            &limits.inner,
+            &underlying_limits.inner,
+            UnderlyingId(underlying_id),
+            bucket.into(),
+            side.into(),
+            py_to_decimal(qty_contracts)?,
+            py_to_decimal(multiplier)?,
+            py_to_decimal(underlying_price)?,
+            py_to_decimal(beta)?,
+            &unit_greeks.inner,
+        );
+        Ok(res.into())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -654,6 +695,45 @@ impl PyStressScenario {
     #[getter]
     fn scenario_id(&self) -> u64 {
         self.inner.scenario_id
+    }
+
+    #[getter]
+    fn underlying_shocks(&self) -> BTreeMap<u64, PyUnderlyingShock> {
+        self.inner
+            .underlying_shocks
+            .iter()
+            .map(|(uid, &inner)| (uid.0, PyUnderlyingShock { inner }))
+            .collect()
+    }
+
+    #[getter]
+    fn full_repriced_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (iid, value) in &self.inner.full_repriced_values {
+            d.set_item(iid.0, decimal_to_py(py, *value)?)?;
+        }
+        Ok(d)
+    }
+
+    #[staticmethod]
+    fn joint_spot_vol_grid(
+        first_scenario_id: u64,
+        underlyings: Vec<u64>,
+        spot_returns: Vec<Bound<'_, PyAny>>,
+        vol_point_shifts: Vec<Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<Self>> {
+        let ids: Vec<UnderlyingId> = underlyings.into_iter().map(UnderlyingId).collect();
+        let spots: Vec<Decimal> = spot_returns
+            .iter()
+            .map(py_to_decimal)
+            .collect::<PyResult<_>>()?;
+        let vols: Vec<Decimal> = vol_point_shifts
+            .iter()
+            .map(py_to_decimal)
+            .collect::<PyResult<_>>()?;
+        StressScenario::joint_spot_vol_grid(first_scenario_id, &ids, &spots, &vols)
+            .map(|grid| grid.into_iter().map(|inner| Self { inner }).collect())
+            .map_err(risk_error_to_py)
     }
 }
 
@@ -794,6 +874,56 @@ impl PyStressEngine {
             Ok(report) => Ok((
                 PyRiskVerdict::from(Ok(())),
                 Some(PyStressReport { inner: report }),
+            )),
+            Err(reason) => Ok((PyRiskVerdict::from(Err(reason)), None)),
+        }
+    }
+
+    /// Returns a copy of the engine that evaluates under `mode`.
+    fn with_mode(&self, mode: PyStressMode) -> Self {
+        Self {
+            inner: self.inner.clone().with_mode(mode.into()),
+        }
+    }
+
+    #[getter]
+    fn mode(&self) -> PyStressMode {
+        self.inner.mode().into()
+    }
+
+    fn missing_inputs(
+        &self,
+        py: Python<'_>,
+        positions: Vec<PyStressPosition>,
+    ) -> Vec<PyMissingStressInput> {
+        let raw: Vec<StressPosition> = positions.into_iter().map(|p| p.inner).collect();
+        let engine = &self.inner;
+        py.detach(|| engine.missing_inputs(&raw))
+            .into_iter()
+            .map(|inner| PyMissingStressInput { inner })
+            .collect()
+    }
+
+    fn check_stress_budget_allowing_reduction(
+        &self,
+        py: Python<'_>,
+        current_positions: Vec<PyStressPosition>,
+        positions_with_candidate: Vec<PyStressPosition>,
+        stress_budget: &Bound<'_, PyAny>,
+    ) -> PyResult<(PyRiskVerdict, Option<PyStressBudgetApproval>)> {
+        let current: Vec<StressPosition> = current_positions.into_iter().map(|p| p.inner).collect();
+        let candidate: Vec<StressPosition> = positions_with_candidate
+            .into_iter()
+            .map(|p| p.inner)
+            .collect();
+        let budget = py_to_decimal(stress_budget)?;
+        let engine = &self.inner;
+        let res = py
+            .detach(|| engine.check_stress_budget_allowing_reduction(&current, &candidate, budget));
+        match res {
+            Ok(inner) => Ok((
+                PyRiskVerdict::from(Ok(())),
+                Some(PyStressBudgetApproval { inner }),
             )),
             Err(reason) => Ok((PyRiskVerdict::from(Err(reason)), None)),
         }
@@ -965,25 +1095,79 @@ impl PyMarginRsOracle {
         cash_dp = 0,
         semantics = PyFillSubsetSemantics::WorstCaseFillSubset,
         cash_quantum = None,
+        pool = None,
+        asset_code = "USDC",
     ))]
     fn new(
         tiers: Vec<PyLinearMarginTier>,
         cash_dp: u32,
         semantics: PyFillSubsetSemantics,
         cash_quantum: Option<u128>,
+        pool: Option<PyCollateralPool>,
+        asset_code: &str,
     ) -> PyResult<Self> {
         let raw_tiers: Vec<risk_core::LinearMarginTier> =
             tiers.into_iter().map(|t| t.inner).collect();
-        let inner = match cash_quantum {
-            Some(cq) => MarginRsOracle::new_with_quantum(&raw_tiers, cash_dp, cq, semantics.into()),
-            None => MarginRsOracle::new(&raw_tiers, cash_dp, semantics.into()),
-        }
-        .map_err(risk_error_to_py)?;
+        let pool = match (pool, cash_quantum) {
+            (Some(p), Some(cq)) if p.inner.cash_quantum != cq => {
+                return Err(risk_error_to_py(risk_core::RiskError::InvalidConfig(
+                    "cash_quantum differs from the quantum of the pool",
+                )));
+            }
+            (Some(p), _) => p.inner,
+            (None, cq) => CollateralPool {
+                cash_quantum: cq.unwrap_or(1),
+                ..CollateralPool::default()
+            },
+        };
+        let inner =
+            MarginRsOracle::new_for_pool(&raw_tiers, cash_dp, pool, asset_code, semantics.into())
+                .map_err(risk_error_to_py)?;
         Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        table,
+        cash_dp = 0,
+        semantics = PyFillSubsetSemantics::WorstCaseFillSubset,
+        pool = None,
+        asset_code = "USDC",
+    ))]
+    fn from_tier_table(
+        table: PyLinearTierTable,
+        cash_dp: u32,
+        semantics: PyFillSubsetSemantics,
+        pool: Option<PyCollateralPool>,
+        asset_code: &str,
+    ) -> PyResult<Self> {
+        let pool = pool.map_or_else(
+            || CollateralPool {
+                cash_quantum: table.inner.cash_quantum(),
+                ..CollateralPool::default()
+            },
+            |p| p.inner,
+        );
+        MarginRsOracle::from_tier_table_for_pool(
+            &table.inner,
+            cash_dp,
+            pool,
+            asset_code,
+            semantics.into(),
+        )
+        .map(|inner| Self { inner })
+        .map_err(risk_error_to_py)
     }
 
     fn fill_subset_semantics(&self) -> PyFillSubsetSemantics {
         self.inner.fill_subset_semantics().into()
+    }
+
+    #[getter]
+    fn pool(&self) -> PyCollateralPool {
+        PyCollateralPool {
+            inner: self.inner.pool(),
+        }
     }
 
     #[pyo3(signature = (
@@ -993,7 +1177,10 @@ impl PyMarginRsOracle {
         positions,
         resting_orders,
         candidate = None,
+        leverages = None,
+        pool = None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_margin(
         &self,
         account: u64,
@@ -1002,11 +1189,30 @@ impl PyMarginRsOracle {
         positions: Vec<PyPositionEntry>,
         resting_orders: Vec<PyRestingOrderExposure>,
         candidate: Option<PyNewOrderInput>,
+        leverages: Option<Vec<(u64, PyLeverage)>>,
+        pool: Option<PyCollateralPool>,
     ) -> PyResult<PyMarginResult> {
         let raw_pos: Vec<PositionEntry> = positions.into_iter().map(|p| p.inner).collect();
         let raw_rest: Vec<RestingOrderExposure> =
             resting_orders.into_iter().map(|r| r.inner).collect();
         let cand_raw = candidate.map(|c| c.inner);
+        let mut chosen: Vec<InstrumentLeverage> = leverages
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, l)| InstrumentLeverage {
+                instrument_id: InstrumentId(id),
+                leverage: l.inner,
+            })
+            .collect();
+        chosen.sort_by_key(|e| e.instrument_id);
+        if chosen
+            .windows(2)
+            .any(|pair| pair[0].instrument_id == pair[1].instrument_id)
+        {
+            return Err(risk_error_to_py(RiskError::InvalidInput(
+                "leverages must have at most one entry per instrument",
+            )));
+        }
         let query = MarginQuery {
             account: AccountId(account),
             collateral_quanta,
@@ -1014,6 +1220,8 @@ impl PyMarginRsOracle {
             positions: &raw_pos,
             resting_orders: &raw_rest,
             candidate: cand_raw.as_ref(),
+            leverages: &chosen,
+            pool: pool.map(|p| p.inner).unwrap_or_default(),
         };
         self.inner
             .evaluate_margin(&query)

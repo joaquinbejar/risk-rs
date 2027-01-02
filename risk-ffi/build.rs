@@ -1,11 +1,11 @@
-//! Emits versioned SONAME / `install_name` linker flags for `librisk_ffi` (ABI `0.1`).
+//! Emits versioned SONAME / `install_name` linker flags for `librisk_ffi` (ABI `0.2`).
 
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let panic_strategy = std::env::var("CARGO_CFG_PANIC").unwrap_or_default();
 
-    // Pre-1.0 ABI 0.1: minor bumps are breaking, so SONAME / install_name encodes `<major>.<minor>`.
-    let abi_tag = "0.1";
+    // Pre-1.0 ABI 0.2: minor bumps are breaking, so SONAME / install_name encodes `<major>.<minor>`.
+    let abi_tag = "0.2";
 
     if target_os == "linux" {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,librisk_ffi.so.{abi_tag}");

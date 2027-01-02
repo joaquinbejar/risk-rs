@@ -25,6 +25,8 @@ fn perp(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOrderInp
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -1026,6 +1028,7 @@ mod margin_oracle_tests {
                         positions: &positions,
                         resting_orders: &[],
                         candidate: None,
+                        ..MarginQuery::default()
                     })
                     .unwrap();
                 assert_eq!(
@@ -1078,6 +1081,7 @@ mod margin_oracle_tests {
                         positions: &clean_pos,
                         resting_orders: &[cand_rest],
                         candidate: Some(&cand),
+                        ..MarginQuery::default()
                     })
                     .unwrap();
                 assert_eq!(cache_req, oracle_with_cand.required_with_orders);
@@ -1126,6 +1130,7 @@ mod margin_oracle_tests {
                 positions: &p_wide,
                 resting_orders: &[],
                 candidate: None,
+                ..MarginQuery::default()
             })
             .unwrap();
 
@@ -1179,6 +1184,7 @@ mod margin_oracle_tests {
                     positions: &p_overflow,
                     resting_orders: &[],
                     candidate: None,
+                    ..MarginQuery::default()
                 })
                 .is_err()
         );

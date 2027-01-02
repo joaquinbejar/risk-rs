@@ -705,6 +705,8 @@ impl AdmissionGate {
             || old.side != prev.side
             || old.qty_lots != live_rem_lots
             || old.limit_price_ticks != prev.limit_price_ticks
+            || old.reduce_only != prev.reduce_only
+            || old.trigger != prev.trigger
             || new_shape.qty_lots == 0
         {
             return Err(RejectReason::InvalidState);
@@ -714,6 +716,7 @@ impl AdmissionGate {
             && positions_version.is_some_and(|ver| {
                 self.accounts[live_acct_slot].last_positions_version == Some(ver)
             });
+        let host;
         let (cur_mark, cur_index, prefetched_positions) = if let Some(q) = quote {
             (q.mark_ticks.unwrap_or(q.index_ticks), q.index_ticks, None)
         } else if can_skip_positions_read {
@@ -732,9 +735,15 @@ impl AdmissionGate {
             };
             (m, idx, None)
         } else {
-            let positions = account_exposure
-                .open_positions(ctx.account)
-                .map_err(|_| RejectReason::InvalidState)?;
+            let positions = if self.accounts[live_acct_slot].isolated_instrument.is_some() {
+                host = Self::isolated_figures(account_exposure, ctx.account, prev.instrument_id)?;
+                host.position.as_slice()
+            } else {
+                let pool_idx = self.accounts[live_acct_slot].pool_idx;
+                account_exposure
+                    .pool_open_positions(ctx.account, self.pools.entries[pool_idx].pool.id)
+                    .map_err(|_| RejectReason::InvalidState)?
+            };
             let pos_for_inst = positions
                 .iter()
                 .find(|p| p.instrument_id == prev.instrument_id);
@@ -759,6 +768,8 @@ impl AdmissionGate {
             limit_price_ticks: new_shape.limit_price_ticks,
             mark_price_ticks: cur_mark,
             index_price_ticks: cur_index,
+            reduce_only: new_shape.reduce_only,
+            trigger: new_shape.trigger,
             ..prev
         };
         let hold = self.evaluate_and_build_hold(

@@ -14,10 +14,10 @@ A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, 
 
 - **6-Level Hierarchical Pre-Trade Gate (`PreTradeGate`, `HierarchicalGate`)**:
   - Single-level `PreTradeGate` (`O(1)` dense lookup for instrument IDs `< 4_096`, `BTreeMap` fallback for sparse IDs) and 6-level `HierarchicalGate` (`Global -> Venue -> Account -> Strategy -> Underlying -> Instrument`, `RiskContext::scope_chain`).
-  - Separates `min`/`stricter`-composed scalar limits (`EffectiveOrderRule`: kill switch, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`) from independent per-scope aggregate exposure checks (`ScopeAggregateThresholds` + `OtrConfig` evaluated against `ScopeExposureView` and `ScopeOrderLedger`).
-  - Precompiled stack rules (`CompiledScopeRule` via `compile_rule`) with monotonic `config_epoch` invalidation, checked `u128` price bands (`check_price_band_and_freshness`), look-ahead and staleness guards, LULD volatility circuit breakers (`LuldBreaker`), short-locate tracking (`BorrowTracker`), and automated kill-switch triggers (`RiskMonitor`).
+  - Separates `min`/`stricter`-composed scalar limits (`EffectiveOrderRule`: kill switch, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`, `reference_prices`) from independent per-scope aggregate exposure checks (`ScopeAggregateThresholds` + `OtrConfig` evaluated against `ScopeExposureView` and `ScopeOrderLedger`).
+  - Precompiled stack rules (`CompiledScopeRule` via `compile_rule`) with monotonic `config_epoch` invalidation, checked `u128` price bands (`check_price_band_and_freshness`), separate limits against the oracle and mark prices with their own maximum age (`check_reference_prices`, `ReferencePriceLimits`), look-ahead and staleness guards, LULD volatility circuit breakers (`LuldBreaker`), short-locate tracking (`BorrowTracker`), and automated kill-switch triggers (`RiskMonitor`).
 - **Deterministic Rate Limiters & OTR (`rate_limit`)**:
-  - Allocation-free `RingSlidingWindow`, fixed-memory `BucketedSlidingWindow` for high-volume thresholds, path-independent zero-division `ScaledTokenBucket` (`10^-9` scaled integer tokens), and regulatory Order-to-Trade Ratio checks (`check_otr`, `OtrConfig`).
+  - Allocation-free `RingSlidingWindow`, fixed-memory `BucketedSlidingWindow` for high-volume thresholds, path-independent zero-division `ScaledTokenBucket` (`10^-9` scaled integer tokens), regulatory Order-to-Trade Ratio checks (`check_otr`, `OtrConfig`), and a cumulative quota that grows with traded volume (`ActionQuota`).
   - All limiters accept caller-supplied `TimestampNs`, read no wall clocks, and clamp backward timestamps safely without resetting windows or refilling tokens.
 - **Transactional Admission Gate (`AdmissionGate`, `AdmissionEngine`)**:
   - Move-only `AdmissionHold` (`#[must_use]`, debug-mode drop guard) enforcing atomic `reserve` / `resize` / `commit` / `try_commit` / `rollback` / `release` lifecycles, plus `HoldToken` (process-local gate-bound) and `ReplayToken` (durable journal token with optional `logical_gate_id`).
@@ -67,9 +67,25 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 
 | Limit Category | Fields | Composition Across Levels | Authoritative Data Source |
 |---|---|---|---|
-| **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted` | Merged by `min` / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
-| **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
+| **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`, `reference_prices` | Merged by `min` / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
+| **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps`, `open_order_limit` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
 | **Order-to-Trade Ratio (`OtrConfig`)** | `free_allowance`, `max_ratio`, `exempt_reduce_only` | Checked per configured scope (`order_messages + 1 <= free_allowance + max_ratio * max(1, fills)`); cancels always exempt | `ScopeOrderLedger` |
+
+#### Reduce-Only Causes per Market
+
+Several independent reasons can put one market in reduce-only. Each one is set and cleared on its own, apart from the kill switch and from `ScopeLimits`:
+
+| Cause, in reporting order | Set by | Reject reason |
+|---|---|---|
+| `SessionClosed` | `set_reduce_only_cause` / `clear_reduce_only_cause` | `ReduceOnlySessionClosed` |
+| `VenueNotice` | `set_reduce_only_cause` / `clear_reduce_only_cause` | `ReduceOnlyVenueNotice` |
+| `RulesExpired` | `set_market_rules_expiry`, active when `now >= expiry` | `ReduceOnlyRulesExpired` |
+| `HostDefined` | `set_reduce_only_cause` / `clear_reduce_only_cause` | `ReduceOnlyHostDefined` |
+
+- While any cause is active, orders that reduce or close the position pass and the rest are rejected. A flip counts as an increase.
+- The kill switch is checked first: `Halted` also blocks reductions, and a `ReduceOnly` kill switch rejects with `ReduceOnlyRequired`.
+- `reduce_only_causes` returns every active cause, and `AdmissionGate::visit_exposure_adding_orders` lists the resting orders to cancel so that only reductions are left.
+- The causes belong to `HierarchicalGate` and `AdmissionGate`. `PreTradeGate` has no timestamp and does not know them.
 
 ### Transactional Admission Lifecycle & Semantics (`AdmissionGate`)
 
@@ -80,10 +96,15 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | **Reserve / Resize** | `reserve(...)`, `reserve_with_positions_version(...)`, `resize(...)`, `resize_with_positions_version(...)` | Evaluates 6-level hierarchy + margin/cash/fee checks and returns a move-only `AdmissionHold`. |
 | **Commit / Rollback / Release** | `commit(hold, order_id)`, `try_commit(hold, order_id)`, `rollback(hold)`, `rollback_token(HoldToken)`, `rollback_replay_token(ReplayToken)`, `release(order_id)` | `commit` moves the hold into resting state; `rollback*` cancels an unsettled hold with zero resting mutation; `release` zeroes reserves on terminal `Filled`/`Cancelled`/`Expired` orders. |
 | **Pending Cancel & Fills** | `mark_pending_cancel(order_id)`, `on_fill(order_id, filled_lots, fill_cash_quanta, fee_quanta)` | `PendingCancel` retains full reserves and `open_orders` counts until terminal `release`; partial/full fills decrement remaining reserves atomically. |
+| **Open Interest Cap** | `set_open_interest_limit`, `update_open_interest`, `update_account_open_interest_capacity`, `open_interest_usage`, `on_fill_at` | Optional estimate per instrument, in lots or notional. An order is assumed to add all the exposure that it opens; orders that only reduce always pass. Live orders and holds reserve capacity, and the opening part of a fill keeps it until the host supplies later data. Missing, stale or future data rejects orders that add exposure. |
 | **Privileged Closeout** | `evaluate_privileged(&PrivilegedCap, PrivilegedOrigin, ...)` | Bypasses normal admission restrictions for `LiquidationCloseout`, `AdlForcedMatch`, or `AdminIntervention` only with the gate's single-mint `PrivilegedCap`. |
 | **`FillSubsetSemantics`** | `WorstCaseFillSubset` *(default)*, `AllOrdersFilled` | `WorstCaseFillSubset` guarantees solvency across every partial/full fill subset (never nets `Buy` + `Sell` orders to zero); `AllOrdersFilled` requires `FeeTreatment::Adr0014`. |
 | **`FeeTreatment` & `FeeModel`** | `RestingFeesIncluded` *(default)*, `Adr0014`; `SellFeeBound::{NonIncreasing, BoundedByNotionalDelta, RequiresCertifiedIntervalBound}` | `RestingFeesIncluded` enforces index-independent fragmentation-safe per-lot fees (`max_fee_per_lot_index_independent`) and sell slack bounds; `Adr0014` excludes resting fees from `D_adm` and scenario shocks while deducting `max_fee_order` on LHS. |
 | **`OptionBuybackPolicy`** | `CollateralDelta` *(default)*, `StrictCash(StrictCashDefaultPolicy)`, `PerInstrumentExemption` | Controls short-option buyback eligibility when cash is low or negative (`AllowPrivilegedOnly`, `AllowInReduceOnly`, `DenyAlways`). |
+| **Margin Tiers (`LinearTierTable`)** | `new(Vec<LinearMarginTier>, ..)`, `from_rational(Vec<RationalMarginTier>, ..)` | Progressive tiers in basis points or as exact fractions. `RationalMarginTier::from_max_leverage` turns a maximum leverage of `15` and a maintenance fraction of `1/2` into `1/15` and `1/30`; the requirement is rounded up once, at the end. |
+| **Chosen Leverage** | `set_leverage(account, instrument, Option<Leverage>, ..)`, `leverage`, `leverages`, `restore_leverage` | Initial margin becomes the whole notional divided by the leverage, for positions, resting orders, and the candidate; maintenance stays on the tiers. Above the maximum of the resulting tier, orders that add exposure are rejected with `LeverageAboveMaximum` and reductions pass. A change that raises the requirement needs the collateral for it; a rejected change has no effect. |
+| **Margin Mode** | `set_margin_mode(account, instrument, MarginMode, ..)`, `margin_mode`, `margin_modes`, `restore_margin_mode`, `bucket_margin`, `account_margins` | `Cross` shares the collateral of the pool. `Isolated` and `IsolatedNoWithdrawal` give the position its own collateral and margin result. The mode changes only while the instrument is not in use. |
+| **ADL Indicator** | `bucket_margin(..).collateral_quanta` -> `AdlMonitor::observe` | Separate from the gate: it reports how exposed a position is to an auto-deleveraging and never rejects an order. See below. |
 | **Overflow Immunity (`2^126`)** | `IncrementalAccountCache` -> `MarginOracle` | Quantities/exposure terms reaching `ABS >= 2^126` transparently fall back to full-precision `MarginOracle::evaluate_margin` rather than overflowing `i128`. |
 
 ### Deterministic Rate Limiters (`rate_limit`)
@@ -93,7 +114,9 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | `RingSlidingWindow` | `O(1)` amortized, `O(max_commands)` ring buffer | Exact sliding window (`check_and_record`); optional cancel exemption; clamps backward timestamps. |
 | `BucketedSlidingWindow` | `O(1)` amortized, `O(num_buckets)` slots | Fixed-bucket sliding window for high-volume limits (e.g., `100_000` cmds/min) covering `>= window_ns` regardless of phase. |
 | `ScaledTokenBucket` | `O(1)`, zero division on refill (`u128`, `10^-9` scale) | Path-independent refills (`refill`, `try_consume`); sub-step refills match a single `dt` step identically. |
+| `ActionQuota` | `O(batch)` check, fixed memory | Cumulative quota (`initial_allowance` plus credit for traded notional) with separate ceilings for ordinary orders, risk-reducing orders, and cancels; `resync` takes the venue figures and keeps counting the actions still in flight. |
 | `check_otr` | `O(1)` stateless check | Enforces `free_allowance + max_ratio * max(1, fills)` with optional `exempt_reduce_only` and cancel exemption. |
+| `OpenOrderLimit` | `O(1)` per scope | Open order limit that grows with traded volume (`OpenOrderSchedule::limit_at`), an optional lower threshold for `reduce_only` and `trigger` orders, and optional slots kept free for them. |
 
 ### Optional Modules (`decimal`, `margin`, `analytics`)
 
@@ -113,6 +136,7 @@ risk-rs (workspace)
 │       ├── prelude.rs             # risk_core::prelude::*
 │       ├── types/                 # IDs, ScopeKey, RiskContext, NewOrderInput, RejectReason, RiskError
 │       ├── traits/                # AccountExposureView, ScopeExposureView, PriceSource, MarginOracle, FeeModel
+│       ├── adl.rs                 # Auto-deleveraging exposure indicator, AdlMonitor
 │       ├── rate_limit/            # RingSlidingWindow, BucketedSlidingWindow, ScaledTokenBucket, check_otr
 │       ├── kill_switch/           # RiskMonitor, RiskMonitorConfig, RiskAction, ExactRejectWindow
 │       ├── limits/                # ScopeLimits, ScopeOrderLedger, CompiledScopeRule, LuldBreaker, BorrowTracker
@@ -147,7 +171,7 @@ risk-rs (workspace)
 ├── examples/                      # Runnable integration examples (`risk-examples`, publish = false)
 │   ├── src/bin/                   # 6 end-to-end binaries covering all workspace crates
 │   └── tests/run_all_examples.rs  # Integration test harness running every example binary
-├── risk-ffi/                      # Stable C11 ABI (`0.1`) shared/static library (`librisk_ffi`, `risk.h`)
+├── risk-ffi/                      # Stable C11 ABI (`0.2`) shared/static library (`librisk_ffi`, `risk.h`)
 │   ├── include/risk.h             # Auto-generated C11 header (`cbindgen`)
 │   ├── src/                       # FFI bindings (`unsafe_op_in_unsafe_fn` / `undocumented_unsafe_blocks` denied)
 │   ├── risk_ffi.pc.in             # `pkg-config` template
@@ -178,7 +202,7 @@ risk-rs (workspace)
 | `risk-portfolio` | Unit-typed `Decimal` `PortfolioGreeks`, OI/DTL/venue checks, `StressEngine`, and `MarginRsOracle` | `#![forbid(unsafe_code)]` | crates.io |
 | `risk-analytics` | Standalone `libm`-pinned covariance, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity | `#![forbid(unsafe_code)]` | crates.io |
 | `risk-rs` | Unified facade crate re-exporting all Rust subsystems and `risk_rs::prelude::*` | `#![forbid(unsafe_code)]` | crates.io |
-| `risk-ffi` | Stable C11 ABI (`0.1`) bindings (`cdylib`, `staticlib`, `rlib`) exposing `risk-core` | `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"` | crates.io + `librisk_ffi` |
+| `risk-ffi` | Stable C11 ABI (`0.2`) bindings (`cdylib`, `staticlib`, `rlib`) exposing `risk-core` | `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"` | crates.io + `librisk_ffi` |
 | `risk-examples` | Runnable end-to-end integration examples (`publish = false`) | `#![forbid(unsafe_code)]` | — |
 
 ### Feature Flags (`risk-rs`)
@@ -316,6 +340,8 @@ fn main() -> Result<(), RiskError> {
         index_price_ticks: 50_000,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
 
     assert_eq!(
@@ -396,6 +422,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         index_price_ticks: 1_000,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
 
     // 1. Reserve collateral and scope limits -> returns move-only AdmissionHold
@@ -424,15 +452,125 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+#### Collateral pools
+
+Some venues split an account into pools that do not share margin. Each pool has its own asset, cash quantum, and margin tiers:
+
+```rust
+use risk_rs::prelude::*;
+
+fn pools(gate: &mut AdmissionGate) -> Result<(), RiskError> {
+    let alt = CollateralPool {
+        id: PoolId(7),
+        asset: AssetId(2),
+        cash_quantum: 1,
+    };
+    gate.register_collateral_pool(alt, LinearTierTable::flat(2_000, 1_000, 1)?)?;
+    gate.assign_instrument_pool(InstrumentId(1), PoolId::DEFAULT)?;
+    gate.assign_instrument_pool(InstrumentId(50), alt.id)?;
+    // One unit of the pool is worth 1.5 units of the default pool: the rate comes from the host.
+    gate.set_pool_valuation(
+        alt.id,
+        Some(PoolValuation {
+            numerator: 3,
+            denominator: 2,
+        }),
+    )
+}
+```
+
+- An order is checked against the collateral of its own pool and reserves from it only. The host serves the figures of each pool through `AccountExposureView::pool_cash_quanta`, `pool_collateral_quanta`, and `pool_open_positions`. A view without them covers only the default pool, and orders of other pools fail.
+- After the first registration or assignment, an instrument without a pool is rejected with `InstrumentPoolUnassigned`.
+- Order counts and lots add across pools. Monetary scope limits are in the asset and quantum of the default pool; an order of a pool with another unit and no valuation is rejected with `PoolValuationMissing` wherever such a limit applies, reductions included. Notionals and equity returned by `ScopeExposureView` must be in that unit too.
+- `change_instrument_pool` fails while the instrument has a position, an order, a cancel not yet confirmed, a hold, or a replacement in progress.
+- Pools also take exact fractional rates such as `1/15`: `LinearTierTable::from_rational` in Rust and Python, `risk_admission_gate_register_pool_rational` in C, `register_pool_rational` in C++, and `RegisterPoolRational` in Go.
+- `MarginRsOracle::new_for_pool` and `IncrementalAccountCache::with_pool` build the oracle and the cache of one pool.
+- To restore a gate, save `collateral_pools()`, `instrument_pools()`, and the tiers, apply them to a new gate, and replay.
+
+#### Isolated margin
+
+A position can have its own collateral, apart from the pool of its instrument:
+
+```rust
+use risk_rs::prelude::*;
+
+fn isolate(
+    gate: &mut AdmissionGate,
+    account: AccountId,
+    instrument: InstrumentId,
+    host: &dyn AccountExposureView,
+) -> Result<BucketMargin, RejectReason> {
+    gate.set_margin_mode(account, instrument, MarginMode::Isolated, host)?;
+    // The bucket that backs the instrument: now its own collateral, before the pool.
+    let bucket = gate
+        .margin_bucket(account, instrument)
+        .ok_or(RejectReason::InstrumentPoolUnassigned)?;
+    gate.bucket_margin(account, bucket, host, &ZeroFeeModel, None)
+}
+```
+
+- The host keeps the balance of each isolated position and serves it, with its unrealized profit and loss, through `AccountExposureView::isolated_margin`. The figures and positions of the pool must not include it. Without that method the orders of the instrument are rejected.
+- Orders of an isolated instrument reserve from the free collateral of the pool what they may move to the position: margin, fees, and adverse distance to the mark. A flip reserves the whole new side.
+- A loss of an isolated position never changes the margin of the pool or of another isolated position, and its profit is not free collateral of the pool.
+- An order that increases the position is rejected with `IsolatedMarginInsufficient` while the balance is below the initial margin of the position. Add margin first: `check_isolated_deposit` says if the pool has it. Reductions always pass.
+- `check_isolated_withdrawal` leaves in the position the greater of its initial margin and the transfer requirement of the venue, which the host supplies. `IsolatedNoWithdrawal` rejects every manual withdrawal; reducing or closing the position still releases margin.
+- `settle_isolated_fill` computes the transfers of a fill. Reductions release margin in proportion and the last one releases everything. A loss beyond the margin is reported as `shortfall_quanta` and is not charged to the pool. The host applies the result, updates the position, and calls `on_fill` as one step.
+- To restore a gate, apply `margin_modes()` with `restore_margin_mode` after the pools and before the leverages and the orders.
+
+#### Auto-deleveraging (ADL) indicator
+
+In an auto-deleveraging a venue closes profitable positions without an order of their owners, which can leave a hedged book with an uncovered leg. `AdlMonitor` watches how exposed each position is and raises an alert; it never rejects or sends an order.
+
+```rust
+use risk_rs::prelude::*;
+
+fn watch(
+    monitor: &mut AdlMonitor,
+    gate: &mut AdmissionGate,
+    account: AccountId,
+    position: PositionEntry,
+    host: &dyn AccountExposureView,
+) -> Result<Option<AdlAlert>, RejectReason> {
+    // The pool of the instrument, or the position itself when it is isolated.
+    let bucket = gate
+        .margin_bucket(account, position.instrument_id)
+        .ok_or(RejectReason::InstrumentPoolUnassigned)?;
+    let equity = gate.bucket_margin(account, bucket, host, &ZeroFeeModel, None)?;
+    let exposure = AdlExposure {
+        account,
+        pool: equity.pool,
+        position,
+        account_value_quanta: equity.collateral_quanta,
+    };
+    let update = monitor.observe(&exposure).map_err(|_| RejectReason::InvalidState)?;
+    Ok(update.alert)
+}
+
+/// Alert at an index of 20 and arm it again at 15, with room for 64 raised alerts.
+fn new_monitor() -> Result<AdlMonitor, RiskError> {
+    let thresholds = AdlThresholds::new(AdlThreshold::new(20, 1)?, AdlThreshold::new(15, 1)?)?;
+    let config = AdlMonitorConfig { formula: AdlFormula::ProfitToEntry, thresholds };
+    AdlMonitor::new(config, 64)
+}
+```
+
+- It is an indicator and not a probability: the place in the queue also depends on other accounts.
+- The host chooses the formula. `AdlFormula::MarkToEntry` is the index that a venue [publishes](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/auto-deleveraging), `(mark / entry) * (notional / account value)`. It covers longs only: for a short the result is `NotDefined`, because the page does not state one.
+- `AdlFormula::ProfitToEntry` is `(unrealized profit / entry notional) * (notional / account value)` and covers both sides. It is not official and no venue has confirmed it; an unofficial [analysis](https://osec.io/blog/hyperliquid-risk-engine/) describes a similar quantity.
+- `PositionEntry::basis_quanta` must be the entry notional without fees, funding, or realized profit. The entry price comes from it.
+- A zero basis, an account value that is not positive, a position without profit, and a closed position have their own result instead of an index.
+- The alert is reported once and is armed again, without a report, at the lower threshold or when the profit disappears. Each `(account, pool, instrument)` has its own state, which a close or a flip resets. Report each close with a zero position or with `reset`.
+- `raised()` and `restore` save and rebuild the state; with `feature = "serde"` the whole monitor can be saved.
+
 ## Polyglot Bindings (C11, C++20, Go, Python)
 
 `risk-rs` provides first-class bindings for C, C++, Go, and Python backed directly by the Rust workspace:
 
 | Binding | Directory | ABI / Runtime | Exposed Scope | Key Guarantees |
 |---|---|---|---|---|
-| **C11 (`risk-ffi`)** | [`risk-ffi/`](risk-ffi) | C11 ABI `0.1` (`librisk_ffi`, `risk.h`, `risk_ffi.pc.in`) | `risk-core` (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `RiskMonitor`, `DenseScenarioCache`, rate limiters, `BorrowTracker`, `LuldBreaker`) | `catch_unwind` + handle poisoning, `risk_u128_t`/`risk_i128_t`, zero hot-path allocations |
-| **C++20 (`risk-cpp`)** | [`risk-cpp/`](risk-cpp) | Header-only (`risk.hpp`, `-std=c++20 -fno-exceptions -fno-rtti`) | C11 ABI `0.1` via RAII wrappers | Move-only handles, `risk::Result<T>` / `risk::Status`, `risk::U128` / `risk::I128` |
-| **Go (`risk-go`)** | [`risk-go/`](risk-go) | Go `1.22+` CGo (`pkg-config: risk_ffi`) | C11 ABI `0.1` | `sync.Once` ABI guard, idempotent `Close()`, TLS error capture, `AdmissionScratch` (0 hot-path Go allocs) |
+| **C11 (`risk-ffi`)** | [`risk-ffi/`](risk-ffi) | C11 ABI `0.2` (`librisk_ffi`, `risk.h`, `risk_ffi.pc.in`) | `risk-core` (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `RiskMonitor`, `DenseScenarioCache`, rate limiters, `BorrowTracker`, `LuldBreaker`) | `catch_unwind` + handle poisoning, `risk_u128_t`/`risk_i128_t`, zero hot-path allocations |
+| **C++20 (`risk-cpp`)** | [`risk-cpp/`](risk-cpp) | Header-only (`risk.hpp`, `-std=c++20 -fno-exceptions -fno-rtti`) | C11 ABI `0.2` via RAII wrappers | Move-only handles, `risk::Result<T>` / `risk::Status`, `risk::U128` / `risk::I128` |
+| **Go (`risk-go`)** | [`risk-go/`](risk-go) | Go `1.22+` CGo (`pkg-config: risk_ffi`) | C11 ABI `0.2` | `sync.Once` ABI guard, idempotent `Close()`, TLS error capture, `AdmissionScratch` (0 hot-path Go allocs) |
 | **Python (`risk-py`)** | [`risk-py/`](risk-py) | Python `>=3.10` (`PyO3 0.30` `abi3-py310` + `maturin`) | `risk-core`, `risk-portfolio` (`margin`), `risk-analytics` | `risk-rs` package (`import risk_rs`), `.pyi` type stubs (`py.typed`), `pytest` + `mypy` verified |
 
 ### C11 (`risk-ffi`) & C++20 (`risk-cpp`)
@@ -450,7 +588,7 @@ clang++ -std=c++20 -fno-exceptions -fno-rtti -Irisk-ffi/include -Irisk-cpp/inclu
 Install the Go module (requires `librisk_ffi` and `risk_ffi.pc` discoverable via `PKG_CONFIG_PATH`):
 
 ```sh
-go get github.com/joaquinbejar/risk-rs/risk-go@v0.7.0
+go get github.com/joaquinbejar/risk-rs/risk-go@v0.6.0
 ```
 
 See [`risk-go/README.md`](risk-go/README.md) or run `make go-test` from the repository root to verify with `-race` and `GOEXPERIMENT=cgocheck2`.

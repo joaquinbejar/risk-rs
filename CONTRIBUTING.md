@@ -34,6 +34,8 @@ When publishing the workspace crates to crates.io, publish in strict topological
 
 Verify crate tarballs beforehand with `make package-check` (ensures `LICENSE` is bundled and no private directories are included).
 
+The Go module has its own tags (`risk-go/vX.Y.Z`). After that tag is published, update the version in the Go section of `README.md` and run `make go-version-check`, which compares it with the remote tags.
+
 ## Licensing & DCO
 
 By submitting a pull request, you agree that your contributions will be licensed under the project's [MIT License](LICENSE) and conform to the Developer Certificate of Origin (DCO — sign commits with `git commit -s` when appropriate).

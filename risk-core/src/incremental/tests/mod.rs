@@ -179,6 +179,8 @@ fn incremental_node_sizes_and_lazy_shape_arena_on_collapsed_rebuild() {
         index_price_ticks: 100,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     assert!(
         cache
@@ -668,6 +670,8 @@ fn issue161_n14_01_try_reserve_order_and_failure_atomicity() {
         index_price_ticks: 101,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
 
     let init_cache = |tiers: &LinearTierTable| {

@@ -65,6 +65,8 @@ fn perp_cand(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOrd
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -2306,6 +2308,8 @@ fn issue135_n9_03_positionless_lexicographic_max_mark_c1_and_randomized_parity()
         index_price_ticks: 120,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     assert_eq!(
         spot_cache
@@ -3087,6 +3091,8 @@ fn issue147_r11_04_spot_fill_heap_collapse_phantom_max() {
         index_price_ticks: 120,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     assert_eq!(
         cache.evaluate_cached(5_000, &cand, &ZeroFeeModel).unwrap(),
@@ -3551,6 +3557,8 @@ fn issue139_n10_02_positionless_max_heap_n1_n1b_n2_and_spot_mixed_parity() {
                 index_price_ticks: 100,
                 tick_size: 1,
                 is_cancel: false,
+                reduce_only: false,
+                trigger: false,
             };
             let mut fresh =
                 IncrementalAccountCache::new(AccountId(1), sem, ft, tiers.clone()).unwrap();
@@ -4193,6 +4201,8 @@ fn issue139_r12_01_uniform_book_high_quote_and_flow_e_o1() {
         index_price_ticks: 100,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     assert_eq!(
         c_n2.evaluate_cached(100_000_000, &spot_cand, &ZeroFeeModel)

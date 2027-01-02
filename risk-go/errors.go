@@ -1,5 +1,5 @@
 // Package risk provides idiomatic, zero-allocation Go bindings over the
-// risk-ffi C11 ABI (0.1) deterministic integer risk engine.
+// risk-ffi C11 ABI (0.2) deterministic integer risk engine.
 package risk
 
 /*
@@ -201,6 +201,11 @@ func errorFromDetail(op string, st C.risk_status_t, detail *C.risk_error_detail_
 		Message: msg,
 		cause:   sentinelForStatus(st),
 	}
+}
+
+//go:noinline
+func errorFromStatelessU32(op string, res C.risk_go_stateless_u32_res_t) error {
+	return errorFromDetail(op, res.status, &res.err_detail)
 }
 
 //go:noinline

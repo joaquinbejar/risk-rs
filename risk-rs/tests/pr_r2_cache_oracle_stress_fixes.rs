@@ -22,6 +22,8 @@ fn perp(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOrderInp
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -587,6 +589,7 @@ mod margin_tests {
                     positions: &p,
                     resting_orders: &[],
                     candidate: None,
+                    ..MarginQuery::default()
                 })
                 .unwrap();
             assert_eq!(
@@ -682,6 +685,7 @@ mod margin_tests {
                     positions: &p,
                     resting_orders: &[cand_rest],
                     candidate: Some(&cand),
+                    ..MarginQuery::default()
                 })
                 .unwrap();
             assert_eq!(req_cache, res_o.required_with_orders, "den={den}");
@@ -754,6 +758,8 @@ mod margin_tests {
             index_price_ticks: 100,
             tick_size: 1,
             is_cancel: false,
+            reduce_only: false,
+            trigger: false,
         };
         let (ok_spot, avail_spot, req_spot) = cache_fb
             .evaluate_candidate(huge_coll, &[], &[], &spot_buy, &ZeroFeeModel, Some(&oracle))
