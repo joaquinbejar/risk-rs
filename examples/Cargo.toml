@@ -10,6 +10,8 @@ publish = false
 description = "Runnable end-to-end integration examples for the risk-rs workspace"
 
 [dependencies]
+# Pinned: its tiered liquidation price is not in a published version yet.
+liquidation-rs = { git = "https://github.com/joaquinbejar/liquidation-rs", rev = "c89d3aa59df5ec1f5e8a36a5f316bdea9d6b03e6" }
 risk-rs = { workspace = true, features = ["serde", "decimal", "margin", "analytics"] }
 
 [lints.rust]

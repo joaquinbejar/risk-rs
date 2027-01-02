@@ -397,6 +397,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "liquidation-backstop"
+version = "0.6.0"
+source = "git+https://github.com/joaquinbejar/liquidation-rs?rev=c89d3aa59df5ec1f5e8a36a5f316bdea9d6b03e6#c89d3aa59df5ec1f5e8a36a5f316bdea9d6b03e6"
+dependencies = [
+ "liquidation-core",
+ "thiserror",
+]
+
+[[package]]
+name = "liquidation-core"
+version = "0.6.0"
+source = "git+https://github.com/joaquinbejar/liquidation-rs?rev=c89d3aa59df5ec1f5e8a36a5f316bdea9d6b03e6#c89d3aa59df5ec1f5e8a36a5f316bdea9d6b03e6"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "liquidation-rs"
+version = "0.6.0"
+source = "git+https://github.com/joaquinbejar/liquidation-rs?rev=c89d3aa59df5ec1f5e8a36a5f316bdea9d6b03e6#c89d3aa59df5ec1f5e8a36a5f316bdea9d6b03e6"
+dependencies = [
+ "liquidation-backstop",
+ "liquidation-core",
+]
+
+[[package]]
 name = "margin-rs"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -652,6 +678,7 @@ dependencies = [
 name = "risk-examples"
 version = "0.7.0"
 dependencies = [
+ "liquidation-rs",
  "risk-rs",
 ]
 

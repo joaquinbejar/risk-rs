@@ -1,4 +1,4 @@
-//! Integration test suite executing all 6 compiled example binaries in
+//! Integration test suite executing all 7 compiled example binaries in
 //! `examples/src/bin/` and asserting exit code 0.
 
 #![forbid(unsafe_code)]
@@ -63,5 +63,13 @@ fn example_06_quantitative_analytics_pipeline() {
     run_bin(
         "quantitative_analytics_pipeline",
         env!("CARGO_BIN_EXE_quantitative_analytics_pipeline"),
+    );
+}
+
+#[test]
+fn example_07_minimum_liquidation_distance() {
+    run_bin(
+        "minimum_liquidation_distance",
+        env!("CARGO_BIN_EXE_minimum_liquidation_distance"),
     );
 }
