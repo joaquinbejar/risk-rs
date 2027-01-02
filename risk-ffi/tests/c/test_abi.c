@@ -127,7 +127,7 @@ static void test_version_and_validation_edges(void) {
     risk_abi_version_t ver = risk_abi_version();
     assert(ver.major == RISK_ABI_MAJOR);
     assert(ver.minor == RISK_ABI_MINOR);
-    assert(ver.major == 0u && ver.minor == 1u);
+    assert(ver.major == 0u && ver.minor == 2u);
     assert(ver.feature_flags == 0u);
     assert(risk_crate_version() != NULL);
     assert(strlen(risk_crate_version()) > 0);

@@ -8,7 +8,7 @@
 int main() {
     // 1. Version & U128/I128 helpers
     const auto ver = risk::abi_version();
-    assert(ver.major == 0u && ver.minor == 1u);
+    assert(ver.major == 0u && ver.minor == 2u);
     assert(risk::crate_version() != nullptr);
 
     const risk::I128 two_pow_64{0u, 1};
