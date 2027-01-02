@@ -66,6 +66,12 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - `AccountExposureView::isolated_margin`, which returns an `IsolatedMargin`. By default it is an error, so a view without it cannot back an isolated instrument (`#271`).
 - `RejectReason::MarginModeInUse` (C code `57`), `MarginModeUnsupported` (`58`), `IsolatedWithdrawalNotAllowed` (`59`), and `IsolatedMarginInsufficient` (`60`) (`#271`).
 - C `risk_isolated_margin_t`, `risk_bucket_margin_t`, `risk_isolated_fill_t`, `risk_isolated_settlement_t`, `risk_account_margin_mode_t`, and the `risk_admission_gate_*` functions of the methods above, with their C++, Go, and Python equivalents (`#271`).
+- Expected funding of perpetual positions (`#275`): `AdmissionGate::set_funding` adds to the initial margin of the position that pays what it is expected to pay in the next payments, computed on the index price. It is charged to the isolated margin or to the pool of the position, and funding that would be received never lowers the requirement. New types `FundingRate`, `FundingConfig`, `FundingData`, and `FundingTerms`. Off by default.
+- `FundingConfig::max_rate` rejects more exposure on the side that pays, and `FundingConfig::max_paid` (`FundingPaidLimit`, net or gross) leaves only reductions once a position has paid too much (`#275`).
+- `AdmissionGate::update_funding`, `record_funding_payment`, `restart_funding_counters`, `reserve_funding_positions`, `clear_funding`, and `funding` / `restore_funding` to save the state in a `FundingBook`. A payment with a repeated or lower identifier is ignored, and a recorded payment leaves the reserve (`#275`).
+- `IncrementalAccountCache::set_funding_terms`, `funding_terms`, and `InstrumentFunding` (`#275`).
+- `RejectReason::FundingRateExceeded` (C code `64`), `FundingPaidExceeded` (`65`), `StaleFundingRate` (`66`), and `LookAheadFundingRate` (`67`). An old or future index price uses `StaleOraclePrice` and `LookAheadOraclePrice` (`#275`).
+- C `risk_funding_config_t`, `risk_funding_data_t`, `risk_funding_payment_t`, `risk_funding_paid_t`, `risk_funding_terms_t`, and the `risk_admission_gate_*funding*` functions, with their C++, Go, and Python equivalents, except for saving the state (`#275`).
 
 ### Changed
 - `StrictCashDefaultPolicy::AllowInReduceOnly` also applies while a reduce-only cause is active (`#277`).

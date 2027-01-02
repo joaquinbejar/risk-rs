@@ -23,6 +23,7 @@ A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, 
   - Move-only `AdmissionHold` (`#[must_use]`, debug-mode drop guard) enforcing atomic `reserve` / `resize` / `commit` / `try_commit` / `rollback` / `release` lifecycles, plus `HoldToken` (process-local gate-bound) and `ReplayToken` (durable journal token with optional `logical_gate_id`).
   - `PendingCancel` invariant (`mark_pending_cancel`) keeps all collateral and scope limits intact until terminal `release`.
   - Non-forgeable single-mint `PrivilegedCap` (neither `Copy` nor `Clone`, minted strictly by `AdmissionGate::new` / `with_capacities` or transferred via `clone_with_cap`) gating `evaluate_privileged` for `LiquidationCloseout`, `AdlForcedMatch`, and `AdminIntervention`.
+  - Optional reserve for the expected funding of perpetual positions, charged to the collateral that backs each one, with limits on the funding rate and on the funding paid per position (`FundingConfig`).
   - Configurable `FillSubsetSemantics` (`WorstCaseFillSubset` vs `AllOrdersFilled`), `FeeTreatment` (`RestingFeesIncluded` vs `Adr0014`), fragmentation-safe `FeeModel` (`SellFeeBound`, `FeeScheduleIdentity`, `ZeroFeeModel`, `ProportionalFeeModel`, `UnderlyingCappedFeeModel`), and `OptionBuybackPolicy` (`CollateralDelta`, `StrictCash`, `PerInstrumentExemption`).
 - **Incremental Account & Dense Scenario Caches (`IncrementalAccountCache`, `DenseScenarioCache`)**:
   - Exact `O(1)` / `O(S)` incremental evaluation with `LinearTierTable`, `O(1)` versioned cache checks (`ack_state_version`, `evaluate_candidate_versioned`), per-line differing-mark overlay memoization, intrusive resting-order and balanced AVL mark-pair indices, and a `2^126` overflow immunity guard (`ABS >= 2^126`) with transparent fallback to [`MarginOracle`](risk-core/src/traits/oracle.rs) (including optional [`MarginRsOracle`](risk-portfolio/src/margin_adapter/oracle.rs) under `feature = "margin"`).
@@ -514,6 +515,52 @@ fn isolate(
 - `check_isolated_withdrawal` leaves in the position the greater of its initial margin and the transfer requirement of the venue, which the host supplies. `IsolatedNoWithdrawal` rejects every manual withdrawal; reducing or closing the position still releases margin.
 - `settle_isolated_fill` computes the transfers of a fill. Reductions release margin in proportion and the last one releases everything. A loss beyond the margin is reported as `shortfall_quanta` and is not charged to the pool. The host applies the result, updates the position, and calls `on_fill` as one step.
 - To restore a gate, apply `margin_modes()` with `restore_margin_mode` after the pools and before the leverages and the orders.
+
+#### Funding of perpetual positions
+
+The gate can reserve the funding that a position is expected to pay and limit what it has paid. It is off until an instrument has a configuration:
+
+```rust
+use risk_rs::prelude::*;
+
+const HOUR: u64 = 3_600_000_000_000;
+
+fn funding(
+    gate: &mut AdmissionGate,
+    instrument: InstrumentId,
+    now: TimestampNs,
+    next_payment: TimestampNs,
+    index_price: TimedPrice,
+) -> Result<(), RiskError> {
+    let config = FundingConfig {
+        reserve_payments: 24,
+        payment_interval_ns: HOUR,
+        max_rate: Some(FundingRate::new(1, 1_000)?),
+        max_paid: Some(FundingPaidLimit {
+            mode: FundingPaidMode::Net,
+            max_quanta: 50_000,
+        }),
+        max_rate_age_ns: 60_000_000_000,
+        max_index_age_ns: 5_000_000_000,
+    };
+    let data = FundingData {
+        rate: FundingRate::new(1, 80_000)?, // 0.125 basis points: longs pay
+        timestamp: now,
+        next_payment,
+        index_price,
+    };
+    gate.set_funding(instrument, config, data)
+}
+```
+
+- The reserve is `lots * index price * rate * payments`, rounded up, and it is added to the initial margin of the side that pays. Isolated positions charge it to their own margin and the others to their pool. Funding that would be received never lowers the requirement, and the maintenance margin does not change.
+- `update_funding` supplies new rates and index prices. A newer `ReferenceQuote::oracle_price` also updates the index price.
+- With an old or future rate or index price, orders that add exposure are rejected and reductions pass. With a reserve, this also applies to the data of the other positions that share the collateral.
+- At `max_rate` the side that pays takes no more exposure. At `max_paid` a position only accepts reductions.
+- Apply each payment to the balance and call `record_funding_payment` before the next order. The payment then leaves the reserve. A repeated or lower identifier is ignored. Move `next_payment` forward only after reporting the payments before it.
+- The counters follow the fills: they restart when the position closes or flips and stay after a partial reduction. `restart_funding_counters` covers a close that the gate did not see.
+- A custom `MarginOracle` must not include funding: the gate adds the reserve to its result.
+- To restore a gate, save `funding()` and load it with `restore_funding`.
 
 ## Polyglot Bindings (C11, C++20, Go, Python)
 
