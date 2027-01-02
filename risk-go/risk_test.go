@@ -228,8 +228,12 @@ func TestRejectReasonAndCommitOutcomeCoverage(t *testing.T) {
 		RejectActionQuotaExceeded,
 		RejectOpenOrderLimitExceeded,
 		RejectProtectiveOrderLimitExceeded,
+		RejectMarginModeInUse,
+		RejectMarginModeUnsupported,
+		RejectIsolatedWithdrawalNotAllowed,
+		RejectIsolatedMarginInsufficient,
 	)
-	codes = append(codes, 29, 30, 31, 35, 36, 37)
+	codes = append(codes, 29, 30, 31, 35, 36, 37, 57, 58, 59, 60)
 	for i, r := range reasons {
 		if int(r) != codes[i] {
 			t.Fatalf("expected reason[%d] == %d, got %d", i, codes[i], r)

@@ -836,6 +836,218 @@ static inline risk_go_len_res_t risk_go_admission_gate_leverages(
     return res;
 }
 
+/* ---- Isolated margin ---- */
+
+typedef struct risk_go_margin_bucket_res_t {
+    risk_status_t status;
+    uint8_t assigned;
+    risk_margin_bucket_t kind;
+    uint64_t id;
+} risk_go_margin_bucket_res_t;
+
+typedef struct risk_go_bucket_margin_res_t {
+    risk_status_t status;
+    risk_verdict_t verdict;
+    risk_bucket_margin_t margin;
+} risk_go_bucket_margin_res_t;
+
+typedef struct risk_go_account_margins_res_t {
+    risk_status_t status;
+    risk_verdict_t verdict;
+    uintptr_t len;
+} risk_go_account_margins_res_t;
+
+typedef struct risk_go_settlement_res_t {
+    risk_status_t status;
+    risk_verdict_t verdict;
+    risk_isolated_settlement_t settlement;
+} risk_go_settlement_res_t;
+
+static inline risk_go_verdict_res_t risk_go_admission_gate_set_margin_mode(
+    risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    risk_margin_mode_t mode,
+    const risk_account_snapshot_t *account_snapshot,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_verdict_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.verdict.struct_size = (uint32_t)sizeof(risk_verdict_t);
+    res.status = risk_go_capture_err(
+        risk_admission_gate_set_margin_mode(gate, account_id, instrument_id, mode, account_snapshot, &res.verdict), err_detail);
+    return res;
+}
+
+static inline risk_go_verdict_res_t risk_go_admission_gate_restore_margin_mode(
+    risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    risk_margin_mode_t mode,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_verdict_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.verdict.struct_size = (uint32_t)sizeof(risk_verdict_t);
+    res.status = risk_go_capture_err(
+        risk_admission_gate_restore_margin_mode(gate, account_id, instrument_id, mode, &res.verdict), err_detail);
+    return res;
+}
+
+static inline risk_go_verdict_res_t risk_go_admission_gate_check_isolated_deposit(
+    risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    risk_i128_t amount,
+    const risk_account_snapshot_t *account_snapshot,
+    risk_fee_model_config_t fee_model,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_verdict_res_t res;
+    memset(&res, 0, sizeof(res));
+    fee_model.struct_size = (uint32_t)sizeof(risk_fee_model_config_t);
+    res.verdict.struct_size = (uint32_t)sizeof(risk_verdict_t);
+    res.status = risk_go_capture_err(
+        risk_admission_gate_check_isolated_deposit(gate, account_id, instrument_id, amount, account_snapshot, &fee_model, &res.verdict), err_detail);
+    return res;
+}
+
+static inline risk_go_verdict_res_t risk_go_admission_gate_check_isolated_withdrawal(
+    risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    risk_i128_t amount,
+    risk_i128_t transfer_requirement,
+    const risk_account_snapshot_t *account_snapshot,
+    risk_fee_model_config_t fee_model,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_verdict_res_t res;
+    memset(&res, 0, sizeof(res));
+    fee_model.struct_size = (uint32_t)sizeof(risk_fee_model_config_t);
+    res.verdict.struct_size = (uint32_t)sizeof(risk_verdict_t);
+    res.status = risk_go_capture_err(
+        risk_admission_gate_check_isolated_withdrawal(gate, account_id, instrument_id, amount, transfer_requirement,
+            account_snapshot, &fee_model, &res.verdict), err_detail);
+    return res;
+}
+
+static inline risk_go_u32_res_t risk_go_admission_gate_get_margin_mode(
+    const risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_u32_res_t res;
+    res.value = 0;
+    res.status = risk_go_capture_err(
+        risk_admission_gate_get_margin_mode(gate, account_id, instrument_id, &res.value),
+        err_detail);
+    return res;
+}
+
+static inline risk_go_len_res_t risk_go_admission_gate_margin_modes(
+    const risk_admission_gate_t *gate,
+    risk_account_margin_mode_t *out_entries,
+    uintptr_t capacity,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_len_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.status = risk_go_capture_err(
+        risk_admission_gate_margin_modes(gate, out_entries, capacity, &res.len), err_detail);
+    return res;
+}
+
+static inline risk_go_margin_bucket_res_t risk_go_admission_gate_margin_bucket(
+    const risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_margin_bucket_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.status = risk_go_capture_err(
+        risk_admission_gate_margin_bucket(
+            gate, account_id, instrument_id, &res.assigned, &res.kind, &res.id),
+        err_detail);
+    return res;
+}
+
+static inline risk_go_reserved_res_t risk_go_admission_gate_isolated_reserved(
+    const risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_reserved_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.status = risk_go_capture_err(
+        risk_admission_gate_isolated_reserved(
+            gate, account_id, instrument_id, &res.cash, &res.base),
+        err_detail);
+    return res;
+}
+
+static inline risk_go_bucket_margin_res_t risk_go_admission_gate_bucket_margin(
+    risk_admission_gate_t *gate,
+    uint64_t account_id,
+    risk_margin_bucket_t kind,
+    uint64_t id,
+    const risk_account_snapshot_t *account_snapshot,
+    risk_fee_model_config_t fee_model,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_bucket_margin_res_t res;
+    memset(&res, 0, sizeof(res));
+    fee_model.struct_size = (uint32_t)sizeof(risk_fee_model_config_t);
+    res.verdict.struct_size = (uint32_t)sizeof(risk_verdict_t);
+    res.status = risk_go_capture_err(
+        risk_admission_gate_bucket_margin(
+            gate, account_id, kind, id, account_snapshot, &fee_model, &res.verdict, &res.margin),
+        err_detail);
+    return res;
+}
+
+static inline risk_go_account_margins_res_t risk_go_admission_gate_account_margins(
+    risk_admission_gate_t *gate,
+    uint64_t account_id,
+    const risk_account_snapshot_t *account_snapshot,
+    risk_fee_model_config_t fee_model,
+    risk_bucket_margin_t *out_entries,
+    uintptr_t capacity,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_account_margins_res_t res;
+    memset(&res, 0, sizeof(res));
+    fee_model.struct_size = (uint32_t)sizeof(risk_fee_model_config_t);
+    res.verdict.struct_size = (uint32_t)sizeof(risk_verdict_t);
+    res.status = risk_go_capture_err(
+        risk_admission_gate_account_margins(
+            gate, account_id, account_snapshot, &fee_model, &res.verdict, out_entries, capacity,
+            &res.len),
+        err_detail);
+    return res;
+}
+
+static inline risk_go_settlement_res_t risk_go_admission_gate_settle_isolated_fill(
+    const risk_admission_gate_t *gate,
+    uint64_t account_id,
+    risk_isolated_fill_t fill,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_settlement_res_t res;
+    memset(&res, 0, sizeof(res));
+    fill.struct_size = (uint32_t)sizeof(risk_isolated_fill_t);
+    res.verdict.struct_size = (uint32_t)sizeof(risk_verdict_t);
+    res.settlement.struct_size = (uint32_t)sizeof(risk_isolated_settlement_t);
+    res.status = risk_go_capture_err(
+        risk_admission_gate_settle_isolated_fill(
+            gate, account_id, &fill, &res.verdict, &res.settlement),
+        err_detail);
+    return res;
+}
+
 /* ---- RiskMonitor ---- */
 
 static inline risk_go_create_monitor_res_t risk_go_monitor_create(

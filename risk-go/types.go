@@ -462,6 +462,14 @@ const (
 	RejectOpenOrderLimitExceeded RejectReason = C.RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED
 	// RejectProtectiveOrderLimitExceeded: the lower threshold for reduce-only and trigger orders is reached.
 	RejectProtectiveOrderLimitExceeded RejectReason = C.RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED
+	// RejectMarginModeInUse: the margin mode cannot change while the instrument is in use.
+	RejectMarginModeInUse RejectReason = C.RISK_REJECT_MARGIN_MODE_IN_USE
+	// RejectMarginModeUnsupported: the operation needs another margin mode.
+	RejectMarginModeUnsupported RejectReason = C.RISK_REJECT_MARGIN_MODE_UNSUPPORTED
+	// RejectIsolatedWithdrawalNotAllowed: the margin mode does not allow withdrawals.
+	RejectIsolatedWithdrawalNotAllowed RejectReason = C.RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED
+	// RejectIsolatedMarginInsufficient: the balance of the isolated position does not cover it.
+	RejectIsolatedMarginInsufficient RejectReason = C.RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT
 )
 
 // String returns the canonical static string name of the reject reason.
@@ -737,6 +745,9 @@ type AccountSnapshot struct {
 	Positions           []PositionEntry
 	// PoolID is the collateral pool of every figure and position above (0 is the default pool).
 	PoolID uint64
+	// Isolated has one row per instrument in an isolated margin mode. The figures and Positions
+	// above must not include them. Without its row, the orders of an isolated instrument are rejected.
+	Isolated []IsolatedMargin
 }
 
 // LinearTier defines one progressive linear margin tier.
