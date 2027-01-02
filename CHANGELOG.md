@@ -81,6 +81,7 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - `PortfolioGreeks::evaluate_with_greeks` does the same for the portfolio limits and the limits of the bucket of the order, in Rust and in Python (`#285`).
 - `historical_full_reval_var_es` no longer fails when the sum of the tail losses overflows but their mean does not. Other results do not change (`#286`).
 - The README installs the Go module at `v0.6.0`, the latest version with a `risk-go/` tag. `make go-version-check` compares the documented version with the remote tags as a release step (`#280`).
+- The release timing guards no longer fail on unchanged code because of the CPU or of other load on the host: they compare the sample sort with itself on a plain input of the same size, measure again before they fail, and use a fixed sampling salt in the feature-counter test. The library code does not change (`#287`).
 
 ## [0.7.0] - 2027-01-01
 

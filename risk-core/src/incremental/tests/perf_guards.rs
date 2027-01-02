@@ -12,6 +12,11 @@ use super::*;
 #[cfg(not(debug_assertions))]
 #[test]
 fn issue193_r21_kway_budget_perf_guards() {
+    TimingGuards::run(kway_budget_guards_round);
+}
+
+#[cfg(not(debug_assertions))]
+fn kway_budget_guards_round(guards: &TimingGuards) {
     let gen_teeth = kway_test_teeth;
     let gen_teeth_exact = kway_test_teeth_exact;
     let gen_long16short48 = kway_test_long16short48;
@@ -83,7 +88,7 @@ fn issue193_r21_kway_budget_perf_guards() {
     // window abort + `StreamAvlBuilder::finish_slice_raw` local stack on `SuffixAbort`),
     // measured arm64 ratios: `burst64_f660 d=2000 ~0.957x`, `d=3000 ~0.832x`, `d=10000 ~0.591x`,
     // `teeth_t65 d=2000 ~1.082x`, `long16short48 d=2000 ~1.086x`, `long1_short63x64 d=2000 ~1.062x`.
-    for &d_small in &[2_000_usize, 3_000, 10_000] {
+    for (d_small, min_left) in [(2_000_usize, 624_usize), (3_000, 952), (10_000, 3_088)] {
         let small_cases = [
             ("teeth_t65", gen_teeth(65, d_small)),
             ("long16short48", gen_long16short48(d_small)),
@@ -94,6 +99,33 @@ fn issue193_r21_kway_budget_perf_guards() {
             let (mut arena, init_buf, splits, mm, xm, mi, xi, all_eq) = prep_kway(&pairs);
             let n = init_buf.len();
             let mut buf = init_buf.clone();
+            // #287: the merge of burst64_f660 must stop as soon as the teeth begin (640, 960, and
+            // 3,392 keys). That is checked as work, the keys it leaves to the sample sort. At
+            // d=2,000 it is the only check: the whole call takes tens of microseconds there, and the abort plus a
+            // second sort against one sort depends on the CPU (0.84x..1.08x on Alder Lake,
+            // 1.09x..1.35x on Zen 3).
+            if label == "burst64_f660" {
+                let outcome = IncrementalAccountCache::try_link_kway_merge_into_avl(
+                    &mut arena,
+                    &mut buf,
+                    &splits,
+                    &mut scratch.kway_heap,
+                    &mut scratch.kway_avl,
+                    true,
+                    xm.saturating_sub(mm) > (n as u128).saturating_mul(4),
+                );
+                let KWayMergeOutcome::SuffixAbort { rem, .. } = outcome else {
+                    panic!("{label} d={d_small}: the budgeted merge must stop in the teeth");
+                };
+                assert!(
+                    rem >= min_left,
+                    "{label} d={d_small}: {rem} keys left to the sample sort, expected at least {min_left}"
+                );
+                if d_small == 2_000 {
+                    continue;
+                }
+                buf.copy_from_slice(&init_buf);
+            }
             // 1 untimed warmup before 11 alternating paired (budgeted, sample_sort) /
             // (sample_sort, budgeted) iterations.
             buf.copy_from_slice(&init_buf);
@@ -204,10 +236,12 @@ fn issue193_r21_kway_budget_perf_guards() {
                 "R22-P01/P02 {label} d={d_small}: paired_med={:.3}x",
                 med_ratio as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med_ratio <= 1_150,
-                "R22-P01/P02 {label} d={d_small}: paired median ratio ({:.3}x) > 1.150x forced sample sort",
-                med_ratio as f64 / 1_000.0
+                format_args!(
+                    "R22-P01/P02 {label} d={d_small}: paired median ratio ({:.3}x) > 1.150x forced sample sort",
+                    med_ratio as f64 / 1_000.0
+                ),
             );
         }
     }
@@ -292,14 +326,18 @@ fn issue193_r21_kway_budget_perf_guards() {
         );
         if check_unbudgeted {
             let best_ref = ss_link_min.min(unbudgeted_min);
-            assert!(
+            guards.check(
                 budgeted_min.saturating_mul(100) <= best_ref.saturating_mul(110),
-                "R22-02 {label}: budgeted ({budgeted_min} ns) > 1.10x min(ss_link={ss_link_min}, unbudgeted={unbudgeted_min})"
+                format_args!(
+                    "R22-02 {label}: budgeted ({budgeted_min} ns) > 1.10x min(ss_link={ss_link_min}, unbudgeted={unbudgeted_min})"
+                ),
             );
         } else {
-            assert!(
+            guards.check(
                 budgeted_min.saturating_mul(100) < ss_link_min.saturating_mul(115),
-                "R22-01 {label}: budgeted ({budgeted_min} ns) >= 1.15x ss_link ({ss_link_min} ns)"
+                format_args!(
+                    "R22-01 {label}: budgeted ({budgeted_min} ns) >= 1.15x ss_link ({ss_link_min} ns)"
+                ),
             );
         }
     }
@@ -430,10 +468,12 @@ fn issue193_r21_kway_budget_perf_guards() {
             "R24-06 displaced_16 d={d_kway_perf}: on/off paired_med={:.3}x",
             med_ratio as f64 / 1_000.0
         );
-        assert!(
+        guards.check(
             med_ratio <= 1_120,
-            "R24-06 displaced_16 d={d_kway_perf}: completed budgeted k-way on/off paired_med={:.3}x > 1.120x",
-            med_ratio as f64 / 1_000.0
+            format_args!(
+                "R24-06 displaced_16 d={d_kway_perf}: completed budgeted k-way on/off paired_med={:.3}x > 1.120x",
+                med_ratio as f64 / 1_000.0
+            ),
         );
     }
 
@@ -572,10 +612,12 @@ fn issue193_r21_kway_budget_perf_guards() {
                 "R24-02 {label} d={d_pre}: budgeted/kway paired_med={:.3}x",
                 med_ratio as f64 / 1_000.0
             );
-            assert!(
+            guards.check(
                 med_ratio <= 1_150,
-                "R24-02 {label} d={d_pre}: budgeted/kway paired_med={:.3}x > 1.150x",
-                med_ratio as f64 / 1_000.0
+                format_args!(
+                    "R24-02 {label} d={d_pre}: budgeted/kway paired_med={:.3}x > 1.150x",
+                    med_ratio as f64 / 1_000.0
+                ),
             );
         }
     }
@@ -685,10 +727,12 @@ fn issue193_r21_kway_budget_perf_guards() {
             "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x",
             med as f64 / 1_000.0
         );
-        assert!(
+        guards.check(
             med <= 1_150,
-            "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x > 1.150x",
-            med as f64 / 1_000.0
+            format_args!(
+                "#202 (R26-04) {label}: budgeted/kway paired_med={:.3}x > 1.150x",
+                med as f64 / 1_000.0
+            ),
         );
     };
 

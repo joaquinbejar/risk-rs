@@ -6,6 +6,10 @@
 
 use risk_rs::analytics::{AnalyticsError, CovarianceMatrix, risk_parity_weights};
 
+mod common;
+#[cfg(not(debug_assertions))]
+use common::TimingGuards;
+
 fn lcg_f64(state: &mut u64) -> f64 {
     *state = state
         .wrapping_mul(6_364_136_223_846_793_005)
@@ -75,6 +79,7 @@ fn make_ar1_cov(n: usize, rho: f64) -> CovarianceMatrix {
     CovarianceMatrix::from_flat(n, data).unwrap()
 }
 
+#[cfg(not(debug_assertions))]
 fn make_wishart_cov(n: usize, t_obs: usize, seed_init: u64) -> CovarianceMatrix {
     let mut seed = seed_init;
     let mut x = vec![0.0_f64; t_obs * n];
@@ -380,7 +385,8 @@ fn issue242_r26_negative_corr_cost_invariant_and_small_budgets() {
         assert_erc(cov, &w, *tol, label);
     }
 
-    if !cfg!(debug_assertions) {
+    #[cfg(not(debug_assertions))]
+    {
         let scan_cases: &[(&str, CovarianceMatrix, f64, usize)] = &[
             (
                 "equicorr n=5 rho=-1/4+3e-3",
@@ -415,40 +421,51 @@ fn issue242_r26_negative_corr_cost_invariant_and_small_budgets() {
             ),
         ];
 
-        for (label, cov, tol, iters) in scan_cases {
-            // Warm up once before timing.
+        for (label, cov, tol, _) in scan_cases {
             let w_warm = risk_parity_weights(cov, 100, *tol).unwrap();
             assert_erc(cov, &w_warm, *tol, label);
+            for max_iters in [1_000_usize, 100_000] {
+                let w = risk_parity_weights(cov, max_iters, *tol).unwrap();
+                assert_eq!(
+                    w, w_warm,
+                    "{label}: max_iters={max_iters} changed the weights"
+                );
+            }
+        }
 
-            let mut times = Vec::new();
-            for &max_iters in &[100_usize, 1_000, 100_000] {
-                let mut best_ns = f64::INFINITY;
-                for _ in 0..3 {
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..*iters {
-                        let w = risk_parity_weights(std::hint::black_box(cov), max_iters, *tol)
-                            .unwrap();
-                        std::hint::black_box(w);
-                    }
-                    let ns = t0.elapsed().as_nanos() as f64 / (*iters as f64);
-                    if ns < best_ns {
-                        best_ns = ns;
+        // The budgets take turns inside each sample, so a slow phase of the host reaches all of
+        // them. Timed one after another, it reached only one and moved the ratio.
+        TimingGuards::run(|guards| {
+            for (label, cov, tol, iters) in scan_cases {
+                const SAMPLES: usize = 15;
+                let budgets = [100_usize, 1_000, 100_000];
+                let calls = iters / 5;
+                let mut best_ns = [f64::INFINITY; 3];
+                for _ in 0..SAMPLES {
+                    for (max_iters, best) in budgets.into_iter().zip(&mut best_ns) {
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..calls {
+                            let w = risk_parity_weights(std::hint::black_box(cov), max_iters, *tol)
+                                .unwrap();
+                            std::hint::black_box(w);
+                        }
+                        *best = best.min(t0.elapsed().as_nanos() as f64 / (calls as f64));
                     }
                 }
-                times.push((max_iters, best_ns));
+                let ratio = best_ns[2] / best_ns[0];
+                println!(
+                    "[r26-07 scan {label}] 100={:.1}ns 1000={:.1}ns 1e5={:.1}ns ratio={ratio:.2}x",
+                    best_ns[0], best_ns[1], best_ns[2]
+                );
+                guards.check(
+                    ratio <= 1.2,
+                    format_args!(
+                        "{label}: max_iters=1e5 ({:.1}ns) > 1.2x max_iters=100 ({:.1}ns), ratio={ratio:.2}x",
+                        best_ns[2], best_ns[0]
+                    ),
+                );
             }
-            let ratio = times[2].1 / times[0].1;
-            println!(
-                "[r26-07 scan {label}] 100={:.1}ns 1000={:.1}ns 1e5={:.1}ns ratio={ratio:.2}x",
-                times[0].1, times[1].1, times[2].1
-            );
-            assert!(
-                ratio <= 1.2,
-                "{label}: max_iters=1e5 ({:.1}ns) > 1.2x max_iters=100 ({:.1}ns), ratio={ratio:.2}x",
-                times[2].1,
-                times[0].1
-            );
-        }
+        });
 
         let cov_n3_f = make_factor3_equity_cov(3, 42);
         let cov_n5_w = make_wishart_cov(5, 10, 42);
