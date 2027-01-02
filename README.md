@@ -71,6 +71,22 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps`, `open_order_limit` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
 | **Order-to-Trade Ratio (`OtrConfig`)** | `free_allowance`, `max_ratio`, `exempt_reduce_only` | Checked per configured scope (`order_messages + 1 <= free_allowance + max_ratio * max(1, fills)`); cancels always exempt | `ScopeOrderLedger` |
 
+#### Reduce-Only Causes per Market
+
+Several independent reasons can put one market in reduce-only. Each one is set and cleared on its own, apart from the kill switch and from `ScopeLimits`:
+
+| Cause, in reporting order | Set by | Reject reason |
+|---|---|---|
+| `SessionClosed` | `set_reduce_only_cause` / `clear_reduce_only_cause` | `ReduceOnlySessionClosed` |
+| `VenueNotice` | `set_reduce_only_cause` / `clear_reduce_only_cause` | `ReduceOnlyVenueNotice` |
+| `RulesExpired` | `set_market_rules_expiry`, active when `now >= expiry` | `ReduceOnlyRulesExpired` |
+| `HostDefined` | `set_reduce_only_cause` / `clear_reduce_only_cause` | `ReduceOnlyHostDefined` |
+
+- While any cause is active, orders that reduce or close the position pass and the rest are rejected. A flip counts as an increase.
+- The kill switch is checked first: `Halted` also blocks reductions, and a `ReduceOnly` kill switch rejects with `ReduceOnlyRequired`.
+- `reduce_only_causes` returns every active cause, and `AdmissionGate::visit_exposure_adding_orders` lists the resting orders to cancel so that only reductions are left.
+- The causes belong to `HierarchicalGate` and `AdmissionGate`. `PreTradeGate` has no timestamp and does not know them.
+
 ### Transactional Admission Lifecycle & Semantics (`AdmissionGate`)
 
 `AdmissionGate` implements `AdmissionEngine` with a two-phase hold model so failed downstream order submissions never leak collateral or open-order counts:

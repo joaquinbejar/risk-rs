@@ -134,6 +134,16 @@ class RejectReason(IntEnum):
     MarkOracleBandExceeded = 44
     OracleBandExceeded = 45
     MarkBandExceeded = 46
+    ReduceOnlySessionClosed = 48
+    ReduceOnlyVenueNotice = 49
+    ReduceOnlyRulesExpired = 50
+    ReduceOnlyHostDefined = 51
+
+class ReduceOnlyCause(IntEnum):
+    SessionClosed = 1
+    VenueNotice = 2
+    RulesExpired = 4
+    HostDefined = 8
 
 class CommitOutcome(IntEnum):
     Committed = 0
@@ -671,6 +681,18 @@ class HierarchicalGate:
     ) -> HierarchicalGate: ...
     def config_epoch(self) -> int: ...
     def set_scope_limits(self, scope: ScopeKey, limits: ScopeLimits) -> None: ...
+    def set_reduce_only_cause(
+        self, instrument_id: int, cause: ReduceOnlyCause
+    ) -> bool: ...
+    def clear_reduce_only_cause(
+        self, instrument_id: int, cause: ReduceOnlyCause
+    ) -> bool: ...
+    def set_market_rules_expiry(
+        self, instrument_id: int, expires_at: Optional[int]
+    ) -> bool: ...
+    def reduce_only_causes(
+        self, instrument_id: int, now: int
+    ) -> list[ReduceOnlyCause]: ...
     def compile_rule(self, ctx: RiskContext) -> CompiledScopeRule: ...
     def evaluate(
         self,
@@ -1065,6 +1087,15 @@ class Hold:
     def __copy__(self) -> NoReturn: ...
     def __deepcopy__(self, memo: Any) -> NoReturn: ...
 
+class ExposureAddingOrder:
+    order_id: int
+    account: int
+    side: Side
+    remaining_lots: int
+    pending_cancel: bool
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class AdmissionGate:
     """Transactional admission gate with RAII-style ``Hold`` reservations.
 
@@ -1098,6 +1129,21 @@ class AdmissionGate:
     def hierarchy_set_scope_limits(
         self, scope: ScopeKey, limits: ScopeLimits
     ) -> None: ...
+    def hierarchy_set_reduce_only_cause(
+        self, instrument_id: int, cause: ReduceOnlyCause
+    ) -> bool: ...
+    def hierarchy_clear_reduce_only_cause(
+        self, instrument_id: int, cause: ReduceOnlyCause
+    ) -> bool: ...
+    def hierarchy_set_market_rules_expiry(
+        self, instrument_id: int, expires_at: Optional[int]
+    ) -> bool: ...
+    def hierarchy_reduce_only_causes(
+        self, instrument_id: int, now: int
+    ) -> list[ReduceOnlyCause]: ...
+    def exposure_adding_orders(
+        self, instrument_id: int, positions: Mapping[int, int]
+    ) -> list[ExposureAddingOrder]: ...
     def pre_register(self, account: int, scope_chain: Sequence[ScopeKey]) -> None: ...
     def pre_register_account_line(self, account: int, instrument_id: int) -> None: ...
     def pre_register_instruments(

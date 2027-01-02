@@ -324,6 +324,14 @@ pub const RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED: risk_reject_reason_t = 44;
 pub const RISK_REJECT_ORACLE_BAND_EXCEEDED: risk_reject_reason_t = 45;
 /// `RejectReason::MarkBandExceeded`.
 pub const RISK_REJECT_MARK_BAND_EXCEEDED: risk_reject_reason_t = 46;
+/// `RejectReason::ReduceOnlySessionClosed`.
+pub const RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED: risk_reject_reason_t = 48;
+/// `RejectReason::ReduceOnlyVenueNotice`.
+pub const RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE: risk_reject_reason_t = 49;
+/// `RejectReason::ReduceOnlyRulesExpired`.
+pub const RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED: risk_reject_reason_t = 50;
+/// `RejectReason::ReduceOnlyHostDefined`.
+pub const RISK_REJECT_REDUCE_ONLY_HOST_DEFINED: risk_reject_reason_t = 51;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -752,7 +760,7 @@ pub struct risk_collateral_pool_t {
 }
 
 /// Fixed-layout array element: position of one account on the instrument of
-/// `risk_admission_gate_change_instrument_pool`.
+/// `risk_admission_gate_change_instrument_pool` or `risk_admission_gate_exposure_adding_orders`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct risk_account_position_t {
@@ -1504,6 +1512,10 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::MarkOracleBandExceeded => RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED,
         RejectReason::OracleBandExceeded => RISK_REJECT_ORACLE_BAND_EXCEEDED,
         RejectReason::MarkBandExceeded => RISK_REJECT_MARK_BAND_EXCEEDED,
+        RejectReason::ReduceOnlySessionClosed => RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED,
+        RejectReason::ReduceOnlyVenueNotice => RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE,
+        RejectReason::ReduceOnlyRulesExpired => RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED,
+        RejectReason::ReduceOnlyHostDefined => RISK_REJECT_REDUCE_ONLY_HOST_DEFINED,
     }
 }
 
@@ -1589,6 +1601,10 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED => b"MARK_ORACLE_BAND_EXCEEDED\0",
         RISK_REJECT_ORACLE_BAND_EXCEEDED => b"ORACLE_BAND_EXCEEDED\0",
         RISK_REJECT_MARK_BAND_EXCEEDED => b"MARK_BAND_EXCEEDED\0",
+        RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED => b"REDUCE_ONLY_SESSION_CLOSED\0",
+        RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE => b"REDUCE_ONLY_VENUE_NOTICE\0",
+        RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED => b"REDUCE_ONLY_RULES_EXPIRED\0",
+        RISK_REJECT_REDUCE_ONLY_HOST_DEFINED => b"REDUCE_ONLY_HOST_DEFINED\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

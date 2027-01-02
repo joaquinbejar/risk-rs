@@ -349,6 +349,35 @@ public:
         return Status{::risk_hierarchical_gate_set_mode(ptr_, scope, mode)};
     }
 
+    [[nodiscard]] Status set_reduce_only_cause(uint64_t instrument_id,
+                                               ::risk_reduce_only_cause_t cause,
+                                               bool active) noexcept {
+        return Status{::risk_hierarchical_gate_set_reduce_only_cause(ptr_, instrument_id, cause,
+                                                   static_cast<uint8_t>(active))};
+    }
+
+    /// From `expires_at_ns` on the market is in reduce-only.
+    [[nodiscard]] Status set_market_rules_expiry(uint64_t instrument_id,
+                                                 uint64_t expires_at_ns) noexcept {
+        return Status{::risk_hierarchical_gate_set_market_rules_expiry(ptr_, instrument_id, 1, expires_at_ns)};
+    }
+
+    [[nodiscard]] Status clear_market_rules_expiry(uint64_t instrument_id) noexcept {
+        return Status{::risk_hierarchical_gate_set_market_rules_expiry(ptr_, instrument_id, 0, 0)};
+    }
+
+    /// OR of every `RISK_REDUCE_ONLY_CAUSE_*` active at `now_ns`.
+    [[nodiscard]] Result<::risk_reduce_only_cause_t> reduce_only_causes(
+        uint64_t instrument_id, uint64_t now_ns) const noexcept {
+        ::risk_reduce_only_cause_t causes = 0;
+        const ::risk_status_t st =
+            ::risk_hierarchical_gate_reduce_only_causes(ptr_, instrument_id, now_ns, &causes);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return causes;
+    }
+
     [[nodiscard]] Status set_limits(::risk_scope_key_t scope,
                                     const ::risk_scope_limits_t &limits) noexcept {
         return Status{::risk_hierarchical_gate_set_limits(ptr_, scope, &limits)};
@@ -489,6 +518,51 @@ public:
     [[nodiscard]] Status set_scope_mode(::risk_scope_key_t scope,
                                         ::risk_kill_switch_mode_t mode) noexcept {
         return Status{::risk_admission_gate_set_scope_mode(ptr_, scope, mode)};
+    }
+
+    [[nodiscard]] Status set_reduce_only_cause(uint64_t instrument_id,
+                                               ::risk_reduce_only_cause_t cause,
+                                               bool active) noexcept {
+        return Status{::risk_admission_gate_set_reduce_only_cause(ptr_, instrument_id, cause,
+                                                   static_cast<uint8_t>(active))};
+    }
+
+    /// From `expires_at_ns` on the market is in reduce-only.
+    [[nodiscard]] Status set_market_rules_expiry(uint64_t instrument_id,
+                                                 uint64_t expires_at_ns) noexcept {
+        return Status{::risk_admission_gate_set_market_rules_expiry(ptr_, instrument_id, 1, expires_at_ns)};
+    }
+
+    [[nodiscard]] Status clear_market_rules_expiry(uint64_t instrument_id) noexcept {
+        return Status{::risk_admission_gate_set_market_rules_expiry(ptr_, instrument_id, 0, 0)};
+    }
+
+    /// OR of every `RISK_REDUCE_ONLY_CAUSE_*` active at `now_ns`.
+    [[nodiscard]] Result<::risk_reduce_only_cause_t> reduce_only_causes(
+        uint64_t instrument_id, uint64_t now_ns) const noexcept {
+        ::risk_reduce_only_cause_t causes = 0;
+        const ::risk_status_t st =
+            ::risk_admission_gate_reduce_only_causes(ptr_, instrument_id, now_ns, &causes);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return causes;
+    }
+
+    /// Writes up to `out_capacity` resting orders that add exposure and returns how many there are.
+    [[nodiscard]] Result<size_t> exposure_adding_orders(
+        uint64_t instrument_id,
+        const ::risk_account_position_t *positions,
+        size_t positions_len,
+        ::risk_exposure_adding_order_t *out_orders,
+        size_t out_capacity) const noexcept {
+        size_t total = 0;
+        const ::risk_status_t st = ::risk_admission_gate_exposure_adding_orders(
+            ptr_, instrument_id, positions, positions_len, out_orders, out_capacity, &total);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return total;
     }
 
     [[nodiscard]] Status pre_register(const ::risk_context_t &ctx) noexcept {

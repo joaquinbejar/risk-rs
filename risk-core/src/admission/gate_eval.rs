@@ -1476,7 +1476,7 @@ impl AdmissionGate {
             Some(body_idx) => {
                 let rule = &self.rule_cache_bodies[body_idx];
                 (
-                    rule.scalar.kill_switch,
+                    rule.scalar.mode_at(now),
                     false,
                     !rule.aggregates.as_slice().is_empty(),
                 )
@@ -2804,6 +2804,7 @@ impl AdmissionGate {
             && compiled.scalar.price_band_bps.is_none()
             && compiled.scalar.max_md_age_ns.is_none()
             && !compiled.scalar.reference_prices.is_active()
+            && compiled.scalar.market.is_clear()
             && compiled.aggregates.as_slice().is_empty();
 
         let idx = base + victim_way;

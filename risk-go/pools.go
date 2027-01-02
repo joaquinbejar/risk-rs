@@ -14,7 +14,8 @@ type CollateralPool struct {
 	CashQuantum U128
 }
 
-// AccountPosition is the position of one account on the instrument given to ChangeInstrumentPool.
+// AccountPosition is the position of one account on the instrument given to ChangeInstrumentPool
+// or ExposureAddingOrders.
 type AccountPosition struct {
 	AccountID    uint64
 	PositionLots int64

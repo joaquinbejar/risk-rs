@@ -235,6 +235,14 @@ pub enum RejectReason {
     OracleBandExceeded,
     /// Order price is too far from the mark price.
     MarkBandExceeded,
+    /// The market is in reduce-only because its session is closed.
+    ReduceOnlySessionClosed,
+    /// The market is in reduce-only because of a venue notice.
+    ReduceOnlyVenueNotice,
+    /// The market is in reduce-only because its rules have expired.
+    ReduceOnlyRulesExpired,
+    /// The market is in reduce-only for a cause defined by the host.
+    ReduceOnlyHostDefined,
 }
 
 impl fmt::Display for RejectReason {

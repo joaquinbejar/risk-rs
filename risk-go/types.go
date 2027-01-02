@@ -471,6 +471,10 @@ const (
 	RejectMarkOracleBandExceeded       RejectReason = C.RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED
 	RejectOracleBandExceeded           RejectReason = C.RISK_REJECT_ORACLE_BAND_EXCEEDED
 	RejectMarkBandExceeded             RejectReason = C.RISK_REJECT_MARK_BAND_EXCEEDED
+	RejectReduceOnlySessionClosed      RejectReason = C.RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED
+	RejectReduceOnlyVenueNotice        RejectReason = C.RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE
+	RejectReduceOnlyRulesExpired       RejectReason = C.RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED
+	RejectReduceOnlyHostDefined        RejectReason = C.RISK_REJECT_REDUCE_ONLY_HOST_DEFINED
 )
 
 // String returns the canonical static string name of the reject reason.

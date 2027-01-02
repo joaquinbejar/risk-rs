@@ -609,6 +609,9 @@ impl<'de> de::Deserializer<'de> for &mut BinDe<'de> {
     }
 }
 
+/// Bytes of the empty `market_states` table that follows the tier masks: a `u64` length.
+const EMPTY_MARKET_STATES_LEN: usize = 8;
+
 fn serialize_bin<T: Serialize>(value: &T) -> Vec<u8> {
     BinSer::to_bytes(value).expect("positional binary serialization must succeed")
 }
@@ -1581,7 +1584,7 @@ fn r6_03_tampered_masks_recomputed_on_deserialize_positional_and_json() {
         .unwrap();
 
     let mut bin_tampered = serialize_bin(&halted_gate);
-    let bin_len = bin_tampered.len();
+    let bin_len = bin_tampered.len() - EMPTY_MARKET_STATES_LEN;
     assert!(bin_tampered[bin_len - 2] != 0);
     assert!(bin_tampered[bin_len - 1] != 0);
     bin_tampered[bin_len - 2] = 0; // configured_tiers = 0
@@ -1665,7 +1668,7 @@ fn r6_03_tampered_masks_recomputed_on_deserialize_positional_and_json() {
         .unwrap();
 
     let mut active_bin_tampered = serialize_bin(&active_gate);
-    let n = active_bin_tampered.len();
+    let n = active_bin_tampered.len() - EMPTY_MARKET_STATES_LEN;
     assert_ne!(active_bin_tampered[n - 2], 0);
     assert_ne!(active_bin_tampered[n - 1], 0);
     active_bin_tampered[n - 2] = 0;
@@ -1854,8 +1857,14 @@ fn r7_05_account_overwrite_without_aggregates_clears_aggregate_tiers_mask_json_a
 
     let before_bin = serialize_bin(&gate);
     let before_json = String::from_utf8(serialize_json(&gate)).unwrap();
-    assert_eq!(before_bin[before_bin.len() - 2], 1_u8 << 2);
-    assert_eq!(before_bin[before_bin.len() - 1], 1_u8 << 2);
+    assert_eq!(
+        before_bin[before_bin.len() - EMPTY_MARKET_STATES_LEN - 2],
+        1_u8 << 2
+    );
+    assert_eq!(
+        before_bin[before_bin.len() - EMPTY_MARKET_STATES_LEN - 1],
+        1_u8 << 2
+    );
     assert!(before_json.contains("\"configured_tiers\":4,\"aggregate_tiers\":4"));
 
     // Overwrite Account(7) with scalar-only limits (no aggregates).
@@ -1872,12 +1881,12 @@ fn r7_05_account_overwrite_without_aggregates_clears_aggregate_tiers_mask_json_a
     let live_json_bytes = serialize_json(&gate);
     let live_json = String::from_utf8(live_json_bytes.clone()).unwrap();
     assert_eq!(
-        live_bin[live_bin.len() - 2],
+        live_bin[live_bin.len() - EMPTY_MARKET_STATES_LEN - 2],
         1_u8 << 2,
         "Account configured_tiers bit must remain set"
     );
     assert_eq!(
-        live_bin[live_bin.len() - 1],
+        live_bin[live_bin.len() - EMPTY_MARKET_STATES_LEN - 1],
         0,
         "Account aggregate_tiers bit must be cleared when no Account has aggregates"
     );
@@ -1953,8 +1962,14 @@ fn r7_05_global_reset_to_default_clears_configured_and_aggregate_tiers_json_and_
     .unwrap();
 
     let before_bin = serialize_bin(&gate);
-    assert_eq!(before_bin[before_bin.len() - 2], 1_u8 << 0);
-    assert_eq!(before_bin[before_bin.len() - 1], 1_u8 << 0);
+    assert_eq!(
+        before_bin[before_bin.len() - EMPTY_MARKET_STATES_LEN - 2],
+        1_u8 << 0
+    );
+    assert_eq!(
+        before_bin[before_bin.len() - EMPTY_MARKET_STATES_LEN - 1],
+        1_u8 << 0
+    );
 
     gate.set_scope_limits(ScopeKey::Global, ScopeLimits::default())
         .unwrap();
@@ -1963,12 +1978,12 @@ fn r7_05_global_reset_to_default_clears_configured_and_aggregate_tiers_json_and_
     let live_json_bytes = serialize_json(&gate);
     let live_json = String::from_utf8(live_json_bytes.clone()).unwrap();
     assert_eq!(
-        live_bin[live_bin.len() - 2],
+        live_bin[live_bin.len() - EMPTY_MARKET_STATES_LEN - 2],
         0,
         "Global configured_tiers bit must be cleared on reset to default"
     );
     assert_eq!(
-        live_bin[live_bin.len() - 1],
+        live_bin[live_bin.len() - EMPTY_MARKET_STATES_LEN - 1],
         0,
         "Global aggregate_tiers bit must be cleared on reset to default"
     );
@@ -2089,7 +2104,7 @@ fn r7_05_and_r7_02_overwrite_history_matches_fresh_gate_across_all_tiers_and_cod
     .unwrap();
     let mid_bin = serialize_bin(&a);
     assert_ne!(
-        mid_bin[mid_bin.len() - 1] & (1_u8 << 2),
+        mid_bin[mid_bin.len() - EMPTY_MARKET_STATES_LEN - 1] & (1_u8 << 2),
         0,
         "Account aggregate_tiers bit must remain set while sparse Account(5_001) still has aggregates"
     );
@@ -2186,8 +2201,11 @@ fn r7_05_and_r7_02_overwrite_history_matches_fresh_gate_across_all_tiers_and_cod
     );
     // Expected masks: Global cleared (bit 0 = 0), Venue..Instrument configured (bits 1..=5 = 0b111110 = 62),
     // only Instrument has aggregates (bit 5 = 32).
-    assert_eq!(a_bin[a_bin.len() - 2], 0b0011_1110);
-    assert_eq!(a_bin[a_bin.len() - 1], 1_u8 << 5);
+    assert_eq!(
+        a_bin[a_bin.len() - EMPTY_MARKET_STATES_LEN - 2],
+        0b0011_1110
+    );
+    assert_eq!(a_bin[a_bin.len() - EMPTY_MARKET_STATES_LEN - 1], 1_u8 << 5);
 
     let a_rt_bin: HierarchicalGate = deserialize_bin(&a_bin).unwrap();
     assert_eq!(a_rt_bin, a);
@@ -2251,12 +2269,12 @@ fn r8_02_bulk_sparse_instruments_setup_and_intraday_update_are_o1() {
 
     let bin = serialize_bin(&gate);
     assert_eq!(
-        bin[bin.len() - 2],
+        bin[bin.len() - EMPTY_MARKET_STATES_LEN - 2],
         1_u8 << 5,
         "only Instrument configured_tiers bit should be set"
     );
     assert_eq!(
-        bin[bin.len() - 1],
+        bin[bin.len() - EMPTY_MARKET_STATES_LEN - 1],
         0,
         "aggregate_tiers must remain 0 when no aggregates are set"
     );
@@ -2321,14 +2339,14 @@ fn r8_02_mixed_dense_sparse_aggregate_counters_and_clone_determinism() {
     gate.set_scope_limits(ScopeKey::Global, agg_limit(5))
         .unwrap();
     let bin = serialize_bin(&gate);
-    assert_eq!(bin[bin.len() - 2], 1_u8 << 0);
-    assert_eq!(bin[bin.len() - 1], 1_u8 << 0);
+    assert_eq!(bin[bin.len() - EMPTY_MARKET_STATES_LEN - 2], 1_u8 << 0);
+    assert_eq!(bin[bin.len() - EMPTY_MARKET_STATES_LEN - 1], 1_u8 << 0);
 
     gate.set_scope_limits(ScopeKey::Global, scalar_limit(50))
         .unwrap();
     let bin = serialize_bin(&gate);
-    assert_eq!(bin[bin.len() - 2], 1_u8 << 0);
-    assert_eq!(bin[bin.len() - 1], 0);
+    assert_eq!(bin[bin.len() - EMPTY_MARKET_STATES_LEN - 2], 1_u8 << 0);
+    assert_eq!(bin[bin.len() - EMPTY_MARKET_STATES_LEN - 1], 0);
 
     // Mixed dense + sparse in Account tier (bit 2) and Instrument tier (bit 5).
     gate.set_scope_limits(ScopeKey::Account(AccountId(10)), agg_limit(2))
@@ -2360,7 +2378,7 @@ fn r8_02_mixed_dense_sparse_aggregate_counters_and_clone_determinism() {
         .unwrap();
     let mid_bin = serialize_bin(&gate);
     assert_eq!(
-        mid_bin[mid_bin.len() - 1] & (1_u8 << 2),
+        mid_bin[mid_bin.len() - EMPTY_MARKET_STATES_LEN - 1] & (1_u8 << 2),
         1_u8 << 2,
         "Account aggregate bit must stay set while sparse Account(1_000_010) still has aggregates"
     );
@@ -2379,8 +2397,11 @@ fn r8_02_mixed_dense_sparse_aggregate_counters_and_clone_determinism() {
     let gate_bin = serialize_bin(&gate);
     let gate_json = serialize_json(&gate);
     // Global cleared (bit 0 = 0), Account (bit 2) and Instrument (bit 5) configured, 0 aggregates.
-    assert_eq!(gate_bin[gate_bin.len() - 2], (1_u8 << 2) | (1_u8 << 5));
-    assert_eq!(gate_bin[gate_bin.len() - 1], 0);
+    assert_eq!(
+        gate_bin[gate_bin.len() - EMPTY_MARKET_STATES_LEN - 2],
+        (1_u8 << 2) | (1_u8 << 5)
+    );
+    assert_eq!(gate_bin[gate_bin.len() - EMPTY_MARKET_STATES_LEN - 1], 0);
 
     // Fresh gate configured directly with `gate`'s final state must match byte-for-byte.
     let mut fresh = HierarchicalGate::new();
@@ -2431,12 +2452,12 @@ fn r8_02_mixed_dense_sparse_aggregate_counters_and_clone_determinism() {
     let cloned_json = serialize_json(&cloned);
     // Configured: Global (0), Venue (1), Account (2), Strategy (3), Instrument (5).
     assert_eq!(
-        cloned_bin[cloned_bin.len() - 2],
+        cloned_bin[cloned_bin.len() - EMPTY_MARKET_STATES_LEN - 2],
         (1_u8 << 0) | (1_u8 << 1) | (1_u8 << 2) | (1_u8 << 3) | (1_u8 << 5)
     );
     // Aggregates: Venue (1), Account (2), Instrument (5).
     assert_eq!(
-        cloned_bin[cloned_bin.len() - 1],
+        cloned_bin[cloned_bin.len() - EMPTY_MARKET_STATES_LEN - 1],
         (1_u8 << 1) | (1_u8 << 2) | (1_u8 << 5)
     );
 
@@ -2457,7 +2478,10 @@ fn r8_02_mixed_dense_sparse_aggregate_counters_and_clone_determinism() {
         .unwrap();
     let post_rt_bin = serialize_bin(&post_rt);
     // Venue (1) and Account (2) aggregate bits must now clear, leaving only Instrument (5).
-    assert_eq!(post_rt_bin[post_rt_bin.len() - 1], 1_u8 << 5);
+    assert_eq!(
+        post_rt_bin[post_rt_bin.len() - EMPTY_MARKET_STATES_LEN - 1],
+        1_u8 << 5
+    );
     let post_rt_check: HierarchicalGate = deserialize_bin(&post_rt_bin).unwrap();
     assert_eq!(post_rt_check, post_rt);
     assert_eq!(serialize_bin(&post_rt_check), post_rt_bin);

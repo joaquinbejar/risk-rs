@@ -1,8 +1,8 @@
 //! Minimal prelude for `risk-core`.
 
 pub use crate::admission::{
-    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, CommitOutcome, HoldToken,
-    PrivilegedCap, ReplayToken,
+    AdmissionEngine, AdmissionGate, AdmissionGateConfig, AdmissionHold, CommitOutcome,
+    ExposureAddingOrder, HoldToken, PrivilegedCap, ReplayToken,
 };
 pub use crate::gate::{
     HierarchicalGate, PreTradeGate, is_per_instrument_reducing, is_risk_reducing_input,
@@ -16,10 +16,11 @@ pub use crate::kill_switch::{
     RISK_MONITOR_MAX_ACTIONS, RiskAction, RiskMonitor, RiskMonitorConfig,
 };
 pub use crate::limits::{
-    BorrowTracker, CompiledScopeRule, EffectiveOrderRule, LuldBreaker, OpenOrderLimit,
-    OpenOrderSchedule, PriceBand, ReferencePriceLimits, ScopeAggregateThresholds, ScopeLimits,
-    ScopeOrderLedger, ScopeThresholdList, check_account_position_limit,
-    check_price_band_and_freshness, check_reference_prices, compute_order_notional,
+    BorrowTracker, CompiledScopeRule, EffectiveOrderRule, LuldBreaker, MarketState, OpenOrderLimit,
+    OpenOrderSchedule, PriceBand, ReduceOnlyCause, ReduceOnlyCauses, ReferencePriceLimits,
+    ScopeAggregateThresholds, ScopeLimits, ScopeOrderLedger, ScopeThresholdList,
+    check_account_position_limit, check_price_band_and_freshness, check_reference_prices,
+    compute_order_notional,
 };
 pub use crate::rate_limit::{
     ACTION_QUOTA_TRACKED_EVENTS, ActionQuota, ActionQuotaConfig, ActionQuotaReport,

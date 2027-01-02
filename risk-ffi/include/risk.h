@@ -1176,6 +1176,56 @@ typedef struct risk_account_leverage_t {
 } risk_account_leverage_t;
 
 /*
+ Bit of one reduce-only cause, or the OR of several (`uint32_t`).
+ */
+typedef uint32_t risk_reduce_only_cause_t;
+
+/*
+ Fixed-layout array element: position of one account on the instrument of
+ `risk_admission_gate_change_instrument_pool` or `risk_admission_gate_exposure_adding_orders`.
+ */
+typedef struct risk_account_position_t {
+    /*
+     Account identifier.
+     */
+    uint64_t account_id;
+    /*
+     Signed position in lots.
+     */
+    int64_t position_lots;
+} risk_account_position_t;
+
+/*
+ Resting order that adds exposure.
+ */
+typedef struct risk_exposure_adding_order_t {
+    /*
+     Order ID.
+     */
+    uint64_t order_id;
+    /*
+     Account that owns the order.
+     */
+    uint64_t account_id;
+    /*
+     Lots still open.
+     */
+    uint64_t remaining_lots;
+    /*
+     Order side.
+     */
+    risk_side_t side;
+    /*
+     `1` when a cancel was already sent and is not confirmed yet.
+     */
+    uint8_t pending_cancel;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[3];
+} risk_exposure_adding_order_t;
+
+/*
  Closed machine-readable alert code enum for `RiskAction::EmitAlert`.
  */
 typedef uint32_t risk_alert_code_t;
@@ -1333,21 +1383,6 @@ typedef struct risk_collateral_pool_t {
      */
     struct risk_u128_t cash_quantum;
 } risk_collateral_pool_t;
-
-/*
- Fixed-layout array element: position of one account on the instrument of
- `risk_admission_gate_change_instrument_pool`.
- */
-typedef struct risk_account_position_t {
-    /*
-     Account identifier.
-     */
-    uint64_t account_id;
-    /*
-     Signed position in lots.
-     */
-    int64_t position_lots;
-} risk_account_position_t;
 
 /*
  Per-instrument limits for `risk_pre_trade_gate_t`.
@@ -1737,6 +1772,26 @@ typedef struct risk_action_quota_status_t {
  Rust panic caught at FFI boundary during this call (handle is now poisoned).
  */
 #define RISK_STATUS_INTERNAL_PANIC -99
+
+/*
+ The trading session of the market is closed (`ReduceOnlyCause::SessionClosed`).
+ */
+#define RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED 1
+
+/*
+ The venue announced a restriction (`ReduceOnlyCause::VenueNotice`).
+ */
+#define RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE 2
+
+/*
+ The market rules have expired (`ReduceOnlyCause::RulesExpired`, read only).
+ */
+#define RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED 4
+
+/*
+ Any other cause owned by the host (`ReduceOnlyCause::HostDefined`).
+ */
+#define RISK_REDUCE_ONLY_CAUSE_HOST_DEFINED 8
 
 /*
  Buy order (`Side::Buy`).
@@ -2177,6 +2232,26 @@ typedef struct risk_action_quota_status_t {
  `RejectReason::MarkBandExceeded`.
  */
 #define RISK_REJECT_MARK_BAND_EXCEEDED 46
+
+/*
+ `RejectReason::ReduceOnlySessionClosed`.
+ */
+#define RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED 48
+
+/*
+ `RejectReason::ReduceOnlyVenueNotice`.
+ */
+#define RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE 49
+
+/*
+ `RejectReason::ReduceOnlyRulesExpired`.
+ */
+#define RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED 50
+
+/*
+ `RejectReason::ReduceOnlyHostDefined`.
+ */
+#define RISK_REJECT_REDUCE_ONLY_HOST_DEFINED 51
 
 /*
  Order that can add risk (`QuotaActionClass::Ordinary`).
@@ -2795,6 +2870,108 @@ risk_status_t risk_luld_breaker_observe_price(struct risk_luld_breaker_t *breake
                                               struct risk_u128_t price_ticks,
                                               uint64_t now_ns,
                                               struct risk_verdict_t *out_verdict);
+
+/*
+ Activates (`active = 1`) or clears (`active = 0`) one reduce-only cause of a market.
+
+ Other causes and the kill switch are not touched. `RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED` is
+ derived from the expiry and returns `RISK_STATUS_INVALID_INPUT`.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_hierarchical_gate_set_reduce_only_cause(struct risk_hierarchical_gate_t *gate,
+                                                           uint64_t instrument_id,
+                                                           risk_reduce_only_cause_t cause,
+                                                           uint8_t active);
+
+/*
+ Sets when the rules of a market expire (`has_expiry = 1`), or removes the expiry
+ (`has_expiry = 0`).
+
+ From `expires_at_ns` on the market is in reduce-only, without any other call.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_hierarchical_gate_set_market_rules_expiry(struct risk_hierarchical_gate_t *gate,
+                                                             uint64_t instrument_id,
+                                                             uint8_t has_expiry,
+                                                             uint64_t expires_at_ns);
+
+/*
+ Writes the OR of every `RISK_REDUCE_ONLY_CAUSE_*` active on a market at `now_ns`.
+
+ # Safety
+ `gate` and `out_causes` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_hierarchical_gate_reduce_only_causes(const struct risk_hierarchical_gate_t *gate,
+                                                        uint64_t instrument_id,
+                                                        uint64_t now_ns,
+                                                        risk_reduce_only_cause_t *out_causes);
+
+/*
+ Activates (`active = 1`) or clears (`active = 0`) one reduce-only cause of a market.
+
+ Other causes and the kill switch are not touched. `RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED` is
+ derived from the expiry and returns `RISK_STATUS_INVALID_INPUT`.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_set_reduce_only_cause(struct risk_admission_gate_t *gate,
+                                                        uint64_t instrument_id,
+                                                        risk_reduce_only_cause_t cause,
+                                                        uint8_t active);
+
+/*
+ Sets when the rules of a market expire (`has_expiry = 1`), or removes the expiry
+ (`has_expiry = 0`).
+
+ From `expires_at_ns` on the market is in reduce-only, without any other call.
+
+ # Safety
+ `gate` must be a valid non-null handle.
+ */
+risk_status_t risk_admission_gate_set_market_rules_expiry(struct risk_admission_gate_t *gate,
+                                                          uint64_t instrument_id,
+                                                          uint8_t has_expiry,
+                                                          uint64_t expires_at_ns);
+
+/*
+ Writes the OR of every `RISK_REDUCE_ONLY_CAUSE_*` active on a market at `now_ns`.
+
+ # Safety
+ `gate` and `out_causes` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_reduce_only_causes(const struct risk_admission_gate_t *gate,
+                                                     uint64_t instrument_id,
+                                                     uint64_t now_ns,
+                                                     risk_reduce_only_cause_t *out_causes);
+
+/*
+ Writes the resting orders of a market that add exposure, in every account, so that the host can
+ cancel them.
+
+ - `positions` must have one entry for each account with resting orders in the market. A missing
+   or repeated account returns `RISK_STATUS_INVALID_INPUT`.
+ - `out_total` receives how many orders there are. When it is larger than `out_capacity`, only
+   the first `out_capacity` orders are written.
+ - `(NULL, 0)` is allowed for both arrays, for example to ask only for the total.
+ - On error `out_total` is `0` and `out_orders` may have been written in part.
+
+ # Safety
+ `gate` and `out_total` must be valid, aligned, non-null pointers. `positions` must be readable
+ for `positions_len` elements and `out_orders` writable for `out_capacity` elements. The arrays
+ must not overlap.
+ */
+risk_status_t risk_admission_gate_exposure_adding_orders(const struct risk_admission_gate_t *gate,
+                                                         uint64_t instrument_id,
+                                                         const struct risk_account_position_t *positions,
+                                                         uintptr_t positions_len,
+                                                         struct risk_exposure_adding_order_t *out_orders,
+                                                         uintptr_t out_capacity,
+                                                         uintptr_t *out_total);
 
 /*
  Returns a static NUL-terminated string name for `code`.

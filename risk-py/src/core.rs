@@ -31,6 +31,7 @@ use crate::errors::{
     FeeModelError, HoldError, HoldTableFullError, HostViewError, InvalidInputError,
     MarginOracleError, PrivilegedCapError, risk_error_to_py,
 };
+use crate::market::{self, PyExposureAddingOrder, PyReduceOnlyCause};
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -603,6 +604,10 @@ pub(crate) enum PyRejectReason {
     MarkOracleBandExceeded = 44,
     OracleBandExceeded = 45,
     MarkBandExceeded = 46,
+    ReduceOnlySessionClosed = 48,
+    ReduceOnlyVenueNotice = 49,
+    ReduceOnlyRulesExpired = 50,
+    ReduceOnlyHostDefined = 51,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -650,6 +655,10 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::MarkOracleBandExceeded => Self::MarkOracleBandExceeded,
             RejectReason::OracleBandExceeded => Self::OracleBandExceeded,
             RejectReason::MarkBandExceeded => Self::MarkBandExceeded,
+            RejectReason::ReduceOnlySessionClosed => Self::ReduceOnlySessionClosed,
+            RejectReason::ReduceOnlyVenueNotice => Self::ReduceOnlyVenueNotice,
+            RejectReason::ReduceOnlyRulesExpired => Self::ReduceOnlyRulesExpired,
+            RejectReason::ReduceOnlyHostDefined => Self::ReduceOnlyHostDefined,
         }
     }
 }
@@ -699,6 +708,10 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::MarkOracleBandExceeded => Self::MarkOracleBandExceeded,
             PyRejectReason::OracleBandExceeded => Self::OracleBandExceeded,
             PyRejectReason::MarkBandExceeded => Self::MarkBandExceeded,
+            PyRejectReason::ReduceOnlySessionClosed => Self::ReduceOnlySessionClosed,
+            PyRejectReason::ReduceOnlyVenueNotice => Self::ReduceOnlyVenueNotice,
+            PyRejectReason::ReduceOnlyRulesExpired => Self::ReduceOnlyRulesExpired,
+            PyRejectReason::ReduceOnlyHostDefined => Self::ReduceOnlyHostDefined,
         }
     }
 }
@@ -3620,6 +3633,34 @@ impl PyHierarchicalGate {
             .map_err(risk_error_to_py)
     }
 
+    /// Activate one reduce-only cause of a market; returns `True` if it was not active.
+    fn set_reduce_only_cause(
+        &mut self,
+        instrument_id: u64,
+        cause: PyReduceOnlyCause,
+    ) -> PyResult<bool> {
+        market::set_cause(&mut self.inner, instrument_id, cause, true)
+    }
+
+    /// Clear one reduce-only cause of a market; returns `True` if it was active.
+    fn clear_reduce_only_cause(
+        &mut self,
+        instrument_id: u64,
+        cause: PyReduceOnlyCause,
+    ) -> PyResult<bool> {
+        market::set_cause(&mut self.inner, instrument_id, cause, false)
+    }
+
+    /// Set when the rules of a market expire, or remove the expiry with `None`.
+    fn set_market_rules_expiry(&mut self, instrument_id: u64, expires_at: Option<u64>) -> bool {
+        market::set_expiry(&mut self.inner, instrument_id, expires_at)
+    }
+
+    /// Every cause active on a market at `now`, in reporting order.
+    fn reduce_only_causes(&self, instrument_id: u64, now: u64) -> Vec<PyReduceOnlyCause> {
+        market::causes(&self.inner, instrument_id, now)
+    }
+
     fn compile_rule(&self, ctx: &PyRiskContext) -> PyCompiledScopeRule {
         PyCompiledScopeRule {
             inner: self.inner.compile_rule(&ctx.inner),
@@ -5347,6 +5388,65 @@ impl PyAdmissionGate {
             .hierarchy_mut()
             .set_scope_limits(scope.inner, limits.inner)
             .map_err(risk_error_to_py)
+    }
+
+    /// Activate one reduce-only cause of a market; returns `True` if it was not active.
+    fn hierarchy_set_reduce_only_cause(
+        &mut self,
+        instrument_id: u64,
+        cause: PyReduceOnlyCause,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        market::set_cause(self.core.inner.hierarchy_mut(), instrument_id, cause, true)
+    }
+
+    /// Clear one reduce-only cause of a market; returns `True` if it was active.
+    fn hierarchy_clear_reduce_only_cause(
+        &mut self,
+        instrument_id: u64,
+        cause: PyReduceOnlyCause,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        market::set_cause(self.core.inner.hierarchy_mut(), instrument_id, cause, false)
+    }
+
+    /// Set when the rules of a market expire, or remove the expiry with `None`.
+    fn hierarchy_set_market_rules_expiry(
+        &mut self,
+        instrument_id: u64,
+        expires_at: Option<u64>,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        Ok(market::set_expiry(
+            self.core.inner.hierarchy_mut(),
+            instrument_id,
+            expires_at,
+        ))
+    }
+
+    /// Every cause active on a market at `now`, in reporting order.
+    fn hierarchy_reduce_only_causes(
+        &mut self,
+        instrument_id: u64,
+        now: u64,
+    ) -> PyResult<Vec<PyReduceOnlyCause>> {
+        self.ensure_open()?;
+        Ok(market::causes(
+            self.core.inner.hierarchy(),
+            instrument_id,
+            now,
+        ))
+    }
+
+    /// Resting orders of a market that add exposure. `positions` maps each account with resting
+    /// orders in the market to its signed position in lots.
+    fn exposure_adding_orders(
+        &mut self,
+        instrument_id: u64,
+        positions: BTreeMap<u64, i64>,
+    ) -> PyResult<Vec<PyExposureAddingOrder>> {
+        self.ensure_open()?;
+        market::exposure_adding_orders(&self.core.inner, instrument_id, &positions)
     }
 
     fn pre_register(&mut self, account: u64, scope_chain: Vec<PyScopeKey>) -> PyResult<()> {
