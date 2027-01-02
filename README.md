@@ -14,8 +14,8 @@ A deterministic, sans-I/O pre-trade, transactional admission, portfolio Greeks, 
 
 - **6-Level Hierarchical Pre-Trade Gate (`PreTradeGate`, `HierarchicalGate`)**:
   - Single-level `PreTradeGate` (`O(1)` dense lookup for instrument IDs `< 4_096`, `BTreeMap` fallback for sparse IDs) and 6-level `HierarchicalGate` (`Global -> Venue -> Account -> Strategy -> Underlying -> Instrument`, `RiskContext::scope_chain`).
-  - Separates `min`/`stricter`-composed scalar limits (`EffectiveOrderRule`: kill switch, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`) from independent per-scope aggregate exposure checks (`ScopeAggregateThresholds` + `OtrConfig` evaluated against `ScopeExposureView` and `ScopeOrderLedger`).
-  - Precompiled stack rules (`CompiledScopeRule` via `compile_rule`) with monotonic `config_epoch` invalidation, checked `u128` price bands (`check_price_band_and_freshness`), look-ahead and staleness guards, LULD volatility circuit breakers (`LuldBreaker`), short-locate tracking (`BorrowTracker`), and automated kill-switch triggers (`RiskMonitor`).
+  - Separates `min`/`stricter`-composed scalar limits (`EffectiveOrderRule`: kill switch, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`, `reference_prices`) from independent per-scope aggregate exposure checks (`ScopeAggregateThresholds` + `OtrConfig` evaluated against `ScopeExposureView` and `ScopeOrderLedger`).
+  - Precompiled stack rules (`CompiledScopeRule` via `compile_rule`) with monotonic `config_epoch` invalidation, checked `u128` price bands (`check_price_band_and_freshness`), separate limits against the oracle and mark prices with their own maximum age (`check_reference_prices`, `ReferencePriceLimits`), look-ahead and staleness guards, LULD volatility circuit breakers (`LuldBreaker`), short-locate tracking (`BorrowTracker`), and automated kill-switch triggers (`RiskMonitor`).
 - **Deterministic Rate Limiters & OTR (`rate_limit`)**:
   - Allocation-free `RingSlidingWindow`, fixed-memory `BucketedSlidingWindow` for high-volume thresholds, path-independent zero-division `ScaledTokenBucket` (`10^-9` scaled integer tokens), and regulatory Order-to-Trade Ratio checks (`check_otr`, `OtrConfig`).
   - All limiters accept caller-supplied `TimestampNs`, read no wall clocks, and clamp backward timestamps safely without resetting windows or refilling tokens.
@@ -67,7 +67,7 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 
 | Limit Category | Fields | Composition Across Levels | Authoritative Data Source |
 |---|---|---|---|
-| **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted` | Merged by `min` / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
+| **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted`, `reference_prices` | Merged by `min` / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
 | **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
 | **Order-to-Trade Ratio (`OtrConfig`)** | `free_allowance`, `max_ratio`, `exempt_reduce_only` | Checked per configured scope (`order_messages + 1 <= free_allowance + max_ratio * max(1, fills)`); cancels always exempt | `ScopeOrderLedger` |
 

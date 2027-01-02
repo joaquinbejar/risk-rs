@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Breaking: `ReferenceQuote` has two new fields, `oracle_price` and `mark_price`; `ScopeLimits` and `EffectiveOrderRule` have `reference_prices`; `RejectReason` has nine new variants. `ReferenceQuote` now implements `Default`, so a literal can end in `..ReferenceQuote::default()`. Data saved by earlier versions in a self-describing format is still read (`#276`).
+- Breaking in C: `risk_scope_limits_t` and `risk_reference_quote_t` are larger, with `reference_prices`, `oracle_price`, and `mark_price` at the end (`#276`).
+
+### Added
+- `ReferencePriceLimits`, `PriceBand`, `TimedPrice`, and `check_reference_prices`: separate limits for the order against the oracle, the order against the mark, and the mark against the oracle, with a maximum age for each price. Each band can limit the adverse side, the passive side, or both, and each reject reason names the price that failed. Available in C, C++, Go, and Python. All limits are off by default (`#276`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).

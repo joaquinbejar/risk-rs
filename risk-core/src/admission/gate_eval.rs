@@ -2696,6 +2696,7 @@ impl AdmissionGate {
             && compiled.scalar.max_order_notional.is_none()
             && compiled.scalar.price_band_bps.is_none()
             && compiled.scalar.max_md_age_ns.is_none()
+            && !compiled.scalar.reference_prices.is_active()
             && compiled.aggregates.as_slice().is_empty();
 
         let idx = base + victim_way;

@@ -292,6 +292,24 @@ pub const RISK_REJECT_FEE_UNCERTIFIED: risk_reject_reason_t = 24;
 pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 /// `RejectReason::InstrumentRestricted`.
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
+/// `RejectReason::OraclePriceMissing`.
+pub const RISK_REJECT_ORACLE_PRICE_MISSING: risk_reject_reason_t = 38;
+/// `RejectReason::MarkPriceMissing`.
+pub const RISK_REJECT_MARK_PRICE_MISSING: risk_reject_reason_t = 39;
+/// `RejectReason::LookAheadOraclePrice`.
+pub const RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE: risk_reject_reason_t = 40;
+/// `RejectReason::LookAheadMarkPrice`.
+pub const RISK_REJECT_LOOK_AHEAD_MARK_PRICE: risk_reject_reason_t = 41;
+/// `RejectReason::StaleOraclePrice`.
+pub const RISK_REJECT_STALE_ORACLE_PRICE: risk_reject_reason_t = 42;
+/// `RejectReason::StaleMarkPrice`.
+pub const RISK_REJECT_STALE_MARK_PRICE: risk_reject_reason_t = 43;
+/// `RejectReason::MarkOracleBandExceeded`.
+pub const RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED: risk_reject_reason_t = 44;
+/// `RejectReason::OracleBandExceeded`.
+pub const RISK_REJECT_ORACLE_BAND_EXCEEDED: risk_reject_reason_t = 45;
+/// `RejectReason::MarkBandExceeded`.
+pub const RISK_REJECT_MARK_BAND_EXCEEDED: risk_reject_reason_t = 46;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -429,6 +447,47 @@ pub struct risk_scope_aggregate_thresholds_t {
     pub max_net_notional: risk_u128_t,
 }
 
+/// Limits on the oracle and mark prices inside `risk_scope_limits_t`.
+///
+/// Bands are in basis points (`< 10_000`). The adverse side is a buy above the reference or a
+/// sell below it; the passive side is the opposite. A zeroed struct sets no limit.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_reference_price_limits_t {
+    /// `1` if `oracle_adverse_bps` is set.
+    pub has_oracle_adverse_bps: u8,
+    /// `1` if `oracle_passive_bps` is set.
+    pub has_oracle_passive_bps: u8,
+    /// `1` if `mark_adverse_bps` is set.
+    pub has_mark_adverse_bps: u8,
+    /// `1` if `mark_passive_bps` is set.
+    pub has_mark_passive_bps: u8,
+    /// `1` if `mark_oracle_band_bps` is set.
+    pub has_mark_oracle_band_bps: u8,
+    /// `1` if `max_oracle_age_ns` is set.
+    pub has_max_oracle_age_ns: u8,
+    /// `1` if `max_mark_age_ns` is set.
+    pub has_max_mark_age_ns: u8,
+    /// Explicit zero padding.
+    pub _pad: u8,
+    /// Order against oracle, adverse side.
+    pub oracle_adverse_bps: u32,
+    /// Order against oracle, passive side.
+    pub oracle_passive_bps: u32,
+    /// Order against mark, adverse side.
+    pub mark_adverse_bps: u32,
+    /// Order against mark, passive side.
+    pub mark_passive_bps: u32,
+    /// Mark against oracle, measured on the oracle price.
+    pub mark_oracle_band_bps: u32,
+    /// Explicit zero padding.
+    pub _pad2: u32,
+    /// Maximum age of the oracle price in nanoseconds.
+    pub max_oracle_age_ns: u64,
+    /// Maximum age of the mark price in nanoseconds.
+    pub max_mark_age_ns: u64,
+}
+
 /// Per-scope limits assignable to any level of `HierarchicalGate` or `AdmissionGate`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -469,6 +528,8 @@ pub struct risk_scope_limits_t {
     pub max_order_notional: risk_u128_t,
     /// Scope-aggregated thresholds.
     pub aggregates: risk_scope_aggregate_thresholds_t,
+    /// Separate limits against the oracle and mark prices.
+    pub reference_prices: risk_reference_price_limits_t,
 }
 
 /// Incoming new order evaluated by `HierarchicalGate` and `AdmissionGate`.
@@ -519,6 +580,20 @@ pub struct risk_order_shape_t {
     pub limit_price_ticks: risk_u128_t,
 }
 
+/// Price with its own timestamp, optional inside `risk_reference_quote_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_timed_price_t {
+    /// `1` if the price is present. `0` means no price, and the other fields are ignored.
+    pub is_present: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 7],
+    /// Time of the price in nanoseconds.
+    pub timestamp_ns: u64,
+    /// Price in ticks.
+    pub price_ticks: risk_u128_t,
+}
+
 /// Freshness-tagged market reference quote.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -541,8 +616,12 @@ pub struct risk_reference_quote_t {
     pub best_bid_ticks: risk_u128_t,
     /// Optional best ask in ticks.
     pub best_ask_ticks: risk_u128_t,
-    /// Quote timestamp in nanoseconds.
+    /// Timestamp in nanoseconds of the index, mark, bid, and ask fields above.
     pub timestamp_ns: u64,
+    /// Oracle price with its own timestamp, used only by `reference_prices` limits.
+    pub oracle_price: risk_timed_price_t,
+    /// Mark price with its own timestamp, used only by `reference_prices` limits.
+    pub mark_price: risk_timed_price_t,
 }
 
 /// Fixed-layout array element representing one scope's host exposure snapshot.
@@ -1010,6 +1089,35 @@ pub(crate) fn decode_new_order(o: &risk_new_order_input_t) -> Result<NewOrderInp
     })
 }
 
+/// Decodes `risk_timed_price_t` into an optional [`TimedPrice`].
+#[inline]
+fn decode_timed_price(p: &risk_timed_price_t) -> Result<Option<TimedPrice>, risk_status_t> {
+    Ok(decode_bool(p.is_present)?.then(|| TimedPrice {
+        price_ticks: p.price_ticks.to_u128(),
+        timestamp: TimestampNs(p.timestamp_ns),
+    }))
+}
+
+/// Decodes `risk_reference_price_limits_t` into [`ReferencePriceLimits`].
+fn decode_reference_price_limits(
+    l: &risk_reference_price_limits_t,
+) -> Result<ReferencePriceLimits, risk_status_t> {
+    Ok(ReferencePriceLimits {
+        oracle_band: PriceBand {
+            adverse_bps: decode_bool(l.has_oracle_adverse_bps)?.then_some(l.oracle_adverse_bps),
+            passive_bps: decode_bool(l.has_oracle_passive_bps)?.then_some(l.oracle_passive_bps),
+        },
+        mark_band: PriceBand {
+            adverse_bps: decode_bool(l.has_mark_adverse_bps)?.then_some(l.mark_adverse_bps),
+            passive_bps: decode_bool(l.has_mark_passive_bps)?.then_some(l.mark_passive_bps),
+        },
+        mark_oracle_band_bps: decode_bool(l.has_mark_oracle_band_bps)?
+            .then_some(l.mark_oracle_band_bps),
+        max_oracle_age_ns: decode_bool(l.has_max_oracle_age_ns)?.then_some(l.max_oracle_age_ns),
+        max_mark_age_ns: decode_bool(l.has_max_mark_age_ns)?.then_some(l.max_mark_age_ns),
+    })
+}
+
 /// Decodes `risk_reference_quote_t` into [`ReferenceQuote`].
 #[inline]
 pub(crate) fn decode_reference_quote(
@@ -1037,6 +1145,8 @@ pub(crate) fn decode_reference_quote(
         best_bid_ticks,
         best_ask_ticks,
         timestamp: TimestampNs(q.timestamp_ns),
+        oracle_price: decode_timed_price(&q.oracle_price)?,
+        mark_price: decode_timed_price(&q.mark_price)?,
     })
 }
 
@@ -1112,6 +1222,7 @@ pub(crate) fn decode_scope_limits(l: &risk_scope_limits_t) -> Result<ScopeLimits
         aggregates,
         otr,
         restricted,
+        reference_prices: decode_reference_price_limits(&l.reference_prices)?,
     })
 }
 
@@ -1234,6 +1345,15 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::FeeUncertified => RISK_REJECT_FEE_UNCERTIFIED,
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
+        RejectReason::OraclePriceMissing => RISK_REJECT_ORACLE_PRICE_MISSING,
+        RejectReason::MarkPriceMissing => RISK_REJECT_MARK_PRICE_MISSING,
+        RejectReason::LookAheadOraclePrice => RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE,
+        RejectReason::LookAheadMarkPrice => RISK_REJECT_LOOK_AHEAD_MARK_PRICE,
+        RejectReason::StaleOraclePrice => RISK_REJECT_STALE_ORACLE_PRICE,
+        RejectReason::StaleMarkPrice => RISK_REJECT_STALE_MARK_PRICE,
+        RejectReason::MarkOracleBandExceeded => RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED,
+        RejectReason::OracleBandExceeded => RISK_REJECT_ORACLE_BAND_EXCEEDED,
+        RejectReason::MarkBandExceeded => RISK_REJECT_MARK_BAND_EXCEEDED,
     }
 }
 
@@ -1303,6 +1423,15 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_FEE_UNCERTIFIED => b"FEE_UNCERTIFIED\0",
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
+        RISK_REJECT_ORACLE_PRICE_MISSING => b"ORACLE_PRICE_MISSING\0",
+        RISK_REJECT_MARK_PRICE_MISSING => b"MARK_PRICE_MISSING\0",
+        RISK_REJECT_LOOK_AHEAD_ORACLE_PRICE => b"LOOK_AHEAD_ORACLE_PRICE\0",
+        RISK_REJECT_LOOK_AHEAD_MARK_PRICE => b"LOOK_AHEAD_MARK_PRICE\0",
+        RISK_REJECT_STALE_ORACLE_PRICE => b"STALE_ORACLE_PRICE\0",
+        RISK_REJECT_STALE_MARK_PRICE => b"STALE_MARK_PRICE\0",
+        RISK_REJECT_MARK_ORACLE_BAND_EXCEEDED => b"MARK_ORACLE_BAND_EXCEEDED\0",
+        RISK_REJECT_ORACLE_BAND_EXCEEDED => b"ORACLE_BAND_EXCEEDED\0",
+        RISK_REJECT_MARK_BAND_EXCEEDED => b"MARK_BAND_EXCEEDED\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

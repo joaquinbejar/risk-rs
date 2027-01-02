@@ -1033,6 +1033,7 @@ fn token_bucket_path_independence_luld_borrow_and_risk_monitor() {
         best_bid_ticks: Some(99),
         best_ask_ticks: Some(101),
         timestamp: TimestampNs(200),
+        ..ReferenceQuote::default()
     };
     assert_eq!(
         risk_rs::check_price_band_and_freshness(

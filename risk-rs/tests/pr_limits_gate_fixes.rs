@@ -459,6 +459,7 @@ fn issue_18_sell_notional_floored_at_mark_or_reference_price() {
         best_bid_ticks: Some(119),
         best_ask_ticks: Some(121),
         timestamp: TimestampNs(1),
+        ..ReferenceQuote::default()
     };
     assert_eq!(
         compute_order_notional_with_ref(&sell_zero_mark, Some(&quote)).unwrap(),
@@ -675,6 +676,7 @@ fn issue_29_dense_and_sparse_tiers_and_compiled_rule_refresh() {
         best_bid_ticks: Some(99),
         best_ask_ticks: Some(101),
         timestamp: TimestampNs(10),
+        ..ReferenceQuote::default()
     };
 
     for c in [&dense_ctx, &sparse_ctx] {

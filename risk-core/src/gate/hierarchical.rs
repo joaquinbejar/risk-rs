@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::reducing::is_per_instrument_reducing;
 use crate::limits::{
-    CompiledScopeRule, EffectiveOrderRule, ScopeAggregateThresholds, ScopeLimits, ScopeOrderLedger,
-    SlotMap, check_price_band_and_freshness, compute_order_notional_with_ref,
+    CompiledScopeRule, EffectiveOrderRule, ReferencePriceLimits, ScopeAggregateThresholds,
+    ScopeLimits, ScopeOrderLedger, SlotMap, check_price_band_and_freshness, check_reference_prices,
+    compute_order_notional_with_ref,
 };
 use crate::rate_limit::OtrConfig;
 use crate::traits::ScopeExposureView;
@@ -256,6 +257,7 @@ impl HierarchicalGate {
                 },
                 otr: None,
                 restricted: false,
+                reference_prices: ReferencePriceLimits::default(),
             },
             dense_venues: Vec::new(),
             dense_accounts: Vec::new(),
@@ -552,6 +554,14 @@ impl HierarchicalGate {
                 scalar.price_band_bps,
             )?;
         }
+        check_reference_prices(
+            order.side,
+            order.limit_price_ticks,
+            quote,
+            now,
+            &scalar.reference_prices,
+            scalar.max_md_age_ns,
+        )?;
 
         Ok((is_reducing, order_notional))
     }

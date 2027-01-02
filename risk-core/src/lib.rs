@@ -29,9 +29,10 @@ pub use incremental::{
 };
 pub use kill_switch::{RISK_MONITOR_MAX_ACTIONS, RiskAction, RiskMonitor, RiskMonitorConfig};
 pub use limits::{
-    BorrowTracker, CompiledScopeRule, EffectiveOrderRule, LuldBreaker, ScopeAggregateThresholds,
-    ScopeLimits, ScopeOrderLedger, ScopeThresholdList, check_account_position_limit,
-    check_price_band_and_freshness, compute_order_notional,
+    BorrowTracker, CompiledScopeRule, EffectiveOrderRule, LuldBreaker, PriceBand,
+    ReferencePriceLimits, ScopeAggregateThresholds, ScopeLimits, ScopeOrderLedger,
+    ScopeThresholdList, check_account_position_limit, check_price_band_and_freshness,
+    check_reference_prices, compute_order_notional,
 };
 pub use rate_limit::{
     BucketedSlidingWindow, OtrConfig, RingSlidingWindow, ScaledTokenBucket, check_otr,
@@ -46,5 +47,5 @@ pub use types::{
     KillSwitchActionFilter, KillSwitchMode, NewOrderInput, OptionBuybackPolicy, OrderCheckInput,
     OrderId, OrderLimits, OrderShape, PositionEntry, PrivilegedOrigin, ReferenceQuote,
     RejectReason, RiskContext, RiskError, RiskVerdict, ScopeKey, SellFeeBound, Side, StrategyId,
-    StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId,
+    StrictCashDefaultPolicy, TimedPrice, TimestampNs, UnderlyingId, VenueId,
 };

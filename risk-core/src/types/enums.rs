@@ -202,6 +202,24 @@ pub enum RejectReason {
     InvalidState,
     /// Restricted instrument or allowlist violation.
     InstrumentRestricted,
+    /// A limit needs the oracle price and the quote has none, or it is zero.
+    OraclePriceMissing,
+    /// A limit needs the mark price and the quote has none, or it is zero.
+    MarkPriceMissing,
+    /// Oracle price timestamp is ahead of logical `now`.
+    LookAheadOraclePrice,
+    /// Mark price timestamp is ahead of logical `now`.
+    LookAheadMarkPrice,
+    /// Oracle price is older than its maximum age.
+    StaleOraclePrice,
+    /// Mark price is older than its maximum age.
+    StaleMarkPrice,
+    /// Mark price is too far from the oracle price.
+    MarkOracleBandExceeded,
+    /// Order price is too far from the oracle price.
+    OracleBandExceeded,
+    /// Order price is too far from the mark price.
+    MarkBandExceeded,
 }
 
 impl fmt::Display for RejectReason {

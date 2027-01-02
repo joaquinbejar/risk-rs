@@ -810,6 +810,7 @@ fn pr_r3_issue27_resize_with_positions_version_skips_open_positions_sweep() {
         best_bid_ticks: None,
         best_ask_ticks: None,
         timestamp: TimestampNs(5),
+        ..ReferenceQuote::default()
     };
     let h_q = gate
         .resize_with_positions_version(
