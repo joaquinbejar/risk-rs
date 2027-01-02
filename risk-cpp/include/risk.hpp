@@ -450,6 +450,12 @@ public:
         const ::risk_linear_tier_t *tiers,
         size_t tiers_len) noexcept;
 
+    /// Same as `create`, from tiers with exact fractional rates such as 1/15 and 1/30.
+    [[nodiscard]] static inline Result<AdmissionGatePair> create_rational(
+        const ::risk_admission_gate_config_t &cfg,
+        const ::risk_rational_tier_t *tiers,
+        size_t tiers_len) noexcept;
+
     void reset(::risk_admission_gate_t *ptr = nullptr) noexcept {
         if (ptr_ != nullptr) {
             ::risk_admission_gate_destroy(ptr_);
@@ -609,6 +615,56 @@ public:
         return res;
     }
 
+    /// Chooses the leverage of an account on an instrument; `nullptr` returns to the tier table.
+    /// A rejected verdict keeps the previous leverage.
+    [[nodiscard]] Result<::risk_verdict_t> set_leverage(
+        uint64_t account_id,
+        uint64_t instrument_id,
+        const ::risk_leverage_t *leverage_opt,
+        const ::risk_account_snapshot_t &account_snapshot,
+        const ::risk_fee_model_config_t &fee_model) noexcept {
+        auto verdict = make_sized<::risk_verdict_t>();
+        const ::risk_status_t st = ::risk_admission_gate_set_leverage(
+            ptr_, account_id, instrument_id, leverage_opt, &account_snapshot, &fee_model, &verdict);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return verdict;
+    }
+
+    /// Sets a leverage without checks, only to restore saved state or replay an accepted change.
+    [[nodiscard]] Status restore_leverage(uint64_t account_id,
+                                          uint64_t instrument_id,
+                                          const ::risk_leverage_t *leverage_opt) noexcept {
+        return Status{::risk_admission_gate_restore_leverage(
+            ptr_, account_id, instrument_id, leverage_opt)};
+    }
+
+    /// Chosen leverage; `den == 0` when the tier table applies.
+    [[nodiscard]] Result<::risk_leverage_t> leverage(uint64_t account_id,
+                                                     uint64_t instrument_id) const noexcept {
+        uint8_t has = 0;
+        ::risk_leverage_t out{};
+        const ::risk_status_t st =
+            ::risk_admission_gate_get_leverage(ptr_, account_id, instrument_id, &has, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return out;
+    }
+
+    /// Copies up to `capacity` chosen leverages and returns the total number of them.
+    [[nodiscard]] Result<size_t> leverages(::risk_account_leverage_t *out_entries,
+                                           size_t capacity) const noexcept {
+        uintptr_t total = 0;
+        const ::risk_status_t st =
+            ::risk_admission_gate_leverages(ptr_, out_entries, capacity, &total);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return static_cast<size_t>(total);
+    }
+
     [[nodiscard]] ::risk_admission_gate_t *get() noexcept { return ptr_; }
     [[nodiscard]] const ::risk_admission_gate_t *get() const noexcept { return ptr_; }
     [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
@@ -635,6 +691,38 @@ struct AdmissionGatePair final {
         return Status{st};
     }
     return AdmissionGatePair{AdmissionGate{raw_gate}, PrivilegedCap{raw_cap}};
+}
+
+[[nodiscard]] inline Result<AdmissionGatePair> AdmissionGate::create_rational(
+    const ::risk_admission_gate_config_t &cfg,
+    const ::risk_rational_tier_t *tiers,
+    size_t tiers_len) noexcept {
+    ::risk_admission_gate_t *raw_gate = nullptr;
+    ::risk_privileged_cap_t *raw_cap = nullptr;
+    const ::risk_status_t st =
+        ::risk_admission_gate_create_rational(&cfg, tiers, tiers_len, &raw_gate, &raw_cap);
+    if (st != RISK_STATUS_OK) {
+        return Status{st};
+    }
+    return AdmissionGatePair{AdmissionGate{raw_gate}, PrivilegedCap{raw_cap}};
+}
+
+/// Builds the exact rates of a tier from its maximum leverage (`leverage_num / leverage_den`) and
+/// the fraction of the initial rate required as maintenance.
+[[nodiscard]] inline Result<::risk_rational_tier_t> rational_tier_from_leverage(
+    U128 floor_notional,
+    uint64_t leverage_num,
+    uint64_t leverage_den,
+    uint64_t maintenance_fraction_num,
+    uint64_t maintenance_fraction_den) noexcept {
+    ::risk_rational_tier_t out{};
+    const ::risk_status_t st = ::risk_rational_tier_from_leverage(
+        floor_notional.raw(), leverage_num, leverage_den, maintenance_fraction_num,
+        maintenance_fraction_den, &out);
+    if (st != RISK_STATUS_OK) {
+        return Status{st};
+    }
+    return out;
 }
 
 /// Move-only RAII wrapper over `risk_monitor_t*`.

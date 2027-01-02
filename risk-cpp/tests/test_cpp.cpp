@@ -74,6 +74,13 @@ int main() {
     acfg.pending_holds_capacity = 4;
 
     const risk_linear_tier_t tier{risk::U128::from_u64(0).raw(), 1000, 500};
+    const auto exact_tier =
+        risk::rational_tier_from_leverage(risk::U128::from_u64(0), 15, 1, 1, 2);
+    assert(exact_tier.has_value());
+    assert(exact_tier.value().im_den == 15 && exact_tier.value().mm_den == 30);
+    assert(risk::AdmissionGate::create_rational(acfg, &exact_tier.value(), 1).has_value());
+    assert(!risk::rational_tier_from_leverage(risk::U128::from_u64(0), 0, 1, 1, 2).has_value());
+
     auto pair_res = risk::AdmissionGate::create(acfg, &tier, 1);
     assert(pair_res.has_value());
     auto gate = std::move(pair_res.value().gate);
@@ -115,6 +122,26 @@ int main() {
     assert(commit_res.has_value() && commit_res.value() == RISK_COMMIT_COMMITTED);
     assert(gate.mark_pending_cancel(4001).is_ok());
     assert(gate.release(4001).is_ok());
+
+    // Chosen leverage: 10 lots at 1000 and 2.5x need 4000
+    const risk_leverage_t chosen{5, 2};
+    const auto accepted = gate.set_leverage(7, 1, &chosen, snap, fee);
+    assert(accepted.has_value() && accepted.value().approved == 1);
+    const risk_leverage_t above{11, 1};
+    const auto rejected = gate.set_leverage(7, 1, &above, snap, fee);
+    assert(rejected.has_value() && rejected.value().approved == 0);
+    assert(rejected.value().reject_reason == RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM);
+    assert(gate.leverage(7, 1).value().num == 5 && gate.leverage(7, 1).value().den == 2);
+    assert(gate.leverage(7, 2).value().den == 0);
+    auto tight = snap;
+    tight.cash_quanta = risk::I128::from_i64(3999).raw();
+    tight.collateral_quanta = tight.cash_quanta;
+    const auto short_res = gate.reserve(ctx, order, tight, nullptr, 0, fee, nullptr, 100);
+    assert(short_res.has_value() && short_res.value().approved == 0);
+    risk_account_leverage_t saved[1]{};
+    assert(gate.leverages(saved, 1).value() == 1 && saved[0].account_id == 7);
+    assert(gate.restore_leverage(7, 1, nullptr).is_ok());
+    assert(gate.leverages(nullptr, 0).value() == 0);
 
     // Error Result path & typed error detail
     auto missing_st = gate.mark_pending_cancel(999999);

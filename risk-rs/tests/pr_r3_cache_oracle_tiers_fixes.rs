@@ -1026,6 +1026,7 @@ mod margin_oracle_tests {
                         positions: &positions,
                         resting_orders: &[],
                         candidate: None,
+                        leverages: &[],
                     })
                     .unwrap();
                 assert_eq!(
@@ -1078,6 +1079,7 @@ mod margin_oracle_tests {
                         positions: &clean_pos,
                         resting_orders: &[cand_rest],
                         candidate: Some(&cand),
+                        leverages: &[],
                     })
                     .unwrap();
                 assert_eq!(cache_req, oracle_with_cand.required_with_orders);
@@ -1126,6 +1128,7 @@ mod margin_oracle_tests {
                 positions: &p_wide,
                 resting_orders: &[],
                 candidate: None,
+                leverages: &[],
             })
             .unwrap();
 
@@ -1179,6 +1182,7 @@ mod margin_oracle_tests {
                     positions: &p_overflow,
                     resting_orders: &[],
                     candidate: None,
+                    leverages: &[],
                 })
                 .is_err()
         );

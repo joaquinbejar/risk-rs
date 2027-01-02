@@ -342,6 +342,46 @@ static inline risk_go_create_admission_res_t risk_go_admission_gate_create(
     return res;
 }
 
+static inline risk_go_create_admission_res_t risk_go_admission_gate_create_rational(
+    risk_admission_gate_config_t cfg,
+    const risk_rational_tier_t *tiers,
+    uintptr_t tiers_len
+) {
+    risk_go_create_admission_res_t res;
+    res.gate = NULL;
+    res.cap = NULL;
+    cfg.struct_size = (uint32_t)sizeof(risk_admission_gate_config_t);
+    res.status = risk_admission_gate_create_rational(
+        &cfg, tiers, tiers_len, &res.gate, cfg.enable_privileged_cap ? &res.cap : NULL);
+    if (res.status != RISK_STATUS_OK) {
+        res.err_detail = risk_go_capture_stateless_err(res.status);
+    }
+    return res;
+}
+
+typedef struct {
+    risk_status_t status;
+    risk_rational_tier_t tier;
+    risk_error_detail_t err_detail;
+} risk_go_rational_tier_res_t;
+
+static inline risk_go_rational_tier_res_t risk_go_rational_tier_from_leverage(
+    risk_u128_t floor_notional,
+    uint64_t leverage_num,
+    uint64_t leverage_den,
+    uint64_t maintenance_fraction_num,
+    uint64_t maintenance_fraction_den
+) {
+    risk_go_rational_tier_res_t res = {0};
+    res.status = risk_rational_tier_from_leverage(
+        floor_notional, leverage_num, leverage_den,
+        maintenance_fraction_num, maintenance_fraction_den, &res.tier);
+    if (res.status != RISK_STATUS_OK) {
+        res.err_detail = risk_go_capture_stateless_err(res.status);
+    }
+    return res;
+}
+
 static inline risk_go_u64_res_t risk_go_admission_gate_id(
     const risk_admission_gate_t *gate,
     risk_error_detail_t *err_detail
@@ -602,6 +642,81 @@ static inline risk_go_u32_res_t risk_go_admission_gate_scope_open_orders(
     res.value = 0;
     res.status = risk_go_capture_err(
         risk_admission_gate_scope_open_orders(gate, scope, &res.value), err_detail);
+    return res;
+}
+
+typedef struct risk_go_leverage_res_t {
+    risk_status_t status;
+    uint8_t has_leverage;
+    risk_leverage_t leverage;
+} risk_go_leverage_res_t;
+
+typedef struct risk_go_len_res_t {
+    risk_status_t status;
+    uintptr_t len;
+} risk_go_len_res_t;
+
+static inline risk_go_verdict_res_t risk_go_admission_gate_set_leverage(
+    risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    uint8_t has_leverage,
+    risk_leverage_t leverage,
+    const risk_account_snapshot_t *account_snapshot,
+    risk_fee_model_config_t fee_model,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_verdict_res_t res;
+    memset(&res, 0, sizeof(res));
+    fee_model.struct_size = (uint32_t)sizeof(risk_fee_model_config_t);
+    res.verdict.struct_size = (uint32_t)sizeof(risk_verdict_t);
+    res.status = risk_go_capture_err(
+        risk_admission_gate_set_leverage(
+            gate, account_id, instrument_id, has_leverage ? &leverage : NULL, account_snapshot,
+            &fee_model, &res.verdict),
+        err_detail);
+    return res;
+}
+
+static inline risk_status_t risk_go_admission_gate_restore_leverage(
+    risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    uint8_t has_leverage,
+    risk_leverage_t leverage,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_restore_leverage(
+            gate, account_id, instrument_id, has_leverage ? &leverage : NULL),
+        err_detail);
+}
+
+static inline risk_go_leverage_res_t risk_go_admission_gate_get_leverage(
+    const risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t instrument_id,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_leverage_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.status = risk_go_capture_err(
+        risk_admission_gate_get_leverage(
+            gate, account_id, instrument_id, &res.has_leverage, &res.leverage),
+        err_detail);
+    return res;
+}
+
+static inline risk_go_len_res_t risk_go_admission_gate_leverages(
+    const risk_admission_gate_t *gate,
+    risk_account_leverage_t *out_entries,
+    uintptr_t capacity,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_len_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.status = risk_go_capture_err(
+        risk_admission_gate_leverages(gate, out_entries, capacity, &res.len), err_detail);
     return res;
 }
 

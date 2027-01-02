@@ -422,7 +422,7 @@ func (c AlertCode) String() string {
 	return C.GoString(C.risk_alert_code_str(C.risk_alert_code_t(c)))
 }
 
-// RejectReason identifies a domain rejection reason (0 = RejectNone, 1..26).
+// RejectReason identifies a domain rejection reason (0 = RejectNone, 1..27).
 type RejectReason uint32
 
 const (
@@ -453,6 +453,7 @@ const (
 	RejectFeeUncertified             RejectReason = C.RISK_REJECT_FEE_UNCERTIFIED
 	RejectInvalidState               RejectReason = C.RISK_REJECT_INVALID_STATE
 	RejectInstrumentRestricted       RejectReason = C.RISK_REJECT_INSTRUMENT_RESTRICTED
+	RejectLeverageAboveMaximum       RejectReason = C.RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM
 )
 
 // String returns the canonical static string name of the reject reason.
@@ -717,7 +718,17 @@ type LinearTier struct {
 	MmBps         uint32
 }
 
-// AdmissionGateConfig configures NewAdmissionGate.
+// RationalTier defines one progressive margin tier with exact fractional rates,
+// such as 1/15 and 1/30. Each rate must satisfy 0 < num <= den.
+type RationalTier struct {
+	FloorNotional U128
+	ImNum         uint64
+	ImDen         uint64
+	MmNum         uint64
+	MmDen         uint64
+}
+
+// AdmissionGateConfig configures NewAdmissionGate and NewAdmissionGateRational.
 type AdmissionGateConfig struct {
 	FillSubsetSemantics     FillSubsetSemantics
 	FeeTreatment            FeeTreatment

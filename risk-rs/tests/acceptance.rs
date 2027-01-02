@@ -1138,6 +1138,7 @@ fn differential_margin_rs_oracle_matches_incremental_cache() {
                 res_quanta: 0,
             }],
             candidate: Some(&cand),
+            leverages: &[],
         })
         .unwrap();
     assert_eq!(req_cache, res_oracle.required_with_orders);

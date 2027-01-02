@@ -228,6 +228,34 @@ typedef struct risk_linear_tier_t {
 } risk_linear_tier_t;
 
 /*
+ Fixed-layout array element representing one progressive margin tier with exact rates.
+
+ Each rate is a fraction with `0 < num <= den`; it does not need to be in lowest terms.
+ */
+typedef struct risk_rational_tier_t {
+    /*
+     Lower notional bound in cash quanta (`tiers[0].floor_notional` must be `0`).
+     */
+    struct risk_u128_t floor_notional;
+    /*
+     Numerator of the initial margin rate.
+     */
+    uint64_t im_num;
+    /*
+     Denominator of the initial margin rate.
+     */
+    uint64_t im_den;
+    /*
+     Numerator of the maintenance margin rate.
+     */
+    uint64_t mm_num;
+    /*
+     Denominator of the maintenance margin rate.
+     */
+    uint64_t mm_den;
+} risk_rational_tier_t;
+
+/*
  Hierarchical scope kind discriminant.
  */
 typedef uint32_t risk_scope_kind_t;
@@ -948,6 +976,38 @@ typedef struct risk_verdict_t {
      */
     risk_reject_reason_t reject_reason;
 } risk_verdict_t;
+
+/*
+ Leverage as an exact fraction `num / den` of at least `1`, so `2.5` is `5 / 2`.
+ */
+typedef struct risk_leverage_t {
+    /*
+     Numerator.
+     */
+    uint64_t num;
+    /*
+     Denominator.
+     */
+    uint64_t den;
+} risk_leverage_t;
+
+/*
+ Leverage that one account chose for one instrument.
+ */
+typedef struct risk_account_leverage_t {
+    /*
+     Account that chose the leverage.
+     */
+    uint64_t account_id;
+    /*
+     Instrument it applies to.
+     */
+    uint64_t instrument_id;
+    /*
+     Chosen leverage.
+     */
+    struct risk_leverage_t leverage;
+} risk_account_leverage_t;
 
 /*
  Closed machine-readable alert code enum for `RiskAction::EmitAlert`.
@@ -1685,6 +1745,11 @@ typedef struct risk_dense_scenario_config_t {
  */
 #define RISK_REJECT_INSTRUMENT_RESTRICTED 26
 
+/*
+ `RejectReason::LeverageAboveMaximum`.
+ */
+#define RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM 27
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -1714,6 +1779,37 @@ risk_status_t risk_admission_gate_create(const struct risk_admission_gate_config
                                          uintptr_t tiers_len,
                                          struct risk_admission_gate_t **out_gate,
                                          struct risk_privileged_cap_t **out_priv_cap);
+
+/*
+ Creates a gate like [`risk_admission_gate_create`], from tiers with exact fractional rates
+ such as `1/15` and `1/30`.
+
+ Returns `RISK_STATUS_INVALID_CONFIG` if a rate is outside `(0, 1]`, if a tier invariant fails,
+ or if the common denominator of the rates exceeds `10^12`.
+
+ # Safety
+ Same contract as [`risk_admission_gate_create`].
+ */
+risk_status_t risk_admission_gate_create_rational(const struct risk_admission_gate_config_t *cfg,
+                                                  const struct risk_rational_tier_t *tiers,
+                                                  uintptr_t tiers_len,
+                                                  struct risk_admission_gate_t **out_gate,
+                                                  struct risk_privileged_cap_t **out_priv_cap);
+
+/*
+ Fills `out` with the exact rates of a tier defined by a maximum leverage
+ (`leverage_num / leverage_den`, at least `1`) and the fraction of the initial rate required as
+ maintenance. Leverage `15/1` and fraction `1/2` give `1/15` and `1/30`.
+
+ # Safety
+ `out` must be valid for writes when non-null.
+ */
+risk_status_t risk_rational_tier_from_leverage(struct risk_u128_t floor_notional,
+                                               uint64_t leverage_num,
+                                               uint64_t leverage_den,
+                                               uint64_t maintenance_fraction_num,
+                                               uint64_t maintenance_fraction_den,
+                                               struct risk_rational_tier_t *out);
 
 /*
  Destroys a [`risk_admission_gate_t`] handle.
@@ -2065,6 +2161,74 @@ risk_status_t risk_hierarchical_gate_evaluate(struct risk_hierarchical_gate_t *g
  */
 risk_status_t risk_hierarchical_gate_config_epoch(const struct risk_hierarchical_gate_t *gate,
                                                   uint64_t *out_epoch);
+
+/*
+ Chooses the leverage of `account_id` on `instrument_id`, or returns it to the tier table when
+ `leverage_opt` is `NULL`.
+
+ The initial margin of the position, the resting orders, the pending holds and every later
+ candidate becomes `notional / leverage`; the maintenance margin stays on the tiers.
+
+ A leverage above the maximum of the tier gives `RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM`, and a
+ change that the free collateral does not cover gives `RISK_REJECT_INSUFFICIENT_COLLATERAL`.
+ Both return `RISK_STATUS_OK` with `out_verdict->approved = 0` and keep the previous leverage.
+ A leverage below `1` or with a zero term returns `RISK_STATUS_INVALID_CONFIG`.
+ Caller must set `out_verdict->struct_size = sizeof(risk_verdict_t)` before calling.
+
+ # Safety
+ `gate`, `account_snapshot`, `fee_model` and `out_verdict` must be valid and aligned;
+ `leverage_opt` may be `NULL`.
+ */
+risk_status_t risk_admission_gate_set_leverage(struct risk_admission_gate_t *gate,
+                                               uint64_t account_id,
+                                               uint64_t instrument_id,
+                                               const struct risk_leverage_t *leverage_opt,
+                                               const struct risk_account_snapshot_t *account_snapshot,
+                                               const struct risk_fee_model_config_t *fee_model,
+                                               struct risk_verdict_t *out_verdict);
+
+/*
+ Sets a leverage without checking the collateral nor the maximum of the tier, or clears it
+ when `leverage_opt` is `NULL`.
+
+ Use it only to restore saved state or to replay a change that was already accepted.
+
+ # Safety
+ `gate` must be a valid handle; `leverage_opt` may be `NULL`.
+ */
+risk_status_t risk_admission_gate_restore_leverage(struct risk_admission_gate_t *gate,
+                                                   uint64_t account_id,
+                                                   uint64_t instrument_id,
+                                                   const struct risk_leverage_t *leverage_opt);
+
+/*
+ Reads the leverage that `account_id` chose for `instrument_id`.
+
+ `out_has_leverage` is `0` and `out_leverage` is zeroed when the tier table applies.
+
+ # Safety
+ `gate`, `out_has_leverage` and `out_leverage` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_get_leverage(const struct risk_admission_gate_t *gate,
+                                               uint64_t account_id,
+                                               uint64_t instrument_id,
+                                               uint8_t *out_has_leverage,
+                                               struct risk_leverage_t *out_leverage);
+
+/*
+ Copies up to `capacity` chosen leverages into `out_entries`, to save the state of the gate.
+
+ `out_len` always receives the total number of entries: call once with `(NULL, 0)` to size the
+ buffer. Restore each entry with `risk_admission_gate_restore_leverage`.
+
+ # Safety
+ `out_entries` must be valid for `capacity` writes (`NULL` only when `capacity == 0`);
+ `gate` and `out_len` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_leverages(const struct risk_admission_gate_t *gate,
+                                            struct risk_account_leverage_t *out_entries,
+                                            uintptr_t capacity,
+                                            uintptr_t *out_len);
 
 /*
  Creates a new empty [`risk_borrow_tracker_t`].

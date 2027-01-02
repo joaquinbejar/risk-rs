@@ -33,9 +33,9 @@ use crate::types::{
     encode_reject_reason, risk_account_snapshot_t, risk_admission_gate_config_t,
     risk_commit_outcome_t, risk_context_t, risk_fee_model_config_t, risk_hold_result_t,
     risk_hold_token_t, risk_i128_t, risk_kill_switch_mode_t, risk_linear_tier_t,
-    risk_new_order_input_t, risk_order_shape_t, risk_privileged_origin_t, risk_reference_quote_t,
-    risk_replay_token_t, risk_scope_exposure_t, risk_scope_key_t, risk_scope_limits_t,
-    risk_scope_order_count_t, risk_u128_t,
+    risk_new_order_input_t, risk_order_shape_t, risk_privileged_origin_t, risk_rational_tier_t,
+    risk_reference_quote_t, risk_replay_token_t, risk_scope_exposure_t, risk_scope_key_t,
+    risk_scope_limits_t, risk_scope_order_count_t, risk_u128_t,
 };
 
 const MAX_TABLE_CAPACITY: usize = 10_000_000;
@@ -61,7 +61,7 @@ pub struct risk_privileged_cap_t {
     pub(crate) gate_id: u64,
 }
 
-enum DecodedFeeModel {
+pub(crate) enum DecodedFeeModel {
     Zero(ZeroFeeModel),
     Proportional(ProportionalFeeModel),
     UnderlyingCapped(UnderlyingCappedFeeModel),
@@ -172,11 +172,11 @@ impl FeeModel for DecodedFeeModel {
     }
 }
 
-struct SnapshotAccountView<'a> {
-    cash_quanta: i128,
-    collateral_quanta: i128,
-    base_quanta: i128,
-    positions: &'a [PositionEntry],
+pub(crate) struct SnapshotAccountView<'a> {
+    pub(crate) cash_quanta: i128,
+    pub(crate) collateral_quanta: i128,
+    pub(crate) base_quanta: i128,
+    pub(crate) positions: &'a [PositionEntry],
 }
 
 impl AccountExposureView for SnapshotAccountView<'_> {
@@ -221,7 +221,9 @@ impl AccountExposureView for SnapshotAccountView<'_> {
     }
 }
 
-fn decode_fee_model(cfg: &risk_fee_model_config_t) -> Result<DecodedFeeModel, risk_status_t> {
+pub(crate) fn decode_fee_model(
+    cfg: &risk_fee_model_config_t,
+) -> Result<DecodedFeeModel, risk_status_t> {
     check_struct_size::<risk_fee_model_config_t>(cfg.struct_size)?;
     let truncate = decode_bool(cfg.truncate_whole_order)?;
     match cfg.kind {
@@ -282,7 +284,7 @@ fn decode_fee_model(cfg: &risk_fee_model_config_t) -> Result<DecodedFeeModel, ri
 ///
 /// # Safety
 /// `snap` and `snap.positions` (when `positions_len > 0`) must be valid for reads.
-unsafe fn decode_account_snapshot_into(
+pub(crate) unsafe fn decode_account_snapshot_into(
     snap: &risk_account_snapshot_t,
     out_positions: &mut Vec<PositionEntry>,
 ) -> Result<(i128, i128, i128, Option<u64>), risk_status_t> {
@@ -469,6 +471,103 @@ pub unsafe extern "C" fn risk_admission_gate_create(
     out_gate: *mut *mut risk_admission_gate_t,
     out_priv_cap: *mut *mut risk_privileged_cap_t,
 ) -> risk_status_t {
+    // SAFETY: The caller contract of this function covers every pointer used here.
+    unsafe {
+        create_gate(cfg, out_gate, out_priv_cap, |cash_quantum| {
+            let tier_vec = decode_slice(tiers, tiers_len)?
+                .iter()
+                .map(|t| LinearMarginTier {
+                    floor_notional: t.floor_notional.to_u128(),
+                    im_bps: t.im_bps,
+                    mm_bps: t.mm_bps,
+                })
+                .collect();
+            LinearTierTable::new(tier_vec, cash_quantum).map_err(|e| record_risk_error(&e))
+        })
+    }
+}
+
+/// Creates a gate like [`risk_admission_gate_create`], from tiers with exact fractional rates
+/// such as `1/15` and `1/30`.
+///
+/// Returns `RISK_STATUS_INVALID_CONFIG` if a rate is outside `(0, 1]`, if a tier invariant fails,
+/// or if the common denominator of the rates exceeds `10^12`.
+///
+/// # Safety
+/// Same contract as [`risk_admission_gate_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn risk_admission_gate_create_rational(
+    cfg: *const risk_admission_gate_config_t,
+    tiers: *const risk_rational_tier_t,
+    tiers_len: usize,
+    out_gate: *mut *mut risk_admission_gate_t,
+    out_priv_cap: *mut *mut risk_privileged_cap_t,
+) -> risk_status_t {
+    // SAFETY: The caller contract of this function covers every pointer used here.
+    unsafe {
+        create_gate(cfg, out_gate, out_priv_cap, |cash_quantum| {
+            let tier_vec = decode_slice(tiers, tiers_len)?
+                .iter()
+                .map(|t| {
+                    Ok(RationalMarginTier {
+                        floor_notional: t.floor_notional.to_u128(),
+                        initial_rate: MarginRate::new(t.im_num, t.im_den)?,
+                        maintenance_rate: MarginRate::new(t.mm_num, t.mm_den)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, RiskError>>()
+                .map_err(|e| record_risk_error(&e))?;
+            LinearTierTable::from_rational(tier_vec, cash_quantum)
+                .map_err(|e| record_risk_error(&e))
+        })
+    }
+}
+
+/// Fills `out` with the exact rates of a tier defined by a maximum leverage
+/// (`leverage_num / leverage_den`, at least `1`) and the fraction of the initial rate required as
+/// maintenance. Leverage `15/1` and fraction `1/2` give `1/15` and `1/30`.
+///
+/// # Safety
+/// `out` must be valid for writes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn risk_rational_tier_from_leverage(
+    floor_notional: risk_u128_t,
+    leverage_num: u64,
+    leverage_den: u64,
+    maintenance_fraction_num: u64,
+    maintenance_fraction_den: u64,
+    out: *mut risk_rational_tier_t,
+) -> risk_status_t {
+    guard_call(|| {
+        // SAFETY: Caller guarantees `out` is writable when non-null.
+        let out_ref = unsafe { validate_out_ptr(out)? };
+        let tier = Leverage::new(leverage_num, leverage_den)
+            .and_then(|leverage| {
+                let fraction = MarginRate::new(maintenance_fraction_num, maintenance_fraction_den)?;
+                RationalMarginTier::from_max_leverage(floor_notional.to_u128(), leverage, fraction)
+            })
+            .map_err(|e| record_risk_error(&e))?;
+        *out_ref = risk_rational_tier_t {
+            floor_notional,
+            im_num: tier.initial_rate.num(),
+            im_den: tier.initial_rate.den(),
+            mm_num: tier.maintenance_rate.num(),
+            mm_den: tier.maintenance_rate.den(),
+        };
+        Ok(())
+    })
+}
+
+/// Shared constructor: validates the configuration and the outputs, then builds the tier table.
+///
+/// # Safety
+/// `cfg`, `out_gate`, and `out_priv_cap` must each be null or valid for their access.
+unsafe fn create_gate(
+    cfg: *const risk_admission_gate_config_t,
+    out_gate: *mut *mut risk_admission_gate_t,
+    out_priv_cap: *mut *mut risk_privileged_cap_t,
+    build_table: impl FnOnce(u128) -> Result<LinearTierTable, risk_status_t>,
+) -> risk_status_t {
     guard_call(|| {
         if cfg.is_null() {
             return Err(RISK_STATUS_NULL_POINTER);
@@ -493,18 +592,7 @@ pub unsafe extern "C" fn risk_admission_gate_create(
             None
         };
 
-        // SAFETY: Caller guarantees `tiers` is valid for `tiers_len` reads.
-        let raw_tiers = unsafe { decode_slice(tiers, tiers_len)? };
-        let mut tier_vec = Vec::with_capacity(raw_tiers.len());
-        for t in raw_tiers {
-            tier_vec.push(LinearMarginTier {
-                floor_notional: t.floor_notional.to_u128(),
-                im_bps: t.im_bps,
-                mm_bps: t.mm_bps,
-            });
-        }
-        let table = LinearTierTable::new(tier_vec, core_cfg.cash_quantum)
-            .map_err(|e| record_risk_error(&e))?;
+        let table = build_table(core_cfg.cash_quantum)?;
 
         let (inner, cap_opt) = AdmissionGate::with_capacities(
             core_cfg,

@@ -49,10 +49,11 @@ def test_enums_completeness_and_hashability() -> None:
         "FeeUncertified",
         "InvalidState",
         "InstrumentRestricted",
+        "LeverageAboveMaximum",
     ]
-    assert len(reject_names) == 26
+    assert len(reject_names) == 27
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
-    assert len(reasons) == 26
+    assert len(reasons) == 27
 
     commit_names = [
         "Committed",

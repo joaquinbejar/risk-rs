@@ -7,7 +7,10 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyDict, PySequence, PyType};
 #[cfg(feature = "margin")]
-use risk_core::{AccountId, MarginOracle, MarginQuery, PositionEntry, RestingOrderExposure};
+use risk_core::{
+    AccountId, InstrumentLeverage, MarginOracle, MarginQuery, PositionEntry, RestingOrderExposure,
+    RiskError,
+};
 use risk_core::{InstrumentId, UnderlyingId, VenueId};
 #[cfg(feature = "margin")]
 use risk_portfolio::MarginRsOracle;
@@ -21,8 +24,8 @@ use rust_decimal::Decimal;
 
 #[cfg(feature = "margin")]
 use crate::core::{
-    PyFeeTreatment, PyFillSubsetSemantics, PyLinearMarginTier, PyMarginResult, PyNewOrderInput,
-    PyPositionEntry, PyRestingOrderExposure,
+    PyFeeTreatment, PyFillSubsetSemantics, PyLeverage, PyLinearMarginTier, PyLinearTierTable,
+    PyMarginResult, PyNewOrderInput, PyPositionEntry, PyRestingOrderExposure,
 };
 use crate::core::{PyRiskVerdict, PySide};
 use crate::errors::risk_error_to_py;
@@ -982,6 +985,22 @@ impl PyMarginRsOracle {
         Ok(Self { inner })
     }
 
+    #[staticmethod]
+    #[pyo3(signature = (
+        table,
+        cash_dp = 0,
+        semantics = PyFillSubsetSemantics::WorstCaseFillSubset,
+    ))]
+    fn from_tier_table(
+        table: PyLinearTierTable,
+        cash_dp: u32,
+        semantics: PyFillSubsetSemantics,
+    ) -> PyResult<Self> {
+        MarginRsOracle::from_tier_table(&table.inner, cash_dp, semantics.into())
+            .map(|inner| Self { inner })
+            .map_err(risk_error_to_py)
+    }
+
     fn fill_subset_semantics(&self) -> PyFillSubsetSemantics {
         self.inner.fill_subset_semantics().into()
     }
@@ -993,7 +1012,9 @@ impl PyMarginRsOracle {
         positions,
         resting_orders,
         candidate = None,
+        leverages = None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_margin(
         &self,
         account: u64,
@@ -1002,11 +1023,29 @@ impl PyMarginRsOracle {
         positions: Vec<PyPositionEntry>,
         resting_orders: Vec<PyRestingOrderExposure>,
         candidate: Option<PyNewOrderInput>,
+        leverages: Option<Vec<(u64, PyLeverage)>>,
     ) -> PyResult<PyMarginResult> {
         let raw_pos: Vec<PositionEntry> = positions.into_iter().map(|p| p.inner).collect();
         let raw_rest: Vec<RestingOrderExposure> =
             resting_orders.into_iter().map(|r| r.inner).collect();
         let cand_raw = candidate.map(|c| c.inner);
+        let mut chosen: Vec<InstrumentLeverage> = leverages
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, l)| InstrumentLeverage {
+                instrument_id: InstrumentId(id),
+                leverage: l.inner,
+            })
+            .collect();
+        chosen.sort_by_key(|e| e.instrument_id);
+        if chosen
+            .windows(2)
+            .any(|pair| pair[0].instrument_id == pair[1].instrument_id)
+        {
+            return Err(risk_error_to_py(RiskError::InvalidInput(
+                "leverages must have at most one entry per instrument",
+            )));
+        }
         let query = MarginQuery {
             account: AccountId(account),
             collateral_quanta,
@@ -1014,6 +1053,7 @@ impl PyMarginRsOracle {
             positions: &raw_pos,
             resting_orders: &raw_rest,
             candidate: cand_raw.as_ref(),
+            leverages: &chosen,
         };
         self.inner
             .evaluate_margin(&query)

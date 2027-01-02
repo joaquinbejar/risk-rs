@@ -8,7 +8,8 @@ use margin_rs::initial_margin::RuleId;
 use margin_rs::rules::{MarginTier, TieredLinearIm};
 use risk_core::{
     FeeTreatment, FillSubsetSemantics, IncrementalAccountCache, InstrumentId, InstrumentKind,
-    LinearMarginTier, MarginOracle, MarginQuery, MarginResult, RiskError, Side,
+    InstrumentLeverage, Leverage, LinearMarginTier, LinearTierTable, MarginOracle, MarginQuery,
+    MarginRate, MarginResult, RiskError, Side,
 };
 
 use super::u768::{MAX_DECIMAL_MANTISSA, MAX_DECIMAL_SCALE, U768, fits_decimal};
@@ -730,6 +731,7 @@ struct LineSpec {
     sells: u64,
     loss_sum: i128,
     raw_cash_net: i128,
+    leverage: Option<Leverage>,
 }
 
 impl core::fmt::Debug for LineSpec {
@@ -747,7 +749,8 @@ impl core::fmt::Debug for LineSpec {
 /// under matching [`FillSubsetSemantics`] (**I5**).
 #[derive(Debug)]
 pub struct MarginRsOracle {
-    rule: TieredLinearIm,
+    /// `None` when a rate has no exact `Decimal` form: the compiled tiers hold the fractions.
+    rule: Option<TieredLinearIm>,
     compiled_tiers: Vec<CompiledOracleTier>,
     rate_scale_den: u128,
     extra_floor_pow: u128,
@@ -842,10 +845,74 @@ impl MarginRsOracle {
             compile_oracle_tiers(rule.tiers(), cash_dp)?;
 
         Ok(Self {
-            rule,
+            rule: Some(rule),
             compiled_tiers,
             rate_scale_den,
             extra_floor_pow,
+            max_rate_scaled,
+            cash_dp,
+            cash_quantum,
+            semantics,
+            scratch: Mutex::new(OracleScratch::new()),
+        })
+    }
+
+    /// Builds a [`MarginRsOracle`] from a validated [`LinearTierTable`], with the
+    /// `cash_quantum` of the table.
+    ///
+    /// `margin-rs` stores rates as `Decimal`, where `1/15` has no exact form. When a rate of
+    /// the table is not a whole number of basis points, every tier is evaluated here with its
+    /// exact fraction and no rate is ever converted to `Decimal`. Other tables give the same
+    /// oracle as [`Self::new_with_quantum`].
+    ///
+    /// # Errors
+    /// Returns [`RiskError`] if `cash_dp > 28` or a tier floor does not fit `Decimal`.
+    pub fn from_tier_table(
+        table: &LinearTierTable,
+        cash_dp: u32,
+        semantics: FillSubsetSemantics,
+    ) -> Result<Self, RiskError> {
+        let cash_quantum = table.cash_quantum();
+        if !table.tiers().is_empty() {
+            return Self::new_with_quantum(table, cash_dp, cash_quantum, semantics);
+        }
+        if cash_dp > MAX_DECIMAL_SCALE {
+            return Err(RiskError::InvalidConfig(
+                "MarginRsOracle cash_dp must be <= 28",
+            ));
+        }
+        let rate_scale_den = table.rate_denominator();
+        let scale = |rate: MarginRate| {
+            let den = u128::from(rate.den());
+            if !rate_scale_den.is_multiple_of(den) {
+                return Err(RiskError::InvalidConfig(
+                    "tier rate does not divide the common denominator of the table",
+                ));
+            }
+            u128::from(rate.num())
+                .checked_mul(rate_scale_den / den)
+                .ok_or(RiskError::ArithmeticOverflow)
+        };
+        let mut compiled_tiers = Vec::with_capacity(table.rational_tiers().len());
+        let mut max_rate_scaled = 0_u128;
+        for tier in table.rational_tiers() {
+            if !fits_decimal(tier.floor_notional, cash_dp) {
+                return Err(RiskError::ArithmeticOverflow);
+            }
+            let im_rate_scaled = scale(tier.initial_rate)?;
+            let mm_rate_scaled = scale(tier.maintenance_rate)?;
+            max_rate_scaled = max_rate_scaled.max(im_rate_scaled).max(mm_rate_scaled);
+            compiled_tiers.push(CompiledOracleTier {
+                floor_quanta: tier.floor_notional,
+                im_rate_scaled,
+                mm_rate_scaled,
+            });
+        }
+        Ok(Self {
+            rule: None,
+            compiled_tiers,
+            rate_scale_den,
+            extra_floor_pow: 1,
             max_rate_scaled,
             cash_dp,
             cash_quantum,
@@ -878,6 +945,39 @@ impl MarginRsOracle {
         let lots_abs = lots.unsigned_abs();
         if lots_abs > MAX_DECIMAL_MANTISSA || spec.mark > MAX_DECIMAL_MANTISSA {
             return Err(RiskError::ArithmeticOverflow);
+        }
+        if let Some(leverage) = spec.leverage {
+            // The whole notional at `1 / leverage`; the maintenance margin stays on the tiers.
+            let rate_num = u128::from(leverage.den());
+            let whole = [CompiledOracleTier {
+                floor_quanta: 0,
+                im_rate_scaled: rate_num,
+                mm_rate_scaled: 0,
+            }];
+            let (im, _) = eval_compiled_tiered(
+                &whole,
+                lots_abs,
+                spec.mark,
+                spec.lot_size,
+                spec.num,
+                spec.den,
+                1,
+                u128::from(leverage.num()),
+                rate_num,
+                self.cash_dp,
+                self.cash_quantum,
+                false,
+            )?;
+            if !compute_mm {
+                return Ok((im, 0));
+            }
+            let tiered = LineSpec {
+                leverage: None,
+                ..*spec
+            };
+            return self
+                .eval_line_margin(lots, &tiered, true)
+                .map(|(_, mm)| (im, mm));
         }
         eval_compiled_tiered(
             &self.compiled_tiers,
@@ -942,6 +1042,7 @@ impl MarginOracle for MarginRsOracle {
                 sells: 0,
                 loss_sum: 0,
                 raw_cash_net: 0,
+                leverage: InstrumentLeverage::find(query.leverages, pos.instrument_id),
             };
             if use_linear_lookup {
                 if let Some(existing) = scratch
@@ -997,6 +1098,7 @@ impl MarginOracle for MarginRsOracle {
                         sells: 0,
                         loss_sum: 0,
                         raw_cash_net: 0,
+                        leverage: InstrumentLeverage::find(query.leverages, ord.instrument_id),
                     });
                     scratch.lines.len() - 1
                 }
@@ -1017,6 +1119,7 @@ impl MarginOracle for MarginRsOracle {
                     sells: 0,
                     loss_sum: 0,
                     raw_cash_net: 0,
+                    leverage: InstrumentLeverage::find(query.leverages, ord.instrument_id),
                 });
                 scratch.slot_map.insert(ord.instrument_id.0, slot);
                 slot

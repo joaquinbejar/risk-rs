@@ -2,6 +2,7 @@
 
 #[cfg(doc)]
 use super::{AdmissionGate, AdmissionHold, PrivilegedCap, ReplayToken};
+use crate::incremental::Leverage;
 use crate::traits::quantize_fee_quanta;
 use crate::types::{
     AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, NewOrderInput,
@@ -280,6 +281,7 @@ pub(super) struct AcctLineState {
     pub(super) next_dirty_line: Option<usize>,
     pub(super) pre_registered: bool,
     pub(super) active: bool,
+    pub(super) leverage: Option<Leverage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

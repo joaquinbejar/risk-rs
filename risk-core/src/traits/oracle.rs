@@ -1,5 +1,6 @@
 //! Authoritative margin oracle trait and query/result payloads.
 
+use crate::incremental::InstrumentLeverage;
 use crate::types::{
     AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, NewOrderInput,
     PositionEntry, RiskError, Side,
@@ -56,6 +57,9 @@ pub struct MarginQuery<'a> {
     pub resting_orders: &'a [RestingOrderExposure],
     /// Optional candidate order under risk-reducing evaluation.
     pub candidate: Option<&'a NewOrderInput>,
+    /// Leverage chosen per instrument, sorted by `instrument_id`; empty when every line follows
+    /// the margin rule of the oracle. Look entries up with [`InstrumentLeverage::find`].
+    pub leverages: &'a [InstrumentLeverage],
 }
 
 /// Full-path margin requirement returned by [`MarginOracle::evaluate_margin`].

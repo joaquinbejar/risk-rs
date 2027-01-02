@@ -8,6 +8,7 @@ use super::config::{
     RuleCacheTag, ceil_scale_i128, order_cash_signed_cq, scale_order_notional,
 };
 use super::engine::AdmissionEngine;
+use super::leverage::LeverageBook;
 use super::pending_ledger::PendingScopeLedger;
 use super::slot_table::{DENSE_LIMIT, NEXT_GATE_ID, SlotHashTable};
 use super::tokens::{AdmissionHold, PrivilegedCap};
@@ -77,6 +78,7 @@ pub struct AdmissionGate {
     pub(super) rule_cache_free_bodies: Vec<u32>,
     pub(super) rule_cache_generation: u64,
     pub(super) rule_cache_body_epoch: u64,
+    pub(super) leverages: LeverageBook,
 }
 
 /// Plain [`Clone::clone`] assigns a fresh `gate_id` and yields a gate **without** privileged
@@ -127,6 +129,7 @@ impl Clone for AdmissionGate {
             rule_cache_free_bodies: Vec::with_capacity(self.rule_cache_free_bodies.capacity()),
             rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
+            leverages: self.leverages.clone(),
         };
         for acct in &mut cloned.accounts {
             acct.pending_reserved_cash = 0;
@@ -254,6 +257,7 @@ impl AdmissionGate {
             rule_cache_free_bodies: Vec::with_capacity(DEFAULT_RULE_CACHE_BODY_CAP),
             rule_cache_generation: 1,
             rule_cache_body_epoch: body_epoch,
+            leverages: LeverageBook::default(),
         };
         Ok((gate, cap))
     }
@@ -596,6 +600,7 @@ impl AdmissionGate {
             prev_line: None,
             next_line: old_head,
             active: true,
+            leverage: self.leverages.get(acct_slot, instrument),
             ..AcctLineState::default()
         };
         let slot = if let Some(free) = self.free_line_slots.pop() {
