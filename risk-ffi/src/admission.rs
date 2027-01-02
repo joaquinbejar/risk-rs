@@ -331,7 +331,7 @@ pub(crate) fn decode_fee_model(
     }
 }
 
-fn decode_position(p: &risk_position_entry_t) -> Result<PositionEntry, risk_status_t> {
+pub(crate) fn decode_position(p: &risk_position_entry_t) -> Result<PositionEntry, risk_status_t> {
     Ok(PositionEntry {
         instrument_id: InstrumentId(p.instrument_id),
         kind: decode_instrument_kind(p.kind)?,

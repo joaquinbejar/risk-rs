@@ -1809,6 +1809,94 @@ static void test_isolated_margin(void) {
     risk_admission_gate_destroy(gate);
 }
 
+static void test_adl_monitor(void) {
+    risk_adl_monitor_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.formula = RISK_ADL_FORMULA_PROFIT_TO_ENTRY;
+    cfg.thresholds.raise_num = 4;
+    cfg.thresholds.raise_den = 1;
+    cfg.thresholds.clear_num = 2;
+    cfg.thresholds.clear_den = 1;
+    cfg.max_raised = 1;
+
+    risk_adl_monitor_t *mon = NULL;
+    risk_adl_monitor_destroy(NULL);
+    assert(risk_adl_monitor_create(NULL, &mon) == RISK_STATUS_NULL_POINTER);
+    cfg.formula = 9;
+    assert(risk_adl_monitor_create(&cfg, &mon) == RISK_STATUS_INVALID_ENUM);
+    cfg.formula = RISK_ADL_FORMULA_PROFIT_TO_ENTRY;
+    cfg.thresholds.clear_num = 4;
+    assert(risk_adl_monitor_create(&cfg, &mon) == RISK_STATUS_INVALID_CONFIG);
+    cfg.thresholds.clear_num = 2;
+    assert(risk_adl_monitor_create(&cfg, &mon) == RISK_STATUS_OK);
+
+    /* A short of 10 lots from 200 to 100: (1000 / 2000) * (1000 / 125) = 4. */
+    risk_adl_exposure_t e;
+    memset(&e, 0, sizeof(e));
+    e.struct_size = (uint32_t)sizeof(e);
+    e.account_id = 1;
+    e.pool_id = 3;
+    e.position.instrument_id = 7;
+    e.position.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    e.position.position_lots = -10;
+    e.position.basis_quanta = i128_from_i64(-2000);
+    e.position.mark_price_ticks = u128_from_u64(100);
+    e.position.lot_size = u128_from_u64(1);
+    e.position.contract_num = u128_from_u64(1);
+    e.position.contract_den = u128_from_u64(1);
+    e.account_value_quanta = i128_from_i64(125);
+
+    risk_adl_indicator_t ind;
+    assert(risk_adl_indicator(RISK_ADL_FORMULA_PROFIT_TO_ENTRY, &e.position,
+                              e.account_value_quanta, &ind) == RISK_STATUS_OK);
+    assert(ind.kind == RISK_ADL_INDEX);
+    assert(ind.price_num.lo == 1 && ind.price_den.lo == 2);
+    assert(ind.leverage_num.lo == 8 && ind.leverage_den.lo == 1);
+    assert(risk_adl_indicator(RISK_ADL_FORMULA_MARK_TO_ENTRY, &e.position,
+                              e.account_value_quanta, &ind) == RISK_STATUS_OK);
+    assert(ind.kind == RISK_ADL_NOT_DEFINED && ind.price_den.lo == 0);
+    assert(risk_adl_indicator(RISK_ADL_FORMULA_PROFIT_TO_ENTRY, &e.position, i128_from_i64(0),
+                              &ind) == RISK_STATUS_OK);
+    assert(ind.kind == RISK_ADL_NON_POSITIVE_ACCOUNT_VALUE);
+
+    /* A call with an invalid output must not lose the alert. */
+    risk_adl_update_t u;
+    memset(&u, 0, sizeof(u));
+    assert(risk_adl_monitor_observe(mon, &e, NULL, &u) == RISK_STATUS_INVALID_STRUCT_SIZE);
+    u.struct_size = (uint32_t)sizeof(u);
+    assert(risk_adl_monitor_observe(mon, &e, NULL, &u) == RISK_STATUS_OK);
+    assert(u.alert == 1 && u.raised == 1 && u.indicator.kind == RISK_ADL_INDEX);
+    assert(risk_adl_monitor_observe(mon, &e, NULL, &u) == RISK_STATUS_OK);
+    assert(u.alert == 0 && u.raised == 1);
+
+    /* The monitor is full: another position fails and changes nothing. */
+    e.position.instrument_id = 8;
+    assert(risk_adl_monitor_observe(mon, &e, NULL, &u) == RISK_STATUS_INVALID_INPUT);
+    risk_adl_thresholds_t own = {40, 1, 20, 1};
+    assert(risk_adl_monitor_observe(mon, &e, &own, &u) == RISK_STATUS_OK && u.raised == 0);
+    own.clear_num = 40;
+    assert(risk_adl_monitor_observe(mon, &e, &own, &u) == RISK_STATUS_INVALID_CONFIG);
+
+    uintptr_t len = 0;
+    risk_adl_raised_position_t saved;
+    assert(risk_adl_monitor_raised_len(mon, &len) == RISK_STATUS_OK && len == 1);
+    assert(risk_adl_monitor_raised_at(mon, 1, &saved) == RISK_STATUS_INVALID_INPUT);
+    assert(risk_adl_monitor_raised_at(mon, 0, &saved) == RISK_STATUS_OK);
+    assert(saved.account_id == 1 && saved.pool_id == 3 && saved.instrument_id == 7);
+    assert(saved.side == RISK_SIDE_SELL);
+
+    uint8_t flag = 0;
+    assert(risk_adl_monitor_is_raised(mon, 1, 3, 7, &flag) == RISK_STATUS_OK && flag == 1);
+    assert(risk_adl_monitor_reset(mon, 1, 3, 7, &flag) == RISK_STATUS_OK && flag == 1);
+    assert(risk_adl_monitor_is_raised(mon, 1, 3, 7, &flag) == RISK_STATUS_OK && flag == 0);
+    assert(risk_adl_monitor_restore(mon, &saved) == RISK_STATUS_OK);
+    assert(risk_adl_monitor_is_raised(mon, 1, 3, 7, &flag) == RISK_STATUS_OK && flag == 1);
+    saved.side = 9;
+    assert(risk_adl_monitor_restore(mon, &saved) == RISK_STATUS_INVALID_ENUM);
+    risk_adl_monitor_destroy(mon);
+}
+
 int main(void) {
     test_version_and_validation_edges();
     test_i128_and_pre_trade_gate();
@@ -1826,6 +1914,7 @@ int main(void) {
     test_open_order_limit();
     test_reduce_only_causes_and_exposure_query();
     test_isolated_margin();
+    test_adl_monitor();
     printf("test_abi: all C11 ABI checks passed\n");
     return 0;
 }

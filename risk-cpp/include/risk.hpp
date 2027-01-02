@@ -1417,6 +1417,123 @@ private:
     ::risk_action_quota_t *ptr_{nullptr};
 };
 
+/// Computes the ADL exposure indicator of one position without any state.
+[[nodiscard]] inline Result<::risk_adl_indicator_t> adl_indicator(
+    ::risk_adl_formula_t formula, const ::risk_position_entry_t &position,
+    I128 account_value_quanta) noexcept {
+    ::risk_adl_indicator_t out{};
+    const ::risk_status_t st =
+        ::risk_adl_indicator(formula, &position, account_value_quanta.raw(), &out);
+    if (st != RISK_STATUS_OK) {
+        return Status{st};
+    }
+    return out;
+}
+
+/// Move-only RAII wrapper over `risk_adl_monitor_t*`.
+class AdlMonitor final {
+public:
+    AdlMonitor() noexcept = default;
+    explicit AdlMonitor(::risk_adl_monitor_t *ptr) noexcept : ptr_(ptr) {}
+    ~AdlMonitor() noexcept { reset_handle(); }
+
+    AdlMonitor(const AdlMonitor &) = delete;
+    AdlMonitor &operator=(const AdlMonitor &) = delete;
+
+    AdlMonitor(AdlMonitor &&other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    AdlMonitor &operator=(AdlMonitor &&other) noexcept {
+        if (this != &other) {
+            reset_handle();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static Result<AdlMonitor> create(::risk_adl_monitor_config_t cfg) noexcept {
+        cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+        ::risk_adl_monitor_t *raw = nullptr;
+        const ::risk_status_t st = ::risk_adl_monitor_create(&cfg, &raw);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return AdlMonitor{raw};
+    }
+
+    /// Evaluates a position and updates its alert. `thresholds` replaces those of the
+    /// configuration for this call.
+    [[nodiscard]] Result<::risk_adl_update_t> observe(
+        ::risk_adl_exposure_t exposure,
+        const ::risk_adl_thresholds_t *thresholds = nullptr) noexcept {
+        exposure.struct_size = static_cast<uint32_t>(sizeof(exposure));
+        auto out = make_sized<::risk_adl_update_t>();
+        const ::risk_status_t st = ::risk_adl_monitor_observe(ptr_, &exposure, thresholds, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return out;
+    }
+
+    [[nodiscard]] Result<bool> is_raised(uint64_t account_id, uint64_t pool_id,
+                                         uint64_t instrument_id) const noexcept {
+        uint8_t raised = 0;
+        const ::risk_status_t st =
+            ::risk_adl_monitor_is_raised(ptr_, account_id, pool_id, instrument_id, &raised);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return raised != 0;
+    }
+
+    /// Discards the state of a position; `true` if its alert was raised.
+    [[nodiscard]] Result<bool> reset(uint64_t account_id, uint64_t pool_id,
+                                     uint64_t instrument_id) noexcept {
+        uint8_t was_raised = 0;
+        const ::risk_status_t st =
+            ::risk_adl_monitor_reset(ptr_, account_id, pool_id, instrument_id, &was_raised);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return was_raised != 0;
+    }
+
+    /// Number of raised alerts.
+    [[nodiscard]] Result<size_t> raised_len() const noexcept {
+        size_t len = 0;
+        const ::risk_status_t st = ::risk_adl_monitor_raised_len(ptr_, &len);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return len;
+    }
+
+    /// Raised alert number `index`; save them all to rebuild the monitor with `restore`.
+    [[nodiscard]] Result<::risk_adl_raised_position_t> raised_at(size_t index) const noexcept {
+        ::risk_adl_raised_position_t out{};
+        const ::risk_status_t st = ::risk_adl_monitor_raised_at(ptr_, index, &out);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return out;
+    }
+
+    /// Marks an alert as raised without reporting it, to restore saved state.
+    [[nodiscard]] Status restore(const ::risk_adl_raised_position_t &position) noexcept {
+        return Status{::risk_adl_monitor_restore(ptr_, &position)};
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    void reset_handle() noexcept {
+        if (ptr_ != nullptr) {
+            ::risk_adl_monitor_destroy(ptr_);
+        }
+        ptr_ = nullptr;
+    }
+
+    ::risk_adl_monitor_t *ptr_{nullptr};
+};
+
 /// Move-only RAII wrapper over `risk_ring_window_t*`.
 class RingWindow final {
 public:
