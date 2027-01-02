@@ -1,5 +1,6 @@
 //! Scope threshold definitions and compiled 6-level hierarchical risk rules.
 
+use super::open_orders::OpenOrderLimit;
 use crate::rate_limit::OtrConfig;
 use crate::types::{KillSwitchMode, RiskError, ScopeKey};
 
@@ -51,6 +52,7 @@ impl ScopeLimits {
             || self.aggregates.max_gross_notional.is_some()
             || self.aggregates.max_net_notional.is_some()
             || self.aggregates.max_leverage_bps.is_some()
+            || self.aggregates.open_order_limit.is_some()
             || self.otr.is_some()
     }
 }
@@ -70,6 +72,10 @@ pub struct ScopeAggregateThresholds {
     pub max_net_notional: Option<u128>,
     /// Maximum leverage ratio in basis points (`10_000 == 1.0x`, `50_000 == 5.0x`).
     pub max_leverage_bps: Option<u32>,
+    /// Volume dependent open order limit with a threshold for protective orders. Applies
+    /// together with `max_open_orders` when both are set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub open_order_limit: Option<OpenOrderLimit>,
 }
 
 /// Scalar limits merged by `min` / `stricter` along a 6-level `RiskContext` chain.

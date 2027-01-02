@@ -4,7 +4,7 @@ libdir=@LIBDIR@
 includedir=@INCLUDEDIR@
 
 Name: risk_ffi
-Description: C11 ABI (0.1) for the risk-core deterministic integer risk engine
+Description: C11 ABI (0.2) for the risk-core deterministic integer risk engine
 Version: @VERSION@
 Libs: -L${libdir} -lrisk_ffi
 Libs.private: @LIBS_PRIVATE@

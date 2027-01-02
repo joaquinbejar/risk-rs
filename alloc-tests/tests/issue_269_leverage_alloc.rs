@@ -60,6 +60,8 @@ fn candidate(inst: u64) -> NewOrderInput {
         index_price_ticks: 100,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 

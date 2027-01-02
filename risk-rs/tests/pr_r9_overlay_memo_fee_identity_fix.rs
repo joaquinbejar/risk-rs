@@ -42,6 +42,8 @@ fn perp_cand(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOrd
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -757,6 +759,8 @@ fn issue105_builtin_proportional_and_underlying_capped_edits_invalidate_memo() {
         index_price_ticks: 1_200,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
 
     for ft in [FeeTreatment::RestingFeesIncluded, FeeTreatment::Adr0014] {

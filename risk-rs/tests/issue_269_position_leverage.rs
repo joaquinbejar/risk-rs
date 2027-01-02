@@ -143,6 +143,8 @@ fn order(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOrderIn
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -474,6 +476,8 @@ fn a_mark_move_into_a_lower_maximum_blocks_increases_only() {
         side: Side::Buy,
         qty_lots: qty,
         limit_price_ticks: 50,
+        reduce_only: false,
+        trigger: false,
     };
     for (qty, expected) in [(1, None), (3, Some(RejectReason::LeverageAboveMaximum))] {
         let got = g

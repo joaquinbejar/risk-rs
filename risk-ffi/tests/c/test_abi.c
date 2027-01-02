@@ -931,9 +931,9 @@ static void test_admission_gate_lifecycle_and_replay(void) {
 
     /* 3. Resize -> HOLD_TABLE_FULL check + resize -> cancel -> late commit */
     risk_order_shape_t old_shape = {(uint32_t)sizeof(old_shape), RISK_SIDE_BUY, 8,
-                                    u128_from_u64(1000)};
+                                    u128_from_u64(1000), 0, 0, {0}};
     risk_order_shape_t new_shape = {(uint32_t)sizeof(new_shape), RISK_SIDE_BUY, 15,
-                                    u128_from_u64(1000)};
+                                    u128_from_u64(1000), 0, 0, {0}};
 
     /* Fill capacity-1 table first, then verify resize returns HOLD_TABLE_FULL without touching 1001 */
     risk_hold_result_t res_fill = init_hold_result();
@@ -1108,8 +1108,10 @@ static void test_admission_gate_lifecycle_and_replay(void) {
            RISK_STATUS_OK);
     assert(outcome == RISK_COMMIT_COMMITTED);
 
-    risk_order_shape_t rs_old = {(uint32_t)sizeof(rs_old), RISK_SIDE_BUY, 25, u128_from_u64(1020)};
-    risk_order_shape_t rs_new = {(uint32_t)sizeof(rs_new), RISK_SIDE_BUY, 30, u128_from_u64(1020)};
+    risk_order_shape_t rs_old = {(uint32_t)sizeof(rs_old), RISK_SIDE_BUY, 25,
+                                 u128_from_u64(1020), 0, 0, {0}};
+    risk_order_shape_t rs_new = {(uint32_t)sizeof(rs_new), RISK_SIDE_BUY, 30,
+                                 u128_from_u64(1020), 0, 0, {0}};
     assert(risk_admission_gate_resize(ag_scope, &ag_ctx, 7001, &rs_old, &rs_new, &ag_snap, NULL, 0,
                                       &fee_zero, NULL, 105, &ag_res) == RISK_STATUS_OK);
     assert(ag_res.approved == 0 && ag_res.reject_reason == RISK_REJECT_INVALID_STATE);
@@ -1229,6 +1231,91 @@ static void test_dense_scenario_cache_and_tls_clear(void) {
     risk_dense_scenario_cache_destroy(cache);
 }
 
+static void test_open_order_limit(void) {
+    uint32_t limit = 0;
+    assert(risk_open_order_limit_at(1, u128_from_u64(100), 3, u128_from_u64(199), &limit) ==
+           RISK_STATUS_OK);
+    assert(limit == 2);
+    assert(risk_open_order_limit_at(1, u128_from_u64(0), 3, u128_from_u64(0), &limit) ==
+           RISK_STATUS_INVALID_CONFIG);
+    assert(risk_open_order_limit_at(1, u128_from_u64(1), 3, u128_from_u64(0), NULL) ==
+           RISK_STATUS_NULL_POINTER);
+    assert(strcmp(risk_reject_reason_str(36), "OPEN_ORDER_LIMIT_EXCEEDED") == 0);
+    assert(strcmp(risk_reject_reason_str(37), "PROTECTIVE_ORDER_LIMIT_EXCEEDED") == 0);
+
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 4;
+    cfg.lines_capacity = 4;
+    cfg.orders_capacity = 4;
+    cfg.pending_holds_capacity = 4;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, NULL) == RISK_STATUS_OK);
+
+    risk_scope_key_t acct = {RISK_SCOPE_ACCOUNT, 0, 1};
+    risk_scope_limits_t lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.struct_size = (uint32_t)sizeof(lim);
+    /* A threshold without its limit is a configuration mistake. */
+    lim.aggregates.has_protective_order_threshold = 1;
+    lim.aggregates.protective_order_threshold = 1;
+    assert(risk_admission_gate_set_scope_limits(gate, acct, &lim) == RISK_STATUS_INVALID_INPUT);
+    lim.aggregates.has_open_order_limit = 1;
+    lim.aggregates.open_order_limit = limit;
+    assert(risk_admission_gate_set_scope_limits(gate, acct, &lim) == RISK_STATUS_OK);
+
+    risk_context_t ctx = make_ctx(1, 1);
+    risk_new_order_input_t order = make_perp_order(1, RISK_SIDE_BUY, 10, 1000, 1000);
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.cash_quanta = i128_from_i64(1000000);
+    snap.collateral_quanta = i128_from_i64(1000000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+
+    risk_hold_result_t res = init_hold_result();
+    risk_commit_outcome_t outcome = RISK_COMMIT_COMMITTED;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 1, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    assert(risk_admission_gate_commit(gate, res.hold_token, 1, &outcome) == RISK_STATUS_OK);
+
+    order.trigger = 1;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 2, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 &&
+           res.reject_reason == RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED);
+    order.trigger = 0;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 3, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    assert(risk_admission_gate_commit(gate, res.hold_token, 2, &outcome) == RISK_STATUS_OK);
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 4, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED);
+
+    /* Changing the class of a live order checks the threshold again. */
+    risk_order_shape_t old_shape;
+    memset(&old_shape, 0, sizeof(old_shape));
+    old_shape.struct_size = (uint32_t)sizeof(old_shape);
+    old_shape.side = RISK_SIDE_BUY;
+    old_shape.qty_lots = 10;
+    old_shape.limit_price_ticks = u128_from_u64(1000);
+    risk_order_shape_t new_shape = old_shape;
+    new_shape.reduce_only = 1;
+    assert(risk_admission_gate_resize(gate, &ctx, 1, &old_shape, &new_shape, &snap, NULL, 0, &fee,
+                                      NULL, 5, &res) == RISK_STATUS_OK);
+    assert(res.approved == 0 &&
+           res.reject_reason == RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED);
+    risk_admission_gate_destroy(gate);
+}
+
 int main(void) {
     test_version_and_validation_edges();
     test_i128_and_pre_trade_gate();
@@ -1240,6 +1327,7 @@ int main(void) {
     test_position_leverage();
     test_admission_gate_lifecycle_and_replay();
     test_dense_scenario_cache_and_tls_clear();
+    test_open_order_limit();
     printf("test_abi: all C11 ABI checks passed\n");
     return 0;
 }

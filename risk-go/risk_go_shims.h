@@ -171,6 +171,27 @@ static inline risk_go_stateless_u8_res_t risk_go_check_otr(
     return res;
 }
 
+typedef struct risk_go_stateless_u32_res_t {
+    risk_status_t status;
+    uint32_t value;
+    risk_error_detail_t err_detail;
+} risk_go_stateless_u32_res_t;
+
+static inline risk_go_stateless_u32_res_t risk_go_open_order_limit_at(
+    uint32_t base,
+    risk_u128_t volume_step,
+    uint32_t cap,
+    risk_u128_t traded_volume
+) {
+    risk_go_stateless_u32_res_t res;
+    res.value = 0;
+    res.status = risk_open_order_limit_at(base, volume_step, cap, traded_volume, &res.value);
+    if (res.status != RISK_STATUS_OK) {
+        res.err_detail = risk_go_capture_stateless_err(res.status);
+    }
+    return res;
+}
+
 static inline risk_go_stateless_u8_res_t risk_go_check_xm3_13b_reducing(
     risk_i128_t order_cost_term,
     risk_i128_t b_before,

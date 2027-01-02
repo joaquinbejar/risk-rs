@@ -8,7 +8,7 @@ use crate::error::{
     ensure_last_error_msg, risk_status_t, set_last_error_msg,
 };
 
-/// Validates `actual == sizeof(T)` against ABI `0.1` exact struct size allowlist.
+/// Validates `actual == sizeof(T)` against ABI `0.2` exact struct size allowlist.
 #[inline]
 pub(crate) fn check_struct_size<T>(actual: u32) -> Result<(), risk_status_t> {
     #[allow(clippy::cast_possible_truncation)]
@@ -71,7 +71,7 @@ pub(crate) unsafe fn validate_out_ptr<'a, T>(out: *mut T) -> Result<&'a mut T, r
 pub(crate) const fn default_status_msg(status: risk_status_t) -> &'static str {
     match status {
         RISK_STATUS_NULL_POINTER => "null pointer passed to FFI function",
-        RISK_STATUS_INVALID_STRUCT_SIZE => "invalid struct_size for ABI 0.1",
+        RISK_STATUS_INVALID_STRUCT_SIZE => "invalid struct_size for ABI 0.2",
         RISK_STATUS_INVALID_ALIGNMENT => "invalid pointer alignment or byte-length overflow",
         crate::error::RISK_STATUS_INVALID_ENUM => "invalid enum or boolean discriminant",
         crate::error::RISK_STATUS_HOLD_EXPIRED_OR_INVALID => {

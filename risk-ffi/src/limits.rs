@@ -20,6 +20,35 @@ pub struct risk_luld_breaker_t {
     pub(crate) poisoned: bool,
 }
 
+/// Computes the open order limit earned by `traded_volume`:
+/// `min(cap, base + traded_volume / volume_step)`.
+///
+/// Returns `RISK_STATUS_INVALID_CONFIG` if `volume_step == 0` or `cap < base`.
+///
+/// # Safety
+/// `out_limit` must be a valid, aligned, writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn risk_open_order_limit_at(
+    base: u32,
+    volume_step: risk_u128_t,
+    cap: u32,
+    traded_volume: risk_u128_t,
+    out_limit: *mut u32,
+) -> risk_status_t {
+    guard_call(|| {
+        // SAFETY: Caller guarantees `out_limit` is writable when non-null.
+        let out_ref = unsafe { validate_out_ptr(out_limit)? };
+        *out_ref = OpenOrderSchedule {
+            base,
+            volume_step: volume_step.to_u128(),
+            cap,
+        }
+        .limit_at(traded_volume.to_u128())
+        .map_err(|e| record_risk_error(&e))?;
+        Ok(())
+    })
+}
+
 /// Creates a new empty [`risk_borrow_tracker_t`].
 ///
 /// # Safety

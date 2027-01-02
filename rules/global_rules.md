@@ -12,7 +12,7 @@ This document defines the mandatory engineering rules, workspace boundaries, and
 | `risk-portfolio` | Unit-typed `Decimal` `PortfolioGreeks`, concentration checks, `StressEngine`, and optional `MarginRsOracle` (`margin-rs` + `U768`) | `risk-core`, `rust_decimal`, `thiserror`, optional `serde`, optional `margin-rs` | `[lints.clippy] float_arithmetic = "deny"` |
 | `risk-analytics` | Deterministic IEEE-754 quantitative & tail-risk estimators (covariance shrinkage, Cholesky, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity) | `libm`, `thiserror`, optional `serde` | All transcendentals pinned to `libm`; `f64::mul_add` (FMA) **prohibited** |
 | `risk-rs` | Public facade crate re-exporting workspace modules, top-level API, `prelude`, feature gates, benchmarks, and integration suites | `risk-core`, optional `risk-portfolio`, `risk-analytics`, `rust_decimal` (with `serde` feature forwarding) | `[lints.clippy] float_arithmetic = "deny"` |
-| `risk-ffi` | Stable C11 ABI (`0.1`) bindings (`cdylib`, `staticlib`, `rlib`) over integer `risk-core` | `risk-core` only | `[lints.clippy] float_arithmetic = "deny"` |
+| `risk-ffi` | Stable C11 ABI (`0.2`) bindings (`cdylib`, `staticlib`, `rlib`) over integer `risk-core` | `risk-core` only | `[lints.clippy] float_arithmetic = "deny"` |
 | `examples` (`risk-examples`) | Publishable = `false` binary integration examples and `tests/run_all_examples.rs` harness | `risk-rs` (`serde`, `decimal`, `margin`, `analytics`) | Follows target crate conventions |
 | `alloc-tests` | Isolated workspace-excluded crate enforcing `0` hot-path heap allocations via custom `#[global_allocator]` | `risk-rs` | `[lints.clippy] float_arithmetic = "deny"` |
 

@@ -40,6 +40,13 @@ int main() {
     assert(!static_cast<bool>(pre));
     assert(static_cast<bool>(pre_moved));
 
+    const auto volume_limit = risk::open_order_limit_at(
+        1000u, risk::U128::from_u64(5000000).raw(), 5000u, risk::U128::from_u64(5000000).raw());
+    assert(volume_limit.has_value() && volume_limit.value() == 1001u);
+    assert(!risk::open_order_limit_at(1u, risk::U128::from_u64(0).raw(), 1u,
+                                      risk::U128::from_u64(0).raw())
+                .has_value());
+
     // 3. RiskMonitor RAII + 3-action trip
     auto mcfg = risk::make_sized<risk_monitor_config_t>();
     mcfg.scope = {RISK_SCOPE_GLOBAL, 0, 0};

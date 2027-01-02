@@ -99,9 +99,9 @@ c-test:
 		$(FFI_STATIC_LIB) $(FFI_LINK_FLAGS) -o $(C_TEST_BIN)_static
 	$(C_TEST_BIN)_static
 ifeq ($(UNAME_S),Darwin)
-	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.1.dylib
+	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.2.dylib
 else ifeq ($(UNAME_S),Linux)
-	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.1
+	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.2
 endif
 	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-I$(FFI_CRATE)/include \
@@ -120,9 +120,9 @@ cpp-test:
 go-test:
 	$(CARGO) build --locked -p $(FFI_CRATE)
 ifeq ($(UNAME_S),Darwin)
-	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.1.dylib
+	ln -sf librisk_ffi.dylib target/debug/librisk_ffi.0.2.dylib
 else ifeq ($(UNAME_S),Linux)
-	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.1
+	ln -sf librisk_ffi.so target/debug/librisk_ffi.so.0.2
 endif
 	@set -eu; ver=$$($(CARGO) pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
 	test -n "$$ver"; \
@@ -138,9 +138,9 @@ endif
 go-bench:
 	$(CARGO) build --locked --release -p $(FFI_CRATE)
 ifeq ($(UNAME_S),Darwin)
-	ln -sf librisk_ffi.dylib target/release/librisk_ffi.0.1.dylib
+	ln -sf librisk_ffi.dylib target/release/librisk_ffi.0.2.dylib
 else ifeq ($(UNAME_S),Linux)
-	ln -sf librisk_ffi.so target/release/librisk_ffi.so.0.1
+	ln -sf librisk_ffi.so target/release/librisk_ffi.so.0.2
 endif
 	@set -eu; ver=$$($(CARGO) pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
 	test -n "$$ver"; \

@@ -78,6 +78,8 @@ fn commit_outcome_prelude_and_facade_reexports() {
         index_price_ticks: 100,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     let hold = gate_a
         .reserve(

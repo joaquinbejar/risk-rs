@@ -120,6 +120,8 @@ class RejectReason(IntEnum):
     InstrumentRestricted = 26
     LeverageAboveMaximum = 27
     ActionQuotaExceeded = 35
+    OpenOrderLimitExceeded = 36
+    ProtectiveOrderLimitExceeded = 37
 
 class CommitOutcome(IntEnum):
     Committed = 0
@@ -218,8 +220,15 @@ class OrderShape:
     side: Side
     qty_lots: int
     limit_price_ticks: int
+    reduce_only: bool
+    trigger: bool
     def __init__(
-        self, side: Side, qty_lots: int, limit_price_ticks: int
+        self,
+        side: Side,
+        qty_lots: int,
+        limit_price_ticks: int,
+        reduce_only: bool = False,
+        trigger: bool = False,
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -237,6 +246,9 @@ class NewOrderInput:
     index_price_ticks: int
     tick_size: int
     is_cancel: bool
+    reduce_only: bool
+    trigger: bool
+    is_protective: bool
     def __init__(
         self,
         instrument_id: int,
@@ -251,6 +263,8 @@ class NewOrderInput:
         index_price_ticks: int = 0,
         tick_size: int = 1,
         is_cancel: bool = False,
+        reduce_only: bool = False,
+        trigger: bool = False,
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -312,12 +326,37 @@ class OtrConfig:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class OpenOrderSchedule:
+    base: int
+    volume_step: int
+    cap: int
+    def __init__(self, base: int, volume_step: int, cap: int) -> None: ...
+    def limit_at(self, traded_volume: int) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class OpenOrderLimit:
+    limit: int
+    protective_threshold: Optional[int]
+    reserved_slots: int
+    def __init__(
+        self,
+        limit: int,
+        protective_threshold: Optional[int] = None,
+        reserved_slots: int = 0,
+    ) -> None: ...
+    def ordinary_limit(self) -> int: ...
+    def protective_limit(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class ScopeAggregateThresholds:
     max_open_orders: Optional[int]
     max_position_abs: Optional[int]
     max_gross_notional: Optional[int]
     max_net_notional: Optional[int]
     max_leverage_bps: Optional[int]
+    open_order_limit: Optional[OpenOrderLimit]
     def __init__(
         self,
         max_open_orders: Optional[int] = None,
@@ -325,6 +364,7 @@ class ScopeAggregateThresholds:
         max_gross_notional: Optional[int] = None,
         max_net_notional: Optional[int] = None,
         max_leverage_bps: Optional[int] = None,
+        open_order_limit: Optional[OpenOrderLimit] = None,
     ) -> None: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...

@@ -1043,6 +1043,8 @@ mod margin_r3_01_tests {
                         index_price_ticks: 1_000,
                         tick_size: 1,
                         is_cancel: false,
+                        reduce_only: false,
+                        trigger: false,
                     };
                     cache.rebuild(&pos, &[], 0);
                     let (_, _, cache_req) = cache

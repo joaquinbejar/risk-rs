@@ -206,6 +206,11 @@ pub enum RejectReason {
     LeverageAboveMaximum,
     /// Cumulative action quota left for this class of action is not enough.
     ActionQuotaExceeded,
+    /// Open order count has reached the volume dependent `OpenOrderLimit`, less any slots
+    /// reserved for protective orders.
+    OpenOrderLimitExceeded,
+    /// Open order count has reached the lower threshold for reduce-only and trigger orders.
+    ProtectiveOrderLimitExceeded,
 }
 
 impl fmt::Display for RejectReason {

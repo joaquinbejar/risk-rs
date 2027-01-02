@@ -106,6 +106,8 @@ fn make_perp(inst: u64, side: Side, qty: u64, px: u128) -> NewOrderInput {
         index_price_ticks: px,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -123,6 +125,8 @@ fn make_spot(inst: u64, side: Side, qty: u64, px: u128) -> NewOrderInput {
         index_price_ticks: px,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -781,6 +785,7 @@ fn configure_tight_scopes(
             max_gross_notional: Some(18_000),
             max_net_notional: Some(12_000),
             max_leverage_bps: Some(50_000),
+            open_order_limit: None,
         },
         ..ScopeLimits::default()
     };
@@ -801,6 +806,7 @@ fn configure_tight_scopes(
                         max_gross_notional: Some(15_000),
                         max_net_notional: Some(10_000),
                         max_leverage_bps: Some(40_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -820,6 +826,7 @@ fn configure_tight_scopes(
                         max_gross_notional: Some(8_000),
                         max_net_notional: Some(5_000),
                         max_leverage_bps: Some(30_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -839,6 +846,7 @@ fn configure_tight_scopes(
                         max_gross_notional: Some(7_000),
                         max_net_notional: Some(4_500),
                         max_leverage_bps: Some(25_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -858,6 +866,7 @@ fn configure_tight_scopes(
                         max_gross_notional: Some(7_000),
                         max_net_notional: Some(4_500),
                         max_leverage_bps: Some(25_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -877,6 +886,7 @@ fn configure_tight_scopes(
                         max_gross_notional: Some(6_500),
                         max_net_notional: Some(4_000),
                         max_leverage_bps: Some(20_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -1048,11 +1058,15 @@ fn differential_randomized_lifecycle_matches_full_scan_oracle() {
                     side: old_live.order.side,
                     qty_lots: old_live.remaining_lots,
                     limit_price_ticks: old_live.order.limit_price_ticks,
+                    reduce_only: false,
+                    trigger: false,
                 };
                 let new_shape = OrderShape {
                     side: new_side,
                     qty_lots: new_qty,
                     limit_price_ticks: new_px,
+                    reduce_only: false,
+                    trigger: false,
                 };
                 let (cur_mark, cur_index) = oracle
                     .marks
@@ -1285,11 +1299,15 @@ fn partial_fill_of_live_order_with_unsettled_pending_resize_updates_scope_notion
                 side: Side::Buy,
                 qty_lots: 10,
                 limit_price_ticks: 100,
+                reduce_only: false,
+                trigger: false,
             },
             &OrderShape {
                 side: Side::Buy,
                 qty_lots: 12,
                 limit_price_ticks: 100,
+                reduce_only: false,
+                trigger: false,
             },
             &host,
             &host,
@@ -1442,11 +1460,15 @@ fn release_and_duplicate_commit_while_resize_hold_pending_match_full_scan() {
                 side: Side::Buy,
                 qty_lots: 5,
                 limit_price_ticks: 100,
+                reduce_only: false,
+                trigger: false,
             },
             &OrderShape {
                 side: Side::Buy,
                 qty_lots: 8,
                 limit_price_ticks: 100,
+                reduce_only: false,
+                trigger: false,
             },
             &host,
             &host,
@@ -1515,11 +1537,15 @@ fn release_and_duplicate_commit_while_resize_hold_pending_match_full_scan() {
                 side: Side::Buy,
                 qty_lots: 4,
                 limit_price_ticks: 100,
+                reduce_only: false,
+                trigger: false,
             },
             &OrderShape {
                 side: Side::Buy,
                 qty_lots: 9,
                 limit_price_ticks: 100,
+                reduce_only: false,
+                trigger: false,
             },
             &host,
             &host,
@@ -1842,6 +1868,7 @@ fn complexity_and_isolation_independent_of_unrelated_pending_and_freed_slab() {
                         max_gross_notional: Some(10_u128.pow(15)),
                         max_net_notional: Some(10_u128.pow(15)),
                         max_leverage_bps: Some(100_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -1857,6 +1884,7 @@ fn complexity_and_isolation_independent_of_unrelated_pending_and_freed_slab() {
                         max_gross_notional: Some(10_u128.pow(12)),
                         max_net_notional: Some(10_u128.pow(12)),
                         max_leverage_bps: Some(50_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -2163,11 +2191,15 @@ fn run_indexed_pending_scope_ledger_case(
                         side: old_live.order.side,
                         qty_lots: old_live.remaining_lots,
                         limit_price_ticks: old_live.order.limit_price_ticks,
+                        reduce_only: false,
+                        trigger: false,
                     },
                     &OrderShape {
                         side,
                         qty_lots: qty,
                         limit_price_ticks: px,
+                        reduce_only: false,
+                        trigger: false,
                     },
                     &host,
                     &host,

@@ -68,7 +68,7 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | Limit Category | Fields | Composition Across Levels | Authoritative Data Source |
 |---|---|---|---|
 | **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted` | Merged by `min` / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
-| **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
+| **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps`, `open_order_limit` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
 | **Order-to-Trade Ratio (`OtrConfig`)** | `free_allowance`, `max_ratio`, `exempt_reduce_only` | Checked per configured scope (`order_messages + 1 <= free_allowance + max_ratio * max(1, fills)`); cancels always exempt | `ScopeOrderLedger` |
 
 ### Transactional Admission Lifecycle & Semantics (`AdmissionGate`)
@@ -97,6 +97,7 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | `ScaledTokenBucket` | `O(1)`, zero division on refill (`u128`, `10^-9` scale) | Path-independent refills (`refill`, `try_consume`); sub-step refills match a single `dt` step identically. |
 | `ActionQuota` | `O(batch)` check, fixed memory | Cumulative quota (`initial_allowance` plus credit for traded notional) with separate ceilings for ordinary orders, risk-reducing orders, and cancels; `resync` takes the venue figures and keeps counting the actions still in flight. |
 | `check_otr` | `O(1)` stateless check | Enforces `free_allowance + max_ratio * max(1, fills)` with optional `exempt_reduce_only` and cancel exemption. |
+| `OpenOrderLimit` | `O(1)` per scope | Open order limit that grows with traded volume (`OpenOrderSchedule::limit_at`), an optional lower threshold for `reduce_only` and `trigger` orders, and optional slots kept free for them. |
 
 ### Optional Modules (`decimal`, `margin`, `analytics`)
 
@@ -150,7 +151,7 @@ risk-rs (workspace)
 ├── examples/                      # Runnable integration examples (`risk-examples`, publish = false)
 │   ├── src/bin/                   # 6 end-to-end binaries covering all workspace crates
 │   └── tests/run_all_examples.rs  # Integration test harness running every example binary
-├── risk-ffi/                      # Stable C11 ABI (`0.1`) shared/static library (`librisk_ffi`, `risk.h`)
+├── risk-ffi/                      # Stable C11 ABI (`0.2`) shared/static library (`librisk_ffi`, `risk.h`)
 │   ├── include/risk.h             # Auto-generated C11 header (`cbindgen`)
 │   ├── src/                       # FFI bindings (`unsafe_op_in_unsafe_fn` / `undocumented_unsafe_blocks` denied)
 │   ├── risk_ffi.pc.in             # `pkg-config` template
@@ -181,7 +182,7 @@ risk-rs (workspace)
 | `risk-portfolio` | Unit-typed `Decimal` `PortfolioGreeks`, OI/DTL/venue checks, `StressEngine`, and `MarginRsOracle` | `#![forbid(unsafe_code)]` | crates.io |
 | `risk-analytics` | Standalone `libm`-pinned covariance, VaR/ES/MC, EVT/GPD, drawdown, Kelly/risk parity | `#![forbid(unsafe_code)]` | crates.io |
 | `risk-rs` | Unified facade crate re-exporting all Rust subsystems and `risk_rs::prelude::*` | `#![forbid(unsafe_code)]` | crates.io |
-| `risk-ffi` | Stable C11 ABI (`0.1`) bindings (`cdylib`, `staticlib`, `rlib`) exposing `risk-core` | `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"` | crates.io + `librisk_ffi` |
+| `risk-ffi` | Stable C11 ABI (`0.2`) bindings (`cdylib`, `staticlib`, `rlib`) exposing `risk-core` | `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"` | crates.io + `librisk_ffi` |
 | `risk-examples` | Runnable end-to-end integration examples (`publish = false`) | `#![forbid(unsafe_code)]` | — |
 
 ### Feature Flags (`risk-rs`)
@@ -319,6 +320,8 @@ fn main() -> Result<(), RiskError> {
         index_price_ticks: 50_000,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
 
     assert_eq!(
@@ -399,6 +402,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         index_price_ticks: 1_000,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
 
     // 1. Reserve collateral and scope limits -> returns move-only AdmissionHold
@@ -433,9 +438,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Binding | Directory | ABI / Runtime | Exposed Scope | Key Guarantees |
 |---|---|---|---|---|
-| **C11 (`risk-ffi`)** | [`risk-ffi/`](risk-ffi) | C11 ABI `0.1` (`librisk_ffi`, `risk.h`, `risk_ffi.pc.in`) | `risk-core` (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `RiskMonitor`, `DenseScenarioCache`, rate limiters, `BorrowTracker`, `LuldBreaker`) | `catch_unwind` + handle poisoning, `risk_u128_t`/`risk_i128_t`, zero hot-path allocations |
-| **C++20 (`risk-cpp`)** | [`risk-cpp/`](risk-cpp) | Header-only (`risk.hpp`, `-std=c++20 -fno-exceptions -fno-rtti`) | C11 ABI `0.1` via RAII wrappers | Move-only handles, `risk::Result<T>` / `risk::Status`, `risk::U128` / `risk::I128` |
-| **Go (`risk-go`)** | [`risk-go/`](risk-go) | Go `1.22+` CGo (`pkg-config: risk_ffi`) | C11 ABI `0.1` | `sync.Once` ABI guard, idempotent `Close()`, TLS error capture, `AdmissionScratch` (0 hot-path Go allocs) |
+| **C11 (`risk-ffi`)** | [`risk-ffi/`](risk-ffi) | C11 ABI `0.2` (`librisk_ffi`, `risk.h`, `risk_ffi.pc.in`) | `risk-core` (`PreTradeGate`, `HierarchicalGate`, `AdmissionGate`, `RiskMonitor`, `DenseScenarioCache`, rate limiters, `BorrowTracker`, `LuldBreaker`) | `catch_unwind` + handle poisoning, `risk_u128_t`/`risk_i128_t`, zero hot-path allocations |
+| **C++20 (`risk-cpp`)** | [`risk-cpp/`](risk-cpp) | Header-only (`risk.hpp`, `-std=c++20 -fno-exceptions -fno-rtti`) | C11 ABI `0.2` via RAII wrappers | Move-only handles, `risk::Result<T>` / `risk::Status`, `risk::U128` / `risk::I128` |
+| **Go (`risk-go`)** | [`risk-go/`](risk-go) | Go `1.22+` CGo (`pkg-config: risk_ffi`) | C11 ABI `0.2` | `sync.Once` ABI guard, idempotent `Close()`, TLS error capture, `AdmissionScratch` (0 hot-path Go allocs) |
 | **Python (`risk-py`)** | [`risk-py/`](risk-py) | Python `>=3.10` (`PyO3 0.30` `abi3-py310` + `maturin`) | `risk-core`, `risk-portfolio` (`margin`), `risk-analytics` | `risk-rs` package (`import risk_rs`), `.pyi` type stubs (`py.typed`), `pytest` + `mypy` verified |
 
 ### C11 (`risk-ffi`) & C++20 (`risk-cpp`)

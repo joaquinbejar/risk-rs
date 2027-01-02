@@ -51,9 +51,15 @@ def test_enums_completeness_and_hashability() -> None:
         "InstrumentRestricted",
         "LeverageAboveMaximum",
         "ActionQuotaExceeded",
+        "OpenOrderLimitExceeded",
+        "ProtectiveOrderLimitExceeded",
     ]
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
     assert len(reasons) == len(reject_names)
+    assert risk.RejectReason.LeverageAboveMaximum == 27
+    assert risk.RejectReason.ActionQuotaExceeded == 35
+    assert risk.RejectReason.OpenOrderLimitExceeded == 36
+    assert risk.RejectReason.ProtectiveOrderLimitExceeded == 37
 
     commit_names = [
         "Committed",

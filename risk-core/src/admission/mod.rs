@@ -13,6 +13,7 @@ mod gate;
 mod gate_eval;
 mod gate_lifecycle;
 mod leverage;
+mod open_order_class;
 mod pending_ledger;
 mod slot_table;
 mod tokens;

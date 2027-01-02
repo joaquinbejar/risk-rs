@@ -112,6 +112,8 @@ fn perp_order(inst: u64, side: Side, qty: u64, px: u128) -> NewOrderInput {
         index_price_ticks: px,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -356,6 +358,7 @@ fn build_realistic_hierarchy() -> (HierarchicalGate, ScopeOrderLedger) {
             max_gross_notional: Some(10_u128.pow(15)),
             max_net_notional: Some(10_u128.pow(15)),
             max_leverage_bps: None,
+            open_order_limit: None,
         },
         ..ScopeLimits::default()
     };
@@ -759,6 +762,7 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
                         max_gross_notional: Some(10_u128.pow(15)),
                         max_net_notional: Some(10_u128.pow(15)),
                         max_leverage_bps: Some(100_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -774,6 +778,7 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
                         max_gross_notional: Some(10_u128.pow(12)),
                         max_net_notional: Some(10_u128.pow(12)),
                         max_leverage_bps: Some(50_000),
+                        open_order_limit: None,
                     },
                     ..ScopeLimits::default()
                 },
@@ -913,6 +918,7 @@ fn bench_admission_gates(c: &mut Criterion, tiers: &LinearTierTable) {
                 max_gross_notional: Some(10_u128.pow(15)),
                 max_net_notional: Some(10_u128.pow(15)),
                 max_leverage_bps: None,
+                open_order_limit: None,
             },
             ..ScopeLimits::default()
         };

@@ -46,6 +46,12 @@ pub struct OrderShape {
     pub qty_lots: u64,
     /// Limit price in price ticks (`>= 0`).
     pub limit_price_ticks: u128,
+    /// Reduce-only flag of the order (see [`NewOrderInput::reduce_only`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reduce_only: bool,
+    /// Trigger flag of the order (see [`NewOrderInput::trigger`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub trigger: bool,
 }
 
 /// Incoming new order evaluated for hierarchical checks and transactional admission.
@@ -76,6 +82,24 @@ pub struct NewOrderInput {
     pub tick_size: u128,
     /// True if cancelling an existing resting order (cancels bypass rate limits by default).
     pub is_cancel: bool,
+    /// True if the order is sent to the venue with its reduce-only flag.
+    ///
+    /// Only `OpenOrderLimit` reads this flag. Kill switches and exposure limits keep inferring
+    /// the reduction from the position.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reduce_only: bool,
+    /// True if the order is a trigger (stop or take profit) order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub trigger: bool,
+}
+
+impl NewOrderInput {
+    /// Returns `true` for reduce-only and trigger orders, by the flags of the order.
+    #[inline]
+    #[must_use]
+    pub const fn is_protective(&self) -> bool {
+        self.reduce_only || self.trigger
+    }
 }
 
 /// Single open position entry returned by [`AccountExposureView`](crate::AccountExposureView).

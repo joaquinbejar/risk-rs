@@ -66,11 +66,11 @@ func TestABIVersionAndCompatGuard(t *testing.T) {
 	}
 
 	// Pre-1.0: minor must match exactly.
-	if err := checkABICompat(0, 1, 0, 1); err != nil {
-		t.Fatalf("0.1 vs 0.1 should succeed, got %v", err)
+	if err := checkABICompat(0, 2, 0, 2); err != nil {
+		t.Fatalf("0.2 vs 0.2 should succeed, got %v", err)
 	}
-	for _, tc := range [][2]uint32{{0, 0}, {0, 2}, {1, 0}, {1, 1}} {
-		err := checkABICompat(0, 1, tc[0], tc[1])
+	for _, tc := range [][2]uint32{{0, 0}, {0, 1}, {0, 3}, {1, 0}, {1, 2}} {
+		err := checkABICompat(0, 2, tc[0], tc[1])
 		if !errors.Is(err, ErrABIMismatch) {
 			t.Fatalf("expected ErrABIMismatch for actual=%v, got %v", tc, err)
 		}
@@ -214,11 +214,22 @@ func TestRejectReasonAndCommitOutcomeCoverage(t *testing.T) {
 		RejectLeverageAboveMaximum,
 	}
 	if len(reasons) != 28 {
-		t.Fatalf("expected 28 reject reason variants (0..27), got %d", len(reasons))
+		t.Fatalf("expected 28 consecutive reject reasons (0..27), got %d", len(reasons))
 	}
+	codes := make([]int, 0, len(reasons)+3)
+	for i := range reasons {
+		codes = append(codes, i)
+	}
+	// Codes 28..34 are not assigned.
+	reasons = append(reasons,
+		RejectActionQuotaExceeded,
+		RejectOpenOrderLimitExceeded,
+		RejectProtectiveOrderLimitExceeded,
+	)
+	codes = append(codes, 35, 36, 37)
 	for i, r := range reasons {
-		if int(r) != i {
-			t.Fatalf("expected reason[%d] == %d, got %d", i, i, r)
+		if int(r) != codes[i] {
+			t.Fatalf("expected reason[%d] == %d, got %d", i, codes[i], r)
 		}
 		s := r.String()
 		if s == "" || s == "UNKNOWN" {

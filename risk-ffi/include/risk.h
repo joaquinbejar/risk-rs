@@ -10,17 +10,17 @@
 #include <stdbool.h>
 
 /*
- C ABI major version (`0` for pre-1.0 ABI `0.1`).
+ C ABI major version (`0` for pre-1.0 ABI `0.2`).
  */
 #define RISK_ABI_MAJOR 0
 
 /*
- C ABI minor version (`1` for pre-1.0 ABI `0.1`).
+ C ABI minor version (`2` for pre-1.0 ABI `0.2`).
  */
-#define RISK_ABI_MINOR 1
+#define RISK_ABI_MINOR 2
 
 /*
- C ABI patch version (`0` for `0.1.0`).
+ C ABI patch version (`0` for `0.2.0`).
  */
 #define RISK_ABI_PATCH 0
 
@@ -111,7 +111,7 @@ typedef struct risk_abi_version_t {
      */
     uint32_t patch;
     /*
-     Reserved capability bitmask (`0` in ABI `0.1`).
+     Reserved capability bitmask (`0` in ABI `0.2`).
      */
     uint32_t feature_flags;
 } risk_abi_version_t;
@@ -357,6 +357,30 @@ typedef struct risk_scope_aggregate_thresholds_t {
      Maximum absolute net notional across all positions in this scope.
      */
     struct risk_u128_t max_net_notional;
+    /*
+     `1` if the `open_order_limit` group is set.
+     */
+    uint8_t has_open_order_limit;
+    /*
+     `1` if `protective_order_threshold` is set (requires `has_open_order_limit`).
+     */
+    uint8_t has_protective_order_threshold;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad2[2];
+    /*
+     Open order limit, usually from `risk_open_order_limit_at`.
+     */
+    uint32_t open_order_limit;
+    /*
+     Number of open orders from which reduce-only and trigger orders are rejected.
+     */
+    uint32_t protective_order_threshold;
+    /*
+     Slots kept free for reduce-only and trigger orders (`0` turns this off).
+     */
+    uint32_t reserved_protective_slots;
 } risk_scope_aggregate_thresholds_t;
 
 /*
@@ -502,9 +526,17 @@ typedef struct risk_new_order_input_t {
      */
     uint8_t is_cancel;
     /*
+     `1` if the order carries the reduce-only flag of the venue.
+     */
+    uint8_t reduce_only;
+    /*
+     `1` if the order is a trigger (stop or take profit) order.
+     */
+    uint8_t trigger;
+    /*
      Explicit zero padding.
      */
-    uint8_t _pad[3];
+    uint8_t _pad;
     /*
      Target instrument identifier.
      */
@@ -877,6 +909,18 @@ typedef struct risk_order_shape_t {
      Limit price in ticks.
      */
     struct risk_u128_t limit_price_ticks;
+    /*
+     `1` if the order carries the reduce-only flag of the venue.
+     */
+    uint8_t reduce_only;
+    /*
+     `1` if the order is a trigger (stop or take profit) order.
+     */
+    uint8_t trigger;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[6];
 } risk_order_shape_t;
 
 /*
@@ -1912,6 +1956,16 @@ typedef struct risk_action_quota_status_t {
 #define RISK_REJECT_ACTION_QUOTA_EXCEEDED 35
 
 /*
+ `RejectReason::OpenOrderLimitExceeded`.
+ */
+#define RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED 36
+
+/*
+ `RejectReason::ProtectiveOrderLimitExceeded`.
+ */
+#define RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED 37
+
+/*
  Order that can add risk (`QuotaActionClass::Ordinary`).
  */
 #define RISK_QUOTA_CLASS_ORDINARY 0
@@ -1941,7 +1995,7 @@ extern "C" {
 #endif // __cplusplus
 
 /*
- Returns the C ABI version descriptor (`0.1.0`, `feature_flags = 0`).
+ Returns the C ABI version descriptor (`0.2.0`, `feature_flags = 0`).
  */
 struct risk_abi_version_t risk_abi_version(void);
 
@@ -2415,6 +2469,21 @@ risk_status_t risk_admission_gate_leverages(const struct risk_admission_gate_t *
                                             struct risk_account_leverage_t *out_entries,
                                             uintptr_t capacity,
                                             uintptr_t *out_len);
+
+/*
+ Computes the open order limit earned by `traded_volume`:
+ `min(cap, base + traded_volume / volume_step)`.
+
+ Returns `RISK_STATUS_INVALID_CONFIG` if `volume_step == 0` or `cap < base`.
+
+ # Safety
+ `out_limit` must be a valid, aligned, writable pointer.
+ */
+risk_status_t risk_open_order_limit_at(uint32_t base,
+                                       struct risk_u128_t volume_step,
+                                       uint32_t cap,
+                                       struct risk_u128_t traded_volume,
+                                       uint32_t *out_limit);
 
 /*
  Creates a new empty [`risk_borrow_tracker_t`].

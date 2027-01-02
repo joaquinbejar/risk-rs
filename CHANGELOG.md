@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This version breaks source compatibility in Rust, the C ABI, and data saved in positional binary formats. Results do not change while the new features are not used.
+
+### Breaking in Rust
+- `RejectReason` has four new variants: `LeverageAboveMaximum` (`#269`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded`, and `ProtectiveOrderLimitExceeded` (`#273`). An exhaustive `match` needs them.
+- `NewOrderInput` and `OrderShape` have two new fields, `reduce_only` and `trigger`, and `ScopeAggregateThresholds` has `open_order_limit` (`#273`).
+- `MarginQuery` has a new `leverages` field. Code that builds one needs `leverages: &[]`; a custom `MarginOracle` must apply these leverages to agree with the gate. A Python oracle receives the `leverages` keyword once an account has chosen one (`#269`).
+- `AdmissionGate::resize` returns `InvalidState` when the flags of the old shape differ from those of the live order (`#273`).
+- `LinearTierTable::tiers` returns an empty slice when a rate is not a whole number of basis points; `rational_tiers` always returns the exact tiers (`#268`).
+
+### Breaking in C, C++, and Go
+- The C ABI is now `0.2`: the library is `librisk_ffi.so.0.2` (`librisk_ffi.0.2.dylib` on macOS) and the Go package requires it. Programs built for `0.1` must be compiled again.
+- `risk_order_shape_t`, `risk_scope_aggregate_thresholds_t`, and `risk_scope_limits_t` are larger. `risk_new_order_input_t` keeps its size: `reduce_only` and `trigger` use bytes that were padding, so they must be set (`#273`).
+
+### Breaking in saved data
+- With `feature = "serde"`, `LinearTierTable` has a new `rational_tiers` field and is validated when it is read (`#268`). `NewOrderInput`, `OrderShape`, and `ScopeAggregateThresholds`, and therefore `ScopeLimits` and `HierarchicalGate`, have the new fields of `#273`. Self-describing formats such as JSON still read data from 0.7.0; positional binary formats need the data to be written again.
+
 ### Added
 - Exact rational margin rates: `MarginRate`, `Leverage`, `RationalMarginTier` (with `from_max_leverage`), `LinearTierTable::from_rational`, `rational_tiers`, `rate_denominator`, and `MAX_COMMON_RATE_DENOMINATOR`. Rates such as `1/15` and `1/30` are no longer rounded to basis points. Tables built from `LinearMarginTier` give the same results as before (`#268`).
 - `MarginRsOracle::from_tier_table`: evaluates exact fractions without converting them to `Decimal` (`#268`).
@@ -16,11 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LinearTierTable::{im_for_lots_at, margin_for_lots_at, max_leverage_for_lots, highest_max_leverage}`, `IncrementalAccountCache::{set_leverage, leverage, leverages}`, and `InstrumentLeverage` (`#269`).
 - C `risk_leverage_t`, `risk_account_leverage_t`, and `risk_admission_gate_{set,restore,get}_leverage` and `risk_admission_gate_leverages`, with their C++, Go, and Python equivalents (`#269`).
 - `ActionQuota`: a cumulative action quota that grows with traded volume, with a separate ceiling for cancels, a reserve for orders that reduce risk, batches with weights, resynchronization with the usage reported by the venue, and optional recovery with time. Available in Rust, C, C++, Go, and Python. New reject reason `ActionQuotaExceeded` (C code `35`) (`#272`).
-
-### Changed
-- `LinearTierTable::tiers` returns an empty slice when a rate is not a whole number of basis points; `rational_tiers` always returns the exact tiers (`#268`).
-- With `feature = "serde"`, `LinearTierTable` is validated when it is read and has a new `rational_tiers` field. Self-describing formats such as JSON still read data from 0.7.0; positional binary formats need the data to be written again (`#268`).
-- `MarginQuery` has a new `leverages` field. Code that builds one needs `leverages: &[]`; a custom `MarginOracle` must apply these leverages to agree with the gate. A Python oracle receives the `leverages` keyword once an account has chosen one (`#269`).
+- `OpenOrderLimit`: open order limit per scope, with an optional lower threshold for reduce-only and trigger orders and optional slots kept free for them. A replacement keeps its slot and is checked again if it changes between ordinary and protective (`#273`).
+- `OpenOrderSchedule::limit_at`: open order limit from a base, a step of traded volume and a cap; also `risk_open_order_limit_at` in C, `open_order_limit_at` in C++ and `OpenOrderSchedule` in Go and Python (`#273`).
+- `RejectReason::OpenOrderLimitExceeded` (C code `36`) and `RejectReason::ProtectiveOrderLimitExceeded` (C code `37`) (`#273`).
 
 ## [0.7.0] - 2027-01-01
 

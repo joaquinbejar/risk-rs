@@ -191,6 +191,8 @@ proptest! {
             index_price_ticks: last.index_price_ticks,
             tick_size: 1,
             is_cancel: false,
+            reduce_only: false,
+            trigger: false,
         };
         let mut cache = IncrementalAccountCache::new(AccountId(1), SEM, FEES, table).unwrap();
         let (_, _, required) = cache

@@ -30,9 +30,9 @@ pub use incremental::{
 };
 pub use kill_switch::{RISK_MONITOR_MAX_ACTIONS, RiskAction, RiskMonitor, RiskMonitorConfig};
 pub use limits::{
-    BorrowTracker, CompiledScopeRule, EffectiveOrderRule, LuldBreaker, ScopeAggregateThresholds,
-    ScopeLimits, ScopeOrderLedger, ScopeThresholdList, check_account_position_limit,
-    check_price_band_and_freshness, compute_order_notional,
+    BorrowTracker, CompiledScopeRule, EffectiveOrderRule, LuldBreaker, OpenOrderLimit,
+    OpenOrderSchedule, ScopeAggregateThresholds, ScopeLimits, ScopeOrderLedger, ScopeThresholdList,
+    check_account_position_limit, check_price_band_and_freshness, compute_order_notional,
 };
 pub use rate_limit::{
     ACTION_QUOTA_TRACKED_EVENTS, ActionQuota, ActionQuotaConfig, ActionQuotaReport,
