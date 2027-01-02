@@ -5,6 +5,7 @@ mod enums;
 mod error;
 mod ids;
 mod orders;
+mod pool;
 
 pub use enums::{
     FeeTreatment, FillSubsetSemantics, InstrumentKind, KillSwitchActionFilter, KillSwitchMode,
@@ -20,3 +21,4 @@ pub use orders::{
     NewOrderInput, OrderCheckInput, OrderLimits, OrderShape, PositionEntry, ReferenceQuote,
     RiskContext,
 };
+pub use pool::{CollateralPool, PoolId, PoolValuation};

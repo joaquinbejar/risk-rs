@@ -354,9 +354,7 @@ proptest! {
             fee_treatment: FeeTreatment::RestingFeesIncluded,
             positions: &pos,
             resting_orders: &all,
-            candidate: Some(&cand),
-            leverages: &[],
-        }).unwrap();
+            candidate: Some(&cand), ..MarginQuery::default() }).unwrap();
         prop_assert_eq!(req_c, oracle_res.required_with_orders);
         prop_assert_eq!(ok_c, avail_c >= oracle_res.required_with_orders);
     }

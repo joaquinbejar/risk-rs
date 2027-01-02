@@ -114,6 +114,7 @@ fn evaluate(
         resting_orders,
         candidate: None,
         leverages,
+        ..MarginQuery::default()
     })
 }
 

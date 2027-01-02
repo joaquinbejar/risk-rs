@@ -252,6 +252,7 @@ fn mint_token_wraps_generation_without_zero_and_encodes_slot() {
         prev_resize_for_live: None,
         next_resize_for_live: None,
         linked_live_slot: None,
+        unvalued: false,
     });
 
     let (t_max, ng_after_max) = gate.mint_token(0).unwrap();

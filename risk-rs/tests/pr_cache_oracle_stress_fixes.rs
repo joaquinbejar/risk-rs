@@ -519,7 +519,7 @@ mod margin_tests {
                     positions: &[],
                     resting_orders: &rest,
                     candidate: Some(&cand),
-                    leverages: &[],
+                    ..MarginQuery::default()
                 })
                 .unwrap();
             assert_eq!(req_cache, expected_req);
@@ -537,7 +537,7 @@ mod margin_tests {
                 positions: &pos_q5,
                 resting_orders: &rest_s5,
                 candidate: None,
-                leverages: &[],
+                ..MarginQuery::default()
             })
             .unwrap();
         assert_eq!(res_close.initial_margin_positions_only, 50);
@@ -571,7 +571,7 @@ mod margin_tests {
                     positions: &pos_10,
                     resting_orders: &[],
                     candidate: None,
-                    leverages: &[],
+                    ..MarginQuery::default()
                 })
                 .unwrap();
             assert_eq!(r.initial_margin_positions_only, im_table, "cash_dp={dp}");
@@ -600,7 +600,7 @@ mod margin_tests {
                 positions: &b31_pos,
                 resting_orders: &[],
                 candidate: None,
-                leverages: &[],
+                ..MarginQuery::default()
             })
             .unwrap();
         assert_eq!(im_b31, 1);
@@ -635,7 +635,7 @@ mod margin_tests {
                     positions: &huge_pos,
                     resting_orders: &[],
                     candidate: None,
-                    leverages: &[],
+                    ..MarginQuery::default()
                 })
                 .is_err()
         );
@@ -649,7 +649,7 @@ mod margin_tests {
                     positions: &zero_mark_pos,
                     resting_orders: &[],
                     candidate: None,
-                    leverages: &[],
+                    ..MarginQuery::default()
                 })
                 .is_err()
         );

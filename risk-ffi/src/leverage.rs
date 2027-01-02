@@ -92,6 +92,8 @@ pub unsafe extern "C" fn risk_admission_gate_set_leverage(
             collateral_quanta: collateral,
             base_quanta: base,
             positions: &g.scratch_positions,
+            // SAFETY: `account_snapshot` is non-null and valid for reads.
+            pool: PoolId(unsafe { (*account_snapshot).pool_id }),
         };
         if let Err(reason) = g.inner.set_leverage(
             AccountId(account_id),

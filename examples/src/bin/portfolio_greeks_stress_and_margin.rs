@@ -109,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }],
         resting_orders: &[],
         candidate: None,
-        leverages: &[],
+        ..MarginQuery::default()
     })?;
     assert!(mr.initial_margin_positions_only > 0);
 

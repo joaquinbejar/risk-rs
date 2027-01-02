@@ -12,9 +12,11 @@ mod engine;
 mod gate;
 mod gate_eval;
 mod gate_lifecycle;
+mod gate_pools;
 mod leverage;
 mod open_order_class;
 mod pending_ledger;
+mod pools;
 mod slot_table;
 mod tokens;
 

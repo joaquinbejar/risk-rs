@@ -654,6 +654,101 @@ static inline risk_go_reserved_res_t risk_go_admission_gate_account_reserved(
     return res;
 }
 
+static inline risk_status_t risk_go_admission_gate_register_pool(
+    risk_admission_gate_t *gate,
+    risk_collateral_pool_t pool,
+    const risk_linear_tier_t *tiers,
+    size_t tiers_len,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_register_pool(gate, &pool, tiers, tiers_len), err_detail);
+}
+
+static inline risk_status_t risk_go_admission_gate_set_default_pool_asset(
+    risk_admission_gate_t *gate,
+    uint64_t asset_id,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_set_default_pool_asset(gate, asset_id), err_detail);
+}
+
+static inline risk_status_t risk_go_admission_gate_assign_instrument_pool(
+    risk_admission_gate_t *gate,
+    uint64_t instrument_id,
+    uint64_t pool_id,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_assign_instrument_pool(gate, instrument_id, pool_id), err_detail);
+}
+
+static inline risk_status_t risk_go_admission_gate_change_instrument_pool(
+    risk_admission_gate_t *gate,
+    uint64_t instrument_id,
+    uint64_t pool_id,
+    const risk_account_position_t *positions,
+    size_t positions_len,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_change_instrument_pool(gate, instrument_id, pool_id, positions, positions_len), err_detail);
+}
+
+static inline risk_status_t risk_go_admission_gate_set_pool_valuation(
+    risk_admission_gate_t *gate,
+    uint64_t pool_id,
+    risk_u128_t numerator,
+    risk_u128_t denominator,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_set_pool_valuation(gate, pool_id, numerator, denominator), err_detail);
+}
+
+static inline risk_status_t risk_go_admission_gate_clear_pool_valuation(
+    risk_admission_gate_t *gate,
+    uint64_t pool_id,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_clear_pool_valuation(gate, pool_id), err_detail);
+}
+
+typedef struct risk_go_instrument_pool_res_t {
+    risk_status_t status;
+    uint8_t assigned;
+    uint64_t pool_id;
+} risk_go_instrument_pool_res_t;
+
+static inline risk_go_instrument_pool_res_t risk_go_admission_gate_instrument_pool(
+    const risk_admission_gate_t *gate,
+    uint64_t instrument_id,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_instrument_pool_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.status = risk_go_capture_err(
+        risk_admission_gate_instrument_pool(gate, instrument_id, &res.assigned, &res.pool_id),
+        err_detail);
+    return res;
+}
+
+static inline risk_go_reserved_res_t risk_go_admission_gate_pool_reserved(
+    const risk_admission_gate_t *gate,
+    uint64_t account_id,
+    uint64_t pool_id,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_reserved_res_t res;
+    memset(&res, 0, sizeof(res));
+    res.status = risk_go_capture_err(
+        risk_admission_gate_pool_reserved(gate, account_id, pool_id, &res.cash, &res.base),
+        err_detail);
+    return res;
+}
+
 static inline risk_go_u32_res_t risk_go_admission_gate_scope_open_orders(
     const risk_admission_gate_t *gate,
     risk_scope_key_t scope,

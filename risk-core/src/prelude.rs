@@ -31,9 +31,9 @@ pub use crate::traits::{
     UnderlyingCappedFeeModel, ZeroFeeModel,
 };
 pub use crate::types::{
-    AccountId, AssetId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind,
-    KillSwitchActionFilter, KillSwitchMode, NewOrderInput, OptionBuybackPolicy, OrderCheckInput,
-    OrderId, OrderLimits, OrderShape, PositionEntry, PrivilegedOrigin, ReferenceQuote,
-    RejectReason, RiskContext, RiskError, RiskVerdict, ScopeKey, SellFeeBound, Side, StrategyId,
-    StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId,
+    AccountId, AssetId, CollateralPool, FeeTreatment, FillSubsetSemantics, InstrumentId,
+    InstrumentKind, KillSwitchActionFilter, KillSwitchMode, NewOrderInput, OptionBuybackPolicy,
+    OrderCheckInput, OrderId, OrderLimits, OrderShape, PoolId, PoolValuation, PositionEntry,
+    PrivilegedOrigin, ReferenceQuote, RejectReason, RiskContext, RiskError, RiskVerdict, ScopeKey,
+    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingId, VenueId,
 };

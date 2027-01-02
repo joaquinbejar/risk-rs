@@ -589,7 +589,7 @@ mod margin_tests {
                     positions: &p,
                     resting_orders: &[],
                     candidate: None,
-                    leverages: &[],
+                    ..MarginQuery::default()
                 })
                 .unwrap();
             assert_eq!(
@@ -685,7 +685,7 @@ mod margin_tests {
                     positions: &p,
                     resting_orders: &[cand_rest],
                     candidate: Some(&cand),
-                    leverages: &[],
+                    ..MarginQuery::default()
                 })
                 .unwrap();
             assert_eq!(req_cache, res_o.required_with_orders, "den={den}");

@@ -177,6 +177,20 @@ pub(crate) struct SnapshotAccountView<'a> {
     pub(crate) collateral_quanta: i128,
     pub(crate) base_quanta: i128,
     pub(crate) positions: &'a [PositionEntry],
+    pub(crate) pool: PoolId,
+}
+
+impl SnapshotAccountView<'_> {
+    /// The snapshot carries one pool: figures of any other are an error.
+    fn for_pool<T>(&self, pool: PoolId, value: T) -> Result<T, RiskError> {
+        if pool == self.pool {
+            Ok(value)
+        } else {
+            Err(RiskError::InvalidInput(
+                "account snapshot is for another collateral pool",
+            ))
+        }
+    }
 }
 
 impl AccountExposureView for SnapshotAccountView<'_> {
@@ -218,6 +232,22 @@ impl AccountExposureView for SnapshotAccountView<'_> {
 
     fn open_positions(&self, _account: AccountId) -> Result<&[PositionEntry], RiskError> {
         Ok(self.positions)
+    }
+
+    fn pool_cash_quanta(&self, _account: AccountId, pool: PoolId) -> Result<i128, RiskError> {
+        self.for_pool(pool, self.cash_quanta)
+    }
+
+    fn pool_collateral_quanta(&self, _account: AccountId, pool: PoolId) -> Result<i128, RiskError> {
+        self.for_pool(pool, self.collateral_quanta)
+    }
+
+    fn pool_open_positions(
+        &self,
+        _account: AccountId,
+        pool: PoolId,
+    ) -> Result<&[PositionEntry], RiskError> {
+        self.for_pool(pool, self.positions)
     }
 }
 
@@ -368,6 +398,21 @@ fn decode_gate_config(
         logical_gate_id,
     };
     Ok((core_cfg, cfg.pending_holds_capacity))
+}
+
+pub(crate) fn decode_tier_table(
+    tiers: &[risk_linear_tier_t],
+    cash_quantum: u128,
+) -> Result<LinearTierTable, risk_status_t> {
+    let tiers = tiers
+        .iter()
+        .map(|t| LinearMarginTier {
+            floor_notional: t.floor_notional.to_u128(),
+            im_bps: t.im_bps,
+            mm_bps: t.mm_bps,
+        })
+        .collect();
+    LinearTierTable::new(tiers, cash_quantum).map_err(|e| record_risk_error(&e))
 }
 
 fn encode_replay_token(tok: ReplayToken) -> risk_replay_token_t {
@@ -881,6 +926,8 @@ pub unsafe extern "C" fn risk_admission_gate_reserve(
         // SAFETY: `account_snapshot` is non-null and its `positions` slice is valid.
         let (cash, collateral, base, pos_ver) =
             unsafe { decode_account_snapshot_into(&*account_snapshot, &mut g.scratch_positions)? };
+        // SAFETY: `account_snapshot` is non-null and valid for reads.
+        let pool = PoolId(unsafe { (*account_snapshot).pool_id });
         // SAFETY: `scope_exposures` is valid for `scope_exposures_len` elements.
         unsafe {
             decode_scope_exposures_into(
@@ -899,6 +946,7 @@ pub unsafe extern "C" fn risk_admission_gate_reserve(
             collateral_quanta: collateral,
             base_quanta: base,
             positions: &g.scratch_positions,
+            pool,
         };
         let scope_view = SnapshotScopeView {
             entries: &g.scratch_scopes,
@@ -1005,6 +1053,8 @@ pub unsafe extern "C" fn risk_admission_gate_resize(
         // SAFETY: `account_snapshot` is non-null and its `positions` slice is valid.
         let (cash, collateral, base, pos_ver) =
             unsafe { decode_account_snapshot_into(&*account_snapshot, &mut g.scratch_positions)? };
+        // SAFETY: `account_snapshot` is non-null and valid for reads.
+        let pool = PoolId(unsafe { (*account_snapshot).pool_id });
         // SAFETY: `scope_exposures` is valid for `scope_exposures_len` elements.
         unsafe {
             decode_scope_exposures_into(
@@ -1023,6 +1073,7 @@ pub unsafe extern "C" fn risk_admission_gate_resize(
             collateral_quanta: collateral,
             base_quanta: base,
             positions: &g.scratch_positions,
+            pool,
         };
         let scope_view = SnapshotScopeView {
             entries: &g.scratch_scopes,
@@ -1420,6 +1471,8 @@ pub unsafe extern "C" fn risk_admission_gate_evaluate_privileged(
         // SAFETY: `account_snapshot` is non-null and its `positions` slice is valid.
         let (cash, collateral, base, _) =
             unsafe { decode_account_snapshot_into(&*account_snapshot, &mut g.scratch_positions)? };
+        // SAFETY: `account_snapshot` is non-null and valid for reads.
+        let pool = PoolId(unsafe { (*account_snapshot).pool_id });
 
         if cap_ref.gate_id != g.inner.gate_id() {
             return Err(RISK_STATUS_PRIVILEGED_CAP_INVALID);
@@ -1433,6 +1486,7 @@ pub unsafe extern "C" fn risk_admission_gate_evaluate_privileged(
             collateral_quanta: collateral,
             base_quanta: base,
             positions: &g.scratch_positions,
+            pool,
         };
 
         match g.inner.evaluate_privileged(

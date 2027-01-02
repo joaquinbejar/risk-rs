@@ -204,6 +204,12 @@ pub enum RejectReason {
     InstrumentRestricted,
     /// Chosen leverage exceeds the maximum of the tier that the resulting notional falls in.
     LeverageAboveMaximum,
+    /// Collateral pools are in use and the instrument has none assigned.
+    InstrumentPoolUnassigned,
+    /// A monetary limit would add pools with different units and the host gave no valuation.
+    PoolValuationMissing,
+    /// The host view returned, for a pool, a position of an instrument of another pool.
+    CollateralPoolMismatch,
     /// Cumulative action quota left for this class of action is not enough.
     ActionQuotaExceeded,
     /// Open order count has reached the volume dependent `OpenOrderLimit`, less any slots

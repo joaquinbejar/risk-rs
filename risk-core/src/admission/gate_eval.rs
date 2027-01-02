@@ -7,6 +7,7 @@ use super::config::{
 use super::gate::AdmissionGate;
 use super::open_order_class::check_reclassified_order;
 use super::pending_ledger::PendingScopeLedger;
+use super::pools::ScopeOrder;
 use super::slot_table::mix_u64;
 use super::tokens::AdmissionHold;
 use crate::gate::is_per_instrument_reducing;
@@ -51,7 +52,7 @@ impl AdmissionGate {
             lot_size,
             contract_num,
             contract_den,
-            self.config.cash_quantum,
+            self.pools.cash_quantum(self.pools.effective(instrument)),
         )
         .map_err(|_| RejectReason::ArithmeticOverflow)?;
         let qty_i128 = i128::from(qty_lots);
@@ -402,6 +403,7 @@ impl AdmissionGate {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compute_line_req_from_parts(
         &self,
+        pool_idx: usize,
         kind: InstrumentKind,
         q_lots: i64,
         mark_price_ticks: u128,
@@ -421,6 +423,7 @@ impl AdmissionGate {
             return Ok(0);
         }
         let q = i128::from(q_lots);
+        let tier_table = self.pools.tiers(pool_idx);
         match self.config.fill_subset_semantics {
             FillSubsetSemantics::WorstCaseFillSubset => {
                 if q_lots == 0 && buys == 0 && sells == 0 && frag_loss == 0 && raw_loss_pos == 0 {
@@ -430,7 +433,7 @@ impl AdmissionGate {
                     let qb = q
                         .checked_add(i128::from(buys))
                         .ok_or(RejectReason::ArithmeticOverflow)?;
-                    self.tier_table
+                    tier_table
                         .im_for_lots_at(
                             leverage,
                             qb,
@@ -444,7 +447,7 @@ impl AdmissionGate {
                     let qs = q
                         .checked_sub(i128::from(sells))
                         .ok_or(RejectReason::ArithmeticOverflow)?;
-                    self.tier_table
+                    tier_table
                         .im_for_lots_at(
                             leverage,
                             qs,
@@ -458,7 +461,7 @@ impl AdmissionGate {
                     let im_q = if q_lots == 0 {
                         0
                     } else {
-                        self.tier_table
+                        tier_table
                             .im_for_lots_at(
                                 leverage,
                                 q,
@@ -475,7 +478,7 @@ impl AdmissionGate {
                         let qb = q
                             .checked_add(i128::from(buys))
                             .ok_or(RejectReason::ArithmeticOverflow)?;
-                        self.tier_table
+                        tier_table
                             .im_for_lots_at(
                                 leverage,
                                 qb,
@@ -492,7 +495,7 @@ impl AdmissionGate {
                         let qs = q
                             .checked_sub(i128::from(sells))
                             .ok_or(RejectReason::ArithmeticOverflow)?;
-                        self.tier_table
+                        tier_table
                             .im_for_lots_at(
                                 leverage,
                                 qs,
@@ -515,13 +518,12 @@ impl AdmissionGate {
                     .ok_or(RejectReason::ArithmeticOverflow)
             }
             FillSubsetSemantics::AllOrdersFilled => {
-                let cq = self.config.cash_quantum;
+                let cq = self.pools.cash_quantum(pool_idx);
                 let net_lots = q
                     .checked_add(i128::from(buys))
                     .and_then(|v| v.checked_sub(i128::from(sells)))
                     .ok_or(RejectReason::ArithmeticOverflow)?;
-                let im_net = self
-                    .tier_table
+                let im_net = tier_table
                     .im_for_lots_at(
                         leverage,
                         net_lots,
@@ -592,6 +594,7 @@ impl AdmissionGate {
             .checked_add(line.pending_cash_sell)
             .ok_or(RejectReason::ArithmeticOverflow)?;
         self.compute_line_req_from_parts(
+            self.accounts[line.acct_slot].pool_idx,
             line.kind,
             line.pos_lots,
             line.mark_price_ticks,
@@ -1354,7 +1357,10 @@ impl AdmissionGate {
             return Err(RejectReason::InvalidState);
         }
 
-        let existing_acct_slot = self.get_account_slot(ctx.account);
+        let pool_idx = self.pools.resolve(order.instrument_id)?;
+        let pool = self.pools.entries[pool_idx].pool;
+        let cash_quantum = pool.cash_quantum;
+        let existing_acct_slot = self.get_account_slot(ctx.account, pool_idx);
         let can_skip_positions_read = oracle.is_none()
             && positions_version.is_some_and(|ver| {
                 existing_acct_slot
@@ -1367,15 +1373,18 @@ impl AdmissionGate {
         } else {
             Some(
                 account_exposure
-                    .open_positions(ctx.account)
+                    .pool_open_positions(ctx.account, pool.id)
                     .map_err(|_| RejectReason::InvalidState)?,
             )
         };
+        if let Some(positions) = positions_opt {
+            self.check_positions_pool(positions, pool_idx)?;
+        }
         let collateral = account_exposure
-            .collateral_quanta(ctx.account)
+            .pool_collateral_quanta(ctx.account, pool.id)
             .map_err(|_| RejectReason::InvalidState)?;
         let cash = account_exposure
-            .cash_quanta(ctx.account)
+            .pool_cash_quanta(ctx.account, pool.id)
             .map_err(|_| RejectReason::InvalidState)?;
         let cur_pos = account_exposure
             .position_lots(ctx.account, order.instrument_id)
@@ -1388,7 +1397,7 @@ impl AdmissionGate {
         );
         let acct_slot = match existing_acct_slot {
             Some(s) => s,
-            None => self.get_or_create_account_slot(ctx.account),
+            None => self.get_or_create_account_slot(ctx.account, pool_idx),
         };
 
         let old_slot_opt = if let Some(old_id) = replaces_order {
@@ -1474,10 +1483,24 @@ impl AdmissionGate {
             }
         };
 
+        // Scope limits see the notional in the unit of the default pool.
+        let scope_terms = self.pools.scope_order(pool_idx, order)?;
+        let unvalued = matches!(scope_terms, ScopeOrder::Unvalued);
+        let scope_order = match &scope_terms {
+            ScopeOrder::Converted(converted) => converted,
+            ScopeOrder::Native | ScopeOrder::Unvalued => order,
+        };
+
         if !is_privileged
             && !rule_is_noop
             && let (Some(scope_view), Some(body_idx)) = (scope_exposure, body_idx_opt)
         {
+            // A halted or restricted scope keeps its own reason.
+            if rule_kill_switch != KillSwitchMode::Halted
+                && !self.rule_cache_bodies[body_idx].scalar.restricted
+            {
+                self.check_scope_valuations(body_idx, unvalued, old_slot_opt)?;
+            }
             let replaced_info = old_slot_opt.map(|s| {
                 let o = &self.live_orders[s];
                 (o.order.side, o.remaining_lots, o.remaining_notional)
@@ -1485,7 +1508,7 @@ impl AdmissionGate {
             let verdict = self.hierarchy.evaluate_compiled_with_replaced(
                 ctx,
                 &self.rule_cache_bodies[body_idx],
-                order,
+                scope_order,
                 i128::from(cur_pos),
                 resting_reducing,
                 scope_view,
@@ -1505,7 +1528,7 @@ impl AdmissionGate {
                     &self.live_orders,
                     &self.rule_cache_bodies[body_idx],
                     ctx,
-                    order,
+                    scope_order,
                     scope_view,
                     quote,
                     old_slot_opt,
@@ -1548,7 +1571,7 @@ impl AdmissionGate {
             order.lot_size,
             order.contract_num,
             order.contract_den,
-            self.config.cash_quantum,
+            cash_quantum,
             self.config.fee_treatment,
             fee_model,
         )?;
@@ -1564,7 +1587,7 @@ impl AdmissionGate {
                 match (order.side, sell_fee_bound) {
                     (Side::Buy, _) | (Side::Sell, SellFeeBound::NonIncreasing) => fee_ind,
                     (Side::Sell, SellFeeBound::BoundedByNotionalDelta) => {
-                        let cq = i128::try_from(self.config.cash_quantum)
+                        let cq = i128::try_from(cash_quantum)
                             .map_err(|_| RejectReason::ArithmeticOverflow)?;
                         fee_ind
                             .checked_add(cq)
@@ -1576,7 +1599,11 @@ impl AdmissionGate {
             FeeTreatment::Adr0014 => 0,
         };
 
-        let order_notional = compute_order_notional_with_ref(order, quote)?;
+        let order_notional = if unvalued {
+            0
+        } else {
+            compute_order_notional_with_ref(scope_order, quote)?
+        };
 
         if !is_privileged && !is_reducing_inst {
             self.check_max_leverage(
@@ -1607,13 +1634,8 @@ impl AdmissionGate {
                     .and_then(|v| v.checked_mul(order.lot_size))
                     .and_then(|v| v.checked_mul(order.contract_num))
                     .ok_or(RejectReason::ArithmeticOverflow)?;
-                let premium = quantize_fee_quanta(
-                    prem_raw,
-                    order.contract_den,
-                    self.config.cash_quantum,
-                    true,
-                )
-                .map_err(|_| RejectReason::ArithmeticOverflow)?;
+                let premium = quantize_fee_quanta(prem_raw, order.contract_den, cash_quantum, true)
+                    .map_err(|_| RejectReason::ArithmeticOverflow)?;
                 let cash_needed = premium
                     .checked_add(cand_fee_term)
                     .ok_or(RejectReason::ArithmeticOverflow)?;
@@ -1667,6 +1689,7 @@ impl AdmissionGate {
                         resting_orders: &self.resting_scratch,
                         candidate: None,
                         leverages: self.leverages.of_account(acct_slot),
+                        pool,
                     };
                     let res = oracle_impl
                         .evaluate_margin(&query)
@@ -1803,6 +1826,7 @@ impl AdmissionGate {
                     resting_orders: &self.resting_scratch,
                     candidate: Some(order),
                     leverages: self.leverages.of_account(acct_slot),
+                    pool,
                 };
                 let res_after = oracle_impl
                     .evaluate_margin(&query_after)
@@ -1823,6 +1847,7 @@ impl AdmissionGate {
                             resting_orders: &self.resting_scratch,
                             candidate: None,
                             leverages: self.leverages.of_account(acct_slot),
+                            pool,
                         };
                         let res_before = oracle_impl
                             .evaluate_margin(&query_before)
@@ -1933,7 +1958,7 @@ impl AdmissionGate {
             && self.config.fill_subset_semantics == FillSubsetSemantics::AllOrdersFilled
         {
             order_cash_signed_cq(
-                self.config.cash_quantum,
+                cash_quantum,
                 order.side,
                 order.qty_lots,
                 order.limit_price_ticks,
@@ -2367,7 +2392,9 @@ impl AdmissionGate {
             prev_resize_for_live: None,
             next_resize_for_live: old_rhead,
             linked_live_slot: old_slot_opt,
+            unvalued,
         };
+        self.pools.may_hold_unvalued |= unvalued;
         let pslot = self.alloc_pending_slot(pending);
         debug_assert_eq!(pslot, next_pslot);
         if let Some(prev_ph) = old_phead {
@@ -2420,12 +2447,15 @@ impl AdmissionGate {
             buyback_reserved_cash: cand_buyback_res,
             is_resize: replaces_order.is_some(),
             replaces_order,
+            pool: pool.id,
+            unvalued,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compute_strict_cash_buyback_res(
         &self,
+        cash_quantum: u128,
         qty_lots: u64,
         initial_qty_lots: u64,
         limit_price_ticks: u128,
@@ -2443,7 +2473,7 @@ impl AdmissionGate {
             .and_then(|v| v.checked_mul(lot_size))
             .and_then(|v| v.checked_mul(contract_num))
             .ok_or(RejectReason::ArithmeticOverflow)?;
-        let premium = quantize_fee_quanta(prem_raw, contract_den, self.config.cash_quantum, true)
+        let premium = quantize_fee_quanta(prem_raw, contract_den, cash_quantum, true)
             .map_err(|_| RejectReason::ArithmeticOverflow)?;
         let fee_res = match self.config.fee_treatment {
             FeeTreatment::RestingFeesIncluded => i128::from(qty_lots)
@@ -2631,7 +2661,7 @@ impl AdmissionGate {
 
         if self.config.fill_subset_semantics == FillSubsetSemantics::AllOrdersFilled {
             let cm = order_cash_signed_cq(
-                self.config.cash_quantum,
+                self.pools.cash_quantum(self.accounts[acct_slot].pool_idx),
                 cand.side,
                 cand.qty_lots,
                 cand.limit_price_ticks,
@@ -2654,6 +2684,7 @@ impl AdmissionGate {
         }
 
         let new_line_req = self.compute_line_req_from_parts(
+            self.accounts[acct_slot].pool_idx,
             cand.kind,
             q_lots,
             cand.mark_price_ticks,

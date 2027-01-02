@@ -294,6 +294,12 @@ pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
 /// `RejectReason::LeverageAboveMaximum`.
 pub const RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM: risk_reject_reason_t = 27;
+/// `RejectReason::InstrumentPoolUnassigned`.
+pub const RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED: risk_reject_reason_t = 29;
+/// `RejectReason::PoolValuationMissing`.
+pub const RISK_REJECT_POOL_VALUATION_MISSING: risk_reject_reason_t = 30;
+/// `RejectReason::CollateralPoolMismatch`.
+pub const RISK_REJECT_COLLATERAL_POOL_MISMATCH: risk_reject_reason_t = 31;
 /// `RejectReason::ActionQuotaExceeded`.
 pub const RISK_REJECT_ACTION_QUOTA_EXCEEDED: risk_reject_reason_t = 35;
 /// `RejectReason::OpenOrderLimitExceeded`.
@@ -645,6 +651,36 @@ pub struct risk_account_snapshot_t {
     pub positions: *const risk_position_entry_t,
     /// Number of elements in `positions`.
     pub positions_len: usize,
+    /// Collateral pool of these figures and positions (`0` is the default pool). An order on an
+    /// instrument of another pool is rejected.
+    pub pool_id: u64,
+}
+
+/// Collateral pool registered with `risk_admission_gate_register_pool`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_collateral_pool_t {
+    /// Caller-populated `sizeof(risk_collateral_pool_t)`.
+    pub struct_size: u32,
+    /// Explicit zero padding.
+    pub _pad: u32,
+    /// Pool identifier (not `0`, the default pool).
+    pub pool_id: u64,
+    /// Collateral asset of the pool.
+    pub asset_id: u64,
+    /// Cash quantum of the pool (`>= 1`).
+    pub cash_quantum: risk_u128_t,
+}
+
+/// Fixed-layout array element: position of one account on the instrument of
+/// `risk_admission_gate_change_instrument_pool`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_account_position_t {
+    /// Account identifier.
+    pub account_id: u64,
+    /// Signed position in lots.
+    pub position_lots: i64,
 }
 
 /// Fixed-layout array element representing one progressive linear margin tier.
@@ -1342,6 +1378,9 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
         RejectReason::LeverageAboveMaximum => RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM,
+        RejectReason::InstrumentPoolUnassigned => RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED,
+        RejectReason::PoolValuationMissing => RISK_REJECT_POOL_VALUATION_MISSING,
+        RejectReason::CollateralPoolMismatch => RISK_REJECT_COLLATERAL_POOL_MISMATCH,
         RejectReason::ActionQuotaExceeded => RISK_REJECT_ACTION_QUOTA_EXCEEDED,
         RejectReason::OpenOrderLimitExceeded => RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED,
         RejectReason::ProtectiveOrderLimitExceeded => RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED,
@@ -1415,6 +1454,9 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
         RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM => b"LEVERAGE_ABOVE_MAXIMUM\0",
+        RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED => b"INSTRUMENT_POOL_UNASSIGNED\0",
+        RISK_REJECT_POOL_VALUATION_MISSING => b"POOL_VALUATION_MISSING\0",
+        RISK_REJECT_COLLATERAL_POOL_MISMATCH => b"COLLATERAL_POOL_MISMATCH\0",
         RISK_REJECT_ACTION_QUOTA_EXCEEDED => b"ACTION_QUOTA_EXCEEDED\0",
         RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED => b"OPEN_ORDER_LIMIT_EXCEEDED\0",
         RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED => b"PROTECTIVE_ORDER_LIMIT_EXCEEDED\0",

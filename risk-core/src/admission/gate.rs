@@ -10,6 +10,7 @@ use super::config::{
 use super::engine::AdmissionEngine;
 use super::leverage::LeverageBook;
 use super::pending_ledger::PendingScopeLedger;
+use super::pools::{DEFAULT_POOL_IDX, PoolRegistry};
 use super::slot_table::{DENSE_LIMIT, NEXT_GATE_ID, SlotHashTable};
 use super::tokens::{AdmissionHold, PrivilegedCap};
 use crate::gate::HierarchicalGate;
@@ -23,8 +24,8 @@ use crate::traits::{
 };
 use crate::types::{
     AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, NewOrderInput,
-    OrderId, OrderShape, PrivilegedOrigin, ReferenceQuote, RejectReason, RiskContext, RiskError,
-    ScopeKey, SellFeeBound, Side, TimestampNs,
+    OrderId, OrderShape, PoolId, PrivilegedOrigin, ReferenceQuote, RejectReason, RiskContext,
+    RiskError, ScopeKey, SellFeeBound, Side, TimestampNs,
 };
 
 /// Production transactional admission gate enforcing **I3**, **I4**, **I6**, **I7**, and **I10**.
@@ -47,13 +48,14 @@ use crate::types::{
 pub struct AdmissionGate {
     pub(super) gate_id: u64,
     pub(super) config: AdmissionGateConfig,
-    pub(super) tier_table: LinearTierTable,
+    pub(super) pools: PoolRegistry,
     pub(super) hierarchy: HierarchicalGate,
     pub(super) scope_orders: ScopeOrderLedger,
     pub(super) pending_scope_ledger: PendingScopeLedger,
     pub(super) accounts: Vec<AccountAdmissionState>,
-    pub(super) account_map: SlotHashTable<u64>,
-    pub(super) last_acct: Option<(AccountId, usize)>,
+    /// `(account, pool index)` to its slot in `accounts`.
+    pub(super) account_map: SlotHashTable<(u64, u64)>,
+    pub(super) last_acct: Option<(AccountId, usize, usize)>,
     pub(super) live_orders: Vec<LiveOrder>,
     pub(super) free_slots: Vec<usize>,
     pub(super) dense_order_slots: Vec<Option<usize>>,
@@ -95,7 +97,7 @@ impl Clone for AdmissionGate {
         let mut cloned = Self {
             gate_id,
             config: self.config,
-            tier_table: self.tier_table.clone(),
+            pools: self.pools.clone(),
             hierarchy,
             scope_orders: self.scope_orders.clone(),
             pending_scope_ledger: PendingScopeLedger::with_capacity(
@@ -220,7 +222,7 @@ impl AdmissionGate {
         let gate = Self {
             gate_id,
             config,
-            tier_table,
+            pools: PoolRegistry::new(config.cash_quantum, tier_table),
             hierarchy,
             scope_orders: ScopeOrderLedger::with_capacity(
                 cap_lines.max(cap_accts),
@@ -377,24 +379,24 @@ impl AdmissionGate {
     }
 
     #[inline]
-    pub(super) fn get_account_slot(&self, account: AccountId) -> Option<usize> {
-        if let Some((cached_id, slot)) = self.last_acct
+    pub(super) fn get_account_slot(&self, account: AccountId, pool_idx: usize) -> Option<usize> {
+        if let Some((cached_id, cached_pool, slot)) = self.last_acct
             && cached_id == account
+            && cached_pool == pool_idx
         {
             return Some(slot);
         }
-        self.account_map.get(account.0)
+        self.account_map.get((account.0, pool_idx as u64))
     }
 
     #[inline]
-    pub(super) fn get_or_create_account_slot(&mut self, account: AccountId) -> usize {
-        if let Some((cached_id, slot)) = self.last_acct
-            && cached_id == account
-        {
-            return slot;
-        }
-        if let Some(slot) = self.account_map.get(account.0) {
-            self.last_acct = Some((account, slot));
+    pub(super) fn get_or_create_account_slot(
+        &mut self,
+        account: AccountId,
+        pool_idx: usize,
+    ) -> usize {
+        if let Some(slot) = self.get_account_slot(account, pool_idx) {
+            self.last_acct = Some((account, pool_idx, slot));
             return slot;
         }
         let slot = self.accounts.len();
@@ -402,10 +404,11 @@ impl AdmissionGate {
             account,
             cached_total_valid: true,
             active: true,
+            pool_idx,
             ..AccountAdmissionState::default()
         });
-        self.account_map.insert(account.0, slot);
-        self.last_acct = Some((account, slot));
+        self.account_map.insert((account.0, pool_idx as u64), slot);
+        self.last_acct = Some((account, pool_idx, slot));
         slot
     }
 
@@ -749,7 +752,8 @@ impl AdmissionGate {
     /// Pre-registers `(account, instrument)` line state and mark watcher entry so subsequent
     /// operations on that `(account, instrument)` perform zero heap allocations (**I10**, #53).
     pub fn pre_register_account_line(&mut self, account: AccountId, instrument: InstrumentId) {
-        let acct_slot = self.get_or_create_account_slot(account);
+        let pool_idx = self.pools.effective(instrument);
+        let acct_slot = self.get_or_create_account_slot(account, pool_idx);
         let _ = self.get_or_create_mark_entry_mut(instrument);
         let line_slot = self.get_or_create_line_slot(
             acct_slot,
@@ -769,8 +773,8 @@ impl AdmissionGate {
     /// committed `ScopeOrderLedger`, and `PendingScopeLedger` so subsequent cycles across
     /// sparse instruments perform zero heap allocations (**I10**, #53).
     pub fn pre_register_instruments(&mut self, account: AccountId, instruments: &[InstrumentId]) {
-        let acct_slot = self.get_or_create_account_slot(account);
         if instruments.is_empty() {
+            let _ = self.get_or_create_account_slot(account, DEFAULT_POOL_IDX);
             self.scope_orders.register_scope(ScopeKey::Global);
             self.scope_orders.register_scope(ScopeKey::Account(account));
             self.pending_scope_ledger.register_scope(ScopeKey::Global);
@@ -797,6 +801,8 @@ impl AdmissionGate {
             .register_scope(ScopeKey::Account(account));
 
         for &inst in instruments {
+            let pool_idx = self.pools.effective(inst);
+            let acct_slot = self.get_or_create_account_slot(account, pool_idx);
             let _ = self.get_or_create_mark_entry_mut(inst);
             let line_slot = self.get_or_create_line_slot(
                 acct_slot,
@@ -827,7 +833,6 @@ impl AdmissionGate {
 
     /// Pre-registers `(account, scope_chain)` entries so hot-path checks/commits do `0` allocs.
     pub fn pre_register(&mut self, account: AccountId, scope_chain: &[ScopeKey; 6]) {
-        let _ = self.get_or_create_account_slot(account);
         let mut inst_opt = None;
         for &s in scope_chain {
             if let ScopeKey::Instrument(inst) = s {
@@ -838,6 +843,7 @@ impl AdmissionGate {
             self.register_scope_chain(scope_chain, inst);
             self.pre_register_account_line(account, inst);
         } else {
+            let _ = self.get_or_create_account_slot(account, DEFAULT_POOL_IDX);
             for &s in scope_chain {
                 self.register_scope(s);
             }
@@ -1005,15 +1011,12 @@ impl AdmissionGate {
 
     /// Returns total currently reserved `(cash_quanta, base_quanta)` for `account`
     /// across both committed resting orders and unsettled pending holds.
+    ///
+    /// Covers the default pool only: pools are never added here. Use
+    /// [`AdmissionGate::pool_reserved`] for the others.
     #[must_use]
     pub fn account_reserved(&self, account: AccountId) -> (i128, u128) {
-        self.get_account_slot(account).map_or((0, 0), |slot| {
-            let r = &self.accounts[slot];
-            (
-                r.reserved_cash.saturating_add(r.pending_reserved_cash),
-                r.reserved_base.saturating_add(r.pending_reserved_base),
-            )
-        })
+        self.pool_reserved(account, PoolId::DEFAULT)
     }
 
     /// Returns cumulative booked cash+fees on resting order `order_id` (for testing **I4**).
@@ -1050,7 +1053,8 @@ impl AdmissionGate {
             order.lot_size,
             order.contract_num,
             order.contract_den,
-            self.config.cash_quantum,
+            self.pools
+                .cash_quantum(self.pools.effective(order.instrument_id)),
             self.config.fee_treatment,
             fee_model,
         )?;
@@ -1293,7 +1297,8 @@ impl AdmissionEngine for AdmissionGate {
             && self.config.fill_subset_semantics == FillSubsetSemantics::AllOrdersFilled
         {
             order_cash_signed_cq(
-                self.config.cash_quantum,
+                self.pools
+                    .cash_quantum(self.accounts[hold.acct_slot].pool_idx),
                 hold.order.side,
                 hold.order.qty_lots,
                 hold.order.limit_price_ticks,
@@ -1434,6 +1439,7 @@ impl AdmissionEngine for AdmissionGate {
                             active: true,
                             prev_in_line,
                             next_in_line,
+                            unvalued: hold.unvalued,
                         };
                         self.apply_live_order_to_line_slot(
                             prev_acct_slot,
@@ -1537,6 +1543,7 @@ impl AdmissionEngine for AdmissionGate {
             active: true,
             prev_in_line: None,
             next_in_line: old_head,
+            unvalued: hold.unvalued,
         };
         let slot = self.alloc_order_slot(entry);
         if let Some(prev_head) = old_head {
@@ -1687,6 +1694,7 @@ impl AdmissionEngine for AdmissionGate {
             )
         };
 
+        let cash_quantum = self.pools.cash_quantum(self.accounts[acct_slot].pool_idx);
         let new_remaining = remaining_lots - filled;
         let new_remaining_notional =
             scale_order_notional(initial_order_notional, new_remaining, initial_qty_lots);
@@ -1726,7 +1734,7 @@ impl AdmissionEngine for AdmissionGate {
             let cash_net =
                 if self.config.fill_subset_semantics == FillSubsetSemantics::AllOrdersFilled {
                     order_cash_signed_cq(
-                        self.config.cash_quantum,
+                        cash_quantum,
                         side,
                         new_remaining,
                         limit_price_ticks,
@@ -1745,6 +1753,7 @@ impl AdmissionEngine for AdmissionGate {
             0
         } else {
             self.compute_strict_cash_buyback_res(
+                cash_quantum,
                 new_remaining,
                 initial_qty_lots,
                 limit_price_ticks,
@@ -1864,7 +1873,7 @@ impl AdmissionEngine for AdmissionGate {
                         == FillSubsetSemantics::AllOrdersFilled
                     {
                         order_cash_signed_cq(
-                            self.config.cash_quantum,
+                            cash_quantum,
                             ph.side,
                             ph.qty_lots,
                             ph.limit_price_ticks,
@@ -1893,7 +1902,7 @@ impl AdmissionEngine for AdmissionGate {
                                 lot_size,
                                 contract_num,
                                 contract_den,
-                                self.config.cash_quantum,
+                                cash_quantum,
                             )
                             .map_or(d_lot, |(dl, _)| dl);
                             let raw_at_ph = i128::from(new_remaining).saturating_mul(d_lot_at_ph);

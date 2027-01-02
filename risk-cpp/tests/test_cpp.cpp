@@ -150,6 +150,46 @@ int main() {
     assert(gate.restore_leverage(7, 1, nullptr).is_ok());
     assert(gate.leverages(nullptr, 0).value() == 0);
 
+    // Collateral pools
+    auto alt = risk::make_sized<risk_collateral_pool_t>();
+    alt.pool_id = 7;
+    alt.asset_id = 9;
+    alt.cash_quantum = risk::U128::from_u64(1).raw();
+    risk_linear_tier_t alt_tier{};
+    alt_tier.im_bps = 1000;
+    alt_tier.mm_bps = 500;
+    assert(gate.register_pool(alt, &alt_tier, 1).is_ok());
+    assert(!gate.register_pool(alt, &alt_tier, 1).is_ok());
+    auto unassigned = gate.reserve(ctx, order, snap, nullptr, 0, fee, nullptr, 100);
+    assert(unassigned.has_value() && unassigned.value().approved == 0);
+    assert(unassigned.value().reject_reason == RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED);
+    assert(gate.assign_instrument_pool(1, 0).is_ok());
+    const risk_account_position_t flat{ctx.account_id, 0};
+    assert(!gate.change_instrument_pool(1, 7, nullptr, 0).is_ok());
+    assert(gate.change_instrument_pool(1, 7, &flat, 1).is_ok());
+    auto inst_pool = gate.instrument_pool(1);
+    assert(inst_pool.has_value() && inst_pool.value().first && inst_pool.value().second == 7);
+    assert(gate.set_pool_valuation(7, risk::U128::from_u64(3), risk::U128::from_u64(2)).is_ok());
+    assert(gate.clear_pool_valuation(7).is_ok());
+    assert(!gate.set_default_pool_asset(9).is_ok() || gate.set_default_pool_asset(0).is_ok());
+    snap.pool_id = 7;
+    order.limit_price_ticks = risk::U128::from_u64(1100).raw();
+    auto alt_hold = gate.reserve(ctx, order, snap, nullptr, 0, fee, nullptr, 100);
+    assert(alt_hold.has_value() && alt_hold.value().approved == 1);
+    auto alt_reserved = gate.pool_reserved(ctx.account_id, 7);
+    assert(alt_reserved.has_value());
+    assert(alt_reserved.value().first.lo == alt_hold.value().reserved_cash.lo);
+    assert(alt_reserved.value().first.lo != 0);
+    assert(gate.rollback(alt_hold.value().hold_token).is_ok());
+    // The leverage of an instrument needs the snapshot of its pool.
+    auto main_snap = snap;
+    main_snap.pool_id = 0;
+    const auto other_pool = gate.set_leverage(ctx.account_id, 1, &chosen, main_snap, fee);
+    assert(other_pool.has_value() && other_pool.value().approved == 0);
+    assert(other_pool.value().reject_reason == RISK_REJECT_INVALID_STATE);
+    const auto own_pool = gate.set_leverage(ctx.account_id, 1, &chosen, snap, fee);
+    assert(own_pool.has_value() && own_pool.value().approved == 1);
+
     // Error Result path & typed error detail
     auto missing_st = gate.mark_pending_cancel(999999);
     assert(!missing_st.is_ok() && missing_st.code() == RISK_STATUS_ORDER_NOT_FOUND);

@@ -7,9 +7,9 @@ use margin_rs::ids::Asset as MrAsset;
 use margin_rs::initial_margin::RuleId;
 use margin_rs::rules::{MarginTier, TieredLinearIm};
 use risk_core::{
-    FeeTreatment, FillSubsetSemantics, IncrementalAccountCache, InstrumentId, InstrumentKind,
-    InstrumentLeverage, Leverage, LinearMarginTier, LinearTierTable, MarginOracle, MarginQuery,
-    MarginRate, MarginResult, RiskError, Side,
+    CollateralPool, FeeTreatment, FillSubsetSemantics, IncrementalAccountCache, InstrumentId,
+    InstrumentKind, InstrumentLeverage, Leverage, LinearMarginTier, LinearTierTable, MarginOracle,
+    MarginQuery, MarginRate, MarginResult, RiskError, Side,
 };
 
 use super::u768::{MAX_DECIMAL_MANTISSA, MAX_DECIMAL_SCALE, U768, fits_decimal};
@@ -759,6 +759,7 @@ pub struct MarginRsOracle {
     cash_quantum: u128,
     semantics: FillSubsetSemantics,
     scratch: Mutex<OracleScratch>,
+    pool: CollateralPool,
 }
 
 impl Clone for MarginRsOracle {
@@ -773,6 +774,7 @@ impl Clone for MarginRsOracle {
             cash_quantum: self.cash_quantum,
             semantics: self.semantics,
             scratch: Mutex::new(OracleScratch::new()),
+            pool: self.pool,
         }
     }
 }
@@ -804,6 +806,29 @@ impl MarginRsOracle {
         cash_quantum: u128,
         semantics: FillSubsetSemantics,
     ) -> Result<Self, RiskError> {
+        let pool = CollateralPool {
+            cash_quantum,
+            ..CollateralPool::default()
+        };
+        Self::new_for_pool(tiers, cash_dp, pool, "USDC", semantics)
+    }
+
+    /// Builds a [`MarginRsOracle`] for a collateral pool.
+    ///
+    /// `asset_code` is the name of `pool.asset` in `margin-rs`, and `cash_dp` the decimal
+    /// places of that asset. The other constructors use `USDC` and [`CollateralPool::default`].
+    /// A query for a pool with another asset or quantum is an error.
+    ///
+    /// # Errors
+    /// Same as [`MarginRsOracle::new_with_quantum`], and if `margin-rs` rejects `asset_code`.
+    pub fn new_for_pool(
+        tiers: impl AsRef<[LinearMarginTier]>,
+        cash_dp: u32,
+        pool: CollateralPool,
+        asset_code: &str,
+        semantics: FillSubsetSemantics,
+    ) -> Result<Self, RiskError> {
+        let cash_quantum = pool.cash_quantum;
         if cash_quantum == 0 {
             return Err(RiskError::InvalidConfig(
                 "MarginRsOracle cash_quantum must be >= 1",
@@ -814,7 +839,8 @@ impl MarginRsOracle {
                 "MarginRsOracle cash_dp must be <= 28",
             ));
         }
-        let currency = MrAsset::new("USDC").map_err(|e| RiskError::MarginOracle(e.to_string()))?;
+        let currency =
+            MrAsset::new(asset_code).map_err(|e| RiskError::MarginOracle(e.to_string()))?;
 
         let tier_slice = tiers.as_ref();
         let mut mr_tiers = Vec::with_capacity(tier_slice.len());
@@ -854,6 +880,7 @@ impl MarginRsOracle {
             cash_quantum,
             semantics,
             scratch: Mutex::new(OracleScratch::new()),
+            pool,
         })
     }
 
@@ -872,10 +899,38 @@ impl MarginRsOracle {
         cash_dp: u32,
         semantics: FillSubsetSemantics,
     ) -> Result<Self, RiskError> {
+        let pool = CollateralPool {
+            cash_quantum: table.cash_quantum(),
+            ..CollateralPool::default()
+        };
+        Self::from_tier_table_for_pool(table, cash_dp, pool, "USDC", semantics)
+    }
+
+    /// Builds a [`MarginRsOracle`] for a collateral pool from its [`LinearTierTable`].
+    ///
+    /// Rates are exact as in [`Self::from_tier_table`]; `pool`, `asset_code` and `cash_dp` mean
+    /// the same as in [`Self::new_for_pool`].
+    ///
+    /// # Errors
+    /// Same as [`Self::from_tier_table`], and if the quantum of `pool` differs from the quantum
+    /// of `table` or `margin-rs` rejects `asset_code`.
+    pub fn from_tier_table_for_pool(
+        table: &LinearTierTable,
+        cash_dp: u32,
+        pool: CollateralPool,
+        asset_code: &str,
+        semantics: FillSubsetSemantics,
+    ) -> Result<Self, RiskError> {
         let cash_quantum = table.cash_quantum();
-        if !table.tiers().is_empty() {
-            return Self::new_with_quantum(table, cash_dp, cash_quantum, semantics);
+        if pool.cash_quantum != cash_quantum {
+            return Err(RiskError::InvalidConfig(
+                "collateral pool cash_quantum must equal the tier table quantum",
+            ));
         }
+        if !table.tiers().is_empty() {
+            return Self::new_for_pool(table, cash_dp, pool, asset_code, semantics);
+        }
+        MrAsset::new(asset_code).map_err(|e| RiskError::MarginOracle(e.to_string()))?;
         if cash_dp > MAX_DECIMAL_SCALE {
             return Err(RiskError::InvalidConfig(
                 "MarginRsOracle cash_dp must be <= 28",
@@ -918,7 +973,14 @@ impl MarginRsOracle {
             cash_quantum,
             semantics,
             scratch: Mutex::new(OracleScratch::new()),
+            pool,
         })
+    }
+
+    /// Collateral pool this oracle was built for.
+    #[must_use]
+    pub const fn pool(&self) -> CollateralPool {
+        self.pool
     }
 
     /// Configured cash quantum grid unit for this oracle.
@@ -1002,6 +1064,14 @@ impl MarginOracle for MarginRsOracle {
     }
 
     fn evaluate_margin(&self, query: &MarginQuery<'_>) -> Result<MarginResult, RiskError> {
+        // The default pool carries no quantum check: its queries may predate pools.
+        if query.pool.asset != self.pool.asset
+            || (!query.pool.id.is_default() && query.pool.cash_quantum != self.cash_quantum)
+        {
+            return Err(RiskError::InvalidInput(
+                "margin oracle was built for a pool with another asset or quantum",
+            ));
+        }
         if self.semantics == FillSubsetSemantics::AllOrdersFilled
             && query.fee_treatment == FeeTreatment::RestingFeesIncluded
         {

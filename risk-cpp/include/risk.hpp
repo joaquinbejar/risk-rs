@@ -665,6 +665,68 @@ public:
         return static_cast<size_t>(total);
     }
 
+    /// Registers a collateral pool. From then on, every instrument needs a pool.
+    [[nodiscard]] Status register_pool(const ::risk_collateral_pool_t &pool,
+                                       const ::risk_linear_tier_t *tiers,
+                                       size_t tiers_len) noexcept {
+        return Status{::risk_admission_gate_register_pool(ptr_, &pool, tiers, tiers_len)};
+    }
+
+    [[nodiscard]] Status set_default_pool_asset(uint64_t asset_id) noexcept {
+        return Status{::risk_admission_gate_set_default_pool_asset(ptr_, asset_id)};
+    }
+
+    [[nodiscard]] Status assign_instrument_pool(uint64_t instrument_id, uint64_t pool_id) noexcept {
+        return Status{::risk_admission_gate_assign_instrument_pool(ptr_, instrument_id, pool_id)};
+    }
+
+    /// `positions` lists the position of every account on the instrument, zeros included.
+    [[nodiscard]] Status change_instrument_pool(uint64_t instrument_id,
+                                                uint64_t pool_id,
+                                                const ::risk_account_position_t *positions,
+                                                size_t positions_len) noexcept {
+        return Status{::risk_admission_gate_change_instrument_pool(ptr_, instrument_id, pool_id,
+                                                                   positions, positions_len)};
+    }
+
+    /// Value of one cash unit of the pool in cash units of the default pool.
+    [[nodiscard]] Status set_pool_valuation(uint64_t pool_id,
+                                            U128 numerator,
+                                            U128 denominator) noexcept {
+        return Status{::risk_admission_gate_set_pool_valuation(ptr_, pool_id, numerator.raw(),
+                                                               denominator.raw())};
+    }
+
+    [[nodiscard]] Status clear_pool_valuation(uint64_t pool_id) noexcept {
+        return Status{::risk_admission_gate_clear_pool_valuation(ptr_, pool_id)};
+    }
+
+    /// Pool of an instrument; `first` is false when it needs an assignment.
+    [[nodiscard]] Result<std::pair<bool, uint64_t>> instrument_pool(
+        uint64_t instrument_id) const noexcept {
+        uint8_t assigned = 0;
+        uint64_t pool_id = 0;
+        const ::risk_status_t st =
+            ::risk_admission_gate_instrument_pool(ptr_, instrument_id, &assigned, &pool_id);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return std::pair<bool, uint64_t>{assigned != 0, pool_id};
+    }
+
+    /// Reserved cash and base quanta of `(account_id, pool_id)`.
+    [[nodiscard]] Result<std::pair<::risk_i128_t, ::risk_u128_t>> pool_reserved(
+        uint64_t account_id, uint64_t pool_id) const noexcept {
+        ::risk_i128_t cash{};
+        ::risk_u128_t base{};
+        const ::risk_status_t st =
+            ::risk_admission_gate_pool_reserved(ptr_, account_id, pool_id, &cash, &base);
+        if (st != RISK_STATUS_OK) {
+            return Status{st};
+        }
+        return std::pair<::risk_i128_t, ::risk_u128_t>{cash, base};
+    }
+
     [[nodiscard]] ::risk_admission_gate_t *get() noexcept { return ptr_; }
     [[nodiscard]] const ::risk_admission_gate_t *get() const noexcept { return ptr_; }
     [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }

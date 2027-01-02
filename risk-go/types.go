@@ -454,6 +454,9 @@ const (
 	RejectInvalidState               RejectReason = C.RISK_REJECT_INVALID_STATE
 	RejectInstrumentRestricted       RejectReason = C.RISK_REJECT_INSTRUMENT_RESTRICTED
 	RejectLeverageAboveMaximum       RejectReason = C.RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM
+	RejectInstrumentPoolUnassigned   RejectReason = C.RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED
+	RejectPoolValuationMissing       RejectReason = C.RISK_REJECT_POOL_VALUATION_MISSING
+	RejectCollateralPoolMismatch     RejectReason = C.RISK_REJECT_COLLATERAL_POOL_MISMATCH
 	RejectActionQuotaExceeded        RejectReason = C.RISK_REJECT_ACTION_QUOTA_EXCEEDED
 	// RejectOpenOrderLimitExceeded: the volume dependent open order limit is reached.
 	RejectOpenOrderLimitExceeded RejectReason = C.RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED
@@ -732,6 +735,8 @@ type AccountSnapshot struct {
 	CollateralQuanta    I128
 	BaseQuanta          I128
 	Positions           []PositionEntry
+	// PoolID is the collateral pool of every figure and position above (0 is the default pool).
+	PoolID uint64
 }
 
 // LinearTier defines one progressive linear margin tier.

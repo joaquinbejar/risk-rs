@@ -7,7 +7,7 @@ use crate::types::{
     AccountId, InstrumentId, InstrumentKind, NewOrderInput, PositionEntry, RejectReason, Side,
 };
 
-/// Chosen leverages of every account, by account slot. Account slots are never reused.
+/// Chosen leverages by account slot, that is, by `(account, pool)`. Slots are never reused.
 #[derive(Debug, Clone, Default)]
 pub(super) struct LeverageBook {
     by_slot: Vec<Vec<InstrumentLeverage>>,
@@ -34,6 +34,13 @@ impl LeverageBook {
         }
         InstrumentLeverage::store(&mut self.by_slot[acct_slot], instrument, leverage);
     }
+
+    /// Removes and returns the entry, without touching any line.
+    fn take(&mut self, acct_slot: usize, instrument: InstrumentId) -> Option<Leverage> {
+        let chosen = self.get(acct_slot, instrument)?;
+        self.store(acct_slot, instrument, None);
+        Some(chosen)
+    }
 }
 
 impl AdmissionGate {
@@ -41,6 +48,7 @@ impl AdmissionGate {
     /// `None` lots stand for an overflowed sum.
     fn max_leverage_of_worst_side(
         &self,
+        acct_slot: usize,
         q: i128,
         buys: Option<u64>,
         sells: Option<u64>,
@@ -54,7 +62,8 @@ impl AdmissionGate {
         let short = (q - i128::from(sells)).unsigned_abs();
         let worst =
             i128::try_from(long.max(short)).map_err(|_| RejectReason::ArithmeticOverflow)?;
-        self.tier_table
+        self.pools
+            .tiers(self.accounts[acct_slot].pool_idx)
             .max_leverage_for_lots(worst, mark_ticks, lot_size, contract_num, contract_den)
             .map_err(|_| RejectReason::ArithmeticOverflow)
     }
@@ -62,8 +71,31 @@ impl AdmissionGate {
     /// Leverage that `account` chose for `instrument`, or `None` when the tier table applies.
     #[must_use]
     pub fn leverage(&self, account: AccountId, instrument: InstrumentId) -> Option<Leverage> {
+        let pool_idx = self.pools.effective(instrument);
         self.leverages
-            .get(self.get_account_slot(account)?, instrument)
+            .get(self.get_account_slot(account, pool_idx)?, instrument)
+    }
+
+    /// Carries the chosen leverages of `instrument` from one pool to another, for every account.
+    ///
+    /// A leverage above the maximum of the tiers of the new pool is kept: orders that add
+    /// exposure are rejected until the account lowers it.
+    pub(super) fn move_leverages(
+        &mut self,
+        instrument: InstrumentId,
+        from_pool: usize,
+        to_pool: usize,
+    ) {
+        for slot in 0..self.accounts.len() {
+            if self.accounts[slot].pool_idx != from_pool {
+                continue;
+            }
+            if let Some(chosen) = self.leverages.take(slot, instrument) {
+                let account = self.accounts[slot].account;
+                let target = self.get_or_create_account_slot(account, to_pool);
+                self.leverages.store(target, instrument, Some(chosen));
+            }
+        }
     }
 
     /// Every chosen leverage, to save the state of the gate.
@@ -88,7 +120,8 @@ impl AdmissionGate {
         instrument: InstrumentId,
         leverage: Option<Leverage>,
     ) {
-        let acct_slot = self.get_or_create_account_slot(account);
+        let pool_idx = self.pools.effective(instrument);
+        let acct_slot = self.get_or_create_account_slot(account, pool_idx);
         self.apply_leverage(acct_slot, instrument, leverage);
     }
 
@@ -98,9 +131,11 @@ impl AdmissionGate {
     /// The initial margin of the position, the resting orders, the pending holds and every later
     /// candidate becomes `notional / leverage`. The maintenance margin does not change.
     ///
-    /// A change that raises the requirement needs enough free collateral for the whole account,
-    /// resting orders and pending holds included. A change that lowers it is accepted even if the
-    /// account is below its requirement.
+    /// A change that raises the requirement needs enough free collateral for the whole collateral
+    /// pool of the instrument, resting orders and pending holds included. A change that lowers it
+    /// is accepted even if the pool is below its requirement. Tiers, positions and collateral are
+    /// those of that pool; other pools of the account are neither read nor changed. The leverage
+    /// follows the instrument when it moves to another pool.
     ///
     /// # Errors
     /// Returns:
@@ -110,6 +145,8 @@ impl AdmissionGate {
     ///   reached later.
     /// - [`RejectReason::InsufficientCollateral`] if the free collateral does not cover the new
     ///   requirement.
+    /// - [`RejectReason::InstrumentPoolUnassigned`] if pools are in use and the instrument has
+    ///   none, or [`RejectReason::CollateralPoolMismatch`] if the host view mixes pools.
     /// - [`RejectReason::InvalidState`] or [`RejectReason::ArithmeticOverflow`] if the host view
     ///   fails or a figure does not fit.
     ///
@@ -127,17 +164,21 @@ impl AdmissionGate {
         if previous == leverage {
             return Ok(());
         }
-        if leverage.is_some_and(|chosen| chosen > self.tier_table.highest_max_leverage()) {
+        let pool_idx = self.pools.resolve(instrument)?;
+        let pool = self.pools.entries[pool_idx].pool.id;
+        let highest = self.pools.tiers(pool_idx).highest_max_leverage();
+        if leverage.is_some_and(|chosen| chosen > highest) {
             return Err(RejectReason::LeverageAboveMaximum);
         }
         let positions = account_exposure
-            .open_positions(account)
+            .pool_open_positions(account, pool)
             .map_err(|_| RejectReason::InvalidState)?;
+        self.check_positions_pool(positions, pool_idx)?;
         let collateral = account_exposure
-            .collateral_quanta(account)
+            .pool_collateral_quanta(account, pool)
             .map_err(|_| RejectReason::InvalidState)?;
 
-        let acct_slot = self.get_or_create_account_slot(account);
+        let acct_slot = self.get_or_create_account_slot(account, pool_idx);
         if let Some((mark, index, seq)) = self.leverage_mark(acct_slot, positions, instrument) {
             // The lines follow the host positions from here on, as in any reserve.
             self.accounts[acct_slot].last_positions_version = None;
@@ -231,6 +272,7 @@ impl AdmissionGate {
             && previous.is_none_or(|old| chosen > old)
         {
             let max = self.max_leverage_of_worst_side(
+                acct_slot,
                 i128::from(line.pos_lots),
                 line.resting_buys.checked_add(line.pending_buys),
                 line.resting_sells.checked_add(line.pending_sells),
@@ -294,6 +336,7 @@ impl AdmissionGate {
                 resting_orders: &self.resting_scratch,
                 candidate: None,
                 leverages: self.leverages.of_account(acct_slot),
+                pool: self.pools.entries[self.accounts[acct_slot].pool_idx].pool,
             })
             .map(|result| result.required_with_orders)
             .map_err(|_| RejectReason::InvalidState)
@@ -355,7 +398,8 @@ impl AdmissionGate {
         }
         .ok_or(RejectReason::ArithmeticOverflow)?;
         let max = self
-            .tier_table
+            .pools
+            .tiers(self.accounts[acct_slot].pool_idx)
             .max_leverage_for_lots(
                 resulting,
                 order.mark_price_ticks,

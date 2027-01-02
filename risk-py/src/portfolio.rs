@@ -8,8 +8,8 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyDict, PySequence, PyType};
 #[cfg(feature = "margin")]
 use risk_core::{
-    AccountId, InstrumentLeverage, MarginOracle, MarginQuery, PositionEntry, RestingOrderExposure,
-    RiskError,
+    AccountId, CollateralPool, InstrumentLeverage, MarginOracle, MarginQuery, PositionEntry,
+    RestingOrderExposure, RiskError,
 };
 use risk_core::{InstrumentId, UnderlyingId, VenueId};
 #[cfg(feature = "margin")]
@@ -24,8 +24,8 @@ use rust_decimal::Decimal;
 
 #[cfg(feature = "margin")]
 use crate::core::{
-    PyFeeTreatment, PyFillSubsetSemantics, PyLeverage, PyLinearMarginTier, PyLinearTierTable,
-    PyMarginResult, PyNewOrderInput, PyPositionEntry, PyRestingOrderExposure,
+    PyCollateralPool, PyFeeTreatment, PyFillSubsetSemantics, PyLeverage, PyLinearMarginTier,
+    PyLinearTierTable, PyMarginResult, PyNewOrderInput, PyPositionEntry, PyRestingOrderExposure,
 };
 use crate::core::{PyRiskVerdict, PySide};
 use crate::errors::risk_error_to_py;
@@ -968,20 +968,34 @@ impl PyMarginRsOracle {
         cash_dp = 0,
         semantics = PyFillSubsetSemantics::WorstCaseFillSubset,
         cash_quantum = None,
+        pool = None,
+        asset_code = "USDC",
     ))]
     fn new(
         tiers: Vec<PyLinearMarginTier>,
         cash_dp: u32,
         semantics: PyFillSubsetSemantics,
         cash_quantum: Option<u128>,
+        pool: Option<PyCollateralPool>,
+        asset_code: &str,
     ) -> PyResult<Self> {
         let raw_tiers: Vec<risk_core::LinearMarginTier> =
             tiers.into_iter().map(|t| t.inner).collect();
-        let inner = match cash_quantum {
-            Some(cq) => MarginRsOracle::new_with_quantum(&raw_tiers, cash_dp, cq, semantics.into()),
-            None => MarginRsOracle::new(&raw_tiers, cash_dp, semantics.into()),
-        }
-        .map_err(risk_error_to_py)?;
+        let pool = match (pool, cash_quantum) {
+            (Some(p), Some(cq)) if p.inner.cash_quantum != cq => {
+                return Err(risk_error_to_py(risk_core::RiskError::InvalidConfig(
+                    "cash_quantum differs from the quantum of the pool",
+                )));
+            }
+            (Some(p), _) => p.inner,
+            (None, cq) => CollateralPool {
+                cash_quantum: cq.unwrap_or(1),
+                ..CollateralPool::default()
+            },
+        };
+        let inner =
+            MarginRsOracle::new_for_pool(&raw_tiers, cash_dp, pool, asset_code, semantics.into())
+                .map_err(risk_error_to_py)?;
         Ok(Self { inner })
     }
 
@@ -990,19 +1004,43 @@ impl PyMarginRsOracle {
         table,
         cash_dp = 0,
         semantics = PyFillSubsetSemantics::WorstCaseFillSubset,
+        pool = None,
+        asset_code = "USDC",
     ))]
     fn from_tier_table(
         table: PyLinearTierTable,
         cash_dp: u32,
         semantics: PyFillSubsetSemantics,
+        pool: Option<PyCollateralPool>,
+        asset_code: &str,
     ) -> PyResult<Self> {
-        MarginRsOracle::from_tier_table(&table.inner, cash_dp, semantics.into())
-            .map(|inner| Self { inner })
-            .map_err(risk_error_to_py)
+        let pool = pool.map_or_else(
+            || CollateralPool {
+                cash_quantum: table.inner.cash_quantum(),
+                ..CollateralPool::default()
+            },
+            |p| p.inner,
+        );
+        MarginRsOracle::from_tier_table_for_pool(
+            &table.inner,
+            cash_dp,
+            pool,
+            asset_code,
+            semantics.into(),
+        )
+        .map(|inner| Self { inner })
+        .map_err(risk_error_to_py)
     }
 
     fn fill_subset_semantics(&self) -> PyFillSubsetSemantics {
         self.inner.fill_subset_semantics().into()
+    }
+
+    #[getter]
+    fn pool(&self) -> PyCollateralPool {
+        PyCollateralPool {
+            inner: self.inner.pool(),
+        }
     }
 
     #[pyo3(signature = (
@@ -1013,6 +1051,7 @@ impl PyMarginRsOracle {
         resting_orders,
         candidate = None,
         leverages = None,
+        pool = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn evaluate_margin(
@@ -1024,6 +1063,7 @@ impl PyMarginRsOracle {
         resting_orders: Vec<PyRestingOrderExposure>,
         candidate: Option<PyNewOrderInput>,
         leverages: Option<Vec<(u64, PyLeverage)>>,
+        pool: Option<PyCollateralPool>,
     ) -> PyResult<PyMarginResult> {
         let raw_pos: Vec<PositionEntry> = positions.into_iter().map(|p| p.inner).collect();
         let raw_rest: Vec<RestingOrderExposure> =
@@ -1054,6 +1094,7 @@ impl PyMarginRsOracle {
             resting_orders: &raw_rest,
             candidate: cand_raw.as_ref(),
             leverages: &chosen,
+            pool: pool.map(|p| p.inner).unwrap_or_default(),
         };
         self.inner
             .evaluate_margin(&query)

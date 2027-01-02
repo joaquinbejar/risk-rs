@@ -10,14 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This version breaks source compatibility in Rust, the C ABI, and data saved in positional binary formats. Results do not change while the new features are not used.
 
 ### Breaking in Rust
-- `RejectReason` has four new variants: `LeverageAboveMaximum` (`#269`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded`, and `ProtectiveOrderLimitExceeded` (`#273`). An exhaustive `match` needs them.
+- `RejectReason` has seven new variants: `LeverageAboveMaximum` (`#269`), `InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (`#270`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded`, and `ProtectiveOrderLimitExceeded` (`#273`). An exhaustive `match` needs them.
 - `NewOrderInput` and `OrderShape` have two new fields, `reduce_only` and `trigger`, and `ScopeAggregateThresholds` has `open_order_limit` (`#273`).
 - `MarginQuery` has a new `leverages` field. Code that builds one needs `leverages: &[]`; a custom `MarginOracle` must apply these leverages to agree with the gate. A Python oracle receives the `leverages` keyword once an account has chosen one (`#269`).
+- `MarginQuery` also has a new `pool` field. Code that builds one adds `pool: CollateralPool::default()`, or ends the literal with `..MarginQuery::default()`, which covers both new fields (`#270`).
 - `AdmissionGate::resize` returns `InvalidState` when the flags of the old shape differ from those of the live order (`#273`).
 - `LinearTierTable::tiers` returns an empty slice when a rate is not a whole number of basis points; `rational_tiers` always returns the exact tiers (`#268`).
 
 ### Breaking in C, C++, and Go
 - The C ABI is now `0.2`: the library is `librisk_ffi.so.0.2` (`librisk_ffi.0.2.dylib` on macOS) and the Go package requires it. Programs built for `0.1` must be compiled again.
+- `risk_account_snapshot_t` ends with a new field `pool_id`, `0` for the default pool (`#270`).
 - `risk_order_shape_t`, `risk_scope_aggregate_thresholds_t`, and `risk_scope_limits_t` are larger. `risk_new_order_input_t` keeps its size: `reduce_only` and `trigger` use bytes that were padding, so they must be set (`#273`).
 
 ### Breaking in saved data
@@ -35,6 +37,12 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - `OpenOrderLimit`: open order limit per scope, with an optional lower threshold for reduce-only and trigger orders and optional slots kept free for them. A replacement keeps its slot and is checked again if it changes between ordinary and protective (`#273`).
 - `OpenOrderSchedule::limit_at`: open order limit from a base, a step of traded volume and a cap; also `risk_open_order_limit_at` in C, `open_order_limit_at` in C++ and `OpenOrderSchedule` in Go and Python (`#273`).
 - `RejectReason::OpenOrderLimitExceeded` (C code `36`) and `RejectReason::ProtectiveOrderLimitExceeded` (C code `37`) (`#273`).
+- Independent collateral pools per account (`#270`): `PoolId`, `CollateralPool`, `PoolValuation`, and on `AdmissionGate` `register_collateral_pool`, `set_default_pool_asset`, `assign_instrument_pool`, `change_instrument_pool`, `set_pool_valuation`, `pre_register_account_pool`, `collateral_pools`, `instrument_pools`, `instrument_pool`, `order_pool`, `pool_reserved`, and `pool_requirement`. A gate without pools decides as before.
+- `AccountExposureView::pool_cash_quanta`, `pool_collateral_quanta`, and `pool_open_positions`, with defaults that serve the default pool and fail for any other (`#270`).
+- `MarginRsOracle::new_for_pool`, `MarginRsOracle::from_tier_table_for_pool`, `MarginRsOracle::pool`, `IncrementalAccountCache::with_pool`, `IncrementalAccountCache::pool`, `AdmissionHold::pool`, `ScopeAggregateThresholds::has_monetary_limit`, and `Default` for `MarginQuery` (`#270`).
+- The same pool operations in C (`risk_admission_gate_*_pool*`), C++, Go, and Python (`#270`).
+- `RejectReason::InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (C codes `29`, `30`, and `31`) (`#270`).
+- `set_leverage` uses the tiers, positions, and collateral of the pool of the instrument, and a chosen leverage follows its instrument to another pool (`#269`, `#270`).
 
 ## [0.7.0] - 2027-01-01
 

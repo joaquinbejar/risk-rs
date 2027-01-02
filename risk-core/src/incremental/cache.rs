@@ -18,11 +18,14 @@ use crate::traits::{
     FeeModel, MarginOracle, MarginQuery, RestingOrderExposure, quantize_fee_quanta,
 };
 use crate::types::{
-    AccountId, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind, NewOrderInput,
-    PositionEntry, RejectReason, RiskError, SellFeeBound, Side,
+    AccountId, CollateralPool, FeeTreatment, FillSubsetSemantics, InstrumentId, InstrumentKind,
+    NewOrderInput, PositionEntry, RejectReason, RiskError, SellFeeBound, Side,
 };
 
 /// Per-account exact fixed-point incremental evaluator (ADR 0003 §4.A).
+///
+/// It covers one collateral pool: a host with several pools keeps one cache per
+/// `(account, pool)` (see [`Self::with_pool`]) and passes only the positions and orders of it.
 ///
 /// On a clean position-less instrument line (`pos_count == 0 && q_lots == 0`, `!orders_stale`,
 /// `!resting_marks_dirty`), `(mark_price_ticks, index_price_ticks)` is deterministically defined
@@ -142,6 +145,7 @@ pub struct IncrementalAccountCache {
     pub(super) stats: CacheStats,
     /// Chosen leverages, sorted by instrument.
     pub(super) leverages: Vec<InstrumentLeverage>,
+    pub(super) pool: CollateralPool,
 }
 
 #[inline]
@@ -194,6 +198,10 @@ impl IncrementalAccountCache {
                 "(AllOrdersFilled, RestingFeesIncluded) is forbidden; AllOrdersFilled requires FeeTreatment::Adr0014",
             ));
         }
+        let pool = CollateralPool {
+            cash_quantum: tier_table.cash_quantum,
+            ..CollateralPool::default()
+        };
         Ok(Self {
             account,
             semantics,
@@ -233,7 +241,29 @@ impl IncrementalAccountCache {
             fallback_resting_scratch: Vec::with_capacity(64),
             stats: CacheStats::default(),
             leverages: Vec::new(),
+            pool,
         })
+    }
+
+    /// Binds the cache to `pool`, which is passed to the fallback [`MarginOracle`].
+    ///
+    /// # Errors
+    /// Returns [`RiskError::InvalidConfig`] if the quantum of `pool` differs from the quantum of
+    /// the tier table.
+    pub fn with_pool(mut self, pool: CollateralPool) -> Result<Self, RiskError> {
+        if pool.cash_quantum != self.tier_table.cash_quantum {
+            return Err(RiskError::InvalidConfig(
+                "collateral pool cash_quantum must equal the tier table quantum",
+            ));
+        }
+        self.pool = pool;
+        Ok(self)
+    }
+
+    /// Collateral pool covered by this cache.
+    #[must_use]
+    pub const fn pool(&self) -> CollateralPool {
+        self.pool
     }
 
     /// Fallibly preallocates the internal resting-order index arenas and power-of-two lookup buckets
@@ -4164,6 +4194,7 @@ impl IncrementalAccountCache {
             resting_orders: &self.fallback_resting_scratch,
             candidate: Some(cand),
             leverages: &self.leverages,
+            pool: self.pool,
         };
         let res = oracle_impl
             .evaluate_margin(&query)
