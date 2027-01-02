@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -230,6 +231,26 @@ template <typename S>
     S s{};
     s.struct_size = static_cast<uint32_t>(sizeof(S));
     return s;
+}
+
+/// Makes `source` answer for `min_liquidation_distance_bps` in every call that gets `snapshot`.
+///
+/// `source` is called as
+/// `risk_liquidation_answer_t(const risk_liquidation_query_t &, risk_u128_t &out_price_ticks)`. It
+/// must be `noexcept`, outlive those calls and not use the gate that is evaluating.
+template <typename Source>
+inline void set_liquidation_source(::risk_account_snapshot_t &snapshot, Source &source) noexcept {
+    static_assert(
+        std::is_nothrow_invocable_r<::risk_liquidation_answer_t, Source &,
+                                    const ::risk_liquidation_query_t &, ::risk_u128_t &>::value,
+        "the liquidation price source must be a noexcept callable");
+    snapshot.liquidation_price = [](void *user_data, const ::risk_liquidation_query_t *query,
+                                    ::risk_u128_t *out_price_ticks)
+        -> ::risk_liquidation_answer_t {
+        return (*static_cast<Source *>(user_data))(*query, *out_price_ticks);
+    };
+    snapshot.liquidation_user_data =
+        const_cast<void *>(static_cast<const void *>(std::addressof(source)));
 }
 
 /// Move-only RAII wrapper over `risk_pre_trade_gate_t*`.
