@@ -9,26 +9,27 @@ use pyo3::exceptions::{PyResourceWarning, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PySequence, PyString};
 use risk_core::{
-    AccountExposureView, AccountId, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
-    AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow, CommitOutcome, CompiledScopeRule,
-    FeeModel, FeeTreatment, FillSubsetSemantics, HierarchicalGate, HoldToken, InstrumentId,
-    InstrumentKind, KillSwitchActionFilter, KillSwitchMode, LinearMarginTier, LinearTierTable,
-    LuldBreaker, MarginOracle, MarginQuery, MarginResult, NewOrderInput, OptionBuybackPolicy,
-    OrderCheckInput, OrderId, OrderLimits, OrderShape, OtrConfig, PositionEntry, PreTradeGate,
-    PriceSource, PrivilegedCap, PrivilegedOrigin, ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS,
-    ReferenceQuote, RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction,
-    RiskContext, RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
-    ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
-    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimestampNs, UnderlyingCappedFeeModel,
-    UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit, check_otr,
-    check_price_band_and_freshness, compute_order_notional, is_per_instrument_reducing,
-    is_risk_reducing_input,
+    AccountExposureView, AccountId, AccountOpenInterestCapacity, AdmissionEngine, AdmissionGate,
+    AdmissionGateConfig, AdmissionHold, AssetId, BorrowTracker, BucketedSlidingWindow,
+    CommitOutcome, CompiledScopeRule, FeeModel, FeeTreatment, FillSubsetSemantics,
+    HierarchicalGate, HoldToken, InstrumentId, InstrumentKind, KillSwitchActionFilter,
+    KillSwitchMode, LinearMarginTier, LinearTierTable, LuldBreaker, MarginOracle, MarginQuery,
+    MarginResult, NewOrderInput, OpenInterestData, OptionBuybackPolicy, OrderCheckInput, OrderId,
+    OrderLimits, OrderShape, OtrConfig, PositionEntry, PreTradeGate, PriceSource, PrivilegedCap,
+    PrivilegedOrigin, ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS, ReferenceQuote, RejectReason,
+    ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction, RiskContext, RiskError,
+    RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket, ScopeAggregateThresholds,
+    ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger, SellFeeBound, Side, StrategyId,
+    StrictCashDefaultPolicy, TimestampNs, UnderlyingCappedFeeModel, UnderlyingId, VenueId,
+    ZeroFeeModel, check_account_position_limit, check_otr, check_price_band_and_freshness,
+    compute_order_notional, is_per_instrument_reducing, is_risk_reducing_input,
 };
 
 use crate::errors::{
     FeeModelError, HoldError, HoldTableFullError, HostViewError, InvalidInputError,
     MarginOracleError, PrivilegedCapError, risk_error_to_py,
 };
+use crate::open_interest::{PyOpenInterestConfig, PyOpenInterestUsage};
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -585,6 +586,9 @@ pub(crate) enum PyRejectReason {
     FeeUncertified = 24,
     InvalidState = 25,
     InstrumentRestricted = 26,
+    OpenInterestCapExceeded = 54,
+    OpenInterestDataUnavailable = 55,
+    OpenInterestDataFromFuture = 56,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -616,6 +620,9 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::FeeUncertified => Self::FeeUncertified,
             RejectReason::InvalidState => Self::InvalidState,
             RejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            RejectReason::OpenInterestCapExceeded => Self::OpenInterestCapExceeded,
+            RejectReason::OpenInterestDataUnavailable => Self::OpenInterestDataUnavailable,
+            RejectReason::OpenInterestDataFromFuture => Self::OpenInterestDataFromFuture,
         }
     }
 }
@@ -649,6 +656,9 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::FeeUncertified => Self::FeeUncertified,
             PyRejectReason::InvalidState => Self::InvalidState,
             PyRejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            PyRejectReason::OpenInterestCapExceeded => Self::OpenInterestCapExceeded,
+            PyRejectReason::OpenInterestDataUnavailable => Self::OpenInterestDataUnavailable,
+            PyRejectReason::OpenInterestDataFromFuture => Self::OpenInterestDataFromFuture,
         }
     }
 }
@@ -4935,6 +4945,109 @@ impl PyAdmissionGate {
             .inner
             .on_fill(OrderId(order_id), filled_lots, fill_cash_quanta, fee_quanta);
         Ok(())
+    }
+
+    fn on_fill_at(
+        &mut self,
+        order_id: u64,
+        filled_lots: u64,
+        fill_cash_quanta: i128,
+        fee_quanta: i128,
+        fill_time: u64,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core.inner.on_fill_at(
+            OrderId(order_id),
+            filled_lots,
+            fill_cash_quanta,
+            fee_quanta,
+            TimestampNs(fill_time),
+        );
+        Ok(())
+    }
+
+    fn set_open_interest_limit(
+        &mut self,
+        instrument_id: u64,
+        config: Option<PyOpenInterestConfig>,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .set_open_interest_limit(InstrumentId(instrument_id), config.map(|c| c.inner));
+        Ok(())
+    }
+
+    fn update_open_interest(
+        &mut self,
+        instrument_id: u64,
+        open_interest: u128,
+        cap: u128,
+        timestamp: u64,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .update_open_interest(
+                InstrumentId(instrument_id),
+                OpenInterestData {
+                    open_interest,
+                    cap,
+                    timestamp: TimestampNs(timestamp),
+                },
+            )
+            .map_err(risk_error_to_py)
+    }
+
+    fn update_account_open_interest_capacity(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        available: u128,
+        timestamp: u64,
+    ) -> PyResult<bool> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .update_account_open_interest_capacity(
+                AccountId(account),
+                InstrumentId(instrument_id),
+                AccountOpenInterestCapacity {
+                    available,
+                    timestamp: TimestampNs(timestamp),
+                },
+            )
+            .map_err(risk_error_to_py)
+    }
+
+    fn clear_open_interest_data(&mut self, instrument_id: u64) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .clear_open_interest_data(InstrumentId(instrument_id))
+            .map_err(risk_error_to_py)
+    }
+
+    fn acknowledge_untimed_open_interest_fills(&mut self, instrument_id: u64) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core
+            .inner
+            .acknowledge_untimed_open_interest_fills(InstrumentId(instrument_id))
+            .map_err(risk_error_to_py)
+    }
+
+    #[pyo3(signature = (instrument_id, account = None))]
+    fn open_interest_usage(
+        &mut self,
+        instrument_id: u64,
+        account: Option<u64>,
+    ) -> PyResult<Option<PyOpenInterestUsage>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .open_interest_usage(InstrumentId(instrument_id), account.map(AccountId))
+            .map(|inner| PyOpenInterestUsage { inner }))
     }
 
     fn release(&mut self, order_id: u64) -> PyResult<()> {
