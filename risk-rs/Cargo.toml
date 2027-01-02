@@ -43,6 +43,10 @@ name = "core_bench"
 harness = false
 
 [[bench]]
+name = "liquidation_bench"
+harness = false
+
+[[bench]]
 name = "throughput_bench"
 harness = false
 
