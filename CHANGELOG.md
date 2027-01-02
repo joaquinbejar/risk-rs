@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This version breaks source compatibility in Rust, the C ABI, and data saved in positional binary formats. Results do not change while the new features are not used.
 
 ### Breaking in Rust
-- `RejectReason` has seven new variants: `LeverageAboveMaximum` (`#269`), `InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (`#270`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded`, and `ProtectiveOrderLimitExceeded` (`#273`). An exhaustive `match` needs them.
+- `RejectReason` has 23 new variants: `LeverageAboveMaximum` (`#269`), `InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (`#270`), `ActionQuotaExceeded` (`#272`), `OpenOrderLimitExceeded` and `ProtectiveOrderLimitExceeded` (`#273`), nine for the oracle and mark prices (`#276`), four for the reduce-only causes (`#277`), and three for the open interest limit (`#279`). An exhaustive `match` needs them.
 - `NewOrderInput` and `OrderShape` have two new fields, `reduce_only` and `trigger`, and `ScopeAggregateThresholds` has `open_order_limit` (`#273`).
+- `ReferenceQuote` has two new fields, `oracle_price` and `mark_price`, and now implements `Default`, so a literal can end in `..ReferenceQuote::default()`. `ScopeLimits` has `reference_prices` (`#276`), and `EffectiveOrderRule` has `reference_prices` (`#276`) and `market` (`#277`).
 - `MarginQuery` has a new `leverages` field. Code that builds one needs `leverages: &[]`; a custom `MarginOracle` must apply these leverages to agree with the gate. A Python oracle receives the `leverages` keyword once an account has chosen one (`#269`).
 - `MarginQuery` also has a new `pool` field. Code that builds one adds `pool: CollateralPool::default()`, or ends the literal with `..MarginQuery::default()`, which covers both new fields (`#270`).
 - `AdmissionGate::resize` returns `InvalidState` when the flags of the old shape differ from those of the live order (`#273`).
@@ -21,9 +22,10 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - The C ABI is now `0.2`: the library is `librisk_ffi.so.0.2` (`librisk_ffi.0.2.dylib` on macOS) and the Go package requires it. Programs built for `0.1` must be compiled again.
 - `risk_account_snapshot_t` ends with a new field `pool_id`, `0` for the default pool (`#270`).
 - `risk_order_shape_t`, `risk_scope_aggregate_thresholds_t`, and `risk_scope_limits_t` are larger. `risk_new_order_input_t` keeps its size: `reduce_only` and `trigger` use bytes that were padding, so they must be set (`#273`).
+- `risk_scope_limits_t` also has `reference_prices` at the end, and `risk_reference_quote_t` is larger, with `oracle_price` and `mark_price` at the end (`#276`).
 
 ### Breaking in saved data
-- With `feature = "serde"`, `LinearTierTable` has a new `rational_tiers` field and is validated when it is read (`#268`). `NewOrderInput`, `OrderShape`, and `ScopeAggregateThresholds`, and therefore `ScopeLimits` and `HierarchicalGate`, have the new fields of `#273`. Self-describing formats such as JSON still read data from 0.7.0; positional binary formats need the data to be written again.
+- With `feature = "serde"`, `LinearTierTable` has a new `rational_tiers` field and is validated when it is read (`#268`). `NewOrderInput`, `OrderShape`, and `ScopeAggregateThresholds`, and therefore `ScopeLimits` and `HierarchicalGate`, have the new fields of `#273`. `ReferenceQuote`, `ScopeLimits`, and `EffectiveOrderRule` have those of `#276`. `EffectiveOrderRule` has `market` and `HierarchicalGate` ends with `market_states` (`#277`); without them a market is read as having no causes. Self-describing formats such as JSON still read data from 0.7.0; positional binary formats need the data to be written again.
 
 ### Added
 - Exact rational margin rates: `MarginRate`, `Leverage`, `RationalMarginTier` (with `from_max_leverage`), `LinearTierTable::from_rational`, `rational_tiers`, `rate_denominator`, and `MAX_COMMON_RATE_DENOMINATOR`. Rates such as `1/15` and `1/30` are no longer rounded to basis points. Tables built from `LinearMarginTier` give the same results as before (`#268`).
@@ -43,37 +45,24 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - The same pool operations in C (`risk_admission_gate_*_pool*`), C++, Go, and Python (`#270`).
 - `RejectReason::InstrumentPoolUnassigned`, `PoolValuationMissing`, and `CollateralPoolMismatch` (C codes `29`, `30`, and `31`) (`#270`).
 - `set_leverage` uses the tiers, positions, and collateral of the pool of the instrument, and a chosen leverage follows its instrument to another pool (`#269`, `#270`).
-
-### Changed
-- Breaking: `ReferenceQuote` has two new fields, `oracle_price` and `mark_price`; `ScopeLimits` and `EffectiveOrderRule` have `reference_prices`; `RejectReason` has nine new variants. `ReferenceQuote` now implements `Default`, so a literal can end in `..ReferenceQuote::default()`. Data saved by earlier versions in a self-describing format is still read (`#276`).
-- Breaking in C: `risk_scope_limits_t` and `risk_reference_quote_t` are larger, with `reference_prices`, `oracle_price`, and `mark_price` at the end (`#276`).
-
-### Added
 - `ReferencePriceLimits`, `PriceBand`, `TimedPrice`, and `check_reference_prices`: separate limits for the order against the oracle, the order against the mark, and the mark against the oracle, with a maximum age for each price. Each band can limit the adverse side, the passive side, or both, and each reject reason names the price that failed. Available in C, C++, Go, and Python. All limits are off by default (`#276`).
-
-### Added
+- Nine reject reasons for these limits, `OraclePriceMissing` to `MarkBandExceeded` (C codes `38` to `46`) (`#276`).
 - Reduce-only state per market with independent causes (`#277`): `ReduceOnlyCause` (`SessionClosed`, `VenueNotice`, `RulesExpired`, `HostDefined`), set and cleared one by one with `HierarchicalGate::set_reduce_only_cause` and `clear_reduce_only_cause`. The market stays in reduce-only while any cause is active, whatever the kill switch or the scope limits say, and `Halted` still blocks everything.
-- `HierarchicalGate::set_market_rules_expiry`: from that timestamp on, the market is in reduce-only without any other call from the host.
-- `HierarchicalGate::reduce_only_causes` returns every active cause. The reject reasons `ReduceOnlySessionClosed`, `ReduceOnlyVenueNotice`, `ReduceOnlyRulesExpired`, and `ReduceOnlyHostDefined` name the first one in that order.
-- `AdmissionGate::visit_exposure_adding_orders` and `exposure_adding_orders_into`: resting orders of a market that add exposure, in every account, so that the host can cancel them.
-- The same functions in C, C++, Go, and Python. The new reject reasons have the C codes 48 to 51.
-
-### Changed
-- `RejectReason` has four new variants and `EffectiveOrderRule` a new `market` field. Exhaustive matches and struct literals need an update.
-- `StrictCashDefaultPolicy::AllowInReduceOnly` also applies while a reduce-only cause is active.
-- With `feature = "serde"`, `HierarchicalGate` serializes a new `market_states` field and `EffectiveOrderRule` a new `market` field. Input without them is read as a market without causes in self-describing formats such as JSON; positional binary formats need the data to be written again.
-
-### Added
-- Open interest limit per instrument in `AdmissionGate`, as a conservative estimate (`#279`): `OpenInterestConfig` (unit and source), `OpenInterestData`, `AccountOpenInterestCapacity`, `set_open_interest_limit`, `update_open_interest`, `update_account_open_interest_capacity`, `clear_open_interest_data`, `open_interest_usage`, and `open_interest` / `restore_open_interest` to save the state. Off by default. Available in C, C++, Go and Python, except for saving the state.
-- `AdmissionEngine::on_fill_at`: a fill with its time. With an open interest limit, a fill reported through `on_fill` keeps its capacity until `acknowledge_untimed_open_interest_fills`.
-- `RejectReason::{OpenInterestCapExceeded, OpenInterestDataUnavailable, OpenInterestDataFromFuture}` (C codes 54 to 56). Code that matches `RejectReason` without a wildcard needs the new variants.
-
-### Added
+- `HierarchicalGate::set_market_rules_expiry`: from that timestamp on, the market is in reduce-only without any other call from the host (`#277`).
+- `HierarchicalGate::reduce_only_causes` returns every active cause. The reject reasons `ReduceOnlySessionClosed`, `ReduceOnlyVenueNotice`, `ReduceOnlyRulesExpired`, and `ReduceOnlyHostDefined` name the first one in that order (`#277`).
+- `AdmissionGate::visit_exposure_adding_orders` and `exposure_adding_orders_into`: resting orders of a market that add exposure, in every account, so that the host can cancel them (`#277`).
+- The same operations in C, C++, Go, and Python, with the C codes `48` to `51` for the new reject reasons (`#277`).
+- Open interest limit per instrument in `AdmissionGate`, as a conservative estimate (`#279`): `OpenInterestConfig` (unit and source), `OpenInterestData`, `AccountOpenInterestCapacity`, `set_open_interest_limit`, `update_open_interest`, `update_account_open_interest_capacity`, `clear_open_interest_data`, `open_interest_usage`, and `open_interest` / `restore_open_interest` to save the state. Off by default. Available in C, C++, Go, and Python, except for saving the state.
+- `AdmissionEngine::on_fill_at`: a fill with its time. With an open interest limit, a fill reported through `on_fill` keeps its capacity until `acknowledge_untimed_open_interest_fills` (`#279`).
+- `RejectReason::OpenInterestCapExceeded`, `OpenInterestDataUnavailable`, and `OpenInterestDataFromFuture` (C codes `54`, `55`, and `56`) (`#279`).
 - C, C++, Go, and Python: `RiskMonitor` session operations `start_session`, `rearm`, and `apply_cash_flow` (`risk_monitor_start_session`, `risk_monitor_rearm`, and `risk_monitor_apply_cash_flow` in the C ABI) (`#281`).
 - Python: `filtered_historical_returns`, `filtered_historical_var_es_with_warmup`, `historical_full_reval_var_es`, and `filtered_historical_full_reval_var_es`, with `RevalPortfolio`, `RevalPosition`, and `FullRevalTailReport`. An exception raised by a pricing callable is propagated to the caller (`#281`).
 - Python: `StressMode`, `MissingStressInput`, `StressEngine.with_mode`, `mode`, `missing_inputs`, and `check_stress_budget_allowing_reduction`, `StressScenario.joint_spot_vol_grid`, and the `StressScenario` properties `underlying_shocks` and `full_repriced_values` (`#281`).
 - Python: `UnderlyingGreeksLimits`, `PerUnderlyingGreeksLimits`, `PortfolioGreeks.underlying_totals`, and `PortfolioGreeks.evaluate_with_underlying_limits` (`#281`).
 - Python: `largest_tradable_quantity` with `QuantityGrid`, `SizingBudget`, `SizingDecision`, `SizingBinding`, and `BudgetUsage` (`#281`).
+
+### Changed
+- `StrictCashDefaultPolicy::AllowInReduceOnly` also applies while a reduce-only cause is active (`#277`).
 
 ## [0.7.0] - 2027-01-01
 
