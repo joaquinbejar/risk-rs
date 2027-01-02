@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Breaking:** `NewOrderInput` and `OrderShape` have two new fields, `reduce_only` and `trigger`; `ScopeAggregateThresholds` has `open_order_limit`; `RejectReason` has two new variants. The C structs `risk_new_order_input_t`, `risk_order_shape_t` and `risk_scope_aggregate_thresholds_t` follow. Results do not change while `open_order_limit` is not set (`#273`).
+- **Breaking:** `AdmissionGate::resize` returns `InvalidState` when the flags of the old shape differ from those of the live order (`#273`).
+
+### Added
+- `OpenOrderLimit`: open order limit per scope, with an optional lower threshold for reduce-only and trigger orders and optional slots kept free for them. A replacement keeps its slot and is checked again if it changes between ordinary and protective (`#273`).
+- `OpenOrderSchedule::limit_at`: open order limit from a base, a step of traded volume and a cap; also `risk_open_order_limit_at` in C, `open_order_limit_at` in C++ and `OpenOrderSchedule` in Go and Python (`#273`).
+- `RejectReason::OpenOrderLimitExceeded` (36) and `RejectReason::ProtectiveOrderLimitExceeded` (37) (`#273`).
+
 ## [0.7.0] - 2027-01-01
 
 Existing code compiles without changes. The results of `filtered_historical_var_es` and `ledoit_wolf_constant_correlation` change, in Rust and in Python (`#265`).

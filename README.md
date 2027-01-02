@@ -68,7 +68,7 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | Limit Category | Fields | Composition Across Levels | Authoritative Data Source |
 |---|---|---|---|
 | **Scalar Controls (`EffectiveOrderRule`)** | `kill_switch`, `max_order_qty`, `max_order_notional`, `price_band_bps`, `max_md_age_ns`, `restricted` | Merged by `min` / `stricter` (`Halted > ReduceOnly > Active`) / `OR`; child scopes can **never** relax a parent scope | `ScopeLimits` per `ScopeKey` (`CompiledScopeRule`) |
-| **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
+| **Per-Scope Aggregates (`ScopeAggregateThresholds`)** | `max_open_orders`, `max_position_abs`, `max_gross_notional`, `max_net_notional`, `max_leverage_bps`, `open_order_limit` | Checked **independently** per scope against that scope's own exposure (never merged with `min`) | `ScopeExposureView` + `ScopeOrderLedger` |
 | **Order-to-Trade Ratio (`OtrConfig`)** | `free_allowance`, `max_ratio`, `exempt_reduce_only` | Checked per configured scope (`order_messages + 1 <= free_allowance + max_ratio * max(1, fills)`); cancels always exempt | `ScopeOrderLedger` |
 
 ### Transactional Admission Lifecycle & Semantics (`AdmissionGate`)
@@ -94,6 +94,7 @@ Every hierarchical evaluation accepts a `RiskContext` forming the 6-level chain 
 | `BucketedSlidingWindow` | `O(1)` amortized, `O(num_buckets)` slots | Fixed-bucket sliding window for high-volume limits (e.g., `100_000` cmds/min) covering `>= window_ns` regardless of phase. |
 | `ScaledTokenBucket` | `O(1)`, zero division on refill (`u128`, `10^-9` scale) | Path-independent refills (`refill`, `try_consume`); sub-step refills match a single `dt` step identically. |
 | `check_otr` | `O(1)` stateless check | Enforces `free_allowance + max_ratio * max(1, fills)` with optional `exempt_reduce_only` and cancel exemption. |
+| `OpenOrderLimit` | `O(1)` per scope | Open order limit that grows with traded volume (`OpenOrderSchedule::limit_at`), an optional lower threshold for `reduce_only` and `trigger` orders, and optional slots kept free for them. |
 
 ### Optional Modules (`decimal`, `margin`, `analytics`)
 
@@ -316,6 +317,8 @@ fn main() -> Result<(), RiskError> {
         index_price_ticks: 50_000,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
 
     assert_eq!(
@@ -396,6 +399,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         index_price_ticks: 1_000,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
 
     // 1. Reserve collateral and scope limits -> returns move-only AdmissionHold
