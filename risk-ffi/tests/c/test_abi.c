@@ -818,6 +818,56 @@ static void test_rational_collateral_pool(void) {
            RISK_STATUS_OK);
     assert(res.approved == 1);
     assert(risk_admission_gate_rollback(gate, res.hold_token) == RISK_STATUS_OK);
+
+    /* An isolated position of the pool uses the same exact rate */
+    risk_verdict_t verdict = init_verdict();
+    assert(risk_admission_gate_set_margin_mode(gate, 7, 1, RISK_MARGIN_MODE_ISOLATED, &snap,
+                                               &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+    risk_isolated_margin_t row;
+    memset(&row, 0, sizeof(row));
+    row.instrument_id = 1;
+    snap.isolated = &row;
+    snap.isolated_len = 1;
+    snap.cash_quanta = i128_from_i64(66666);
+    snap.collateral_quanta = snap.cash_quanta;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 3, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 0 && res.reject_reason == RISK_REJECT_INSUFFICIENT_COLLATERAL);
+    snap.cash_quanta = i128_from_i64(66667);
+    snap.collateral_quanta = snap.cash_quanta;
+    assert(risk_admission_gate_reserve(gate, &ctx, &order, &snap, NULL, 0, &fee, NULL, 4, &res) ==
+           RISK_STATUS_OK);
+    assert(res.approved == 1);
+    assert(risk_admission_gate_rollback(gate, res.hold_token) == RISK_STATUS_OK);
+
+    row.has_position = 1;
+    row.collateral_quanta = i128_from_i64(66666);
+    row.position.instrument_id = 1;
+    row.position.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    row.position.position_lots = 1000;
+    row.position.mark_price_ticks = u128_from_u64(1000);
+    row.position.index_price_ticks = u128_from_u64(1000);
+    row.position.lot_size = u128_from_u64(1);
+    row.position.contract_num = u128_from_u64(1);
+    row.position.contract_den = u128_from_u64(1);
+    row.position.tick_size = u128_from_u64(1);
+    risk_bucket_margin_t bucket;
+    assert(risk_admission_gate_bucket_margin(gate, 7, RISK_MARGIN_BUCKET_ISOLATED, 1, &snap, &fee,
+                                             &verdict, &bucket) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+    assert(i128_eq(bucket.initial_margin_positions_only, i128_from_i64(66667)));
+    assert(i128_eq(bucket.maintenance_margin, i128_from_i64(33334)));
+    assert(i128_eq(bucket.free_quanta, i128_from_i64(-1)));
+
+    /* The rows of a pool change have no isolated balance: the mode returns to cross first */
+    const risk_account_position_t flat = {7, 0};
+    assert(risk_admission_gate_change_instrument_pool(gate, 1, 0, &flat, 1) ==
+           RISK_STATUS_INVALID_INPUT);
+    assert(risk_admission_gate_restore_margin_mode(gate, 7, 1, RISK_MARGIN_MODE_CROSS, &verdict) ==
+           RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+    assert(risk_admission_gate_change_instrument_pool(gate, 1, 0, &flat, 1) == RISK_STATUS_OK);
     risk_admission_gate_destroy(gate);
 }
 

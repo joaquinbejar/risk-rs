@@ -179,7 +179,8 @@ pub unsafe extern "C" fn risk_admission_gate_assign_instrument_pool(
 /// yet confirmed, a hold or a replacement in progress.
 ///
 /// `positions` lists the position of every account on the instrument, zeros included: an account
-/// known to the gate and missing from the list is an error.
+/// known to the gate and missing from the list is an error. The list has no isolated balances, so
+/// an instrument in an isolated margin mode must return to cross margin first.
 ///
 /// # Safety
 /// `gate` must be a valid, non-null pointer; `positions` must be valid for `positions_len` elements.
