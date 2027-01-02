@@ -426,33 +426,36 @@ func (c AlertCode) String() string {
 type RejectReason uint32
 
 const (
-	RejectNone                       RejectReason = C.RISK_REJECT_NONE
-	RejectZeroQuantity               RejectReason = C.RISK_REJECT_ZERO_QUANTITY
-	RejectKillSwitchHalted           RejectReason = C.RISK_REJECT_KILL_SWITCH_HALTED
-	RejectReduceOnlyRequired         RejectReason = C.RISK_REJECT_REDUCE_ONLY_REQUIRED
-	RejectOrderQtyExceeded           RejectReason = C.RISK_REJECT_ORDER_QTY_EXCEEDED
-	RejectPositionLimitExceeded      RejectReason = C.RISK_REJECT_POSITION_LIMIT_EXCEEDED
-	RejectMaxOpenOrdersExceeded      RejectReason = C.RISK_REJECT_MAX_OPEN_ORDERS_EXCEEDED
-	RejectArithmeticOverflow         RejectReason = C.RISK_REJECT_ARITHMETIC_OVERFLOW
-	RejectOrderNotionalExceeded      RejectReason = C.RISK_REJECT_ORDER_NOTIONAL_EXCEEDED
-	RejectGrossNotionalExceeded      RejectReason = C.RISK_REJECT_GROSS_NOTIONAL_EXCEEDED
-	RejectNetNotionalExceeded        RejectReason = C.RISK_REJECT_NET_NOTIONAL_EXCEEDED
-	RejectLeverageExceeded           RejectReason = C.RISK_REJECT_LEVERAGE_EXCEEDED
-	RejectRateLimitExceeded          RejectReason = C.RISK_REJECT_RATE_LIMIT_EXCEEDED
-	RejectOtrLimitExceeded           RejectReason = C.RISK_REJECT_OTR_LIMIT_EXCEEDED
-	RejectPriceBandExceeded          RejectReason = C.RISK_REJECT_PRICE_BAND_EXCEEDED
-	RejectCircuitBreakerTripped      RejectReason = C.RISK_REJECT_CIRCUIT_BREAKER_TRIPPED
-	RejectStaleMarketData            RejectReason = C.RISK_REJECT_STALE_MARKET_DATA
-	RejectLookAheadMarketData        RejectReason = C.RISK_REJECT_LOOK_AHEAD_MARKET_DATA
-	RejectShortLocateInsufficient    RejectReason = C.RISK_REJECT_SHORT_LOCATE_INSUFFICIENT
-	RejectInsufficientCollateral     RejectReason = C.RISK_REJECT_INSUFFICIENT_COLLATERAL
-	RejectInsufficientCash           RejectReason = C.RISK_REJECT_INSUFFICIENT_CASH
-	RejectGreeksLimitExceeded        RejectReason = C.RISK_REJECT_GREEKS_LIMIT_EXCEEDED
-	RejectConcentrationLimitExceeded RejectReason = C.RISK_REJECT_CONCENTRATION_LIMIT_EXCEEDED
-	RejectStressBudgetExceeded       RejectReason = C.RISK_REJECT_STRESS_BUDGET_EXCEEDED
-	RejectFeeUncertified             RejectReason = C.RISK_REJECT_FEE_UNCERTIFIED
-	RejectInvalidState               RejectReason = C.RISK_REJECT_INVALID_STATE
-	RejectInstrumentRestricted       RejectReason = C.RISK_REJECT_INSTRUMENT_RESTRICTED
+	RejectNone                        RejectReason = C.RISK_REJECT_NONE
+	RejectZeroQuantity                RejectReason = C.RISK_REJECT_ZERO_QUANTITY
+	RejectKillSwitchHalted            RejectReason = C.RISK_REJECT_KILL_SWITCH_HALTED
+	RejectReduceOnlyRequired          RejectReason = C.RISK_REJECT_REDUCE_ONLY_REQUIRED
+	RejectOrderQtyExceeded            RejectReason = C.RISK_REJECT_ORDER_QTY_EXCEEDED
+	RejectPositionLimitExceeded       RejectReason = C.RISK_REJECT_POSITION_LIMIT_EXCEEDED
+	RejectMaxOpenOrdersExceeded       RejectReason = C.RISK_REJECT_MAX_OPEN_ORDERS_EXCEEDED
+	RejectArithmeticOverflow          RejectReason = C.RISK_REJECT_ARITHMETIC_OVERFLOW
+	RejectOrderNotionalExceeded       RejectReason = C.RISK_REJECT_ORDER_NOTIONAL_EXCEEDED
+	RejectGrossNotionalExceeded       RejectReason = C.RISK_REJECT_GROSS_NOTIONAL_EXCEEDED
+	RejectNetNotionalExceeded         RejectReason = C.RISK_REJECT_NET_NOTIONAL_EXCEEDED
+	RejectLeverageExceeded            RejectReason = C.RISK_REJECT_LEVERAGE_EXCEEDED
+	RejectRateLimitExceeded           RejectReason = C.RISK_REJECT_RATE_LIMIT_EXCEEDED
+	RejectOtrLimitExceeded            RejectReason = C.RISK_REJECT_OTR_LIMIT_EXCEEDED
+	RejectPriceBandExceeded           RejectReason = C.RISK_REJECT_PRICE_BAND_EXCEEDED
+	RejectCircuitBreakerTripped       RejectReason = C.RISK_REJECT_CIRCUIT_BREAKER_TRIPPED
+	RejectStaleMarketData             RejectReason = C.RISK_REJECT_STALE_MARKET_DATA
+	RejectLookAheadMarketData         RejectReason = C.RISK_REJECT_LOOK_AHEAD_MARKET_DATA
+	RejectShortLocateInsufficient     RejectReason = C.RISK_REJECT_SHORT_LOCATE_INSUFFICIENT
+	RejectInsufficientCollateral      RejectReason = C.RISK_REJECT_INSUFFICIENT_COLLATERAL
+	RejectInsufficientCash            RejectReason = C.RISK_REJECT_INSUFFICIENT_CASH
+	RejectGreeksLimitExceeded         RejectReason = C.RISK_REJECT_GREEKS_LIMIT_EXCEEDED
+	RejectConcentrationLimitExceeded  RejectReason = C.RISK_REJECT_CONCENTRATION_LIMIT_EXCEEDED
+	RejectStressBudgetExceeded        RejectReason = C.RISK_REJECT_STRESS_BUDGET_EXCEEDED
+	RejectFeeUncertified              RejectReason = C.RISK_REJECT_FEE_UNCERTIFIED
+	RejectInvalidState                RejectReason = C.RISK_REJECT_INVALID_STATE
+	RejectInstrumentRestricted        RejectReason = C.RISK_REJECT_INSTRUMENT_RESTRICTED
+	RejectOpenInterestCapExceeded     RejectReason = C.RISK_REJECT_OPEN_INTEREST_CAP_EXCEEDED
+	RejectOpenInterestDataUnavailable RejectReason = C.RISK_REJECT_OPEN_INTEREST_DATA_UNAVAILABLE
+	RejectOpenInterestDataFromFuture  RejectReason = C.RISK_REJECT_OPEN_INTEREST_DATA_FROM_FUTURE
 )
 
 // String returns the canonical static string name of the reject reason.
