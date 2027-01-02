@@ -190,6 +190,17 @@ pub struct FullRevalTailReport {
     pub tail_rows: Vec<usize>,
 }
 
+/// Mean loss of the tail. When the plain sum overflows, each loss is divided before it is added.
+fn tail_mean(tail: &[(f64, usize)]) -> f64 {
+    let count = tail.len() as f64;
+    let sum: f64 = tail.iter().fold(0.0, |acc, &(loss, _)| acc + loss);
+    if sum.is_finite() {
+        sum / count
+    } else {
+        tail.iter().fold(0.0, |acc, &(loss, _)| acc + loss / count)
+    }
+}
+
 /// Historical Simulation VaR, ES, and component ES with full repricing of every position.
 ///
 /// The tail holds `max(1, floor((1 - alpha) * t_obs))` scenarios, as in
@@ -251,10 +262,8 @@ pub fn historical_full_reval_var_es(
 
     let var = losses[k_eff - 1].0;
     let k_f = k_eff as f64;
-    let mut tail_sum = 0.0_f64;
     let mut component_es = vec![0.0_f64; n_pos];
-    for &(loss, t) in &losses {
-        tail_sum += loss;
+    for &(_, t) in &losses {
         for (acc, &l) in component_es
             .iter_mut()
             .zip(&position_losses[t * n_pos..(t + 1) * n_pos])
@@ -262,7 +271,7 @@ pub fn historical_full_reval_var_es(
             *acc += l / k_f;
         }
     }
-    let raw_es = tail_sum / k_f;
+    let raw_es = tail_mean(&losses);
     if !raw_es.is_finite() || component_es.iter().any(|x| !x.is_finite()) {
         return Err(AnalyticsError::NonFiniteResult(
             "full revaluation VaR/ES produced non-finite value",
