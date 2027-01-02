@@ -211,9 +211,10 @@ func TestRejectReasonAndCommitOutcomeCoverage(t *testing.T) {
 		RejectFeeUncertified,
 		RejectInvalidState,
 		RejectInstrumentRestricted,
+		RejectLeverageAboveMaximum,
 	}
-	if len(reasons) != 27 {
-		t.Fatalf("expected 27 reject reason variants (0..26), got %d", len(reasons))
+	if len(reasons) != 28 {
+		t.Fatalf("expected 28 reject reason variants (0..27), got %d", len(reasons))
 	}
 	for i, r := range reasons {
 		if int(r) != i {
