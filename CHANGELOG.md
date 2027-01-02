@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ledoit_wolf_constant_correlation` and `ledoit_wolf_scaled_identity` give the same shrinkage intensity at any scale of the returns. Very large or very small returns overflowed or vanished in the fourth powers, which gave full shrinkage or an error. Results for ordinary returns keep every bit (`#284`).
 - `PortfolioGreeks::evaluate_with_underlying_limits` rejects with `InvalidState` when a limit of the underlying is negative. It approved every order that reduced the Greek (`#285`).
 - `historical_full_reval_var_es` no longer fails when the sum of the tail losses overflows but their mean does not. Other results do not change (`#286`).
+- The README installs the Go module at `v0.6.0`, the latest version with a `risk-go/` tag. `make go-version-check` compares the documented version with the remote tags as a release step (`#280`).
 
 ## [0.7.0] - 2027-01-01
 

@@ -450,7 +450,7 @@ clang++ -std=c++20 -fno-exceptions -fno-rtti -Irisk-ffi/include -Irisk-cpp/inclu
 Install the Go module (requires `librisk_ffi` and `risk_ffi.pc` discoverable via `PKG_CONFIG_PATH`):
 
 ```sh
-go get github.com/joaquinbejar/risk-rs/risk-go@v0.7.0
+go get github.com/joaquinbejar/risk-rs/risk-go@v0.6.0
 ```
 
 See [`risk-go/README.md`](risk-go/README.md) or run `make go-test` from the repository root to verify with `-race` and `GOEXPERIMENT=cgocheck2`.
