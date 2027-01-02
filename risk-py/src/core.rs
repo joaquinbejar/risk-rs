@@ -585,6 +585,7 @@ pub(crate) enum PyRejectReason {
     FeeUncertified = 24,
     InvalidState = 25,
     InstrumentRestricted = 26,
+    ActionQuotaExceeded = 35,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -616,6 +617,7 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::FeeUncertified => Self::FeeUncertified,
             RejectReason::InvalidState => Self::InvalidState,
             RejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            RejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
         }
     }
 }
@@ -649,6 +651,7 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::FeeUncertified => Self::FeeUncertified,
             PyRejectReason::InvalidState => Self::InvalidState,
             PyRejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            PyRejectReason::ActionQuotaExceeded => Self::ActionQuotaExceeded,
         }
     }
 }

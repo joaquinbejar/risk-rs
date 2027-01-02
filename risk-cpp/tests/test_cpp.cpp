@@ -133,6 +133,28 @@ int main() {
     auto tb = std::move(risk::TokenBucket::create(5, 10, 0, true)).value();
     assert(tb.try_consume(0, 3, false).value());
 
+    ::risk_action_quota_config_t quota_cfg{};
+    quota_cfg.initial_allowance = 100;
+    quota_cfg.credit_actions = 1;
+    quota_cfg.credit_notional = risk::U128::from_u64(10).raw();
+    quota_cfg.cancel_extra = 50;
+    quota_cfg.cancel_multiplier = 2;
+    auto quota = std::move(risk::ActionQuota::create(quota_cfg, 0)).value();
+    const ::risk_quota_action_t quota_batch{RISK_QUOTA_CLASS_ORDINARY, 0u, 100u};
+    const ::risk_quota_action_t quota_order{RISK_QUOTA_CLASS_ORDINARY, 0u, 1u};
+    assert(quota.check(1, &quota_batch, 1).value().approved == 1u);
+    assert(quota.try_consume(1, &quota_batch, 1).value().approved == 1u);
+    assert(quota.try_consume(2, &quota_order, 1).value().reject_reason ==
+           RISK_REJECT_ACTION_QUOTA_EXCEEDED);
+    assert(quota.record_fill(3, 3, risk::U128::from_u64(10)).value());
+    assert(quota.try_consume(4, &quota_order, 1).value().approved == 1u);
+    ::risk_action_quota_report_t quota_report{};
+    quota_report.timestamp_ns = 5;
+    quota_report.used = 7;
+    assert(quota.resync(5, quota_report).value());
+    assert(!quota.resync(5, quota_report).value());
+    assert(quota.status().value().used == 7u);
+
     auto rw = std::move(risk::RingWindow::create(2, 1000, true)).value();
     assert(rw.check_and_record(10, false).value());
 

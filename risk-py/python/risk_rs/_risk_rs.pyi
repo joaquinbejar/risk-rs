@@ -118,6 +118,7 @@ class RejectReason(IntEnum):
     FeeUncertified = 24
     InvalidState = 25
     InstrumentRestricted = 26
+    ActionQuotaExceeded = 35
 
 class CommitOutcome(IntEnum):
     Committed = 0
@@ -662,6 +663,54 @@ class BucketedSlidingWindow:
         exempt_cancels: bool = True,
     ) -> None: ...
     def check_and_record(self, now: int, is_cancel: bool = False) -> bool: ...
+
+class QuotaActionClass(IntEnum):
+    Ordinary = 0
+    RiskReducing = 1
+    Cancel = 2
+
+class ActionQuotaStatus:
+    used: int
+    limit: int
+    remaining_ordinary: int
+    remaining_risk_reducing: int
+    remaining_cancel: int
+    recovery_at: Optional[int]
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class ActionQuota:
+    def __init__(
+        self,
+        initial_allowance: int,
+        credit_actions: int,
+        credit_notional: int,
+        *,
+        cancel_extra: int = 0,
+        cancel_multiplier: int = 1,
+        reserve: int = 0,
+        report_lag_ns: int = 0,
+        recovery_interval_ns: Optional[int] = None,
+        initial_ts: int = 0,
+    ) -> None: ...
+    def check(
+        self, now: int, actions: Sequence[tuple[QuotaActionClass, int]]
+    ) -> RiskVerdict: ...
+    def try_consume(
+        self, now: int, actions: Sequence[tuple[QuotaActionClass, int]]
+    ) -> RiskVerdict: ...
+    def record_fill(self, now: int, fill_ts: int, notional: int) -> bool: ...
+    def resync(
+        self,
+        now: int,
+        timestamp: int,
+        used: int,
+        *,
+        traded_notional: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> bool: ...
+    def remaining(self, action_class: QuotaActionClass) -> int: ...
+    def status(self) -> ActionQuotaStatus: ...
 
 class BorrowTracker:
     def __init__(self) -> None: ...
