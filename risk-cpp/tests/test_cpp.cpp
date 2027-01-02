@@ -130,6 +130,35 @@ int main() {
     auto hg_v = hg.evaluate(ctx, order, risk::I128::from_i64(0), 0, nullptr, 0, nullptr, 100);
     assert(hg_v.has_value() && hg_v.value().approved == 1);
 
+    // Reduce-only causes, rule expiry and the query of resting orders that add exposure
+    assert(hg.set_reduce_only_cause(1, RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE, true).is_ok());
+    assert(hg.set_market_rules_expiry(1, 100).is_ok());
+    assert(hg.reduce_only_causes(1, 99).value() == RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE);
+    assert(hg.reduce_only_causes(1, 100).value() ==
+           (RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE | RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED));
+    hg_v = hg.evaluate(ctx, order, risk::I128::from_i64(0), 0, nullptr, 0, nullptr, 100);
+    assert(hg_v.has_value() && hg_v.value().approved == 0 &&
+           hg_v.value().reject_reason == RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE);
+    assert(hg.set_reduce_only_cause(1, RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE, false).is_ok());
+    hg_v = hg.evaluate(ctx, order, risk::I128::from_i64(0), 0, nullptr, 0, nullptr, 100);
+    assert(hg_v.value().reject_reason == RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED);
+    assert(hg.clear_market_rules_expiry(1).is_ok());
+    hg_v = hg.evaluate(ctx, order, risk::I128::from_i64(0), 0, nullptr, 0, nullptr, 100);
+    assert(hg_v.value().approved == 1);
+
+    auto resting = gate.reserve(ctx, order, snap, nullptr, 0, fee, nullptr, 100);
+    assert(resting.has_value() && resting.value().approved == 1);
+    assert(gate.commit(resting.value().hold_token, 4002).has_value());
+    assert(gate.set_reduce_only_cause(1, RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED, true).is_ok());
+    assert(gate.reduce_only_causes(1, 100).value() == RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED);
+    const risk_account_position_t positions[1]{{7, 0}};
+    risk_exposure_adding_order_t adding[2]{};
+    assert(gate.exposure_adding_orders(1, positions, 1, adding, 2).value() == 1);
+    assert(adding[0].order_id == 4002 && adding[0].account_id == 7 &&
+           adding[0].remaining_lots == 10 && adding[0].side == RISK_SIDE_BUY);
+    assert(gate.set_reduce_only_cause(1, RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED, false).is_ok());
+    assert(gate.release(4002).is_ok());
+
     auto tb = std::move(risk::TokenBucket::create(5, 10, 0, true)).value();
     assert(tb.try_consume(0, 3, false).value());
 

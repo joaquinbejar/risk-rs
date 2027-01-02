@@ -1076,4 +1076,98 @@ static inline risk_go_i128_res_t risk_go_dense_scenario_cache_evaluate_portfolio
     return res;
 }
 
+/* ---- Reduce-only causes and exposure query ---- */
+
+static inline risk_status_t risk_go_hierarchical_gate_set_reduce_only_cause(
+    risk_hierarchical_gate_t *gate,
+    uint64_t instrument_id,
+    risk_reduce_only_cause_t cause,
+    uint8_t active,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_hierarchical_gate_set_reduce_only_cause(gate, instrument_id, cause, active), err_detail);
+}
+
+static inline risk_status_t risk_go_hierarchical_gate_set_market_rules_expiry(
+    risk_hierarchical_gate_t *gate,
+    uint64_t instrument_id,
+    uint8_t has_expiry,
+    uint64_t expires_at_ns,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_hierarchical_gate_set_market_rules_expiry(gate, instrument_id, has_expiry, expires_at_ns),
+        err_detail);
+}
+
+static inline risk_go_u64_res_t risk_go_hierarchical_gate_reduce_only_causes(
+    const risk_hierarchical_gate_t *gate,
+    uint64_t instrument_id,
+    uint64_t now_ns,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_u64_res_t res;
+    risk_reduce_only_cause_t causes = 0;
+    res.status = risk_go_capture_err(
+        risk_hierarchical_gate_reduce_only_causes(gate, instrument_id, now_ns, &causes), err_detail);
+    res.value = causes;
+    return res;
+}
+
+static inline risk_status_t risk_go_admission_gate_set_reduce_only_cause(
+    risk_admission_gate_t *gate,
+    uint64_t instrument_id,
+    risk_reduce_only_cause_t cause,
+    uint8_t active,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_set_reduce_only_cause(gate, instrument_id, cause, active), err_detail);
+}
+
+static inline risk_status_t risk_go_admission_gate_set_market_rules_expiry(
+    risk_admission_gate_t *gate,
+    uint64_t instrument_id,
+    uint8_t has_expiry,
+    uint64_t expires_at_ns,
+    risk_error_detail_t *err_detail
+) {
+    return risk_go_capture_err(
+        risk_admission_gate_set_market_rules_expiry(gate, instrument_id, has_expiry, expires_at_ns),
+        err_detail);
+}
+
+static inline risk_go_u64_res_t risk_go_admission_gate_reduce_only_causes(
+    const risk_admission_gate_t *gate,
+    uint64_t instrument_id,
+    uint64_t now_ns,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_u64_res_t res;
+    risk_reduce_only_cause_t causes = 0;
+    res.status = risk_go_capture_err(
+        risk_admission_gate_reduce_only_causes(gate, instrument_id, now_ns, &causes), err_detail);
+    res.value = causes;
+    return res;
+}
+
+static inline risk_go_usize_res_t risk_go_admission_gate_exposure_adding_orders(
+    const risk_admission_gate_t *gate,
+    uint64_t instrument_id,
+    const risk_account_position_t *positions,
+    uintptr_t positions_len,
+    risk_exposure_adding_order_t *out_orders,
+    uintptr_t out_capacity,
+    risk_error_detail_t *err_detail
+) {
+    risk_go_usize_res_t res;
+    res.value = 0;
+    res.status = risk_go_capture_err(
+        risk_admission_gate_exposure_adding_orders(gate, instrument_id, positions, positions_len,
+                                                   out_orders, out_capacity, &res.value),
+        err_detail);
+    return res;
+}
+
 #endif /* RISK_GO_SHIMS_H */

@@ -1015,6 +1015,126 @@ static void test_dense_scenario_cache_and_tls_clear(void) {
     risk_dense_scenario_cache_destroy(cache);
 }
 
+static void test_reduce_only_causes_and_exposure_query(void) {
+    risk_hierarchical_gate_t *hg = NULL;
+    assert(risk_hierarchical_gate_create(&hg) == RISK_STATUS_OK);
+    risk_context_t ctx = make_ctx(7, 1);
+    risk_new_order_input_t buy = make_perp_order(1, RISK_SIDE_BUY, 10, 1000, 1000);
+    risk_new_order_input_t sell = make_perp_order(1, RISK_SIDE_SELL, 10, 1000, 1000);
+    risk_verdict_t verdict;
+    memset(&verdict, 0, sizeof(verdict));
+    verdict.struct_size = (uint32_t)sizeof(verdict);
+    const risk_i128_t long_10 = i128_from_i64(10);
+
+    assert(risk_hierarchical_gate_set_reduce_only_cause(
+               hg, 1, RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED, 1) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(
+               hg, 1, RISK_REDUCE_ONLY_CAUSE_HOST_DEFINED, 1) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_set_market_rules_expiry(hg, 1, 1, 500) == RISK_STATUS_OK);
+
+    /* Derived cause, unknown bits, several bits and non-boolean flags are refused */
+    assert(risk_hierarchical_gate_set_reduce_only_cause(
+               hg, 1, RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED, 1) == RISK_STATUS_INVALID_INPUT);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(hg, 1, 3, 1) == RISK_STATUS_INVALID_ENUM);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(hg, 1, 1, 2) == RISK_STATUS_INVALID_ENUM);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(NULL, 1, 1, 1) ==
+           RISK_STATUS_NULL_POINTER);
+
+    risk_reduce_only_cause_t causes = 0;
+    assert(risk_hierarchical_gate_reduce_only_causes(hg, 1, 499, &causes) == RISK_STATUS_OK);
+    assert(causes ==
+           (RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED | RISK_REDUCE_ONLY_CAUSE_HOST_DEFINED));
+    assert(risk_hierarchical_gate_reduce_only_causes(hg, 1, 500, &causes) == RISK_STATUS_OK);
+    assert(causes == (RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED | RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED |
+                      RISK_REDUCE_ONLY_CAUSE_HOST_DEFINED));
+
+    assert(risk_hierarchical_gate_evaluate(hg, &ctx, &buy, long_10, 0, NULL, 0, NULL, 499,
+                                           &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 0 &&
+           verdict.reject_reason == RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED);
+    assert(risk_hierarchical_gate_evaluate(hg, &ctx, &sell, long_10, 0, NULL, 0, NULL, 499,
+                                           &verdict) == RISK_STATUS_OK);
+    assert(verdict.approved == 1);
+
+    /* A change of limits or mode leaves the causes alone */
+    assert(risk_hierarchical_gate_set_mode(hg, (risk_scope_key_t){RISK_SCOPE_INSTRUMENT, 0, 1},
+                                           RISK_KILL_SWITCH_ACTIVE) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_set_reduce_only_cause(
+               hg, 1, RISK_REDUCE_ONLY_CAUSE_SESSION_CLOSED, 0) == RISK_STATUS_OK);
+    assert(risk_hierarchical_gate_evaluate(hg, &ctx, &buy, long_10, 0, NULL, 0, NULL, 499,
+                                           &verdict) == RISK_STATUS_OK);
+    assert(verdict.reject_reason == RISK_REJECT_REDUCE_ONLY_HOST_DEFINED);
+    assert(risk_hierarchical_gate_evaluate(hg, &ctx, &buy, long_10, 0, NULL, 0, NULL, 500,
+                                           &verdict) == RISK_STATUS_OK);
+    assert(verdict.reject_reason == RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED);
+    assert(strcmp(risk_reject_reason_str(verdict.reject_reason), "REDUCE_ONLY_RULES_EXPIRED") == 0);
+    risk_hierarchical_gate_destroy(hg);
+
+    /* Query of resting orders that add exposure */
+    risk_admission_gate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    cfg.cash_quantum = u128_from_u64(1);
+    cfg.accounts_capacity = 16;
+    cfg.lines_capacity = 16;
+    cfg.orders_capacity = 16;
+    cfg.pending_holds_capacity = 4;
+    risk_linear_tier_t tier = {u128_from_u64(0), 1000, 500};
+    risk_admission_gate_t *gate = NULL;
+    risk_privileged_cap_t *cap = NULL;
+    assert(risk_admission_gate_create(&cfg, &tier, 1, &gate, &cap) == RISK_STATUS_OK);
+    risk_account_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.struct_size = (uint32_t)sizeof(snap);
+    snap.cash_quanta = i128_from_i64(50000);
+    snap.collateral_quanta = i128_from_i64(50000);
+    risk_fee_model_config_t fee;
+    memset(&fee, 0, sizeof(fee));
+    fee.struct_size = (uint32_t)sizeof(fee);
+    fee.kind = RISK_FEE_ZERO;
+    for (uint64_t id = 1; id <= 2; ++id) {
+        risk_hold_result_t res = init_hold_result();
+        risk_commit_outcome_t outcome = RISK_COMMIT_ROLLED_BACK_STALE;
+        assert(risk_admission_gate_reserve(gate, &ctx, id == 1 ? &sell : &buy, &snap, NULL, 0, &fee,
+                                           NULL, 100, &res) == RISK_STATUS_OK);
+        assert(res.approved == 1);
+        assert(risk_admission_gate_commit(gate, res.hold_token, id, &outcome) == RISK_STATUS_OK);
+    }
+    assert(risk_admission_gate_set_reduce_only_cause(
+               gate, 1, RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE, 1) == RISK_STATUS_OK);
+    assert(risk_admission_gate_set_market_rules_expiry(gate, 1, 1, 200) == RISK_STATUS_OK);
+    assert(risk_admission_gate_reduce_only_causes(gate, 1, 200, &causes) == RISK_STATUS_OK);
+    assert(causes ==
+           (RISK_REDUCE_ONLY_CAUSE_VENUE_NOTICE | RISK_REDUCE_ONLY_CAUSE_RULES_EXPIRED));
+
+    risk_account_position_t positions[2] = {{7, 10}, {7, 10}};
+    risk_exposure_adding_order_t orders[2];
+    size_t total = 99;
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 1, orders, 2, &total) ==
+           RISK_STATUS_OK);
+    assert(total == 1 && orders[0].order_id == 2 && orders[0].account_id == 7);
+    assert(orders[0].remaining_lots == 10 && orders[0].side == RISK_SIDE_BUY);
+    assert(orders[0].pending_cancel == 0);
+    /* Flat account: both orders add exposure, and a short buffer still reports the total */
+    positions[0].position_lots = 0;
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 1, orders, 1, &total) ==
+           RISK_STATUS_OK);
+    assert(total == 2 && orders[0].order_id == 1);
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 1, NULL, 0, &total) ==
+           RISK_STATUS_OK);
+    assert(total == 2);
+    /* Missing and repeated accounts fail closed */
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, NULL, 0, orders, 2, &total) ==
+           RISK_STATUS_INVALID_INPUT);
+    assert(total == 0);
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 2, orders, 2, &total) ==
+           RISK_STATUS_INVALID_INPUT);
+    assert(risk_admission_gate_exposure_adding_orders(gate, 1, positions, 1, NULL, 2, &total) ==
+           RISK_STATUS_NULL_POINTER);
+    risk_privileged_cap_destroy(cap);
+    risk_admission_gate_destroy(gate);
+}
+
 int main(void) {
     test_version_and_validation_edges();
     test_i128_and_pre_trade_gate();
@@ -1023,6 +1143,7 @@ int main(void) {
     test_risk_monitor();
     test_admission_gate_lifecycle_and_replay();
     test_dense_scenario_cache_and_tls_clear();
+    test_reduce_only_causes_and_exposure_query();
     printf("test_abi: all C11 ABI checks passed\n");
     return 0;
 }

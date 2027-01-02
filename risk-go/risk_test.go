@@ -213,7 +213,7 @@ func TestRejectReasonAndCommitOutcomeCoverage(t *testing.T) {
 		RejectInstrumentRestricted,
 	}
 	if len(reasons) != 27 {
-		t.Fatalf("expected 27 reject reason variants (0..26), got %d", len(reasons))
+		t.Fatalf("expected 27 contiguous reject reason variants (0..26), got %d", len(reasons))
 	}
 	for i, r := range reasons {
 		if int(r) != i {

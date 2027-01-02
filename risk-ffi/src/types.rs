@@ -292,6 +292,14 @@ pub const RISK_REJECT_FEE_UNCERTIFIED: risk_reject_reason_t = 24;
 pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 /// `RejectReason::InstrumentRestricted`.
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
+/// `RejectReason::ReduceOnlySessionClosed`.
+pub const RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED: risk_reject_reason_t = 48;
+/// `RejectReason::ReduceOnlyVenueNotice`.
+pub const RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE: risk_reject_reason_t = 49;
+/// `RejectReason::ReduceOnlyRulesExpired`.
+pub const RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED: risk_reject_reason_t = 50;
+/// `RejectReason::ReduceOnlyHostDefined`.
+pub const RISK_REJECT_REDUCE_ONLY_HOST_DEFINED: risk_reject_reason_t = 51;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -1203,7 +1211,7 @@ impl ScopeExposureView for SnapshotScopeView<'_> {
     }
 }
 
-/// Maps all 26 [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
+/// Maps all [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
 #[inline]
 #[must_use]
 pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_reason_t {
@@ -1234,6 +1242,10 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::FeeUncertified => RISK_REJECT_FEE_UNCERTIFIED,
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
+        RejectReason::ReduceOnlySessionClosed => RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED,
+        RejectReason::ReduceOnlyVenueNotice => RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE,
+        RejectReason::ReduceOnlyRulesExpired => RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED,
+        RejectReason::ReduceOnlyHostDefined => RISK_REJECT_REDUCE_ONLY_HOST_DEFINED,
     }
 }
 
@@ -1303,6 +1315,10 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_FEE_UNCERTIFIED => b"FEE_UNCERTIFIED\0",
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
+        RISK_REJECT_REDUCE_ONLY_SESSION_CLOSED => b"REDUCE_ONLY_SESSION_CLOSED\0",
+        RISK_REJECT_REDUCE_ONLY_VENUE_NOTICE => b"REDUCE_ONLY_VENUE_NOTICE\0",
+        RISK_REJECT_REDUCE_ONLY_RULES_EXPIRED => b"REDUCE_ONLY_RULES_EXPIRED\0",
+        RISK_REJECT_REDUCE_ONLY_HOST_DEFINED => b"REDUCE_ONLY_HOST_DEFINED\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()
