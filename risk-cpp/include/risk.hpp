@@ -831,7 +831,8 @@ public:
         return Status{::risk_admission_gate_assign_instrument_pool(ptr_, instrument_id, pool_id)};
     }
 
-    /// `positions` lists the position of every account on the instrument, zeros included.
+    /// `positions` lists the position of every account on the instrument, zeros included. An
+    /// instrument in an isolated margin mode must return to cross margin first.
     [[nodiscard]] Status change_instrument_pool(uint64_t instrument_id,
                                                 uint64_t pool_id,
                                                 const ::risk_account_position_t *positions,
