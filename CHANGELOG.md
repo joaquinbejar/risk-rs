@@ -71,6 +71,8 @@ This version breaks source compatibility in Rust, the C ABI, and data saved in p
 - `RejectReason::LiquidationTooClose` (C code `61`), `LiquidationPriceUnknown` (`62`), and `BeyondLiquidationPrice` (`63`) (`#274`).
 - C `risk_liquidation_price_fn`, `risk_liquidation_query_t`, and `risk_resting_order_t`; `risk::set_liquidation_source` in C++; `LiquidationPriceFunc`, `LiquidationQuery`, and `RestingOrder` in Go; and `LiquidationPrice`, `LiquidationQuery`, the `liquidation_price` argument of `AccountSnapshot`, and more properties of `RestingOrderExposure` in Python (`#274`).
 - Example `minimum_liquidation_distance`, with prices from `liquidation-rs` and maintenance tiers (`#274`).
+- `adl_indicator` and `AdlMonitor`: how exposed a position is to an auto-deleveraging, as an exact fraction, with an alert per account, pool, and instrument that is raised at one threshold and armed again at a lower one. The host chooses the formula: `AdlFormula::MarkToEntry` is the index that a venue publishes and covers longs only, and `AdlFormula::ProfitToEntry` covers both sides but is not official. It only reports and never rejects an order (`#278`).
+- C `risk_adl_indicator` and the `risk_adl_monitor_*` functions, with their C++, Go, and Python equivalents (`#278`).
 
 ### Changed
 - `StrictCashDefaultPolicy::AllowInReduceOnly` also applies while a reduce-only cause is active (`#277`).

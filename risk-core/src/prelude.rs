@@ -1,5 +1,9 @@
 //! Minimal prelude for `risk-core`.
 
+pub use crate::adl::{
+    AdlAlert, AdlExposure, AdlFormula, AdlIndex, AdlIndicator, AdlMonitor, AdlMonitorConfig,
+    AdlRaisedPosition, AdlThreshold, AdlThresholds, AdlUpdate, adl_indicator,
+};
 pub use crate::admission::{
     AccountOpenInterestCapacity, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
     AdmissionHold, BucketMargin, CommitOutcome, ExposureAddingOrder, HoldToken, OpenInterestBook,

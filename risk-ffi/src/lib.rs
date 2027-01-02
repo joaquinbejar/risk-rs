@@ -33,8 +33,10 @@ pub mod types;
 
 // Kept apart so that the generated header lists the shared types first.
 pub mod action_quota;
+pub mod adl;
 
 pub use action_quota::*;
+pub use adl::*;
 pub use admission::*;
 pub use error::*;
 pub use hierarchical::*;

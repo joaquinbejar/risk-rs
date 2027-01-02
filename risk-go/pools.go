@@ -101,7 +101,8 @@ func (g *AdmissionGate) AssignInstrumentPool(instrumentID, poolID uint64) error 
 }
 
 // ChangeInstrumentPool moves an instrument that is not in use to another pool. positions lists the
-// position of every account on the instrument, zeros included.
+// position of every account on the instrument, zeros included. An instrument in an isolated margin
+// mode must return to cross margin first.
 func (g *AdmissionGate) ChangeInstrumentPool(instrumentID, poolID uint64, positions []AccountPosition) error {
 	s, err := g.activeState()
 	if err != nil {

@@ -23,7 +23,9 @@ pub mod prelude;
 
 #[cfg(feature = "analytics")]
 pub use risk_analytics as analytics;
-pub use risk_core::{admission, gate, incremental, kill_switch, limits, rate_limit, traits, types};
+pub use risk_core::{
+    adl, admission, gate, incremental, kill_switch, limits, rate_limit, traits, types,
+};
 #[cfg(feature = "margin")]
 pub use risk_portfolio::margin_adapter;
 #[cfg(feature = "decimal")]
@@ -31,16 +33,18 @@ pub use risk_portfolio::{greeks, sizing, stress};
 
 pub use risk_core::{
     ACTION_QUOTA_TRACKED_EVENTS, AccountExposureView, AccountId, AccountOpenInterestCapacity,
-    ActionQuota, ActionQuotaConfig, ActionQuotaReport, ActionQuotaStatus, AdmissionEngine,
-    AdmissionGate, AdmissionGateConfig, AdmissionHold, AssetId, BorrowTracker, BucketMargin,
-    BucketedSlidingWindow, CacheStats, CollateralPool, CommitOutcome, CompiledScopeRule,
-    DenseScenarioCache, DenseScenarioConfig, EffectiveOrderRule, ExposureAddingOrder, FeeModel,
-    FeeScheduleIdentity, FeeTreatment, FillSubsetSemantics, HierarchicalGate, HoldToken,
-    IncrementalAccountCache, InstrumentId, InstrumentKind, InstrumentLeverage, IsolatedFill,
-    IsolatedMargin, IsolatedSettlement, KillSwitchActionFilter, KillSwitchMode, Leverage,
-    LinearMarginTier, LinearTierTable, LiquidationPrice, LiquidationPriceSource, LiquidationQuery,
-    LuldBreaker, MAX_COMMON_RATE_DENOMINATOR, MarginBucket, MarginMode, MarginOracle, MarginQuery,
-    MarginRate, MarginResult, MarketState, NewOrderInput, OpenInterestBook, OpenInterestConfig,
+    ActionQuota, ActionQuotaConfig, ActionQuotaReport, ActionQuotaStatus, AdlAlert, AdlExposure,
+    AdlFormula, AdlIndex, AdlIndicator, AdlMonitor, AdlMonitorConfig, AdlRaisedPosition,
+    AdlThreshold, AdlThresholds, AdlUpdate, AdmissionEngine, AdmissionGate, AdmissionGateConfig,
+    AdmissionHold, AssetId, BorrowTracker, BucketMargin, BucketedSlidingWindow, CacheStats,
+    CollateralPool, CommitOutcome, CompiledScopeRule, DenseScenarioCache, DenseScenarioConfig,
+    EffectiveOrderRule, ExposureAddingOrder, FeeModel, FeeScheduleIdentity, FeeTreatment,
+    FillSubsetSemantics, HierarchicalGate, HoldToken, IncrementalAccountCache, InstrumentId,
+    InstrumentKind, InstrumentLeverage, IsolatedFill, IsolatedMargin, IsolatedSettlement,
+    KillSwitchActionFilter, KillSwitchMode, Leverage, LinearMarginTier, LinearTierTable,
+    LiquidationPrice, LiquidationPriceSource, LiquidationQuery, LuldBreaker,
+    MAX_COMMON_RATE_DENOMINATOR, MarginBucket, MarginMode, MarginOracle, MarginQuery, MarginRate,
+    MarginResult, MarketState, NewOrderInput, OpenInterestBook, OpenInterestConfig,
     OpenInterestData, OpenInterestSource, OpenInterestUnit, OpenInterestUsage, OpenOrderLimit,
     OpenOrderSchedule, OptionBuybackPolicy, OrderCheckInput, OrderId, OrderLimits, OrderShape,
     OtrConfig, PoolId, PoolValuation, PositionEntry, PreTradeGate, PriceBand, PriceSource,
@@ -51,9 +55,10 @@ pub use risk_core::{
     RiskMonitorConfig, RiskVerdict, ScaledTokenBucket, ScopeAggregateThresholds, ScopeExposureView,
     ScopeKey, ScopeLimits, ScopeOrderLedger, ScopeThresholdList, SellFeeBound, Side, StrategyId,
     StrictCashDefaultPolicy, TimedPrice, TimestampNs, UnderlyingCappedFeeModel, UnderlyingId,
-    VenueId, ZeroFeeModel, check_account_position_limit, check_otr, check_price_band_and_freshness,
-    check_reference_prices, compute_order_notional, compute_order_risk_terms,
-    is_per_instrument_reducing, is_risk_reducing_input, per_lot_mark_delta_and_principal,
+    VenueId, ZeroFeeModel, adl_indicator, check_account_position_limit, check_otr,
+    check_price_band_and_freshness, check_reference_prices, compute_order_notional,
+    compute_order_risk_terms, is_per_instrument_reducing, is_risk_reducing_input,
+    per_lot_mark_delta_and_principal,
 };
 
 #[cfg(feature = "decimal")]

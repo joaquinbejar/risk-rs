@@ -104,6 +104,7 @@ Several independent reasons can put one market in reduce-only. Each one is set a
 | **Margin Tiers (`LinearTierTable`)** | `new(Vec<LinearMarginTier>, ..)`, `from_rational(Vec<RationalMarginTier>, ..)` | Progressive tiers in basis points or as exact fractions. `RationalMarginTier::from_max_leverage` turns a maximum leverage of `15` and a maintenance fraction of `1/2` into `1/15` and `1/30`; the requirement is rounded up once, at the end. |
 | **Chosen Leverage** | `set_leverage(account, instrument, Option<Leverage>, ..)`, `leverage`, `leverages`, `restore_leverage` | Initial margin becomes the whole notional divided by the leverage, for positions, resting orders, and the candidate; maintenance stays on the tiers. Above the maximum of the resulting tier, orders that add exposure are rejected with `LeverageAboveMaximum` and reductions pass. A change that raises the requirement needs the collateral for it; a rejected change has no effect. |
 | **Margin Mode** | `set_margin_mode(account, instrument, MarginMode, ..)`, `margin_mode`, `margin_modes`, `restore_margin_mode`, `bucket_margin`, `account_margins` | `Cross` shares the collateral of the pool. `Isolated` and `IsolatedNoWithdrawal` give the position its own collateral and margin result. The mode changes only while the instrument is not in use. |
+| **ADL Indicator** | `bucket_margin(..).collateral_quanta` -> `AdlMonitor::observe` | Separate from the gate: it reports how exposed a position is to an auto-deleveraging and never rejects an order. See below. |
 | **Overflow Immunity (`2^126`)** | `IncrementalAccountCache` -> `MarginOracle` | Quantities/exposure terms reaching `ABS >= 2^126` transparently fall back to full-precision `MarginOracle::evaluate_margin` rather than overflowing `i128`. |
 
 ### Deterministic Rate Limiters (`rate_limit`)
@@ -135,6 +136,7 @@ risk-rs (workspace)
 │       ├── prelude.rs             # risk_core::prelude::*
 │       ├── types/                 # IDs, ScopeKey, RiskContext, NewOrderInput, RejectReason, RiskError
 │       ├── traits/                # AccountExposureView, ScopeExposureView, PriceSource, MarginOracle, FeeModel
+│       ├── adl.rs                 # Auto-deleveraging exposure indicator, AdlMonitor
 │       ├── rate_limit/            # RingSlidingWindow, BucketedSlidingWindow, ScaledTokenBucket, check_otr
 │       ├── kill_switch/           # RiskMonitor, RiskMonitorConfig, RiskAction, ExactRejectWindow
 │       ├── limits/                # ScopeLimits, ScopeOrderLedger, CompiledScopeRule, LuldBreaker, BorrowTracker
@@ -554,6 +556,51 @@ fn require_five_percent(gate: &mut AdmissionGate, account: AccountId) -> Result<
 - In C the source is a callback of `risk_account_snapshot_t`; C++ has `risk::set_liquidation_source`, Go `AccountSnapshot.LiquidationPrice`, and Python `AccountSnapshot(liquidation_price=...)`.
 
 The example [`minimum_liquidation_distance`](examples/src/bin/minimum_liquidation_distance.rs) gets the prices from [`liquidation-rs`](https://github.com/joaquinbejar/liquidation-rs), with maintenance tiers.
+
+#### Auto-deleveraging (ADL) indicator
+
+In an auto-deleveraging a venue closes profitable positions without an order of their owners, which can leave a hedged book with an uncovered leg. `AdlMonitor` watches how exposed each position is and raises an alert; it never rejects or sends an order.
+
+```rust
+use risk_rs::prelude::*;
+
+fn watch(
+    monitor: &mut AdlMonitor,
+    gate: &mut AdmissionGate,
+    account: AccountId,
+    position: PositionEntry,
+    host: &dyn AccountExposureView,
+) -> Result<Option<AdlAlert>, RejectReason> {
+    // The pool of the instrument, or the position itself when it is isolated.
+    let bucket = gate
+        .margin_bucket(account, position.instrument_id)
+        .ok_or(RejectReason::InstrumentPoolUnassigned)?;
+    let equity = gate.bucket_margin(account, bucket, host, &ZeroFeeModel, None)?;
+    let exposure = AdlExposure {
+        account,
+        pool: equity.pool,
+        position,
+        account_value_quanta: equity.collateral_quanta,
+    };
+    let update = monitor.observe(&exposure).map_err(|_| RejectReason::InvalidState)?;
+    Ok(update.alert)
+}
+
+/// Alert at an index of 20 and arm it again at 15, with room for 64 raised alerts.
+fn new_monitor() -> Result<AdlMonitor, RiskError> {
+    let thresholds = AdlThresholds::new(AdlThreshold::new(20, 1)?, AdlThreshold::new(15, 1)?)?;
+    let config = AdlMonitorConfig { formula: AdlFormula::ProfitToEntry, thresholds };
+    AdlMonitor::new(config, 64)
+}
+```
+
+- It is an indicator and not a probability: the place in the queue also depends on other accounts.
+- The host chooses the formula. `AdlFormula::MarkToEntry` is the index that a venue [publishes](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/auto-deleveraging), `(mark / entry) * (notional / account value)`. It covers longs only: for a short the result is `NotDefined`, because the page does not state one.
+- `AdlFormula::ProfitToEntry` is `(unrealized profit / entry notional) * (notional / account value)` and covers both sides. It is not official and no venue has confirmed it; an unofficial [analysis](https://osec.io/blog/hyperliquid-risk-engine/) describes a similar quantity.
+- `PositionEntry::basis_quanta` must be the entry notional without fees, funding, or realized profit. The entry price comes from it.
+- A zero basis, an account value that is not positive, a position without profit, and a closed position have their own result instead of an index.
+- The alert is reported once and is armed again, without a report, at the lower threshold or when the profit disappears. Each `(account, pool, instrument)` has its own state, which a close or a flip resets. Report each close with a zero position or with `reset`.
+- `raised()` and `restore` save and rebuild the state; with `feature = "serde"` the whole monitor can be saved.
 
 ## Polyglot Bindings (C11, C++20, Go, Python)
 

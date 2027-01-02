@@ -1014,6 +1014,75 @@ class ActionQuota:
     def remaining(self, action_class: QuotaActionClass) -> int: ...
     def status(self) -> ActionQuotaStatus: ...
 
+class AdlFormula(IntEnum):
+    MarkToEntry = 0
+    ProfitToEntry = 1
+
+class AdlIndicatorKind(IntEnum):
+    Flat = 0
+    ZeroEntryPrice = 1
+    NotDefined = 2
+    NotInProfit = 3
+    NonPositiveAccountValue = 4
+    Index = 5
+
+class AdlIndicator:
+    kind: AdlIndicatorKind
+    price_factor: Optional[tuple[int, int]]
+    leverage_factor: Optional[tuple[int, int]]
+    def to_fraction(self) -> Optional[tuple[int, int]]: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlThresholds:
+    raise_at: tuple[int, int]
+    clear_at: tuple[int, int]
+    def __init__(
+        self, raise_at: tuple[int, int], clear_at: tuple[int, int]
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlRaisedPosition:
+    account: int
+    instrument: int
+    side: Side
+    pool: int
+    def __init__(
+        self, account: int, instrument: int, side: Side, pool: int = 0
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlUpdate:
+    indicator: AdlIndicator
+    raised: bool
+    alert: Optional[AdlRaisedPosition]
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class AdlMonitor:
+    def __init__(
+        self, formula: AdlFormula, thresholds: AdlThresholds, max_raised: int
+    ) -> None: ...
+    def observe(
+        self,
+        account: int,
+        position: PositionEntry,
+        account_value: int,
+        *,
+        pool: int = 0,
+        thresholds: Optional[AdlThresholds] = None,
+    ) -> AdlUpdate: ...
+    def is_raised(self, account: int, instrument: int, pool: int = 0) -> bool: ...
+    def reset(self, account: int, instrument: int, pool: int = 0) -> bool: ...
+    def raised(self) -> list[AdlRaisedPosition]: ...
+    def restore(self, position: AdlRaisedPosition) -> None: ...
+
+def adl_indicator(
+    formula: AdlFormula, position: PositionEntry, account_value: int
+) -> AdlIndicator: ...
+
 class BorrowTracker:
     def __init__(self) -> None: ...
     def set_allocated_borrow(self, account: int, asset: int, qty: int) -> None: ...
