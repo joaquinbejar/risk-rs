@@ -118,6 +118,7 @@ class RejectReason(IntEnum):
     FeeUncertified = 24
     InvalidState = 25
     InstrumentRestricted = 26
+    LeverageAboveMaximum = 27
 
 class CommitOutcome(IntEnum):
     Committed = 0
@@ -800,6 +801,23 @@ class LinearTierTable:
         contract_num: int,
         contract_den: int,
     ) -> tuple[int, int]: ...
+    def margin_for_lots_at(
+        self,
+        leverage: Optional[Leverage],
+        lots: int,
+        mark_ticks: int,
+        lot_size: int,
+        contract_num: int,
+        contract_den: int,
+    ) -> tuple[int, int]: ...
+    def max_leverage_for_lots(
+        self,
+        lots: int,
+        mark_ticks: int,
+        lot_size: int,
+        contract_num: int,
+        contract_den: int,
+    ) -> Leverage: ...
     def im_for_lots(
         self,
         lots: int,
@@ -977,6 +995,28 @@ class AdmissionGate:
     def reconcile_scope_orders(
         self, host_counts: Sequence[tuple[ScopeKey, int]]
     ) -> None: ...
+    def set_leverage(
+        self,
+        account: int,
+        instrument_id: int,
+        leverage: Optional[Leverage],
+        account_exposure: Any,
+        fee_model: Any,
+        oracle: Optional[Any] = None,
+    ) -> RiskVerdict:
+        """Choose the leverage of an account on an instrument (``None``: tier table).
+
+        A rejected change keeps the previous leverage. Once a leverage is chosen, a Python
+        ``oracle`` receives it in the ``leverages`` keyword of ``evaluate_margin``.
+        """
+        ...
+    def restore_leverage(
+        self, account: int, instrument_id: int, leverage: Optional[Leverage]
+    ) -> None:
+        """Set a leverage without checks, only to restore saved state or replay a change."""
+        ...
+    def leverage(self, account: int, instrument_id: int) -> Optional[Leverage]: ...
+    def leverages(self) -> list[tuple[int, int, Leverage]]: ...
     def account_reserved(self, account: int) -> tuple[int, int]: ...
     def order_booking_stats(
         self, order_id: int
@@ -1203,6 +1243,7 @@ class MarginRsOracle:
         positions: Sequence[PositionEntry],
         resting_orders: Sequence[RestingOrderExposure],
         candidate: Optional[NewOrderInput] = None,
+        leverages: Optional[Sequence[tuple[int, Leverage]]] = None,
     ) -> MarginResult: ...
 
 def check_oi_concentration(

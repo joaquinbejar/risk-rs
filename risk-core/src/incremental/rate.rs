@@ -170,6 +170,16 @@ impl Leverage {
     }
 }
 
+impl MarginRate {
+    /// Leverage `1 / rate`. Only for initial rates of a validated table (`0 < rate <= 1`).
+    pub(super) const fn inverse(self) -> Leverage {
+        Leverage {
+            num: self.den,
+            den: self.num,
+        }
+    }
+}
+
 impl PartialOrd for Leverage {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {

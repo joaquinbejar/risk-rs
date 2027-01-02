@@ -292,6 +292,8 @@ pub const RISK_REJECT_FEE_UNCERTIFIED: risk_reject_reason_t = 24;
 pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 /// `RejectReason::InstrumentRestricted`.
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
+/// `RejectReason::LeverageAboveMaximum`.
+pub const RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM: risk_reject_reason_t = 27;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -645,6 +647,28 @@ pub struct risk_rational_tier_t {
     pub mm_num: u64,
     /// Denominator of the maintenance margin rate.
     pub mm_den: u64,
+}
+
+/// Leverage as an exact fraction `num / den` of at least `1`, so `2.5` is `5 / 2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_leverage_t {
+    /// Numerator.
+    pub num: u64,
+    /// Denominator.
+    pub den: u64,
+}
+
+/// Leverage that one account chose for one instrument.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_account_leverage_t {
+    /// Account that chose the leverage.
+    pub account_id: u64,
+    /// Instrument it applies to.
+    pub instrument_id: u64,
+    /// Chosen leverage.
+    pub leverage: risk_leverage_t,
 }
 
 /// Concrete fee schedule configuration for `risk_admission_gate_*`.
@@ -1221,7 +1245,7 @@ impl ScopeExposureView for SnapshotScopeView<'_> {
     }
 }
 
-/// Maps all 26 [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
+/// Maps every [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
 #[inline]
 #[must_use]
 pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_reason_t {
@@ -1252,6 +1276,7 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::FeeUncertified => RISK_REJECT_FEE_UNCERTIFIED,
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
+        RejectReason::LeverageAboveMaximum => RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM,
     }
 }
 
@@ -1321,6 +1346,7 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_FEE_UNCERTIFIED => b"FEE_UNCERTIFIED\0",
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
+        RISK_REJECT_LEVERAGE_ABOVE_MAXIMUM => b"LEVERAGE_ABOVE_MAXIMUM\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

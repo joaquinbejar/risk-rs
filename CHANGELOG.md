@@ -11,10 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Exact rational margin rates: `MarginRate`, `Leverage`, `RationalMarginTier` (with `from_max_leverage`), `LinearTierTable::from_rational`, `rational_tiers`, `rate_denominator`, and `MAX_COMMON_RATE_DENOMINATOR`. Rates such as `1/15` and `1/30` are no longer rounded to basis points. Tables built from `LinearMarginTier` give the same results as before (`#268`).
 - `MarginRsOracle::from_tier_table`: evaluates exact fractions without converting them to `Decimal` (`#268`).
 - C `risk_rational_tier_t`, `risk_admission_gate_create_rational`, and `risk_rational_tier_from_leverage`, with their C++, Go, and Python equivalents (`#268`).
+- Leverage chosen per account and instrument: `AdmissionGate::set_leverage`, `leverage`, `leverages`, and `restore_leverage`. The initial margin of positions, resting orders, and candidates becomes the whole notional divided by the leverage; the maintenance margin stays on the tiers. Without a chosen leverage nothing changes (`#269`).
+- `RejectReason::LeverageAboveMaximum` (C code `27`): an order that adds exposure, or a change of leverage, is above the maximum of the tier of the resulting notional. Reductions still pass (`#269`).
+- `LinearTierTable::{im_for_lots_at, margin_for_lots_at, max_leverage_for_lots, highest_max_leverage}`, `IncrementalAccountCache::{set_leverage, leverage, leverages}`, and `InstrumentLeverage` (`#269`).
+- C `risk_leverage_t`, `risk_account_leverage_t`, and `risk_admission_gate_{set,restore,get}_leverage` and `risk_admission_gate_leverages`, with their C++, Go, and Python equivalents (`#269`).
 
 ### Changed
 - `LinearTierTable::tiers` returns an empty slice when a rate is not a whole number of basis points; `rational_tiers` always returns the exact tiers (`#268`).
 - With `feature = "serde"`, `LinearTierTable` is validated when it is read and has a new `rational_tiers` field. Self-describing formats such as JSON still read data from 0.7.0; positional binary formats need the data to be written again (`#268`).
+- `MarginQuery` has a new `leverages` field. Code that builds one needs `leverages: &[]`; a custom `MarginOracle` must apply these leverages to agree with the gate. A Python oracle receives the `leverages` keyword once an account has chosen one (`#269`).
 
 ## [0.7.0] - 2027-01-01
 

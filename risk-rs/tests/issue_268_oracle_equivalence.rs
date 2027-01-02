@@ -100,6 +100,7 @@ fn evaluate(
             positions,
             resting_orders,
             candidate: None,
+            leverages: &[],
         })
         .map(|r| {
             (

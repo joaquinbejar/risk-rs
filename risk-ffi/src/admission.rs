@@ -61,7 +61,7 @@ pub struct risk_privileged_cap_t {
     pub(crate) gate_id: u64,
 }
 
-enum DecodedFeeModel {
+pub(crate) enum DecodedFeeModel {
     Zero(ZeroFeeModel),
     Proportional(ProportionalFeeModel),
     UnderlyingCapped(UnderlyingCappedFeeModel),
@@ -172,11 +172,11 @@ impl FeeModel for DecodedFeeModel {
     }
 }
 
-struct SnapshotAccountView<'a> {
-    cash_quanta: i128,
-    collateral_quanta: i128,
-    base_quanta: i128,
-    positions: &'a [PositionEntry],
+pub(crate) struct SnapshotAccountView<'a> {
+    pub(crate) cash_quanta: i128,
+    pub(crate) collateral_quanta: i128,
+    pub(crate) base_quanta: i128,
+    pub(crate) positions: &'a [PositionEntry],
 }
 
 impl AccountExposureView for SnapshotAccountView<'_> {
@@ -221,7 +221,9 @@ impl AccountExposureView for SnapshotAccountView<'_> {
     }
 }
 
-fn decode_fee_model(cfg: &risk_fee_model_config_t) -> Result<DecodedFeeModel, risk_status_t> {
+pub(crate) fn decode_fee_model(
+    cfg: &risk_fee_model_config_t,
+) -> Result<DecodedFeeModel, risk_status_t> {
     check_struct_size::<risk_fee_model_config_t>(cfg.struct_size)?;
     let truncate = decode_bool(cfg.truncate_whole_order)?;
     match cfg.kind {
@@ -282,7 +284,7 @@ fn decode_fee_model(cfg: &risk_fee_model_config_t) -> Result<DecodedFeeModel, ri
 ///
 /// # Safety
 /// `snap` and `snap.positions` (when `positions_len > 0`) must be valid for reads.
-unsafe fn decode_account_snapshot_into(
+pub(crate) unsafe fn decode_account_snapshot_into(
     snap: &risk_account_snapshot_t,
     out_positions: &mut Vec<PositionEntry>,
 ) -> Result<(i128, i128, i128, Option<u64>), risk_status_t> {

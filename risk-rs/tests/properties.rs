@@ -353,6 +353,7 @@ proptest! {
             positions: &pos,
             resting_orders: &all,
             candidate: Some(&cand),
+            leverages: &[],
         }).unwrap();
         prop_assert_eq!(req_c, oracle_res.required_with_orders);
         prop_assert_eq!(ok_c, avail_c >= oracle_res.required_with_orders);

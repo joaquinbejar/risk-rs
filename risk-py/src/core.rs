@@ -586,6 +586,7 @@ pub(crate) enum PyRejectReason {
     FeeUncertified = 24,
     InvalidState = 25,
     InstrumentRestricted = 26,
+    LeverageAboveMaximum = 27,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -617,6 +618,7 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::FeeUncertified => Self::FeeUncertified,
             RejectReason::InvalidState => Self::InvalidState,
             RejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            RejectReason::LeverageAboveMaximum => Self::LeverageAboveMaximum,
         }
     }
 }
@@ -650,6 +652,7 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::FeeUncertified => Self::FeeUncertified,
             PyRejectReason::InvalidState => Self::InvalidState,
             PyRejectReason::InstrumentRestricted => Self::InstrumentRestricted,
+            PyRejectReason::LeverageAboveMaximum => Self::LeverageAboveMaximum,
         }
     }
 }
@@ -2783,8 +2786,24 @@ impl MarginOracle for PyMarginOracleCallback<'_> {
             .candidate
             .copied()
             .map(|inner| PyNewOrderInput { inner });
+        // A callback without the `leverages` keyword keeps working until a leverage is chosen, and
+        // then fails closed.
+        let kwargs = if query.leverages.is_empty() {
+            None
+        } else {
+            let leverages: Vec<(u64, PyLeverage)> = query
+                .leverages
+                .iter()
+                .map(|e| (e.instrument_id.0, PyLeverage { inner: e.leverage }))
+                .collect();
+            let kwargs = PyDict::new(self.obj.py());
+            kwargs
+                .set_item("leverages", leverages)
+                .map_err(|e| self.record_err(e))?;
+            Some(kwargs)
+        };
         self.obj
-            .call_method1(
+            .call_method(
                 "evaluate_margin",
                 (
                     query.account.0,
@@ -2794,6 +2813,7 @@ impl MarginOracle for PyMarginOracleCallback<'_> {
                     resting,
                     candidate,
                 ),
+                kwargs.as_ref(),
             )
             .and_then(|v| Ok(v.extract::<PyMarginResult>()?))
             .map(|r| r.inner)
@@ -3938,6 +3958,43 @@ impl PyLinearTierTable {
     ) -> PyResult<(i128, i128)> {
         self.inner
             .margin_for_lots(lots, mark_ticks, lot_size, contract_num, contract_den)
+            .map_err(risk_error_to_py)
+    }
+
+    /// `(initial_margin, maintenance_margin)` under a chosen leverage; maintenance stays tiered.
+    fn margin_for_lots_at(
+        &self,
+        leverage: Option<PyLeverage>,
+        lots: i128,
+        mark_ticks: u128,
+        lot_size: u128,
+        contract_num: u128,
+        contract_den: u128,
+    ) -> PyResult<(i128, i128)> {
+        self.inner
+            .margin_for_lots_at(
+                leverage.map(|l| l.inner),
+                lots,
+                mark_ticks,
+                lot_size,
+                contract_num,
+                contract_den,
+            )
+            .map_err(risk_error_to_py)
+    }
+
+    /// Maximum leverage of the tier that the notional falls in.
+    fn max_leverage_for_lots(
+        &self,
+        lots: i128,
+        mark_ticks: u128,
+        lot_size: u128,
+        contract_num: u128,
+        contract_den: u128,
+    ) -> PyResult<PyLeverage> {
+        self.inner
+            .max_leverage_for_lots(lots, mark_ticks, lot_size, contract_num, contract_den)
+            .map(|inner| PyLeverage { inner })
             .map_err(risk_error_to_py)
     }
 
@@ -5131,6 +5188,92 @@ impl PyAdmissionGate {
             .inner
             .reconcile_scope_orders(&converted)
             .map_err(risk_error_to_py)
+    }
+
+    /// Chooses the leverage of `account` on `instrument_id`; `None` returns to the tier table.
+    #[pyo3(signature = (
+        account,
+        instrument_id,
+        leverage,
+        account_exposure,
+        fee_model,
+        oracle = None,
+    ))]
+    fn set_leverage(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        leverage: Option<PyLeverage>,
+        account_exposure: &Bound<'_, PyAny>,
+        fee_model: &Bound<'_, PyAny>,
+        oracle: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRiskVerdict> {
+        self.ensure_open()?;
+        let acct_view = AccountViewHandle::from_py(account_exposure, AccountId(account))?;
+        let fee_h = FeeModelHandle::from_py(fee_model);
+        let oracle_h = oracle.map(OracleHandle::from_py);
+        let res = self.core.inner.set_leverage(
+            AccountId(account),
+            InstrumentId(instrument_id),
+            leverage.map(|l| l.inner),
+            acct_view.as_dyn(),
+            fee_h.as_dyn(),
+            oracle_h.as_ref().map(OracleHandle::as_dyn),
+        );
+        if let Some(err) = acct_view.take_err() {
+            return Err(HostViewError::new_err(err.to_string()));
+        }
+        if let Some(err) = fee_h.take_err() {
+            return Err(FeeModelError::new_err(err.to_string()));
+        }
+        if let Some(err) = oracle_h.as_ref().and_then(OracleHandle::take_err) {
+            return Err(MarginOracleError::new_err(err.to_string()));
+        }
+        Ok(PyRiskVerdict {
+            inner: res.map_or_else(RiskVerdict::Rejected, |()| RiskVerdict::Approved),
+        })
+    }
+
+    /// Sets a leverage without checks, only to restore saved state or replay an accepted change.
+    fn restore_leverage(
+        &mut self,
+        account: u64,
+        instrument_id: u64,
+        leverage: Option<PyLeverage>,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        self.core.inner.restore_leverage(
+            AccountId(account),
+            InstrumentId(instrument_id),
+            leverage.map(|l| l.inner),
+        );
+        Ok(())
+    }
+
+    fn leverage(&mut self, account: u64, instrument_id: u64) -> PyResult<Option<PyLeverage>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .leverage(AccountId(account), InstrumentId(instrument_id))
+            .map(|inner| PyLeverage { inner }))
+    }
+
+    /// Every chosen leverage as `(account, instrument_id, leverage)`.
+    fn leverages(&mut self) -> PyResult<Vec<(u64, u64, PyLeverage)>> {
+        self.ensure_open()?;
+        Ok(self
+            .core
+            .inner
+            .leverages()
+            .map(|(account, e)| {
+                (
+                    account.0,
+                    e.instrument_id.0,
+                    PyLeverage { inner: e.leverage },
+                )
+            })
+            .collect())
     }
 
     fn account_reserved(&mut self, account: u64) -> PyResult<(i128, u128)> {

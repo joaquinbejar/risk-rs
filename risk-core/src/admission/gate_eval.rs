@@ -9,7 +9,7 @@ use super::pending_ledger::PendingScopeLedger;
 use super::slot_table::mix_u64;
 use super::tokens::AdmissionHold;
 use crate::gate::is_per_instrument_reducing;
-use crate::incremental::{compute_order_risk_terms, per_lot_mark_delta_and_principal};
+use crate::incremental::{Leverage, compute_order_risk_terms, per_lot_mark_delta_and_principal};
 use crate::limits::{CompiledScopeRule, ScopeOrderLedger, compute_order_notional_with_ref};
 use crate::traits::{
     AccountExposureView, FeeModel, MarginOracle, MarginQuery, RestingOrderExposure,
@@ -414,6 +414,7 @@ impl AdmissionGate {
         cash_buy: i128,
         cash_sell: i128,
         cand_side: Option<Side>,
+        leverage: Option<Leverage>,
     ) -> Result<i128, RejectReason> {
         if kind == InstrumentKind::Spot {
             return Ok(0);
@@ -429,21 +430,42 @@ impl AdmissionGate {
                         .checked_add(i128::from(buys))
                         .ok_or(RejectReason::ArithmeticOverflow)?;
                     self.tier_table
-                        .im_for_lots(qb, mark_price_ticks, lot_size, contract_num, contract_den)
+                        .im_for_lots_at(
+                            leverage,
+                            qb,
+                            mark_price_ticks,
+                            lot_size,
+                            contract_num,
+                            contract_den,
+                        )
                         .map_err(|_| RejectReason::ArithmeticOverflow)?
                 } else if q_lots <= 0 && sells > 0 && buys == 0 {
                     let qs = q
                         .checked_sub(i128::from(sells))
                         .ok_or(RejectReason::ArithmeticOverflow)?;
                     self.tier_table
-                        .im_for_lots(qs, mark_price_ticks, lot_size, contract_num, contract_den)
+                        .im_for_lots_at(
+                            leverage,
+                            qs,
+                            mark_price_ticks,
+                            lot_size,
+                            contract_num,
+                            contract_den,
+                        )
                         .map_err(|_| RejectReason::ArithmeticOverflow)?
                 } else {
                     let im_q = if q_lots == 0 {
                         0
                     } else {
                         self.tier_table
-                            .im_for_lots(q, mark_price_ticks, lot_size, contract_num, contract_den)
+                            .im_for_lots_at(
+                                leverage,
+                                q,
+                                mark_price_ticks,
+                                lot_size,
+                                contract_num,
+                                contract_den,
+                            )
                             .map_err(|_| RejectReason::ArithmeticOverflow)?
                     };
                     let im_b = if buys == 0 {
@@ -453,7 +475,14 @@ impl AdmissionGate {
                             .checked_add(i128::from(buys))
                             .ok_or(RejectReason::ArithmeticOverflow)?;
                         self.tier_table
-                            .im_for_lots(qb, mark_price_ticks, lot_size, contract_num, contract_den)
+                            .im_for_lots_at(
+                                leverage,
+                                qb,
+                                mark_price_ticks,
+                                lot_size,
+                                contract_num,
+                                contract_den,
+                            )
                             .map_err(|_| RejectReason::ArithmeticOverflow)?
                     };
                     let im_s = if sells == 0 {
@@ -463,7 +492,14 @@ impl AdmissionGate {
                             .checked_sub(i128::from(sells))
                             .ok_or(RejectReason::ArithmeticOverflow)?;
                         self.tier_table
-                            .im_for_lots(qs, mark_price_ticks, lot_size, contract_num, contract_den)
+                            .im_for_lots_at(
+                                leverage,
+                                qs,
+                                mark_price_ticks,
+                                lot_size,
+                                contract_num,
+                                contract_den,
+                            )
                             .map_err(|_| RejectReason::ArithmeticOverflow)?
                     };
                     im_q.max(im_b).max(im_s)
@@ -485,7 +521,8 @@ impl AdmissionGate {
                     .ok_or(RejectReason::ArithmeticOverflow)?;
                 let im_net = self
                     .tier_table
-                    .im_for_lots(
+                    .im_for_lots_at(
+                        leverage,
                         net_lots,
                         mark_price_ticks,
                         lot_size,
@@ -567,6 +604,7 @@ impl AdmissionGate {
             cb,
             cs,
             None,
+            line.leverage,
         )
     }
 
@@ -1517,6 +1555,17 @@ impl AdmissionGate {
 
         let order_notional = compute_order_notional_with_ref(order, quote)?;
 
+        if !is_privileged && !is_reducing_inst {
+            self.check_max_leverage(
+                acct_slot,
+                order,
+                cur_pos,
+                line_buys_with_pending,
+                line_sells_with_pending,
+                old_slot_opt,
+            )?;
+        }
+
         // Common OptionBuybackPolicy::StrictCash precondition BEFORE reducing exemption.
         let mut cand_buyback_res = 0_i128;
         if is_short_option_buyback
@@ -1594,6 +1643,7 @@ impl AdmissionGate {
                         positions,
                         resting_orders: &self.resting_scratch,
                         candidate: None,
+                        leverages: self.leverages.of_account(acct_slot),
                     };
                     let res = oracle_impl
                         .evaluate_margin(&query)
@@ -1729,6 +1779,7 @@ impl AdmissionGate {
                     positions,
                     resting_orders: &self.resting_scratch,
                     candidate: Some(order),
+                    leverages: self.leverages.of_account(acct_slot),
                 };
                 let res_after = oracle_impl
                     .evaluate_margin(&query_after)
@@ -1748,6 +1799,7 @@ impl AdmissionGate {
                             positions,
                             resting_orders: &self.resting_scratch,
                             candidate: None,
+                            leverages: self.leverages.of_account(acct_slot),
                         };
                         let res_before = oracle_impl
                             .evaluate_margin(&query_before)
@@ -2592,6 +2644,7 @@ impl AdmissionGate {
             cash_buy,
             cash_sell,
             Some(cand.side),
+            self.leverages.get(acct_slot, cand.instrument_id),
         )?;
 
         let total_after = total_before

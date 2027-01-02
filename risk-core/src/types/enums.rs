@@ -202,6 +202,8 @@ pub enum RejectReason {
     InvalidState,
     /// Restricted instrument or allowlist violation.
     InstrumentRestricted,
+    /// Chosen leverage exceeds the maximum of the tier that the resulting notional falls in.
+    LeverageAboveMaximum,
 }
 
 impl fmt::Display for RejectReason {
