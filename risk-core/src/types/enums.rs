@@ -257,6 +257,12 @@ pub enum RejectReason {
     IsolatedWithdrawalNotAllowed,
     /// Balance of the isolated position does not cover the requirement of the position.
     IsolatedMarginInsufficient,
+    /// A position could end closer to its liquidation price than the minimum distance.
+    LiquidationTooClose,
+    /// A limit needs a liquidation price that the host does not know or failed to compute.
+    LiquidationPriceUnknown,
+    /// A position is, or could end, beyond its liquidation price.
+    BeyondLiquidationPrice,
 }
 
 impl fmt::Display for RejectReason {

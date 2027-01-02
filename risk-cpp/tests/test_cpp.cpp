@@ -123,8 +123,63 @@ static void test_isolated_margin() {
                .reject_reason == RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED);
 }
 
+static void test_liquidation_distance() {
+    auto cfg = risk::make_sized<risk_admission_gate_config_t>();
+    cfg.cash_quantum = risk::U128::from_u64(1).raw();
+    cfg.pending_holds_capacity = 4;
+    const risk_linear_tier_t tier{risk::U128::from_u64(0).raw(), 1000, 500};
+    auto created = risk::AdmissionGate::create(cfg, &tier, 1);
+    assert(created.has_value());
+    auto gate = std::move(created.value().gate);
+    auto limits = risk::make_sized<risk_scope_limits_t>();
+    limits.has_min_liquidation_distance_bps = 1;
+    limits.min_liquidation_distance_bps = 1000;
+    assert(gate.set_scope_limits(risk_scope_key_t{RISK_SCOPE_GLOBAL, 0, 0}, limits).is_ok());
+
+    auto snap = risk::make_sized<risk_account_snapshot_t>();
+    snap.cash_quanta = risk::I128::from_i64(10000).raw();
+    snap.collateral_quanta = snap.cash_quanta;
+    auto fee = risk::make_sized<risk_fee_model_config_t>();
+    fee.kind = RISK_FEE_ZERO;
+    auto ctx = risk::make_sized<risk_context_t>();
+    ctx.account_id = 1;
+    ctx.instrument_id = 1;
+    auto order = risk::make_sized<risk_new_order_input_t>();
+    order.instrument_id = 1;
+    order.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    order.side = RISK_SIDE_BUY;
+    order.qty_lots = 10;
+    order.limit_price_ticks = risk::U128::from_u64(100).raw();
+    order.mark_price_ticks = order.limit_price_ticks;
+    order.index_price_ticks = order.limit_price_ticks;
+    order.lot_size = risk::U128::from_u64(1).raw();
+    order.contract_num = order.lot_size;
+    order.contract_den = order.lot_size;
+    order.tick_size = order.lot_size;
+
+    uint64_t price = 90;
+    int64_t lots = 0;
+    auto source = [&](const risk_liquidation_query_t &query,
+                      risk_u128_t &out) noexcept -> risk_liquidation_answer_t {
+        lots = query.positions[query.target].position_lots;
+        out = risk::U128::from_u64(price).raw();
+        return RISK_LIQUIDATION_AT_PRICE;
+    };
+    const auto reserve = [&] {
+        return gate.reserve(ctx, order, snap, nullptr, 0, fee, nullptr, 1).value();
+    };
+    assert(reserve().reject_reason == RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN);
+    risk::set_liquidation_source(snap, source);
+    const auto held = reserve();
+    assert(held.approved == 1 && lots == 10);
+    assert(gate.rollback(held.hold_token).is_ok());
+    price = 91;
+    assert(reserve().reject_reason == RISK_REJECT_LIQUIDATION_TOO_CLOSE);
+}
+
 int main() {
     test_isolated_margin();
+    test_liquidation_distance();
     test_adl_monitor();
     // 1. Version & U128/I128 helpers
     const auto ver = risk::abi_version();

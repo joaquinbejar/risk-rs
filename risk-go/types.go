@@ -486,6 +486,12 @@ const (
 	RejectIsolatedWithdrawalNotAllowed RejectReason = C.RISK_REJECT_ISOLATED_WITHDRAWAL_NOT_ALLOWED
 	// RejectIsolatedMarginInsufficient: the balance of the isolated position does not cover it.
 	RejectIsolatedMarginInsufficient RejectReason = C.RISK_REJECT_ISOLATED_MARGIN_INSUFFICIENT
+	// RejectLiquidationTooClose: a position would be closer to its liquidation price than allowed.
+	RejectLiquidationTooClose RejectReason = C.RISK_REJECT_LIQUIDATION_TOO_CLOSE
+	// RejectLiquidationPriceUnknown: the host did not give a liquidation price that is needed.
+	RejectLiquidationPriceUnknown RejectReason = C.RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN
+	// RejectBeyondLiquidationPrice: a position is, or would be, beyond its liquidation price.
+	RejectBeyondLiquidationPrice RejectReason = C.RISK_REJECT_BEYOND_LIQUIDATION_PRICE
 )
 
 // String returns the canonical static string name of the reject reason.
@@ -663,6 +669,11 @@ type ScopeLimits struct {
 	Restricted          bool
 	Aggregates          ScopeAggregateThresholds
 	ReferencePrices     ReferencePriceLimits
+	// HasMinLiquidationDistanceBps turns on MinLiquidationDistanceBps, the minimum distance from
+	// the mark to the liquidation price. Only AdmissionGate can check it, with
+	// AccountSnapshot.LiquidationPrice.
+	HasMinLiquidationDistanceBps bool
+	MinLiquidationDistanceBps    uint32
 }
 
 func toCScopeLimits(l ScopeLimits) C.risk_scope_limits_t {
@@ -699,7 +710,9 @@ func toCScopeLimits(l ScopeLimits) C.risk_scope_limits_t {
 			protective_order_threshold:     C.uint32_t(l.Aggregates.ProtectiveOrderThreshold),
 			reserved_protective_slots:      C.uint32_t(l.Aggregates.ReservedProtectiveSlots),
 		},
-		reference_prices: toCReferencePriceLimits(l.ReferencePrices),
+		reference_prices:                 toCReferencePriceLimits(l.ReferencePrices),
+		has_min_liquidation_distance_bps: boolToU8(l.HasMinLiquidationDistanceBps),
+		min_liquidation_distance_bps:     C.uint32_t(l.MinLiquidationDistanceBps),
 	}
 }
 
@@ -829,6 +842,9 @@ type AccountSnapshot struct {
 	// Isolated has one row per instrument in an isolated margin mode. The figures and Positions
 	// above must not include them. Without its row, the orders of an isolated instrument are rejected.
 	Isolated []IsolatedMargin
+	// LiquidationPrice answers for ScopeLimits.MinLiquidationDistanceBps. Without it every price
+	// is unknown, so orders that add risk are rejected under that limit.
+	LiquidationPrice LiquidationPriceFunc
 }
 
 // LinearTier defines one progressive linear margin tier.

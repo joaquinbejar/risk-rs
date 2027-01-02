@@ -5,6 +5,7 @@ use super::config::{
     ceil_scale_i128, order_cash_signed_cq, signed_value_cq,
 };
 use super::gate::AdmissionGate;
+use super::liquidation::DistanceCheck;
 use super::open_order_class::check_reclassified_order;
 use super::pending_ledger::PendingScopeLedger;
 use super::pools::ScopeOrder;
@@ -1512,6 +1513,11 @@ impl AdmissionGate {
         };
 
         let body_idx_opt = self.get_or_compile_rule(ctx);
+        let min_liquidation_distance = body_idx_opt.filter(|_| !is_privileged).and_then(|i| {
+            self.rule_cache_bodies[i]
+                .scalar
+                .min_liquidation_distance_bps
+        });
         let (rule_kill_switch, rule_is_noop, rule_has_aggregates) = match body_idx_opt {
             None => (KillSwitchMode::Active, true, false),
             Some(body_idx) => {
@@ -1816,6 +1822,7 @@ impl AdmissionGate {
         // Margin / collateral check with risk-reducing exemptions & lazy oracle evaluation.
         let res_excluded = is_spot_buy;
         let mut precomputed_line_req: Option<(i128, i128)> = None;
+        let mut pool_equity_after: Option<i128> = None;
         if !is_spot_buy && !is_spot_sell {
             let lhs_fee = match self.config.fee_treatment {
                 FeeTreatment::RestingFeesIncluded => 0,
@@ -1894,6 +1901,13 @@ impl AdmissionGate {
                     )?,
                     None => avail_after_res,
                 };
+                if let Some(f) = funding.filter(|_| min_liquidation_distance.is_some()) {
+                    pool_equity_after = Some(f.pool_equity_after(
+                        res_after.required_with_orders,
+                        res_after.initial_margin_positions_only,
+                        lhs_fee,
+                    )?);
+                }
                 let req_delta_free = avail_after_res >= res_after.required_with_orders;
                 if !req_delta_free {
                     if is_privileged {
@@ -2005,6 +2019,13 @@ impl AdmissionGate {
                     if avail_after_res < cand_req_total {
                         return Err(RejectReason::InsufficientCollateral);
                     }
+                    if let Some(f) = funding.filter(|_| min_liquidation_distance.is_some()) {
+                        pool_equity_after = Some(f.pool_equity_after(
+                            cand_req_total,
+                            self.position_margin_at(acct_slot, order, cur_pos)?,
+                            lhs_fee,
+                        )?);
+                    }
                     if replaces_order.is_none() {
                         precomputed_line_req = Some((cand_req_total, new_line_req));
                     }
@@ -2018,6 +2039,42 @@ impl AdmissionGate {
                     .checked_add(cand_fee_term)
                     .ok_or(RejectReason::ArithmeticOverflow)?,
             };
+        }
+
+        if let Some(min_bps) = min_liquidation_distance {
+            self.check_liquidation_distance(&DistanceCheck {
+                account: ctx.account,
+                acct_slot,
+                order,
+                exposure: RestingOrderExposure {
+                    instrument_id: order.instrument_id,
+                    kind: order.kind,
+                    side: order.side,
+                    qty_lots: order.qty_lots,
+                    limit_price_ticks: order.limit_price_ticks,
+                    mark_price_ticks: order.mark_price_ticks,
+                    index_price_ticks: order.index_price_ticks,
+                    lot_size: order.lot_size,
+                    contract_num: order.contract_num,
+                    contract_den: order.contract_den,
+                    tick_size: order.tick_size,
+                    frag_loss_quanta: cand_frag_loss,
+                    raw_loss_quanta: cand_raw_loss,
+                    res_excluded,
+                    res_quanta: cand_res,
+                },
+                mark_seq: cand_mark_seq,
+                position_lots: cur_pos,
+                equity: collateral,
+                pool_after: pool_equity_after,
+                is_isolated: isolated.is_some(),
+                is_reducing: is_reducing_inst,
+                replaces: replaces_order,
+                min_bps,
+                positions: positions_opt,
+                view: account_exposure,
+                fee_model,
+            })?;
         }
 
         // Validate that recording the pending hold & later commit will never overflow.
@@ -2885,6 +2942,7 @@ impl AdmissionGate {
             && compiled.scalar.price_band_bps.is_none()
             && compiled.scalar.max_md_age_ns.is_none()
             && !compiled.scalar.reference_prices.is_active()
+            && compiled.scalar.min_liquidation_distance_bps.is_none()
             && compiled.scalar.market.is_clear()
             && compiled.aggregates.as_slice().is_empty();
 

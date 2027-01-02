@@ -19,6 +19,7 @@ use crate::guard::{
     check_struct_size, decode_slice, destroy_boxed, guard_call, guard_mut, guard_ref,
     validate_out_ptr,
 };
+use crate::liquidation::CallbackPrices;
 use crate::types::{
     RISK_COMMIT_COMMITTED, RISK_COMMIT_ROLLED_BACK_DUPLICATE_ORDER_ID,
     RISK_COMMIT_ROLLED_BACK_RESIZE_TARGET_MISSING, RISK_COMMIT_ROLLED_BACK_STALE,
@@ -180,6 +181,7 @@ pub(crate) struct SnapshotAccountView<'a> {
     pub(crate) positions: &'a [PositionEntry],
     pub(crate) pool: PoolId,
     pub(crate) isolated: &'a [(InstrumentId, IsolatedMargin)],
+    pub(crate) prices: Option<CallbackPrices>,
 }
 
 impl SnapshotAccountView<'_> {
@@ -270,6 +272,10 @@ impl AccountExposureView for SnapshotAccountView<'_> {
             )),
         }
     }
+
+    fn liquidation_prices(&self) -> Option<&dyn LiquidationPriceSource> {
+        self.prices.as_ref().map(|p| p as _)
+    }
 }
 
 pub(crate) fn decode_fee_model(
@@ -350,7 +356,8 @@ pub(crate) fn decode_position(p: &risk_position_entry_t) -> Result<PositionEntry
 ///
 /// # Safety
 /// `snap` must be null or valid for reads, and its `positions` and `isolated` slices valid for
-/// their lengths.
+/// their lengths. Its `liquidation_price` must be `NULL` or safe to call with
+/// `liquidation_user_data` while the view is in use.
 pub(crate) unsafe fn decode_account_snapshot<'a>(
     snap: *const risk_account_snapshot_t,
     positions: &'a mut Vec<PositionEntry>,
@@ -399,6 +406,8 @@ pub(crate) unsafe fn decode_account_snapshot<'a>(
         positions,
         pool: PoolId(snap.pool_id),
         isolated,
+        // SAFETY: Caller guarantees that the callback is safe to call with its user data.
+        prices: unsafe { CallbackPrices::new(snap.liquidation_price, snap.liquidation_user_data) },
     };
     Ok((view, positions_version))
 }

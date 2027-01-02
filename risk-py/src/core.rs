@@ -14,18 +14,19 @@ use risk_core::{
     CollateralPool, CommitOutcome, CompiledScopeRule, FeeModel, FeeTreatment, FillSubsetSemantics,
     HierarchicalGate, HoldToken, InstrumentId, InstrumentKind, IsolatedMargin,
     KillSwitchActionFilter, KillSwitchMode, Leverage, LinearMarginTier, LinearTierTable,
-    LuldBreaker, MarginBucket, MarginOracle, MarginQuery, MarginRate, MarginResult, NewOrderInput,
-    OpenInterestData, OpenOrderLimit, OpenOrderSchedule, OptionBuybackPolicy, OrderCheckInput,
-    OrderId, OrderLimits, OrderShape, OtrConfig, PoolId, PoolValuation, PositionEntry,
-    PreTradeGate, PriceBand, PriceSource, PrivilegedCap, PrivilegedOrigin, ProportionalFeeModel,
-    RISK_MONITOR_MAX_ACTIONS, RationalMarginTier, ReferencePriceLimits, ReferenceQuote,
-    RejectReason, ReplayToken, RestingOrderExposure, RingSlidingWindow, RiskAction, RiskContext,
-    RiskError, RiskMonitor, RiskMonitorConfig, RiskVerdict, ScaledTokenBucket,
-    ScopeAggregateThresholds, ScopeExposureView, ScopeKey, ScopeLimits, ScopeOrderLedger,
-    SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy, TimedPrice, TimestampNs,
-    UnderlyingCappedFeeModel, UnderlyingId, VenueId, ZeroFeeModel, check_account_position_limit,
-    check_otr, check_price_band_and_freshness, check_reference_prices, compute_order_notional,
-    is_per_instrument_reducing, is_risk_reducing_input,
+    LiquidationPriceSource, LuldBreaker, MarginBucket, MarginOracle, MarginQuery, MarginRate,
+    MarginResult, NewOrderInput, OpenInterestData, OpenOrderLimit, OpenOrderSchedule,
+    OptionBuybackPolicy, OrderCheckInput, OrderId, OrderLimits, OrderShape, OtrConfig, PoolId,
+    PoolValuation, PositionEntry, PreTradeGate, PriceBand, PriceSource, PrivilegedCap,
+    PrivilegedOrigin, ProportionalFeeModel, RISK_MONITOR_MAX_ACTIONS, RationalMarginTier,
+    ReferencePriceLimits, ReferenceQuote, RejectReason, ReplayToken, RestingOrderExposure,
+    RingSlidingWindow, RiskAction, RiskContext, RiskError, RiskMonitor, RiskMonitorConfig,
+    RiskVerdict, ScaledTokenBucket, ScopeAggregateThresholds, ScopeExposureView, ScopeKey,
+    ScopeLimits, ScopeOrderLedger, SellFeeBound, Side, StrategyId, StrictCashDefaultPolicy,
+    TimedPrice, TimestampNs, UnderlyingCappedFeeModel, UnderlyingId, VenueId, ZeroFeeModel,
+    check_account_position_limit, check_otr, check_price_band_and_freshness,
+    check_reference_prices, compute_order_notional, is_per_instrument_reducing,
+    is_risk_reducing_input,
 };
 
 use crate::errors::{
@@ -36,6 +37,7 @@ use crate::isolated::{
     PyBucketMargin, PyIsolatedFill, PyIsolatedMargin, PyIsolatedSettlement, PyMarginBucket,
     PyMarginMode, or_verdict, verdict,
 };
+use crate::liquidation::PyPrices;
 use crate::market::{self, PyExposureAddingOrder, PyReduceOnlyCause};
 use crate::open_interest::{PyOpenInterestConfig, PyOpenInterestUsage};
 
@@ -621,6 +623,9 @@ pub(crate) enum PyRejectReason {
     MarginModeUnsupported = 58,
     IsolatedWithdrawalNotAllowed = 59,
     IsolatedMarginInsufficient = 60,
+    LiquidationTooClose = 61,
+    LiquidationPriceUnknown = 62,
+    BeyondLiquidationPrice = 63,
 }
 
 impl From<RejectReason> for PyRejectReason {
@@ -679,6 +684,9 @@ impl From<RejectReason> for PyRejectReason {
             RejectReason::MarginModeUnsupported => Self::MarginModeUnsupported,
             RejectReason::IsolatedWithdrawalNotAllowed => Self::IsolatedWithdrawalNotAllowed,
             RejectReason::IsolatedMarginInsufficient => Self::IsolatedMarginInsufficient,
+            RejectReason::LiquidationTooClose => Self::LiquidationTooClose,
+            RejectReason::LiquidationPriceUnknown => Self::LiquidationPriceUnknown,
+            RejectReason::BeyondLiquidationPrice => Self::BeyondLiquidationPrice,
         }
     }
 }
@@ -739,6 +747,9 @@ impl From<PyRejectReason> for RejectReason {
             PyRejectReason::MarginModeUnsupported => Self::MarginModeUnsupported,
             PyRejectReason::IsolatedWithdrawalNotAllowed => Self::IsolatedWithdrawalNotAllowed,
             PyRejectReason::IsolatedMarginInsufficient => Self::IsolatedMarginInsufficient,
+            PyRejectReason::LiquidationTooClose => Self::LiquidationTooClose,
+            PyRejectReason::LiquidationPriceUnknown => Self::LiquidationPriceUnknown,
+            PyRejectReason::BeyondLiquidationPrice => Self::BeyondLiquidationPrice,
         }
     }
 }
@@ -2008,6 +2019,7 @@ impl PyScopeLimits {
         otr = None,
         restricted = false,
         reference_prices = None,
+        min_liquidation_distance_bps = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2020,6 +2032,7 @@ impl PyScopeLimits {
         otr: Option<PyOtrConfig>,
         restricted: bool,
         reference_prices: Option<PyReferencePriceLimits>,
+        min_liquidation_distance_bps: Option<u32>,
     ) -> Self {
         Self {
             inner: ScopeLimits {
@@ -2033,6 +2046,7 @@ impl PyScopeLimits {
                 restricted,
                 reference_prices: reference_prices
                     .map_or_else(ReferencePriceLimits::default, |r| r.inner),
+                min_liquidation_distance_bps,
             },
         }
     }
@@ -2160,6 +2174,7 @@ pub(crate) struct PyAccountSnapshot {
     pub(crate) base_balances: BTreeMap<u64, i128>,
     pub(crate) pool: PoolId,
     pub(crate) isolated: BTreeMap<u64, IsolatedMargin>,
+    pub(crate) liquidation_prices: Option<PyPrices>,
 }
 
 impl PyAccountSnapshot {
@@ -2185,7 +2200,8 @@ impl PyAccountSnapshot {
 #[pymethods]
 impl PyAccountSnapshot {
     #[new]
-    #[pyo3(signature = (cash_quanta = 0, collateral_quanta = 0, positions = None, base_balances = None, pool_id = 0, isolated = None))]
+    #[pyo3(signature = (cash_quanta = 0, collateral_quanta = 0, positions = None, base_balances = None, pool_id = 0, isolated = None, liquidation_price = None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cash_quanta: i128,
         collateral_quanta: i128,
@@ -2193,6 +2209,7 @@ impl PyAccountSnapshot {
         base_balances: Option<BTreeMap<u64, i128>>,
         pool_id: u64,
         isolated: Option<BTreeMap<u64, PyIsolatedMargin>>,
+        liquidation_price: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut pos_vec = Vec::new();
         if let Some(seq_obj) = positions {
@@ -2215,6 +2232,7 @@ impl PyAccountSnapshot {
                 .into_iter()
                 .map(|(instrument, margin)| (instrument, margin.inner))
                 .collect(),
+            liquidation_prices: liquidation_price.map(PyPrices::new),
         })
     }
 
@@ -2261,6 +2279,11 @@ impl PyAccountSnapshot {
             Some(margin) => self.isolated.insert(instrument_id, margin.inner),
             None => self.isolated.remove(&instrument_id),
         };
+    }
+
+    #[pyo3(signature = (callable))]
+    fn set_liquidation_price(&mut self, callable: Option<Bound<'_, PyAny>>) {
+        self.liquidation_prices = callable.map(PyPrices::new);
     }
 }
 
@@ -2325,6 +2348,10 @@ impl AccountExposureView for PyAccountSnapshot {
                 "account snapshot has no figures for the isolated instrument",
             ))
     }
+
+    fn liquidation_prices(&self) -> Option<&dyn LiquidationPriceSource> {
+        self.liquidation_prices.as_ref().map(|p| p as _)
+    }
 }
 
 struct PyAccountCallbackView<'py> {
@@ -2332,6 +2359,8 @@ struct PyAccountCallbackView<'py> {
     cached_positions: Vec<PositionEntry>,
     /// Pool of `cached_positions`.
     pool: PoolId,
+    /// The `liquidation_price` method, if the object has it.
+    liquidation_prices: Option<PyPrices>,
     last_err: RefCell<Option<PyErr>>,
 }
 
@@ -2351,10 +2380,12 @@ impl<'py> PyAccountCallbackView<'py> {
                 cached_positions.push(item.inner);
             }
         }
+        let liquidation_prices = obj.getattr_opt("liquidation_price")?.map(PyPrices::new);
         Ok(Self {
             obj,
             cached_positions,
             pool,
+            liquidation_prices,
             last_err: RefCell::new(None),
         })
     }
@@ -2468,6 +2499,10 @@ impl AccountExposureView for PyAccountCallbackView<'_> {
             .call_method1("isolated_margin", (account.0, instrument.0))
             .and_then(|v| Ok(v.extract::<PyIsolatedMargin>()?.inner))
             .map_err(|e| self.record_err(e))
+    }
+
+    fn liquidation_prices(&self) -> Option<&dyn LiquidationPriceSource> {
+        self.liquidation_prices.as_ref().map(|p| p as _)
     }
 }
 
@@ -3313,8 +3348,33 @@ impl PyRestingOrderExposure {
     }
 
     #[getter]
+    fn kind(&self) -> PyInstrumentKind {
+        self.inner.kind.into()
+    }
+
+    #[getter]
+    fn side(&self) -> PySide {
+        self.inner.side.into()
+    }
+
+    #[getter]
     fn qty_lots(&self) -> u64 {
         self.inner.qty_lots
+    }
+
+    #[getter]
+    fn limit_price_ticks(&self) -> u128 {
+        self.inner.limit_price_ticks
+    }
+
+    #[getter]
+    fn mark_price_ticks(&self) -> u128 {
+        self.inner.mark_price_ticks
+    }
+
+    #[getter]
+    fn index_price_ticks(&self) -> u128 {
+        self.inner.index_price_ticks
     }
 }
 
