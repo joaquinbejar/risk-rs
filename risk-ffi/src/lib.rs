@@ -19,6 +19,7 @@ pub mod guard;
 pub mod hierarchical;
 pub mod limits;
 pub mod monitor;
+pub mod pools;
 pub mod pre_trade;
 pub mod rate_limit;
 pub mod scenario;
@@ -29,6 +30,7 @@ pub use error::*;
 pub use hierarchical::*;
 pub use limits::*;
 pub use monitor::*;
+pub use pools::*;
 pub use pre_trade::*;
 pub use rate_limit::*;
 pub use scenario::*;
@@ -235,6 +237,7 @@ mod tests {
             base_quanta: risk_i128_t::from_i128(0),
             positions: core::ptr::null(),
             positions_len: 0,
+            pool_id: 0,
         };
         let fee = risk_fee_model_config_t {
             struct_size: size_of::<risk_fee_model_config_t>() as u32,

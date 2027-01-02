@@ -621,6 +621,36 @@ pub struct risk_account_snapshot_t {
     pub positions: *const risk_position_entry_t,
     /// Number of elements in `positions`.
     pub positions_len: usize,
+    /// Collateral pool of these figures and positions (`0` is the default pool). An order on an
+    /// instrument of another pool is rejected.
+    pub pool_id: u64,
+}
+
+/// Collateral pool registered with `risk_admission_gate_register_pool`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_collateral_pool_t {
+    /// Caller-populated `sizeof(risk_collateral_pool_t)`.
+    pub struct_size: u32,
+    /// Explicit zero padding.
+    pub _pad: u32,
+    /// Pool identifier (not `0`, the default pool).
+    pub pool_id: u64,
+    /// Collateral asset of the pool.
+    pub asset_id: u64,
+    /// Cash quantum of the pool (`>= 1`).
+    pub cash_quantum: risk_u128_t,
+}
+
+/// Fixed-layout array element: position of one account on the instrument of
+/// `risk_admission_gate_change_instrument_pool`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct risk_account_position_t {
+    /// Account identifier.
+    pub account_id: u64,
+    /// Signed position in lots.
+    pub position_lots: i64,
 }
 
 /// Fixed-layout array element representing one progressive linear margin tier.

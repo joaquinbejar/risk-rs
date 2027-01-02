@@ -453,6 +453,9 @@ const (
 	RejectFeeUncertified             RejectReason = C.RISK_REJECT_FEE_UNCERTIFIED
 	RejectInvalidState               RejectReason = C.RISK_REJECT_INVALID_STATE
 	RejectInstrumentRestricted       RejectReason = C.RISK_REJECT_INSTRUMENT_RESTRICTED
+	RejectInstrumentPoolUnassigned   RejectReason = C.RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED
+	RejectPoolValuationMissing       RejectReason = C.RISK_REJECT_POOL_VALUATION_MISSING
+	RejectCollateralPoolMismatch     RejectReason = C.RISK_REJECT_COLLATERAL_POOL_MISMATCH
 )
 
 // String returns the canonical static string name of the reject reason.
@@ -708,6 +711,8 @@ type AccountSnapshot struct {
 	CollateralQuanta    I128
 	BaseQuanta          I128
 	Positions           []PositionEntry
+	// PoolID is the collateral pool of every figure and position above (0 is the default pool).
+	PoolID uint64
 }
 
 // LinearTier defines one progressive linear margin tier.

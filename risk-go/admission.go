@@ -208,6 +208,7 @@ func (st *admissionScratchState) stageSnapshot(snap AccountSnapshot) (*C.risk_ac
 		base_quanta:           toCI128(snap.BaseQuanta),
 		positions:             posPtr,
 		positions_len:         C.uintptr_t(n),
+		pool_id:               C.uint64_t(snap.PoolID),
 	}
 	return st.snapshot, nil
 }

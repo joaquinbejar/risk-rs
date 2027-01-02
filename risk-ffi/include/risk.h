@@ -595,6 +595,11 @@ typedef struct risk_account_snapshot_t {
      Number of elements in `positions`.
      */
     uintptr_t positions_len;
+    /*
+     Collateral pool of these figures and positions (`0` is the default pool). An order on an
+     instrument of another pool is rejected.
+     */
+    uint64_t pool_id;
 } risk_account_snapshot_t;
 
 /*
@@ -1081,6 +1086,47 @@ typedef struct risk_monitor_actions_t {
      */
     struct risk_action_t actions[RISK_MONITOR_MAX_ACTIONS];
 } risk_monitor_actions_t;
+
+/*
+ Collateral pool registered with `risk_admission_gate_register_pool`.
+ */
+typedef struct risk_collateral_pool_t {
+    /*
+     Caller-populated `sizeof(risk_collateral_pool_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad;
+    /*
+     Pool identifier (not `0`, the default pool).
+     */
+    uint64_t pool_id;
+    /*
+     Collateral asset of the pool.
+     */
+    uint64_t asset_id;
+    /*
+     Cash quantum of the pool (`>= 1`).
+     */
+    struct risk_u128_t cash_quantum;
+} risk_collateral_pool_t;
+
+/*
+ Fixed-layout array element: position of one account on the instrument of
+ `risk_admission_gate_change_instrument_pool`.
+ */
+typedef struct risk_account_position_t {
+    /*
+     Account identifier.
+     */
+    uint64_t account_id;
+    /*
+     Signed position in lots.
+     */
+    int64_t position_lots;
+} risk_account_position_t;
 
 /*
  Per-instrument limits for `risk_pre_trade_gate_t`.
@@ -1685,6 +1731,21 @@ typedef struct risk_dense_scenario_config_t {
  */
 #define RISK_REJECT_INSTRUMENT_RESTRICTED 26
 
+/*
+ `RejectReason::InstrumentPoolUnassigned`.
+ */
+#define RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED 29
+
+/*
+ `RejectReason::PoolValuationMissing`.
+ */
+#define RISK_REJECT_POOL_VALUATION_MISSING 30
+
+/*
+ `RejectReason::CollateralPoolMismatch`.
+ */
+#define RISK_REJECT_COLLATERAL_POOL_MISMATCH 31
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -2261,6 +2322,104 @@ risk_status_t risk_monitor_on_heartbeat(struct risk_monitor_t *monitor, uint64_t
 risk_status_t risk_monitor_check_deadman(struct risk_monitor_t *monitor,
                                          uint64_t now_ns,
                                          struct risk_monitor_actions_t *out_actions);
+
+/*
+ Registers a collateral pool with its own margin tiers.
+
+ From the first registration on, every instrument needs
+ `risk_admission_gate_assign_instrument_pool`; an order on one without a pool is rejected with
+ `RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED`.
+
+ # Safety
+ `gate` and `pool` must be valid, non-null pointers; `tiers` must be valid for `tiers_len` elements.
+ */
+risk_status_t risk_admission_gate_register_pool(struct risk_admission_gate_t *gate,
+                                                const struct risk_collateral_pool_t *pool,
+                                                const struct risk_linear_tier_t *tiers,
+                                                uintptr_t tiers_len);
+
+/*
+ Sets the collateral asset of the default pool (`0` until this call), the unit of monetary scope
+ limits. Fails while the gate has state.
+
+ # Safety
+ `gate` must be a valid, aligned, non-null pointer.
+ */
+risk_status_t risk_admission_gate_set_default_pool_asset(struct risk_admission_gate_t *gate,
+                                                         uint64_t asset_id);
+
+/*
+ Assigns `instrument_id` to `pool_id` for every account. Repeating the call is a no-op; a different
+ pool needs `risk_admission_gate_change_instrument_pool`.
+
+ # Safety
+ `gate` must be a valid, aligned, non-null pointer.
+ */
+risk_status_t risk_admission_gate_assign_instrument_pool(struct risk_admission_gate_t *gate,
+                                                         uint64_t instrument_id,
+                                                         uint64_t pool_id);
+
+/*
+ Moves `instrument_id` to another pool. Fails while it has a position, a live order, a cancel not
+ yet confirmed, a hold or a replacement in progress.
+
+ `positions` lists the position of every account on the instrument, zeros included: an account
+ known to the gate and missing from the list is an error.
+
+ # Safety
+ `gate` must be a valid, non-null pointer; `positions` must be valid for `positions_len` elements.
+ */
+risk_status_t risk_admission_gate_change_instrument_pool(struct risk_admission_gate_t *gate,
+                                                         uint64_t instrument_id,
+                                                         uint64_t pool_id,
+                                                         const struct risk_account_position_t *positions,
+                                                         uintptr_t positions_len);
+
+/*
+ Sets the value of one cash unit of `pool_id` in cash units of the default pool, as
+ `numerator / denominator` (both `>= 1`). The host owns its freshness.
+
+ # Safety
+ `gate` must be a valid, aligned, non-null pointer.
+ */
+risk_status_t risk_admission_gate_set_pool_valuation(struct risk_admission_gate_t *gate,
+                                                     uint64_t pool_id,
+                                                     struct risk_u128_t numerator,
+                                                     struct risk_u128_t denominator);
+
+/*
+ Removes the valuation of `pool_id`: its orders are rejected again wherever a monetary limit applies.
+
+ # Safety
+ `gate` must be a valid, aligned, non-null pointer.
+ */
+risk_status_t risk_admission_gate_clear_pool_valuation(struct risk_admission_gate_t *gate,
+                                                       uint64_t pool_id);
+
+/*
+ Writes the pool that backs orders on `instrument_id`. `*out_assigned` is `0` when the instrument
+ needs an assignment, and then `*out_pool_id` is `0` too.
+
+ # Safety
+ `gate`, `out_assigned` and `out_pool_id` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_instrument_pool(const struct risk_admission_gate_t *gate,
+                                                  uint64_t instrument_id,
+                                                  uint8_t *out_assigned,
+                                                  uint64_t *out_pool_id);
+
+/*
+ Returns total currently reserved `(cash_quanta, base_quanta)` of `account_id` in `pool_id`, zero if
+ either is unknown. `risk_admission_gate_account_reserved` covers the default pool.
+
+ # Safety
+ `gate`, `out_cash` and `out_base` must be valid, aligned, non-null pointers.
+ */
+risk_status_t risk_admission_gate_pool_reserved(const struct risk_admission_gate_t *gate,
+                                                uint64_t account_id,
+                                                uint64_t pool_id,
+                                                struct risk_i128_t *out_cash,
+                                                struct risk_u128_t *out_base);
 
 /*
  Creates a new [`risk_pre_trade_gate_t`] in `RISK_KILL_SWITCH_ACTIVE` mode with no limits.
