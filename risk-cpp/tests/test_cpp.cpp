@@ -177,7 +177,79 @@ static void test_liquidation_distance() {
     assert(reserve().reject_reason == RISK_REJECT_LIQUIDATION_TOO_CLOSE);
 }
 
+static void test_funding() {
+    auto cfg = risk::make_sized<risk_admission_gate_config_t>();
+    cfg.cash_quantum = risk::U128::from_u64(1).raw();
+    cfg.pending_holds_capacity = 4;
+    const risk_linear_tier_t tier{risk::U128::from_u64(0).raw(), 1000, 500};
+    auto created = risk::AdmissionGate::create(cfg, &tier, 1);
+    assert(created.has_value());
+    auto gate = std::move(created.value().gate);
+
+    auto data = risk::make_sized<risk_funding_data_t>();
+    data.rate = {-1, 100};
+    data.timestamp_ns = 1000;
+    data.next_payment_ns = 1100;
+    data.index_timestamp_ns = 1000;
+    data.index_price_ticks = risk::U128::from_u64(2000).raw();
+    auto funding = risk::make_sized<risk_funding_config_t>();
+    funding.reserve_payments = 3;
+    assert(!gate.set_funding(1, funding, data).is_ok());
+    funding.payment_interval_ns = 100;
+    funding.max_rate_age_ns = 50;
+    funding.max_index_age_ns = 50;
+    funding.has_max_rate = 1;
+    funding.max_rate = {1, 50};
+    assert(!gate.update_funding(1, data).has_value());
+    assert(gate.set_funding(1, funding, data).is_ok());
+    assert(gate.reserve_funding_positions(2).is_ok());
+
+    const risk_funding_payment_t payment{7, 1100, -10, risk::I128::from_i64(200).raw()};
+    assert(gate.record_funding_payment(1, 1, payment).value());
+    assert(!gate.record_funding_payment(1, 1, payment).value());
+    assert(gate.funding_paid(1, 1).value().paid_quanta.lo == 200);
+    assert(gate.funding_terms(1, 1).value().payments == 2);
+    assert(gate.funding_terms(2, 1).value().payments == 3);
+    assert(!gate.funding_terms(1, 2).has_value());
+    assert(gate.restart_funding_counters(1, 1).value());
+    data.timestamp_ns = 999;
+    assert(!gate.update_funding(1, data).value());
+
+    // The short side pays two per cent: the limit.
+    data.timestamp_ns = 1001;
+    data.rate = {-2, 100};
+    assert(gate.update_funding(1, data).value());
+    auto ctx = risk::make_sized<risk_context_t>();
+    ctx.venue_id = 1;
+    ctx.account_id = 1;
+    ctx.strategy_id = 1;
+    ctx.underlying_id = 1;
+    ctx.instrument_id = 1;
+    auto order = risk::make_sized<risk_new_order_input_t>();
+    order.instrument_id = 1;
+    order.kind = RISK_INSTRUMENT_LINEAR_FUTURE_OR_PERP;
+    order.side = RISK_SIDE_SELL;
+    order.qty_lots = 1;
+    order.limit_price_ticks = risk::U128::from_u64(1000).raw();
+    order.mark_price_ticks = order.limit_price_ticks;
+    order.index_price_ticks = order.limit_price_ticks;
+    order.lot_size = risk::U128::from_u64(1).raw();
+    order.contract_num = order.lot_size;
+    order.contract_den = order.lot_size;
+    order.tick_size = order.lot_size;
+    auto snap = risk::make_sized<risk_account_snapshot_t>();
+    snap.cash_quanta = risk::I128::from_i64(10000).raw();
+    snap.collateral_quanta = snap.cash_quanta;
+    auto fee = risk::make_sized<risk_fee_model_config_t>();
+    fee.kind = RISK_FEE_ZERO;
+    auto rejected = gate.reserve(ctx, order, snap, nullptr, 0, fee, nullptr, 1001).value();
+    assert(rejected.reject_reason == RISK_REJECT_FUNDING_RATE_EXCEEDED);
+    assert(gate.clear_funding(1).value());
+    assert(!gate.clear_funding(1).value());
+}
+
 int main() {
+    test_funding();
     test_isolated_margin();
     test_liquidation_distance();
     test_adl_monitor();

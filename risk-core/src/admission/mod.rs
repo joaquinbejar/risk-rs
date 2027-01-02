@@ -10,6 +10,7 @@
 mod config;
 mod engine;
 mod exposure_query;
+mod funding;
 mod gate;
 mod gate_eval;
 mod gate_lifecycle;
@@ -30,6 +31,7 @@ mod tests;
 pub use config::AdmissionGateConfig;
 pub use engine::AdmissionEngine;
 pub use exposure_query::ExposureAddingOrder;
+pub use funding::FundingBook;
 pub use gate::AdmissionGate;
 pub use gate_lifecycle::CommitOutcome;
 pub use isolated::BucketMargin;

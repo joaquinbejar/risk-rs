@@ -84,6 +84,8 @@ pub trait MarginOracle {
 
     /// Evaluates full-precision margin requirements for `query`.
     ///
+    /// The result must not include expected funding: the caller adds its own reserve.
+    ///
     /// # Errors
     /// Returns [`RiskError`] on invalid inputs, arithmetic overflow, or unsupported instruments.
     fn evaluate_margin(&self, query: &MarginQuery<'_>) -> Result<MarginResult, RiskError>;

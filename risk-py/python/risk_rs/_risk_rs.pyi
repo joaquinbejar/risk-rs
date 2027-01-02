@@ -159,6 +159,10 @@ class RejectReason(IntEnum):
     LiquidationTooClose = 61
     LiquidationPriceUnknown = 62
     BeyondLiquidationPrice = 63
+    FundingRateExceeded = 64
+    FundingPaidExceeded = 65
+    StaleFundingRate = 66
+    LookAheadFundingRate = 67
 
 class ReduceOnlyCause(IntEnum):
     SessionClosed = 1
@@ -1365,6 +1369,91 @@ class OpenInterestUsage:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class FundingRate:
+    """Exact signed rate of one payment; longs pay when it is positive."""
+
+    num: int
+    den: int
+    def __init__(self, num: int, den: int) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class FundingPaidMode(IntEnum):
+    Net = 0
+    Gross = 1
+
+class FundingPaidLimit:
+    max_quanta: int
+    mode: FundingPaidMode
+    def __init__(
+        self, max_quanta: int, mode: FundingPaidMode = FundingPaidMode.Net
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class FundingConfig:
+    """Funding reserve and limits of an instrument; ``0`` payments means no reserve."""
+
+    reserve_payments: int
+    payment_interval_ns: int
+    max_rate: Optional[FundingRate]
+    max_paid: Optional[FundingPaidLimit]
+    max_rate_age_ns: int
+    max_index_age_ns: int
+    def __init__(
+        self,
+        reserve_payments: int = 0,
+        payment_interval_ns: int = 0,
+        max_rate: Optional[FundingRate] = None,
+        max_paid: Optional[FundingPaidLimit] = None,
+        max_rate_age_ns: int = 0,
+        max_index_age_ns: int = 0,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class FundingData:
+    rate: FundingRate
+    timestamp: int
+    next_payment: int
+    index_price: TimedPrice
+    def __init__(
+        self, rate: FundingRate, timestamp: int, next_payment: int, index_price: TimedPrice
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class FundingPayment:
+    """Payment already in the balance; ``amount_quanta`` is negative when received."""
+
+    id: int
+    timestamp: int
+    position_lots: int
+    amount_quanta: int
+    def __init__(
+        self, id: int, timestamp: int, position_lots: int, amount_quanta: int
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class FundingPaid:
+    """Funding of a position since it was opened."""
+
+    paid_quanta: int
+    received_quanta: int
+    last_payment_id: Optional[int]
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class FundingTerms:
+    """Terms of the reserve now; ``payments`` counts those not reported yet."""
+
+    rate: FundingRate
+    payments: int
+    index_price_ticks: int
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class AdmissionGate:
     """Transactional admission gate with RAII-style ``Hold`` reservations.
 
@@ -1495,6 +1584,17 @@ class AdmissionGate:
     def open_interest_usage(
         self, instrument_id: int, account: Optional[int] = None
     ) -> Optional[OpenInterestUsage]: ...
+    def set_funding(
+        self, instrument_id: int, config: FundingConfig, data: FundingData
+    ) -> None: ...
+    def clear_funding(self, instrument_id: int) -> bool: ...
+    def update_funding(self, instrument_id: int, data: FundingData) -> bool: ...
+    def record_funding_payment(
+        self, account: int, instrument_id: int, payment: FundingPayment
+    ) -> bool: ...
+    def restart_funding_counters(self, account: int, instrument_id: int) -> bool: ...
+    def funding_paid(self, account: int, instrument_id: int) -> FundingPaid: ...
+    def funding_terms(self, account: int, instrument_id: int) -> Optional[FundingTerms]: ...
     def release(self, order_id: int) -> None: ...
     def reconcile_scope_orders(
         self, host_counts: Sequence[tuple[ScopeKey, int]]

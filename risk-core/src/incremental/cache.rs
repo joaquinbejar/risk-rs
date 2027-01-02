@@ -1,5 +1,6 @@
 //! `IncrementalAccountCache`: exact $O(1)$ per-account incremental margin & scenario evaluator.
 
+use super::funding::InstrumentFunding;
 use super::leverage::InstrumentLeverage;
 #[cfg(test)]
 use super::line_table::ReserveStep;
@@ -145,6 +146,8 @@ pub struct IncrementalAccountCache {
     pub(super) stats: CacheStats,
     /// Chosen leverages, sorted by instrument.
     pub(super) leverages: Vec<InstrumentLeverage>,
+    /// Funding terms, sorted by instrument.
+    pub(super) funding: Vec<InstrumentFunding>,
     pub(super) pool: CollateralPool,
 }
 
@@ -241,6 +244,7 @@ impl IncrementalAccountCache {
             fallback_resting_scratch: Vec::with_capacity(64),
             stats: CacheStats::default(),
             leverages: Vec::new(),
+            funding: Vec::new(),
             pool,
         })
     }
@@ -3419,7 +3423,7 @@ impl IncrementalAccountCache {
             cand_fee_lhs,
         ) {
             self.stats.answered = self.stats.answered.saturating_add(1);
-            Ok(res)
+            self.with_funding(res, cand)
         } else {
             self.stats.fallbacks = self.stats.fallbacks.saturating_add(1);
             Err(RejectReason::ArithmeticOverflow)
@@ -4152,7 +4156,7 @@ impl IncrementalAccountCache {
             cand_fee_lhs,
         )? {
             self.stats.answered = self.stats.answered.saturating_add(1);
-            return Ok(res);
+            return self.with_funding(res, cand);
         }
 
         // Transparent fallback to full-precision oracle when ABS >= 2^126 or out-of-domain.
@@ -4217,10 +4221,13 @@ impl IncrementalAccountCache {
             .and_then(|v| v.checked_sub(cand_res))
             .and_then(|v| v.checked_sub(extra_lhs_fee))
             .ok_or(RejectReason::ArithmeticOverflow)?;
-        Ok((
-            avail >= res.required_with_orders,
-            avail,
-            res.required_with_orders,
-        ))
+        self.with_funding(
+            (
+                avail >= res.required_with_orders,
+                avail,
+                res.required_with_orders,
+            ),
+            cand,
+        )
     }
 }

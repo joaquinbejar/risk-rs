@@ -492,6 +492,14 @@ const (
 	RejectLiquidationPriceUnknown RejectReason = C.RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN
 	// RejectBeyondLiquidationPrice: a position is, or would be, beyond its liquidation price.
 	RejectBeyondLiquidationPrice RejectReason = C.RISK_REJECT_BEYOND_LIQUIDATION_PRICE
+	// RejectFundingRateExceeded: the side that pays has reached the maximum funding rate.
+	RejectFundingRateExceeded RejectReason = C.RISK_REJECT_FUNDING_RATE_EXCEEDED
+	// RejectFundingPaidExceeded: the position has reached the maximum funding paid.
+	RejectFundingPaidExceeded RejectReason = C.RISK_REJECT_FUNDING_PAID_EXCEEDED
+	// RejectStaleFundingRate: the funding rate is too old.
+	RejectStaleFundingRate RejectReason = C.RISK_REJECT_STALE_FUNDING_RATE
+	// RejectLookAheadFundingRate: the funding rate is later than the evaluation time.
+	RejectLookAheadFundingRate RejectReason = C.RISK_REJECT_LOOK_AHEAD_FUNDING_RATE
 )
 
 // String returns the canonical static string name of the reject reason.

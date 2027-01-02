@@ -275,6 +275,8 @@ proptest! {
         candidate in orders(1, 1),
         floor in 1_u128..9,
         leverage in any::<bool>(),
+        // Hundredths of a percent that longs pay to shorts in each of three payments.
+        rate in prop_oneof![Just(0_i64), -300_i64..300],
         bps in 0_u32..3_000,
     ) {
         let candidate = candidate[0];
@@ -290,6 +292,8 @@ proptest! {
             let chosen = risk_rs::Leverage::from_integer(10).unwrap();
             gate.restore_leverage(ACCT, InstrumentId(1), Some(chosen));
         }
+        // The reserve moves with the margin of each fill.
+        set_funding(&mut gate, 1, rate, 1);
         let decision = decide(&mut gate, &host, &input(&candidate));
         let worst = |resting: &[Order]| {
             let mut all = resting.to_vec();

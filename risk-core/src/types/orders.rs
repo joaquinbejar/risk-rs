@@ -152,8 +152,9 @@ pub struct ReferenceQuote {
     pub best_ask_ticks: Option<u128>,
     /// Timestamp in nanoseconds of the index, mark, bid, and ask fields above.
     pub timestamp: TimestampNs,
-    /// Oracle price with its own timestamp, read only by
-    /// [`check_reference_prices`](crate::check_reference_prices).
+    /// Oracle price with its own timestamp, read by
+    /// [`check_reference_prices`](crate::check_reference_prices) and by the funding reserve of
+    /// [`AdmissionGate`](crate::AdmissionGate).
     #[cfg_attr(feature = "serde", serde(default))]
     pub oracle_price: Option<TimedPrice>,
     /// Mark price with its own timestamp, read only by

@@ -79,6 +79,10 @@ def test_enums_completeness_and_hashability() -> None:
         "LiquidationTooClose",
         "LiquidationPriceUnknown",
         "BeyondLiquidationPrice",
+        "FundingRateExceeded",
+        "FundingPaidExceeded",
+        "StaleFundingRate",
+        "LookAheadFundingRate",
     ]
     reasons = {getattr(risk.RejectReason, name) for name in reject_names}
     assert len(reasons) == len(reject_names)
@@ -112,6 +116,10 @@ def test_enums_completeness_and_hashability() -> None:
     assert risk.RejectReason.LiquidationTooClose == 61
     assert risk.RejectReason.LiquidationPriceUnknown == 62
     assert risk.RejectReason.BeyondLiquidationPrice == 63
+    assert risk.RejectReason.FundingRateExceeded == 64
+    assert risk.RejectReason.FundingPaidExceeded == 65
+    assert risk.RejectReason.StaleFundingRate == 66
+    assert risk.RejectReason.LookAheadFundingRate == 67
 
     commit_names = [
         "Committed",

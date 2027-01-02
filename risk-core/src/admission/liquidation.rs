@@ -26,9 +26,9 @@
 //! back at least `q k r`, so at the limit only the part of its cost above that is charged. If the
 //! orders can take `T` to both sides, both are asked.
 //!
-//! **Isolated.** Opened lots bring their initial margin and closed lots release margin in
-//! proportion, as in [`AdmissionGate::settle_isolated_fill`]. With `x` lots left of the position and
-//! `b` opened, `G` is concave over the rectangle of reachable `(x, b)`, except where `x + b` crosses a
+//! **Isolated.** Opened lots bring their initial margin, with their funding reserve, and closed
+//! lots release margin in proportion, as in [`AdmissionGate::settle_isolated_fill`]. With `x` lots
+//! left of the position and `b` opened, `G` is concave over the rectangle of reachable `(x, b)`, except where `x + b` crosses a
 //! tier of the initial margin of the pool. Its minimum is then at a corner or where an edge
 //! crosses a tier, and those points are asked. The margin released by closed lots pays for their
 //! cost; what is left of it at the limit is charged to every point, and then the smallest
@@ -54,7 +54,7 @@
 
 use super::config::ceil_scale_i128;
 use super::gate::AdmissionGate;
-use crate::incremental::{InstrumentLeverage, RationalMarginTier};
+use crate::incremental::{FundingTerms, InstrumentLeverage, RationalMarginTier};
 use crate::traits::{
     AccountExposureView, FeeModel, LiquidationPrice, LiquidationPriceSource, LiquidationQuery,
     RestingOrderExposure, quantize_fee_quanta,
@@ -471,7 +471,7 @@ struct IsolatedSide<'a> {
     sign: i64,
     held: u64,
     equity: i128,
-    /// Initial margin of a number of lots.
+    /// Initial margin and funding reserve of a number of lots.
     margin: &'a dyn Fn(u64) -> Result<i128, RejectReason>,
     /// Tiers of that margin, empty when it is proportional to the lots.
     tiers: &'a [RationalMarginTier],
@@ -814,14 +814,45 @@ impl AdmissionGate {
         Ok(spot_cost)
     }
 
-    /// Initial margin that a fill of an isolated instrument brings, by number of lots.
+    /// Funding reserve that the fills of an isolated instrument bring to a side: that of `lots`
+    /// signed lots.
+    fn isolated_reserve_of(
+        &self,
+        acct_slot: usize,
+        entry: &PositionEntry,
+        terms: &FundingTerms,
+        lots: i128,
+    ) -> Result<i128, RejectReason> {
+        terms
+            .reserve(
+                lots,
+                entry.lot_size,
+                entry.contract_num,
+                entry.contract_den,
+                self.pools.cash_quantum(self.accounts[acct_slot].pool_idx),
+            )
+            .map_err(|_| OVERFLOW)
+    }
+
+    /// Initial margin and funding reserve that a fill of an isolated instrument brings to the
+    /// side `sign`, by number of lots.
     fn isolated_margin_of(
         &self,
         acct_slot: usize,
         entry: &PositionEntry,
+        terms: Option<&FundingTerms>,
+        sign: i64,
         lots: u64,
     ) -> Result<i128, RejectReason> {
-        self.pools
+        let reserve = match terms {
+            Some(terms) => {
+                let signed = i128::from(sign) * i128::from(lots);
+                self.isolated_reserve_of(acct_slot, entry, terms, signed)?
+            }
+            None => 0,
+        };
+        let margin = self
+            .pools
             .tiers(self.accounts[acct_slot].pool_idx)
             .im_for_lots_at(
                 self.leverages.get(acct_slot, entry.instrument_id),
@@ -831,7 +862,8 @@ impl AdmissionGate {
                 entry.contract_num,
                 entry.contract_den,
             )
-            .map_err(|_| OVERFLOW)
+            .map_err(|_| OVERFLOW)?;
+        add(margin, reserve)
     }
 
     fn isolated_tiers(&self, acct_slot: usize, instrument: InstrumentId) -> &[RationalMarginTier] {
@@ -854,7 +886,7 @@ impl AdmissionGate {
         let [line] = lines else {
             return Err(RejectReason::InvalidState);
         };
-        let margin = |lots| self.isolated_margin_of(check.acct_slot, &line.entry, lots);
+        let terms = self.funding.terms(check.account, line.entry.instrument_id);
         let tiers = self.isolated_tiers(check.acct_slot, line.entry.instrument_id);
         let position = line.entry.position_lots;
         for (sign, orders, closing, closing_excess) in [
@@ -870,6 +902,9 @@ impl AdmissionGate {
             if held == 0 && opened == 0 {
                 continue;
             }
+            let margin = |lots| {
+                self.isolated_margin_of(check.acct_slot, &line.entry, terms.as_ref(), sign, lots)
+            };
             let side = IsolatedSide {
                 entry: line.entry,
                 sign,
@@ -924,7 +959,19 @@ impl AdmissionGate {
         let high = held
             .checked_sub(quantity)
             .ok_or(RejectReason::InvalidState)?;
-        let margin = |lots| self.isolated_margin_of(check.acct_slot, &line.entry, lots);
+        // A reserve that does not fit must not stop a reduction: without it there is less equity.
+        let most = i128::from(position.signum()) * (i128::from(held) + i128::from(opened));
+        let terms = self
+            .funding
+            .terms(check.account, line.entry.instrument_id)
+            .filter(|t| {
+                self.isolated_reserve_of(check.acct_slot, &line.entry, t, most)
+                    .is_ok()
+            });
+        let margin = |lots| {
+            let sign = position.signum();
+            self.isolated_margin_of(check.acct_slot, &line.entry, terms.as_ref(), sign, lots)
+        };
         let side = IsolatedSide {
             entry: line.entry,
             sign: position.signum(),

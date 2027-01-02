@@ -355,6 +355,14 @@ pub const RISK_REJECT_LIQUIDATION_TOO_CLOSE: risk_reject_reason_t = 61;
 pub const RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN: risk_reject_reason_t = 62;
 /// `RejectReason::BeyondLiquidationPrice`.
 pub const RISK_REJECT_BEYOND_LIQUIDATION_PRICE: risk_reject_reason_t = 63;
+/// `RejectReason::FundingRateExceeded`.
+pub const RISK_REJECT_FUNDING_RATE_EXCEEDED: risk_reject_reason_t = 64;
+/// `RejectReason::FundingPaidExceeded`.
+pub const RISK_REJECT_FUNDING_PAID_EXCEEDED: risk_reject_reason_t = 65;
+/// `RejectReason::StaleFundingRate`.
+pub const RISK_REJECT_STALE_FUNDING_RATE: risk_reject_reason_t = 66;
+/// `RejectReason::LookAheadFundingRate`.
+pub const RISK_REJECT_LOOK_AHEAD_FUNDING_RATE: risk_reject_reason_t = 67;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -1588,6 +1596,10 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::LiquidationTooClose => RISK_REJECT_LIQUIDATION_TOO_CLOSE,
         RejectReason::LiquidationPriceUnknown => RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN,
         RejectReason::BeyondLiquidationPrice => RISK_REJECT_BEYOND_LIQUIDATION_PRICE,
+        RejectReason::FundingRateExceeded => RISK_REJECT_FUNDING_RATE_EXCEEDED,
+        RejectReason::FundingPaidExceeded => RISK_REJECT_FUNDING_PAID_EXCEEDED,
+        RejectReason::StaleFundingRate => RISK_REJECT_STALE_FUNDING_RATE,
+        RejectReason::LookAheadFundingRate => RISK_REJECT_LOOK_AHEAD_FUNDING_RATE,
     }
 }
 
@@ -1687,6 +1699,10 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_LIQUIDATION_TOO_CLOSE => b"LIQUIDATION_TOO_CLOSE\0",
         RISK_REJECT_LIQUIDATION_PRICE_UNKNOWN => b"LIQUIDATION_PRICE_UNKNOWN\0",
         RISK_REJECT_BEYOND_LIQUIDATION_PRICE => b"BEYOND_LIQUIDATION_PRICE\0",
+        RISK_REJECT_FUNDING_RATE_EXCEEDED => b"FUNDING_RATE_EXCEEDED\0",
+        RISK_REJECT_FUNDING_PAID_EXCEEDED => b"FUNDING_PAID_EXCEEDED\0",
+        RISK_REJECT_STALE_FUNDING_RATE => b"STALE_FUNDING_RATE\0",
+        RISK_REJECT_LOOK_AHEAD_FUNDING_RATE => b"LOOK_AHEAD_FUNDING_RATE\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()
