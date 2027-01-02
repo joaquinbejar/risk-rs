@@ -2124,6 +2124,7 @@ fn bench_margin(c: &mut Criterion) {
         positions: &positions,
         resting_orders: &resting,
         candidate: None,
+        ..MarginQuery::default()
     };
     c.bench_function("margin_rs_oracle_wide_64p_64r_5tier_18dp", |b| {
         b.iter(|| black_box(oracle.evaluate_margin(black_box(&query)).unwrap()));

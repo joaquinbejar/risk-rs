@@ -2440,6 +2440,7 @@ fn main() {
             positions: &positions,
             resting_orders: &resting,
             candidate: None,
+            ..MarginQuery::default()
         };
         rows.push(measure_custom(
             "margin_rs_oracle_wide_64p_64r_5tier_18dp",

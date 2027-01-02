@@ -202,6 +202,12 @@ pub enum RejectReason {
     InvalidState,
     /// Restricted instrument or allowlist violation.
     InstrumentRestricted,
+    /// Collateral pools are in use and the instrument has none assigned.
+    InstrumentPoolUnassigned,
+    /// A monetary limit would add pools with different units and the host gave no valuation.
+    PoolValuationMissing,
+    /// The host view returned, for a pool, a position of an instrument of another pool.
+    CollateralPoolMismatch,
 }
 
 impl fmt::Display for RejectReason {

@@ -292,6 +292,12 @@ pub const RISK_REJECT_FEE_UNCERTIFIED: risk_reject_reason_t = 24;
 pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 /// `RejectReason::InstrumentRestricted`.
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
+/// `RejectReason::InstrumentPoolUnassigned`.
+pub const RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED: risk_reject_reason_t = 29;
+/// `RejectReason::PoolValuationMissing`.
+pub const RISK_REJECT_POOL_VALUATION_MISSING: risk_reject_reason_t = 30;
+/// `RejectReason::CollateralPoolMismatch`.
+pub const RISK_REJECT_COLLATERAL_POOL_MISMATCH: risk_reject_reason_t = 31;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -1234,6 +1240,9 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::FeeUncertified => RISK_REJECT_FEE_UNCERTIFIED,
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
+        RejectReason::InstrumentPoolUnassigned => RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED,
+        RejectReason::PoolValuationMissing => RISK_REJECT_POOL_VALUATION_MISSING,
+        RejectReason::CollateralPoolMismatch => RISK_REJECT_COLLATERAL_POOL_MISMATCH,
     }
 }
 
@@ -1303,6 +1312,9 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_FEE_UNCERTIFIED => b"FEE_UNCERTIFIED\0",
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
+        RISK_REJECT_INSTRUMENT_POOL_UNASSIGNED => b"INSTRUMENT_POOL_UNASSIGNED\0",
+        RISK_REJECT_POOL_VALUATION_MISSING => b"POOL_VALUATION_MISSING\0",
+        RISK_REJECT_COLLATERAL_POOL_MISMATCH => b"COLLATERAL_POOL_MISMATCH\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

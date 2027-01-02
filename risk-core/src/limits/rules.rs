@@ -72,6 +72,17 @@ pub struct ScopeAggregateThresholds {
     pub max_leverage_bps: Option<u32>,
 }
 
+impl ScopeAggregateThresholds {
+    /// Returns `true` if any threshold compares a sum of monetary amounts.
+    #[inline]
+    #[must_use]
+    pub const fn has_monetary_limit(&self) -> bool {
+        self.max_gross_notional.is_some()
+            || self.max_net_notional.is_some()
+            || self.max_leverage_bps.is_some()
+    }
+}
+
 /// Scalar limits merged by `min` / `stricter` along a 6-level `RiskContext` chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

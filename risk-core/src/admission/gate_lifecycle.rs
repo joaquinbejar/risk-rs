@@ -732,8 +732,9 @@ impl AdmissionGate {
             };
             (m, idx, None)
         } else {
+            let pool_idx = self.accounts[live_acct_slot].pool_idx;
             let positions = account_exposure
-                .open_positions(ctx.account)
+                .pool_open_positions(ctx.account, self.pools.entries[pool_idx].pool.id)
                 .map_err(|_| RejectReason::InvalidState)?;
             let pos_for_inst = positions
                 .iter()
