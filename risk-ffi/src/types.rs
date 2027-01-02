@@ -292,6 +292,10 @@ pub const RISK_REJECT_FEE_UNCERTIFIED: risk_reject_reason_t = 24;
 pub const RISK_REJECT_INVALID_STATE: risk_reject_reason_t = 25;
 /// `RejectReason::InstrumentRestricted`.
 pub const RISK_REJECT_INSTRUMENT_RESTRICTED: risk_reject_reason_t = 26;
+/// `RejectReason::OpenOrderLimitExceeded`.
+pub const RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED: risk_reject_reason_t = 36;
+/// `RejectReason::ProtectiveOrderLimitExceeded`.
+pub const RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED: risk_reject_reason_t = 37;
 
 /// Domain evaluation verdict (`approved == 1` => approved, `0` => rejected with `reject_reason`).
 #[repr(C)]
@@ -427,6 +431,18 @@ pub struct risk_scope_aggregate_thresholds_t {
     pub max_gross_notional: risk_u128_t,
     /// Maximum absolute net notional across all positions in this scope.
     pub max_net_notional: risk_u128_t,
+    /// `1` if the `open_order_limit` group is set.
+    pub has_open_order_limit: u8,
+    /// `1` if `protective_order_threshold` is set (requires `has_open_order_limit`).
+    pub has_protective_order_threshold: u8,
+    /// Explicit zero padding.
+    pub _pad2: [u8; 2],
+    /// Open order limit, usually from `risk_open_order_limit_at`.
+    pub open_order_limit: u32,
+    /// Number of open orders from which reduce-only and trigger orders are rejected.
+    pub protective_order_threshold: u32,
+    /// Slots kept free for reduce-only and trigger orders (`0` turns this off).
+    pub reserved_protective_slots: u32,
 }
 
 /// Per-scope limits assignable to any level of `HierarchicalGate` or `AdmissionGate`.
@@ -483,8 +499,12 @@ pub struct risk_new_order_input_t {
     pub side: risk_side_t,
     /// `1` if cancelling an existing resting order, `0` otherwise.
     pub is_cancel: u8,
+    /// `1` if the order carries the reduce-only flag of the venue.
+    pub reduce_only: u8,
+    /// `1` if the order is a trigger (stop or take profit) order.
+    pub trigger: u8,
     /// Explicit zero padding.
-    pub _pad: [u8; 3],
+    pub _pad: u8,
     /// Target instrument identifier.
     pub instrument_id: u64,
     /// Order quantity in integer lots.
@@ -517,6 +537,12 @@ pub struct risk_order_shape_t {
     pub qty_lots: u64,
     /// Limit price in ticks.
     pub limit_price_ticks: risk_u128_t,
+    /// `1` if the order carries the reduce-only flag of the venue.
+    pub reduce_only: u8,
+    /// `1` if the order is a trigger (stop or take profit) order.
+    pub trigger: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 6],
 }
 
 /// Freshness-tagged market reference quote.
@@ -1007,7 +1033,43 @@ pub(crate) fn decode_new_order(o: &risk_new_order_input_t) -> Result<NewOrderInp
         index_price_ticks: o.index_price_ticks.to_u128(),
         tick_size: o.tick_size.to_u128(),
         is_cancel: decode_bool(o.is_cancel)?,
+        reduce_only: decode_bool(o.reduce_only)?,
+        trigger: decode_bool(o.trigger)?,
     })
+}
+
+/// Decodes `risk_order_shape_t` into [`OrderShape`].
+#[inline]
+pub(crate) fn decode_order_shape(s: &risk_order_shape_t) -> Result<OrderShape, risk_status_t> {
+    check_struct_size::<risk_order_shape_t>(s.struct_size)?;
+    Ok(OrderShape {
+        side: decode_side(s.side)?,
+        qty_lots: s.qty_lots,
+        limit_price_ticks: s.limit_price_ticks.to_u128(),
+        reduce_only: decode_bool(s.reduce_only)?,
+        trigger: decode_bool(s.trigger)?,
+    })
+}
+
+/// Decodes the open order limit group, refusing a threshold or reserve without its limit.
+fn decode_open_order_limit(
+    agg: &risk_scope_aggregate_thresholds_t,
+) -> Result<Option<OpenOrderLimit>, risk_status_t> {
+    let has_threshold = decode_bool(agg.has_protective_order_threshold)?;
+    if !decode_bool(agg.has_open_order_limit)? {
+        if has_threshold || agg.reserved_protective_slots != 0 {
+            return Err(set_last_error_msg(
+                RISK_STATUS_INVALID_INPUT,
+                "protective order threshold and reserved slots need has_open_order_limit",
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(OpenOrderLimit {
+        limit: agg.open_order_limit,
+        protective_threshold: has_threshold.then_some(agg.protective_order_threshold),
+        reserved_slots: agg.reserved_protective_slots,
+    }))
 }
 
 /// Decodes `risk_reference_quote_t` into [`ReferenceQuote`].
@@ -1102,6 +1164,7 @@ pub(crate) fn decode_scope_limits(l: &risk_scope_limits_t) -> Result<ScopeLimits
         } else {
             None
         },
+        open_order_limit: decode_open_order_limit(agg)?,
     };
     Ok(ScopeLimits {
         kill_switch,
@@ -1203,7 +1266,7 @@ impl ScopeExposureView for SnapshotScopeView<'_> {
     }
 }
 
-/// Maps all 26 [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
+/// Maps all [`RejectReason`] variants exhaustively (no wildcard) to `risk_reject_reason_t`.
 #[inline]
 #[must_use]
 pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_reason_t {
@@ -1234,6 +1297,8 @@ pub(crate) const fn encode_reject_reason(reason: RejectReason) -> risk_reject_re
         RejectReason::FeeUncertified => RISK_REJECT_FEE_UNCERTIFIED,
         RejectReason::InvalidState => RISK_REJECT_INVALID_STATE,
         RejectReason::InstrumentRestricted => RISK_REJECT_INSTRUMENT_RESTRICTED,
+        RejectReason::OpenOrderLimitExceeded => RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED,
+        RejectReason::ProtectiveOrderLimitExceeded => RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED,
     }
 }
 
@@ -1303,6 +1368,8 @@ pub extern "C" fn risk_reject_reason_str(reason: risk_reject_reason_t) -> *const
         RISK_REJECT_FEE_UNCERTIFIED => b"FEE_UNCERTIFIED\0",
         RISK_REJECT_INVALID_STATE => b"INVALID_STATE\0",
         RISK_REJECT_INSTRUMENT_RESTRICTED => b"INSTRUMENT_RESTRICTED\0",
+        RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED => b"OPEN_ORDER_LIMIT_EXCEEDED\0",
+        RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED => b"PROTECTIVE_ORDER_LIMIT_EXCEEDED\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr().cast()

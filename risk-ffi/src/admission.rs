@@ -28,8 +28,8 @@ use crate::types::{
     RISK_OPTION_BUYBACK_STRICT_CASH, RISK_REJECT_NONE, RISK_STRICT_CASH_ALLOW_IN_REDUCE_ONLY,
     RISK_STRICT_CASH_ALLOW_PRIVILEGED_ONLY, RISK_STRICT_CASH_DENY_ALWAYS, SnapshotScopeExposure,
     SnapshotScopeView, decode_bool, decode_context, decode_fee_treatment, decode_instrument_kind,
-    decode_kill_switch_mode, decode_new_order, decode_privileged_origin, decode_reference_quote,
-    decode_scope_exposures_into, decode_scope_key, decode_scope_limits, decode_side,
+    decode_kill_switch_mode, decode_new_order, decode_order_shape, decode_privileged_origin,
+    decode_reference_quote, decode_scope_exposures_into, decode_scope_key, decode_scope_limits,
     encode_reject_reason, risk_account_snapshot_t, risk_admission_gate_config_t,
     risk_commit_outcome_t, risk_context_t, risk_fee_model_config_t, risk_hold_result_t,
     risk_hold_token_t, risk_i128_t, risk_kill_switch_mode_t, risk_linear_tier_t,
@@ -902,20 +902,10 @@ pub unsafe extern "C" fn risk_admission_gate_resize(
         let core_ctx = decode_context(unsafe { &*ctx })?;
         // SAFETY: `old_shape` is non-null and valid for reads.
         let raw_old = unsafe { &*old_shape };
-        check_struct_size::<risk_order_shape_t>(raw_old.struct_size)?;
-        let core_old = OrderShape {
-            side: decode_side(raw_old.side)?,
-            qty_lots: raw_old.qty_lots,
-            limit_price_ticks: raw_old.limit_price_ticks.to_u128(),
-        };
+        let core_old = decode_order_shape(raw_old)?;
         // SAFETY: `new_shape` is non-null and valid for reads.
         let raw_new = unsafe { &*new_shape };
-        check_struct_size::<risk_order_shape_t>(raw_new.struct_size)?;
-        let core_new = OrderShape {
-            side: decode_side(raw_new.side)?,
-            qty_lots: raw_new.qty_lots,
-            limit_price_ticks: raw_new.limit_price_ticks.to_u128(),
-        };
+        let core_new = decode_order_shape(raw_new)?;
         // SAFETY: `fee_model` is non-null and valid for reads.
         let core_fee = decode_fee_model(unsafe { &*fee_model })?;
         let core_quote = if quote_opt.is_null() {

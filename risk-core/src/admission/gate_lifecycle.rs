@@ -705,6 +705,8 @@ impl AdmissionGate {
             || old.side != prev.side
             || old.qty_lots != live_rem_lots
             || old.limit_price_ticks != prev.limit_price_ticks
+            || old.reduce_only != prev.reduce_only
+            || old.trigger != prev.trigger
             || new_shape.qty_lots == 0
         {
             return Err(RejectReason::InvalidState);
@@ -759,6 +761,8 @@ impl AdmissionGate {
             limit_price_ticks: new_shape.limit_price_ticks,
             mark_price_ticks: cur_mark,
             index_price_ticks: cur_index,
+            reduce_only: new_shape.reduce_only,
+            trigger: new_shape.trigger,
             ..prev
         };
         let hold = self.evaluate_and_build_hold(

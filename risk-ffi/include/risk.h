@@ -319,6 +319,30 @@ typedef struct risk_scope_aggregate_thresholds_t {
      Maximum absolute net notional across all positions in this scope.
      */
     struct risk_u128_t max_net_notional;
+    /*
+     `1` if the `open_order_limit` group is set.
+     */
+    uint8_t has_open_order_limit;
+    /*
+     `1` if `protective_order_threshold` is set (requires `has_open_order_limit`).
+     */
+    uint8_t has_protective_order_threshold;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad2[2];
+    /*
+     Open order limit, usually from `risk_open_order_limit_at`.
+     */
+    uint32_t open_order_limit;
+    /*
+     Number of open orders from which reduce-only and trigger orders are rejected.
+     */
+    uint32_t protective_order_threshold;
+    /*
+     Slots kept free for reduce-only and trigger orders (`0` turns this off).
+     */
+    uint32_t reserved_protective_slots;
 } risk_scope_aggregate_thresholds_t;
 
 /*
@@ -464,9 +488,17 @@ typedef struct risk_new_order_input_t {
      */
     uint8_t is_cancel;
     /*
+     `1` if the order carries the reduce-only flag of the venue.
+     */
+    uint8_t reduce_only;
+    /*
+     `1` if the order is a trigger (stop or take profit) order.
+     */
+    uint8_t trigger;
+    /*
      Explicit zero padding.
      */
-    uint8_t _pad[3];
+    uint8_t _pad;
     /*
      Target instrument identifier.
      */
@@ -839,6 +871,18 @@ typedef struct risk_order_shape_t {
      Limit price in ticks.
      */
     struct risk_u128_t limit_price_ticks;
+    /*
+     `1` if the order carries the reduce-only flag of the venue.
+     */
+    uint8_t reduce_only;
+    /*
+     `1` if the order is a trigger (stop or take profit) order.
+     */
+    uint8_t trigger;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[6];
 } risk_order_shape_t;
 
 /*
@@ -1685,6 +1729,16 @@ typedef struct risk_dense_scenario_config_t {
  */
 #define RISK_REJECT_INSTRUMENT_RESTRICTED 26
 
+/*
+ `RejectReason::OpenOrderLimitExceeded`.
+ */
+#define RISK_REJECT_OPEN_ORDER_LIMIT_EXCEEDED 36
+
+/*
+ `RejectReason::ProtectiveOrderLimitExceeded`.
+ */
+#define RISK_REJECT_PROTECTIVE_ORDER_LIMIT_EXCEEDED 37
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -2065,6 +2119,21 @@ risk_status_t risk_hierarchical_gate_evaluate(struct risk_hierarchical_gate_t *g
  */
 risk_status_t risk_hierarchical_gate_config_epoch(const struct risk_hierarchical_gate_t *gate,
                                                   uint64_t *out_epoch);
+
+/*
+ Computes the open order limit earned by `traded_volume`:
+ `min(cap, base + traded_volume / volume_step)`.
+
+ Returns `RISK_STATUS_INVALID_CONFIG` if `volume_step == 0` or `cap < base`.
+
+ # Safety
+ `out_limit` must be a valid, aligned, writable pointer.
+ */
+risk_status_t risk_open_order_limit_at(uint32_t base,
+                                       struct risk_u128_t volume_step,
+                                       uint32_t cap,
+                                       struct risk_u128_t traded_volume,
+                                       uint32_t *out_limit);
 
 /*
  Creates a new empty [`risk_borrow_tracker_t`].

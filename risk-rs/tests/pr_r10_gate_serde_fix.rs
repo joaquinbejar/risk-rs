@@ -1409,6 +1409,8 @@ fn sample_order(instrument_id: InstrumentId, qty_lots: u64) -> NewOrderInput {
         index_price_ticks: 100,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -1435,6 +1437,7 @@ fn build_populated_gate() -> HierarchicalGate {
                 max_gross_notional: Some(250_000),
                 max_net_notional: Some(150_000),
                 max_leverage_bps: Some(30_000),
+                open_order_limit: None,
             },
             otr: Some(OtrConfig {
                 free_allowance: 10,

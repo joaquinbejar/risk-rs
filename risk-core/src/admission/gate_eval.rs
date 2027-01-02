@@ -5,6 +5,7 @@ use super::config::{
     ceil_scale_i128, order_cash_signed_cq, signed_value_cq,
 };
 use super::gate::AdmissionGate;
+use super::open_order_class::check_reclassified_order;
 use super::pending_ledger::PendingScopeLedger;
 use super::slot_table::mix_u64;
 use super::tokens::AdmissionHold;
@@ -1093,6 +1094,15 @@ impl AdmissionGate {
             {
                 return Err(RejectReason::MaxOpenOrdersExceeded);
             }
+            if let Some(limit) = thr.open_order_limit
+                && !order.is_cancel
+                && !replaces_existing
+            {
+                let open = scope_orders
+                    .open_orders(scope_key)
+                    .saturating_add(pend_open);
+                limit.check(open, order.is_protective())?;
+            }
 
             let old_live_opt = old_slot_opt.and_then(|s| {
                 let o = &live_orders[s];
@@ -1461,6 +1471,19 @@ impl AdmissionGate {
                     scope_view,
                     quote,
                     old_slot_opt,
+                )?;
+            }
+            if rule_has_aggregates
+                && old_slot_opt.is_some_and(|s| {
+                    self.live_orders[s].order.is_protective() != order.is_protective()
+                })
+            {
+                self.flush_unflushed_pending_to_scope_ledger();
+                check_reclassified_order(
+                    &self.rule_cache_bodies[body_idx],
+                    &self.scope_orders,
+                    &self.pending_scope_ledger,
+                    order.is_protective(),
                 )?;
             }
         }

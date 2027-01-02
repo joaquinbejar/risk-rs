@@ -202,6 +202,11 @@ pub enum RejectReason {
     InvalidState,
     /// Restricted instrument or allowlist violation.
     InstrumentRestricted,
+    /// Open order count has reached the volume dependent `OpenOrderLimit`, less any slots
+    /// reserved for protective orders.
+    OpenOrderLimitExceeded,
+    /// Open order count has reached the lower threshold for reduce-only and trigger orders.
+    ProtectiveOrderLimitExceeded,
 }
 
 impl fmt::Display for RejectReason {

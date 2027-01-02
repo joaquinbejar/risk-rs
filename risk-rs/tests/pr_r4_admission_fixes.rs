@@ -119,6 +119,8 @@ fn perp(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOrderInp
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -136,6 +138,8 @@ fn spot(inst: u64, side: Side, qty: u64, limit: u128) -> NewOrderInput {
         index_price_ticks: limit,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -153,6 +157,8 @@ fn option_order(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> New
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -939,11 +945,15 @@ fn issue_67_spot_buy_checks_collateral_against_margin_requirement() {
                     side: Side::Buy,
                     qty_lots: 1,
                     limit_price_ticks: 100,
+                    reduce_only: false,
+                    trigger: false,
                 },
                 &OrderShape {
                     side: Side::Buy,
                     qty_lots: 2,
                     limit_price_ticks: 100,
+                    reduce_only: false,
+                    trigger: false,
                 },
                 &host,
                 &host,
@@ -1142,11 +1152,15 @@ fn issue_68_strict_cash_buyback_reserves_cash_across_lifecycle_and_spot_buys() {
                     side: Side::Buy,
                     qty_lots: 1,
                     limit_price_ticks: 100,
+                    reduce_only: false,
+                    trigger: false,
                 },
                 &OrderShape {
                     side: Side::Buy,
                     qty_lots: 2,
                     limit_price_ticks: 100,
+                    reduce_only: false,
+                    trigger: false,
                 },
                 &h_ft,
                 &h_ft,
@@ -1240,11 +1254,15 @@ fn issue_69_resize_rejects_mismatched_scope_chain_without_leaking_open_orders() 
         side: Side::Buy,
         qty_lots: 10,
         limit_price_ticks: 100,
+        reduce_only: false,
+        trigger: false,
     };
     let new_shape = OrderShape {
         side: Side::Buy,
         qty_lots: 10,
         limit_price_ticks: 101,
+        reduce_only: false,
+        trigger: false,
     };
 
     // Any difference in scope_chain (strategy, venue, underlying) must reject with InvalidState.

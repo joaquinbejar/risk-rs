@@ -372,6 +372,8 @@ mod commit_with_outcome_tests {
             index_price_ticks: mark,
             tick_size: 1,
             is_cancel: false,
+            reduce_only: false,
+            trigger: false,
         }
     }
 
@@ -413,11 +415,15 @@ mod commit_with_outcome_tests {
             side: Side::Buy,
             qty_lots: 10,
             limit_price_ticks: 105,
+            reduce_only: false,
+            trigger: false,
         };
         let new_shape = OrderShape {
             side: Side::Buy,
             qty_lots: 12,
             limit_price_ticks: 105,
+            reduce_only: false,
+            trigger: false,
         };
         let resize_hold = gate
             .resize(
@@ -445,6 +451,8 @@ mod commit_with_outcome_tests {
             side: Side::Buy,
             qty_lots: 8,
             limit_price_ticks: 105,
+            reduce_only: false,
+            trigger: false,
         };
         let resize_hold2 = gate
             .resize(
@@ -572,11 +580,15 @@ mod commit_with_outcome_tests {
             side: Side::Buy,
             qty_lots: 10,
             limit_price_ticks: 105,
+            reduce_only: false,
+            trigger: false,
         };
         let new_shape = OrderShape {
             side: Side::Buy,
             qty_lots: 20,
             limit_price_ticks: 105,
+            reduce_only: false,
+            trigger: false,
         };
         let resize_hold = gate
             .resize(
@@ -734,11 +746,15 @@ mod commit_with_outcome_tests {
                     side: Side::Buy,
                     qty_lots: 10,
                     limit_price_ticks: 105,
+                    reduce_only: false,
+                    trigger: false,
                 },
                 &OrderShape {
                     side: Side::Buy,
                     qty_lots: 12,
                     limit_price_ticks: 105,
+                    reduce_only: false,
+                    trigger: false,
                 },
                 &host,
                 &host,

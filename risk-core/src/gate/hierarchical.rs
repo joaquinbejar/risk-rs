@@ -253,6 +253,7 @@ impl HierarchicalGate {
                     max_gross_notional: None,
                     max_net_notional: None,
                     max_leverage_bps: None,
+                    open_order_limit: None,
                 },
                 otr: None,
                 restricted: false,
@@ -582,6 +583,13 @@ impl HierarchicalGate {
             is_reducing,
             replaces_existing || replaced.is_some(),
         )?;
+        // A replacement keeps its slot; `AdmissionGate` checks it again if its class changes.
+        if let Some(limit) = thr.open_order_limit
+            && !replaces_existing
+            && replaced.is_none()
+        {
+            limit.check(open_orders, order.is_protective())?;
+        }
 
         if thr.max_position_abs.is_none()
             && thr.max_gross_notional.is_none()

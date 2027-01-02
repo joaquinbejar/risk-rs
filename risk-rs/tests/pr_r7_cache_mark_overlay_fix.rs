@@ -23,6 +23,8 @@ fn perp(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOrderInp
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -905,6 +907,8 @@ fn issue85_fuzz_2000_seeds_lagging_and_consistent_host_zero_divergences() {
                 index_price_ticks: cand_mark,
                 tick_size: 1,
                 is_cancel: false,
+                reduce_only: false,
+                trigger: false,
             };
             let collateral = 1_000_i128;
 
@@ -1108,6 +1112,8 @@ fn issue85_mutators_with_lagging_candidate_marks_and_spot_buy_overlay() {
         index_price_ticks: 80,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     let cand_opt_zero = NewOrderInput {
         instrument_id: InstrumentId(5),
@@ -1122,6 +1128,8 @@ fn issue85_mutators_with_lagging_candidate_marks_and_spot_buy_overlay() {
         index_price_ticks: 95,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     let cand_perp_lag = perp(1, Side::Buy, 2, 130, 130);
 

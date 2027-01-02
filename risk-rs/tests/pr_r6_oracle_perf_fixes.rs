@@ -430,6 +430,8 @@ fn issue79_r4p03_exact_parity_with_linear_tier_table_and_wide_multilimb() {
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     let (_, _, req_cache) = cache
         .evaluate_candidate(

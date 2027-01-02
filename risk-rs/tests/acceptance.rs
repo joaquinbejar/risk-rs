@@ -116,6 +116,8 @@ fn perp_order(inst: u64, side: Side, qty: u64, limit: u128, mark: u128) -> NewOr
         index_price_ticks: mark,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     }
 }
 
@@ -742,6 +744,8 @@ fn scenario_pm_leg_out_strict_cash_vs_collateral_delta() {
         index_price_ticks: 1_000,
         tick_size: 1,
         is_cancel: false,
+        reduce_only: false,
+        trigger: false,
     };
     let ctx = sample_ctx(1, 1, 2);
 
@@ -968,11 +972,15 @@ fn pending_cancel_and_hierarchical_scope_open_orders_and_reconcile() {
                 side: Side::Sell,
                 qty_lots: 1,
                 limit_price_ticks: 100,
+                reduce_only: false,
+                trigger: false,
             },
             &OrderShape {
                 side: Side::Sell,
                 qty_lots: 1,
                 limit_price_ticks: 105,
+                reduce_only: false,
+                trigger: false,
             },
             &host,
             &host,

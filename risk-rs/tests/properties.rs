@@ -309,6 +309,8 @@ proptest! {
             index_price_ticks: mark,
             tick_size: 1,
             is_cancel: false,
+            reduce_only: false,
+            trigger: false,
         };
         let (ok_c, avail_c, req_c) = cache
             .evaluate_candidate(collateral, &pos, &resting, &cand, &ZeroFeeModel, Some(&oracle))
@@ -388,6 +390,8 @@ proptest! {
             index_price_ticks: 100,
             tick_size: 1,
             is_cancel: false,
+            reduce_only: false,
+            trigger: false,
         };
         gate.set_scope_limits(ScopeKey::Venue(VenueId(1)), ScopeLimits {
             max_order_qty: Some(max_parent),

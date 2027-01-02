@@ -832,6 +832,7 @@ fn build_sample_hierarchy() -> HierarchicalGate {
                 max_gross_notional: Some(250_000),
                 max_net_notional: Some(150_000),
                 max_leverage_bps: Some(30_000),
+                open_order_limit: None,
             },
             otr: Some(OtrConfig {
                 free_allowance: 10,
