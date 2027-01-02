@@ -5,6 +5,7 @@
 mod analytics;
 mod core;
 mod errors;
+mod market;
 mod portfolio;
 
 use pyo3::prelude::*;
@@ -14,6 +15,7 @@ fn _risk_rs(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     errors::register(py, m)?;
     core::register(m)?;
+    market::register(m)?;
     portfolio::register(m)?;
     analytics::register(m)?;
     Ok(())
